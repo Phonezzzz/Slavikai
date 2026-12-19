@@ -1294,6 +1294,43 @@ plan-panel, обе `onSubmit` с `preventDefault` и без `action`
 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+**Двадцать четвёртый срез.** Полный CSP ресурсных директив классом по
+всем ответам приложения — аудит внешних подресурсов (честный остаток
+#526/#528) проведён по `ui/src` на main и в ветке #503 (только
+чтение). Находка аудита: `@monaco-editor/react` без `loader.config`,
+поэтому `@monaco-editor/loader` по умолчанию грузит Monaco (скрипты,
+стили, шрифт codicon, blob-воркеры) с `cdn.jsdelivr.net`, хотя в
+зависимостях `monaco-editor` другой версии; остальное same-origin:
+vite-бандл без inline-скриптов и eval, shiki oniguruma компилирует
+встроенный wasm, fetch/EventSource только `/ui/api`, своих вебшрифтов
+нет, TTS и превью вложений — `blob:`, markdown может рендерить
+внешние картинки, inline style-атрибуты и стили Monaco требуют
+`style-src 'unsafe-inline'`, iframe/manifest/worker/service-worker в
+продукте нет. Теперь та же одна точка `on_response_prepare` форсит в
+каждом CSP-заголовке ответа `default-src 'self'`, `script-src 'self'
+'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`, `style-src 'self'
+'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`, `img-src 'self' data:
+blob: http: https:`, `font-src 'self' data:
+https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`, `connect-src 'self'`, `media-src 'self'
+blob: data:`, `worker-src 'self' blob:`, `frame-src 'none'`,
+`manifest-src 'none'` рядом с уже форсируемыми
+`frame-ancestors`/`base-uri`/`object-src`/`form-action`; слабые
+handler-значения не выживают, мульти-CSP не теряется, guard второго
+сайта `Content-Security-Policy` в `server/` уже есть. COEP честно не
+вводится: `require-corp` сломал бы CDN-Monaco и внешние
+markdown-картинки без CORP, `credentialless` — отдельное решение.
+Честный остаток: доверие к закреплённому пути пакета Monaco на
+jsdelivr в script/style/font-src (весь публичный CDN-хост не
+разрешён — это был бы обход script-src через любой другой пакет;
+pin связан с версией Monaco по умолчанию у loader, её смена ломает
+редактор закрыто до обновления пути) до локальной сборки Monaco
+(следующий кандидат, UI-файлы #503 этим
+срезом не трогаются), внешние markdown-картинки (`img-src http:
+https:`), `style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki;
+HSTS по-прежнему за TLS-прокси. Claim `deployment.health_readiness`
+v35 остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

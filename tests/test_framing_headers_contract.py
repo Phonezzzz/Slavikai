@@ -19,10 +19,34 @@ framing and MIME sniffing:
   uses neither) and ``form-action 'self'`` (the only forms --
   AuthGate login and the plan panel -- submit same-origin via
   ``onSubmit``/``preventDefault`` with no ``action``, so a form can
-  never post this surface's data cross-origin). A full CSP
-  (``script-src``/``img-src``/...) is honestly not claimed: the UI
-  may render external markdown subresources, so that needs its own
-  audit, like COEP above,
+  never post this surface's data cross-origin). The resource
+  directives are forced from the same audit of what the UI actually
+  loads: ``default-src 'self'``; ``script-src 'self'
+  'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (the vite bundle has
+  no inline script, shiki's oniguruma engine compiles its embedded
+  wasm, and ``@monaco-editor/react`` without a ``loader.config``
+  loads Monaco itself -- scripts, styles, the codicon font and blob
+  workers -- from the jsdelivr CDN by ``@monaco-editor/loader``
+  default, so only that one pinned package path is named, never
+  the whole public CDN host, until Monaco is bundled locally); ``style-src 'self' 'unsafe-inline'
+  https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (React style attributes, shiki span
+  styles and Monaco's injected styles); ``img-src 'self' data:
+  blob: http: https:`` (bundled logo, attachment previews and
+  external markdown images, which react-markdown renders);
+  ``font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (no webfont of
+  our own, Monaco codicon from the CDN); ``connect-src 'self'``
+  (fetch and the chat EventSource only ever call ``/ui/api``);
+  ``media-src 'self' blob: data:`` (TTS playback from a blob URL);
+  ``worker-src 'self' blob:`` (Monaco's blob workers; the product
+  registers no worker or service worker of its own);
+  ``frame-src 'none'`` and ``manifest-src 'none'`` (no iframe, no
+  web app manifest anywhere in the product). Inline script, eval
+  (beyond wasm compilation), arbitrary-origin connect/img-less
+  exfiltration channels and framing of other documents are refused
+  by this set. COEP is still honestly not set (see below):
+  ``require-corp`` would break the CDN Monaco and external markdown
+  images, which carry no CORP, and ``credentialless`` is its own
+  decision,
 - ``X-Content-Type-Options: nosniff``,
 - ``Referrer-Policy: no-referrer`` (URLs of this closed surface may
   carry session/path in the query; the browser must not leak even
@@ -68,7 +92,7 @@ framing and MIME sniffing:
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
 ``Server`` header. A handler CSP keeps its other directives; only the
-four forced directives above are rewritten, in every CSP header the
+forced directives above are rewritten, in every CSP header the
 handler set (browsers intersect several CSP headers, so none may be
 dropped or left weaker). Scope limit,
 same as the Server header: aiohttp answers HTTP parser errors before
@@ -122,6 +146,16 @@ _PERMISSIONS_POLICY = (
 )
 
 _FORCED_CSP_DIRECTIVES = [
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+    "img-src 'self' data: blob: http: https:",
+    "font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+    "connect-src 'self'",
+    "media-src 'self' blob: data:",
+    "worker-src 'self' blob:",
+    "frame-src 'none'",
+    "manifest-src 'none'",
     "frame-ancestors 'none'",
     "base-uri 'none'",
     "object-src 'none'",
@@ -203,7 +237,11 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 "Cross-Origin-Opener-Policy": "unsafe-none",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "Content-Security-Policy": (
-                    "default-src 'self'; base-uri *; object-src *; form-action *"
+                    "default-src *; script-src * 'unsafe-inline' 'unsafe-eval'; "
+                    "style-src *; img-src *; font-src *; connect-src *; "
+                    "media-src *; worker-src *; frame-src *; manifest-src *; "
+                    "base-uri *; object-src *; form-action *; "
+                    "upgrade-insecure-requests"
                 ),
             },
         )
@@ -227,10 +265,10 @@ def test_every_response_class_refuses_framing_and_sniffing(
         # Several CSP headers intersect in browsers; none may be
         # dropped, and a weaker frame-ancestors in any of them loses.
         response = web.json_response({"ok": True})
-        response.headers.add("Content-Security-Policy", "script-src 'self'")
+        response.headers.add("Content-Security-Policy", "script-src *; upgrade-insecure-requests")
         response.headers.add(
             "Content-Security-Policy",
-            "frame-ancestors 'self'; form-action *; img-src 'self'",
+            "frame-ancestors 'self'; form-action *; img-src *",
         )
         return response
 
@@ -290,15 +328,19 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 assert response.status == expected_status, (method, path, response.status)
                 _assert_contract(response.headers)
                 if path == "/ui/api/test-weak-headers":
-                    # Other CSP directives survive; only framing is forced.
-                    assert "default-src 'self'" in (
-                        response.headers.get("Content-Security-Policy") or ""
-                    )
+                    # Non-forced handler directives survive; every forced
+                    # directive was rewritten to the contract value.
+                    csp = response.headers.get("Content-Security-Policy") or ""
+                    assert "upgrade-insecure-requests" in csp
+                    assert "'unsafe-eval'" not in csp
+                    assert "script-src *" not in csp
+                    assert "connect-src *" not in csp
                 if path == "/ui/api/test-multi-csp":
                     csps = response.headers.getall("Content-Security-Policy", [])
                     assert len(csps) == 2, csps
-                    assert any("script-src 'self'" in csp for csp in csps)
-                    assert any("img-src 'self'" in csp for csp in csps)
+                    assert any("upgrade-insecure-requests" in csp for csp in csps)
+                    assert all("script-src *" not in csp for csp in csps)
+                    assert all("img-src *" not in csp for csp in csps)
                     for csp in csps:
                         directives = [part.strip() for part in csp.split(";") if part.strip()]
                         for forced in _FORCED_CSP_DIRECTIVES:
@@ -310,6 +352,7 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 if path == "/ui/api/test-weak-frame":
                     csp = response.headers.get("Content-Security-Policy") or ""
                     assert "default-src 'self'" in csp
+                    assert "frame-ancestors 'self'" not in csp
                     assert "example.com" not in csp
                     assert "base-uri 'self'" not in csp
                     assert "object-src 'self'" not in csp

@@ -220,24 +220,50 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     communication), and ``Cross-Origin-Resource-Policy:
     same-origin`` refuses cross-origin no-cors embedding of these
     responses (the UI is served by this app; no CORS is offered
-    and no cross-origin consumer exists). The CSP directives that
-    do not fall back to ``default-src`` (``frame-ancestors``,
-    ``base-uri``, ``form-action``) are forced, plus an explicit
+    and no cross-origin consumer exists). The CSP is forced as a
+    whole from an audit of what the UI actually loads:
+    ``default-src 'self'``; ``script-src 'self'
+    'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (the vite bundle
+    has no inline script and no eval, shiki's oniguruma engine
+    compiles its embedded wasm, and ``@monaco-editor/react``
+    without a ``loader.config`` loads Monaco itself from the
+    jsdelivr CDN by ``@monaco-editor/loader`` default -- only that
+    one pinned package path is named, never the whole public CDN
+    host, which would be a script-src bypass through any other
+    package it serves; the pin is coupled to the loader's default
+    Monaco version, so a loader update that changes it breaks the
+    editor closed until this path is updated, and bundling Monaco
+    locally remains the honest residual of this policy); ``style-src 'self'
+    'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (React style
+    attributes, shiki span styles, Monaco's injected styles and
+    its CDN stylesheet); ``img-src 'self' data: blob: http:
+    https:`` (bundled logo, attachment previews and the external
+    images react-markdown renders from message markdown);
+    ``font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (the
+    product ships no webfont; Monaco's codicon comes from the
+    CDN); ``connect-src 'self'`` (fetch and the chat EventSource
+    only ever call ``/ui/api``); ``media-src 'self' blob: data:``
+    (TTS playback from a blob URL); ``worker-src 'self' blob:``
+    (Monaco's blob workers; the product registers no worker or
+    service worker of its own); ``frame-src 'none'`` and
+    ``manifest-src 'none'`` (no iframe and no web app manifest
+    anywhere in the product). The directives that do not fall
+    back to ``default-src`` are forced alongside, plus an explicit
     ``object-src 'none'`` (stronger than any ``default-src
-    'self'`` a handler might set):
-    ``frame-ancestors 'none'``, ``base-uri 'none'`` (an injected
-    ``<base>`` must not retarget the document's relative URLs; the
-    UI has no ``<base>``), ``object-src 'none'`` (no
-    ``<object>``/``<embed>`` anywhere in the product) and
-    ``form-action 'self'`` (the only forms -- AuthGate login and
-    the plan panel -- submit same-origin via
+    'self'`` a handler might set): ``frame-ancestors 'none'``,
+    ``base-uri 'none'`` (an injected ``<base>`` must not retarget
+    the document's relative URLs; the UI has no ``<base>``),
+    ``object-src 'none'`` (no ``<object>``/``<embed>`` anywhere in
+    the product) and ``form-action 'self'`` (the only forms --
+    AuthGate login and the plan panel -- submit same-origin via
     ``onSubmit``/``preventDefault`` with no ``action``; a form must
-    never post this surface's data cross-origin). A full CSP
-    (``script-src``/``img-src``/...) is honestly not claimed: the
-    UI may render external markdown subresources, so that needs
-    its own audit. A handler-set weaker value does not survive; a
-    handler CSP keeps its other directives, only the four forced
-    directives are rewritten.
+    never post this surface's data cross-origin).
+    ``Cross-Origin-Embedder-Policy`` is honestly not set:
+    ``require-corp`` would break the CDN Monaco and external
+    markdown images, which carry no CORP, and ``credentialless``
+    is its own decision. A handler-set weaker value does not
+    survive; a handler CSP keeps its other directives, only the
+    forced directives are rewritten.
 
     Registered via on_response_prepare so error responses from the
     router/middleware, redirects, static assets and streams are
@@ -257,11 +283,22 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
     # drop the rest, losing directives. Rewrite each in place:
-    # handler directives survive, the forced set (the directives
-    # with no default-src fallback, plus explicit object-src) is
-    # rewritten in every header,
-    # so a weaker handler value for any of them never survives.
+    # handler directives survive, the forced set (the audited
+    # resource directives, the directives with no default-src
+    # fallback, plus explicit object-src) is rewritten in every
+    # header, so a weaker handler value for any of them never
+    # survives.
     forced_csp = (
+        "default-src 'self'",
+        "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+        "img-src 'self' data: blob: http: https:",
+        "font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+        "connect-src 'self'",
+        "media-src 'self' blob: data:",
+        "worker-src 'self' blob:",
+        "frame-src 'none'",
+        "manifest-src 'none'",
         "frame-ancestors 'none'",
         "base-uri 'none'",
         "object-src 'none'",
