@@ -288,6 +288,16 @@ def _actual_bodyless_routes() -> frozenset[tuple[str, str]]:
             reads = False
             callees: set[tuple[str, str]] = set()
             for node in ast.walk(fn):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "request"
+                    and node.attr in {"content", "payload", "_payload"}
+                ):
+                    # Streaming access to the body stream is a body
+                    # read even without a read() call on the request
+                    # itself (async for chunk in request.content).
+                    reads = True
                 if not isinstance(node, ast.Call):
                     continue
                 if isinstance(node.func, ast.Name):
