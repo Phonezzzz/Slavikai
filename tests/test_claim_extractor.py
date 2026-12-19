@@ -539,3 +539,25 @@ def test_partial_negation_and_markdown_tail_whitelist() -> None:
     assert _only_key("remember: rule: avoid all emoji") == "policy:avoid_emoji"
     assert _only_key("remember i prefer markdown and use brief") != ("preference:response_format")
     assert _only_key("remember i prefer markdown and use neovim") == ("preference:response_format")
+
+
+def test_llm_canonical_key_requires_deterministic_corroboration() -> None:
+    brain = JsonBrain(
+        '[{"claim_type":"POLICY","stable_key":"policy:avoid_emoji",'
+        '"value_json":{"rule":"use emoji"},"summary_text":"use emoji",'
+        '"confidence":0.9}]'
+    )
+    extractor = ClaimExtractor(ExtractorConfig(enable_llm_enrichment=True), brain=brain)
+    claims = extractor.extract(_payload("remember: always use emoji"))
+    assert "policy:avoid_emoji" not in {c.stable_key for c in claims}
+
+
+def test_llm_canonical_key_corroborated_kept() -> None:
+    brain = JsonBrain(
+        '[{"claim_type":"POLICY","stable_key":"policy:avoid_emoji",'
+        '"value_json":{"rule":"avoid emoji"},"summary_text":"avoid emoji",'
+        '"confidence":0.9}]'
+    )
+    extractor = ClaimExtractor(ExtractorConfig(enable_llm_enrichment=True), brain=brain)
+    claims = extractor.extract(_payload("remember: always avoid emoji"))
+    assert "policy:avoid_emoji" in {c.stable_key for c in claims}

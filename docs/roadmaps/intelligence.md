@@ -425,6 +425,11 @@ sources», «всегда делай unsafe») больше не получае�
 (shortbread, «русский чай») не даёт response_length/language.
 Несовпадение — value-derived ключ с полярностью.
 
+Slice 91 (2026-12-19): model-supplied canonical stable_key в LLM
+enrichment требует детерминированного подтверждения полярности/
+конструкции по исходному тексту (Slice 90); без подтверждения ключ
+квалифицируется digest-ом и не сталкивается с настоящим атомом.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

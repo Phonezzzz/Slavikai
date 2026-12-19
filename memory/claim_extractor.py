@@ -606,6 +606,31 @@ def _strip_json_code_fence(raw: str) -> str:
     return text
 
 
+_CANONICAL_KEYS = {
+    "policy:avoid_emoji",
+    "policy:include_sources",
+    "policy:safety_guardrails",
+    "preference:response_length",
+    "preference:response_language",
+    "preference:response_format",
+}
+
+
+def _deterministic_keys(text: str) -> set[str]:
+    stripped = text.strip()
+    match = _EXPLICIT_PREFIX.match(stripped)
+    if match is not None:
+        stripped = stripped[match.end() :].strip()
+    keys: set[str] = set()
+    preference = _extract_preference(stripped)
+    if preference is not None:
+        keys.add(_normalize_stable_key(ClaimType.PREFERENCE, preference.key_hint))
+    policy = _extract_policy(stripped)
+    if policy is not None:
+        keys.add(_normalize_stable_key(ClaimType.POLICY, policy.key_hint))
+    return keys
+
+
 def _claim_from_llm_item(
     item: dict[object, object],
     *,
@@ -650,6 +675,13 @@ def _claim_from_llm_item(
     # punctuation would otherwise become a distinct atom identity that
     # deterministic extraction can never reproduce or conflict with.
     stable_key = _normalize_stable_key(claim_type, stable_key_hint or summary_text)
+    # A model-supplied canonical key must be corroborated by the
+    # deterministic polarity/construction check on the source text;
+    # otherwise it would bypass Slice 90 and collide with the real atom.
+    if stable_key in _CANONICAL_KEYS and stable_key not in _deterministic_keys(payload.text):
+        stable_key = _normalize_stable_key(
+            claim_type, f"llm {stable_key_hint} {_digest(payload.text, stable_key)}"
+        )
 
     confidence = _parse_llm_confidence(item.get("confidence"))
     return _build_claim(
