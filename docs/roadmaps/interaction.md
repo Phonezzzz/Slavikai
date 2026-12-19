@@ -1205,6 +1205,26 @@ picture-in-picture и publickey-credentials политикой не ограни
 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+**Двадцатый срез.** Остаток девятнадцатого среза закрыт:
+fullscreen/autoplay/picture-in-picture и publickey-credentials теперь
+ограничены той же политикой из той же одной точки. Аудит `ui/src`:
+fullscreen, picture-in-picture и WebAuthn продукт не использует вовсе
+(`requestFullscreen`/`pictureInPicture`/`publicKey` отсутствуют), поэтому
+`fullscreen=()`, `picture-in-picture=()`,
+`publickey-credentials-get=()` и `publickey-credentials-create=()` —
+пустой allowlist. Autoplay продукт использует: TTS
+(`use-tts-audio-player.ts`) играет через `new Audio().play()` после
+async fetch, и `autoplay=()` сломал бы озвучку, поэтому
+`autoplay=(self)` — та же форма, что microphone/clipboard-write, без
+делегации iframe-потребителю (его нет). Более слабое и дублирующееся
+значение handler-а по-прежнему не выживает, guard второго сайта уже
+покрывает политику целиком. Честный остаток: прочие возможности
+Permissions-Policy вне названных классов (например web-share,
+encrypted-media) политикой не ограничены и не заявляются; HSTS
+по-прежнему за TLS-прокси. Claim `deployment.health_readiness` v31
+остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

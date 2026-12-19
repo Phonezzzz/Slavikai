@@ -14,15 +14,17 @@ framing and MIME sniffing:
   carry session/path in the query; the browser must not leak even
   the origin to external targets navigated to from the UI),
 - ``Permissions-Policy``: the only browser capabilities the product
-  uses are the microphone (STT dictation, audio-only getUserMedia)
-  and clipboard-write, both ``(self)``; device/sensor/payment
-  capabilities the product never uses (camera, geolocation,
-  display-capture, payment, usb, serial, bluetooth, hid, midi,
-  magnetometer, gyroscope, accelerometer, ambient-light-sensor,
-  battery, idle-detection, local-fonts, screen-wake-lock,
-  xr-spatial-tracking) get an empty allowlist, so script running in
-  this origin cannot even request them. There is no iframe
-  consumer to delegate to.
+  uses are the microphone (STT dictation, audio-only getUserMedia),
+  clipboard-write and autoplay (TTS playback starts from
+  ``Audio.play()`` after an async fetch, so ``autoplay=()`` would
+  break it), all ``(self)``; capabilities the product never uses
+  (camera, geolocation, display-capture, payment, usb, serial,
+  bluetooth, hid, midi, magnetometer, gyroscope, accelerometer,
+  ambient-light-sensor, battery, idle-detection, local-fonts,
+  screen-wake-lock, xr-spatial-tracking, fullscreen,
+  picture-in-picture, publickey-credentials-get/-create) get an
+  empty allowlist, so script running in this origin cannot even
+  request them. There is no iframe consumer to delegate to.
 
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
@@ -56,12 +58,14 @@ from server.http.common.auth import (
 from server.ui_session_storage import InMemoryUISessionStorage
 
 _PERMISSIONS_POLICY = (
-    "microphone=(self), clipboard-write=(self), "
+    "microphone=(self), clipboard-write=(self), autoplay=(self), "
     "camera=(), geolocation=(), display-capture=(), payment=(), "
     "usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
     "magnetometer=(), gyroscope=(), accelerometer=(), "
     "ambient-light-sensor=(), battery=(), idle-detection=(), "
-    "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=()"
+    "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=(), "
+    "fullscreen=(), picture-in-picture=(), "
+    "publickey-credentials-get=(), publickey-credentials-create=()"
 )
 
 TEST_API_TOKEN = "framing-headers-test-token"  # noqa: S105 - test fixture

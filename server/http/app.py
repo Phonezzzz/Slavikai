@@ -138,16 +138,22 @@ async def _static_agent_refusal_middleware(
         )
 
 
-# Browser capabilities for this origin: microphone (STT dictation)
-# and clipboard-write are the only ones the UI uses; the rest of the
-# device/sensor/payment class is denied outright (empty allowlist).
+# Browser capabilities for this origin: microphone (STT dictation),
+# clipboard-write and autoplay (TTS playback starts from
+# Audio.play() after an async fetch, so an empty allowlist would
+# break it) are the only ones the UI uses; the device/sensor/payment
+# class and the unused media/credential features (fullscreen,
+# picture-in-picture, publickey-credentials) are denied outright
+# (empty allowlist).
 _PERMISSIONS_POLICY = (
-    "microphone=(self), clipboard-write=(self), "
+    "microphone=(self), clipboard-write=(self), autoplay=(self), "
     "camera=(), geolocation=(), display-capture=(), payment=(), "
     "usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
     "magnetometer=(), gyroscope=(), accelerometer=(), "
     "ambient-light-sensor=(), battery=(), idle-detection=(), "
-    "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=()"
+    "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=(), "
+    "fullscreen=(), picture-in-picture=(), "
+    "publickey-credentials-get=(), publickey-credentials-create=()"
 )
 
 
@@ -170,13 +176,16 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     the query; no server code consumes ``Referer``).
     ``Permissions-Policy`` bounds the browser capabilities script
     in this origin may even request: the product uses only the
-    microphone (STT dictation, audio-only ``getUserMedia``) and
-    clipboard-write, both ``(self)``; device/sensor/payment
+    microphone (STT dictation, audio-only ``getUserMedia``),
+    clipboard-write and autoplay (TTS playback starts from
+    ``Audio.play()`` after an async fetch), all ``(self)``;
     capabilities it never uses (camera, geolocation,
     display-capture, payment, usb, serial, bluetooth, hid, midi,
     motion/ambient sensors, battery, idle-detection, local-fonts,
-    screen-wake-lock, xr-spatial-tracking) get an empty allowlist.
-    There is no iframe consumer to delegate any of them to. A
+    screen-wake-lock, xr-spatial-tracking, fullscreen,
+    picture-in-picture, publickey-credentials-get/-create) get an
+    empty allowlist. There is no iframe consumer to delegate any
+    of them to. A
     handler-set weaker value does not survive; a handler CSP keeps
     its other directives, only ``frame-ancestors`` is forced.
 
