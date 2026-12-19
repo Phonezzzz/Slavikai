@@ -9,7 +9,10 @@ framing and MIME sniffing:
 
 - ``X-Frame-Options: DENY`` (legacy browsers),
 - ``Content-Security-Policy: frame-ancestors 'none'`` (modern),
-- ``X-Content-Type-Options: nosniff``.
+- ``X-Content-Type-Options: nosniff``,
+- ``Referrer-Policy: no-referrer`` (URLs of this closed surface may
+  carry session/path in the query; the browser must not leak even
+  the origin to external targets navigated to from the UI).
 
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
@@ -88,6 +91,7 @@ def _assert_contract(headers: object) -> None:
     get = headers.get  # type: ignore[attr-defined]
     assert get("X-Frame-Options") == "DENY"
     assert get("X-Content-Type-Options") == "nosniff"
+    assert headers.getall("Referrer-Policy", []) == ["no-referrer"]
     csp = get("Content-Security-Policy") or ""
     directives = [part.strip() for part in csp.split(";") if part.strip()]
     frame = [d for d in directives if d.startswith("frame-ancestors")]
@@ -106,6 +110,7 @@ def test_every_response_class_refuses_framing_and_sniffing(
             headers={
                 "X-Frame-Options": "SAMEORIGIN",
                 "X-Content-Type-Options": "sniff",
+                "Referrer-Policy": "unsafe-url",
                 "Content-Security-Policy": "default-src 'self'",
             },
         )
@@ -133,6 +138,14 @@ def test_every_response_class_refuses_framing_and_sniffing(
         response.headers.add("Content-Security-Policy", "frame-ancestors 'self'; img-src 'self'")
         return response
 
+    async def _multi_referrer(_request: web.Request) -> web.Response:
+        # Duplicate weaker values must collapse to the single policy.
+        response = web.json_response({"ok": True})
+        response.headers.add("Referrer-Policy", "unsafe-url")
+        response.headers.add("Referrer-Policy", "origin")
+        return response
+
+    app.router.add_get("/ui/api/test-multi-referrer", _multi_referrer)
     app.router.add_get("/ui/api/test-multi-csp", _multi_csp)
     app.router.add_get("/ui/api/test-weak-headers", _weak_headers)
     app.router.add_get("/ui/api/test-weak-frame", _weak_frame_ancestors)
@@ -163,6 +176,7 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 ("GET", "/ui/api/test-weak-headers", _cookie_headers(), 200),
                 ("GET", "/ui/api/test-weak-frame", _cookie_headers(), 200),
                 ("GET", "/ui/api/test-multi-csp", _cookie_headers(), 200),
+                ("GET", "/ui/api/test-multi-referrer", _cookie_headers(), 200),
                 # Streaming (SSE-shaped) response.
                 ("GET", "/ui/api/test-stream", _cookie_headers(), 200),
             ]
@@ -193,3 +207,16 @@ def test_every_response_class_refuses_framing_and_sniffing(
             await client.close()
 
     asyncio.run(run())
+
+
+def test_no_handler_sets_referrer_policy_outside_the_single_hook() -> None:
+    """The policy lives in one place; a handler copy would drift."""
+    root = Path(__file__).resolve().parents[1] / "server"
+    offenders = [
+        str(path.relative_to(root))
+        for path in sorted(root.rglob("*.py"))
+        if path.name != "app.py" and "Referrer-Policy" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
+    # The scan must not be vacuous: the hook itself names the header.
+    assert "Referrer-Policy" in (root / "http" / "app.py").read_text(encoding="utf-8")

@@ -150,7 +150,11 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     is refused outright (clickjacking): ``X-Frame-Options: DENY`` for
     legacy browsers and CSP ``frame-ancestors 'none'`` for modern
     ones. ``X-Content-Type-Options: nosniff`` stops browsers from
-    reinterpreting API/download payloads as HTML in this origin. A
+    reinterpreting API/download payloads as HTML in this origin.
+    ``Referrer-Policy: no-referrer`` keeps the browser from leaking
+    even the origin of this closed surface to external targets
+    navigated to from the UI (its URLs may carry session/path in
+    the query; no server code consumes ``Referer``). A
     handler-set weaker value does not survive; a handler CSP keeps
     its other directives, only ``frame-ancestors`` is forced.
 
@@ -164,6 +168,8 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     response.headers["Server"] = "SlavikAI"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    # Assignment replaces every handler-set value, duplicates included.
+    response.headers["Referrer-Policy"] = "no-referrer"
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
     # drop the rest, losing directives. Rewrite each in place.

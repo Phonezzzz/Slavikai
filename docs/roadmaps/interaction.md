@@ -1166,6 +1166,24 @@ instances), его значение валидирует существующи�
 `deployment.health_readiness` v28 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Восемнадцатый срез.** `Referrer-Policy: no-referrer` классом по всем
+ответам приложения — остаток десятого среза закрыт в части, принадлежащей
+приложению: ни один ответ заголовок не нёс, и браузер по умолчанию
+(`strict-origin-when-cross-origin`) отдавал origin закрытой поверхности
+внешним целям навигации из UI, хотя её URL могут нести session/path в
+query. Теперь политика ставится из той же одной точки
+`on_response_prepare`, что anti-framing/nosniff: UI index, статика, API
+JSON, SSE, download, redirect и ошибки роутера/middleware, включая unauth
+401; более слабое и дублирующееся значение handler-а не выживает
+(присвоение заменяет все значения), guard-тест запрещает второй сайт
+`Referrer-Policy` в `server/` вне hook. Серверных потребителей `Referer`
+в `server/` нет, внешние ссылки UI уже `noreferrer`, поэтому same-origin
+навигация ничего не теряет. HSTS честно по-прежнему не заявляется:
+приложение TLS не терминирует, заголовок и гарантия на весь ingress — за
+TLS/reverse proxy, как и ошибки HTTP-парсера до маршрутизации. Claim
+`deployment.health_readiness` v29 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

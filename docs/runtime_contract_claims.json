@@ -1187,7 +1187,7 @@
       "scope": "deployment",
       "status": "partial",
       "owner": "interaction",
-      "version": 28,
+      "version": 29,
       "source": "docs/roadmaps/interaction.md",
       "verified_by": [
         "tests/test_health_readiness.py",
