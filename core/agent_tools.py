@@ -69,7 +69,7 @@ from llm.brain_factory import create_brain
 from llm.cancellation import cancellation_requested
 from llm.capabilities import NativeToolQualification
 from llm.chatgpt_plan import ChatGPTPlanError
-from llm.context_wiring import build_production_context
+from llm.context_wiring import build_production_context, effective_route_config
 from llm.local_http_brain import LocalHttpBrain
 from llm.types import ModelConfig, ToolSpec, WebSearchEvidence
 from shared.memory_companion_models import (
@@ -890,7 +890,9 @@ class AgentToolsMixin:
                     outcome, pending.raw_input, pending.record_in_history
                 )
             context = build_production_context(
-                config=self.main_config,
+                # Resume generates with continuation.config (tool_loop);
+                # the transform budget must come from the same route.
+                config=effective_route_config(self.main_config, pending.continuation),
                 initial_messages=pending.continuation.history,
                 result_factory=GenerationTransformResult,
                 # Provenance of the original run is not carried in the

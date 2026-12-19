@@ -112,7 +112,7 @@ from core.workspace_python_execution import (
     RootlessPythonExecutor,
 )
 from llm.brain_base import Brain
-from llm.context_wiring import build_production_context
+from llm.context_wiring import build_production_context, effective_route_config
 from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.auto_models import (
     AutoRunStatus,
@@ -935,7 +935,9 @@ class AutoPresetRunner:
                 self.parent.response_preferences,
             )
             context = build_production_context(
-                config=self.parent.main_config,
+                # On resume the loop generates with continuation.config;
+                # transform budget from the same route (Slice 86).
+                config=effective_route_config(self.parent.main_config, continuation),
                 initial_messages=(
                     continuation.history if continuation is not None else auto_messages
                 ),

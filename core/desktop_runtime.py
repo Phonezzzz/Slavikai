@@ -49,7 +49,7 @@ from core.user_auth import (
 )
 from llm.brain_base import Brain
 from llm.cancellation import cancellation_requested
-from llm.context_wiring import build_production_context
+from llm.context_wiring import build_production_context, effective_route_config
 from llm.types import ModelConfig, ToolSpec
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -604,7 +604,9 @@ class DesktopRuntime:
             self.parent.response_preferences,
         )
         context = build_production_context(
-            config=self.parent.main_config,
+            # On resume the loop generates with continuation.config;
+            # transform budget from the same route (Slice 86).
+            config=effective_route_config(self.parent.main_config, continuation),
             initial_messages=(
                 continuation.history if continuation is not None else desktop_messages
             ),

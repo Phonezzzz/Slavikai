@@ -506,3 +506,200 @@ def test_plan_compiler_known_budget_fail_closed_and_compacts() -> None:
         )
     assert excinfo.value.code == "generation_transform_failed"
     assert brain.calls == 0
+
+
+# --- Slice 86: DOT P2 findings on #517 ---
+
+
+def test_production_agent_entrypoint_preferences_first_task_survives(
+    tmp_path: Path,
+) -> None:
+    """First user = saved preferences, real task later (DOT P2 #1).
+
+    The manifest names the real first task as goal/initial-task;
+    compaction must protect that same message, not the preferences
+    message, or the run dies with preserved_missing.
+    """
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    history = [
+        LLMMessage(
+            role="user",
+            content=(
+                "These are the user's saved response preferences. "
+                "Apply them when relevant to the following request."
+            ),
+        ),
+        LLMMessage(role="user", content="GOAL-TASK: finish the real task " + "g" * 2500),
+    ]
+    for index in range(12):
+        history.append(LLMMessage(role="assistant", content=f"a{index} " + "x" * 2000))
+        history.append(LLMMessage(role="user", content=f"u{index} " + "y" * 2000))
+    history.append(LLMMessage(role="user", content="current task"))
+    agent.respond(history)
+    assert brain.calls == 2
+    for seen in brain.messages_seen:
+        contents = [message.content for message in seen]
+        assert any("GOAL-TASK" in content for content in contents)
+        assert any("saved response preferences" in content for content in contents)
+        assert any("current task" in content for content in contents)
+
+
+def test_preserved_selection_single_source() -> None:
+    from llm.history_compaction import compact_history
+    from llm.preserved_selection import PreservedSelection
+
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(
+            role="user",
+            content="These are the user's saved response preferences. Apply them.",
+        ),
+        LLMMessage(role="user", content="GOAL-TASK"),
+    ]
+    for index in range(10):
+        messages.append(LLMMessage(role="assistant", content=f"a{index} " + "x" * 1000))
+        messages.append(LLMMessage(role="user", content=f"u{index} " + "y" * 1000))
+    messages.append(LLMMessage(role="user", content="current task"))
+    selection = PreservedSelection.select(messages)
+    assert selection.initial_task_index == 2
+    assert selection.preferences_indices == (1,)
+    assert selection.current_task_index == len(messages) - 1
+    goals = [
+        entry.content for entry in selection.manifest(messages).entries if entry.kind == "goal"
+    ]
+    assert goals == ["GOAL-TASK", "current task"]
+    result = compact_history(messages, budget_chars=3000)
+    contents = [message.content for message in result.messages]
+    assert "GOAL-TASK" in contents
+    assert "current task" in contents
+    assert any("saved response preferences" in content for content in contents)
+
+
+def test_effective_route_config_continuation_wins() -> None:
+    from types import SimpleNamespace
+
+    from llm.context_wiring import effective_route_config
+
+    current = ModelConfig(provider="deepseek", model="current")
+    paused = ModelConfig(provider="deepseek", model="paused")
+    assert effective_route_config(current, None) is current
+    assert effective_route_config(current, SimpleNamespace(config=paused)) is paused
+    assert effective_route_config(current, SimpleNamespace(config=None)) is None
+
+
+def test_resume_transform_budget_from_continuation_config() -> None:
+    """DOT P2 #2: after a model switch, transform uses the route the
+    resumed generation actually runs with (continuation.config)."""
+    from core.tool_loop import ToolLoopContinuation
+    from llm.context_wiring import effective_route_config
+
+    current_unknown = ModelConfig(provider="deepseek", model="switched")
+    history = _long_history()
+    continuation = ToolLoopContinuation(
+        history=list(history),
+        executed=[],
+        pending_calls=[],
+        approval=None,  # type: ignore[arg-type]
+        text="",
+        iteration=2,
+        max_iterations=5,
+        tools=[],
+        config=KNOWN,
+    )
+    context = build_production_context(
+        config=effective_route_config(current_unknown, continuation),
+        initial_messages=continuation.history,
+        result_factory=GenerationTransformResult,
+    )
+    assert context.k9_active is True
+    assert context.summary_dict()["input_budget_chars"] == 6000
+    result = context.transform(_view(history))
+    assert result is not None
+    assert any("GOAL" in message.content for message in result.messages)
+
+
+def test_plan_compiler_observer_fault_does_not_block_generation(monkeypatch) -> None:
+    from core.plan_compiler import compile_structured_plan_steps
+    from llm.context_wiring import ProductionContext
+
+    def exploding_observe(self, view) -> None:  # noqa: ANN001
+        raise RuntimeError("observer boom")
+
+    monkeypatch.setattr(ProductionContext, "observe", exploding_observe)
+
+    class PlanBrain(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+            del messages, config, tools
+            return LLMResult(
+                text="plan",
+                tool_calls=[
+                    ToolCall(
+                        id="p1",
+                        name="submit_plan",
+                        arguments={
+                            "steps": [
+                                {
+                                    "title": "t",
+                                    "description": "d",
+                                    "operation": "echo",
+                                    "tool_args": {},
+                                    "expected_outputs": ["o"],
+                                    "acceptance_checks": ["c"],
+                                }
+                            ]
+                        },
+                    )
+                ],
+            )
+
+    steps = compile_structured_plan_steps(
+        brain=PlanBrain(),
+        config=KNOWN,
+        goal="do it",
+        audit_log=[],
+        available_tools=[
+            ToolSpec(name="echo", description="echo", parameters_schema={"type": "object"})
+        ],
+    )
+    assert len(steps) == 1
+
+
+def test_provenance_ref_requires_exact_slot_line(tmp_path: Path) -> None:
+    """A stable_key mentioned inside another atom's summary must not
+    claim provenance when its own line was truncated out of the slot."""
+    from dataclasses import replace
+    from enum import Enum
+    from types import SimpleNamespace
+
+    class _ClaimType(Enum):
+        FACT = "fact"
+
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    atoms = [
+        SimpleNamespace(
+            claim_type=_ClaimType.FACT,
+            stable_key="fact:alpha",
+            summary_text="mentions fact:beta inside its summary text here",
+            revision="rev-a",
+        ),
+        SimpleNamespace(
+            claim_type=_ClaimType.FACT,
+            stable_key="fact:beta",
+            summary_text="beta summary that will be truncated away entirely",
+            revision="rev-b",
+        ),
+    ]
+    agent._canonical_store.list_pinned = lambda limit=20: atoms  # type: ignore[attr-defined]
+    agent._canonical_store.list_atoms = lambda **kwargs: []  # type: ignore[attr-defined]
+    budget = agent.memory_config.context_budget
+    agent.memory_config = replace(
+        agent.memory_config,
+        context_budget=replace(budget, pinned_atoms_chars=95),
+    )
+    agent._build_context_messages([LLMMessage(role="user", content="hello")], "hello")
+    refs = [ref.stable_key for ref in agent.last_memory_refs]
+    assert refs == ["fact:alpha"]

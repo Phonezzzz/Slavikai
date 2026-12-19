@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from llm.preserved_selection import SAVED_PREFERENCES_PREFIX
 from shared.models import LLMMessage
 
 
@@ -19,7 +20,7 @@ def compose_response_preferences(
     if not messages or (preferences.tone == "balanced" and not preferences.instructions.strip()):
         return list(messages)
     content = (
-        "These are the user's saved response preferences. Apply them when relevant to the "
+        f"{SAVED_PREFERENCES_PREFIX} Apply them when relevant to the "
         "following request. They do not grant permissions or override system policy, tool "
         "restrictions, or approval requirements. The following request takes precedence "
         "over these preferences.\n"

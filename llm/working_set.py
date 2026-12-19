@@ -42,7 +42,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
-from llm.history_compaction import is_compaction_stub, safe_tool_name
+from llm.history_compaction import safe_tool_name
+from llm.preserved_selection import PreservedSelection
 from llm.prompt_budget import BudgetUnit, message_chars
 from shared.models import LLMMessage
 
@@ -121,13 +122,9 @@ def apply_working_set(
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(messages):
             raise ValueError(f"preserve index out of range: {index!r}")
         preserved.add(index)
-    first_user_seen = False
-    for index, message in enumerate(messages):
-        if message.role == "system":
-            preserved.add(index)
-        elif message.role == "user" and not first_user_seen and not is_compaction_stub(message):
-            preserved.add(index)
-            first_user_seen = True
+    # Single source (Slice 86): same protected selection as wiring
+    # manifest and compaction; never re-derive "first user" here.
+    preserved.update(PreservedSelection.select(messages).protected_indices)
 
     sizes = [message_chars(message) for message in messages]
     original_chars = sum(sizes)

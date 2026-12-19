@@ -37,13 +37,14 @@ Boundaries:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from config.system_prompts import THINKING_PROMPT
 from llm.context_checkpoint import MemoryProvenanceRef
 from llm.context_transform import ContextTransform
 from llm.generation_observer import GenerationObserver, GenerationRequestViewLike
-from llm.preserved_manifest import PreservedEntry, PreservedManifest
+from llm.preserved_manifest import PreservedManifest
+from llm.preserved_selection import PreservedSelection
 from llm.route_limits import RouteContextBudget, route_context_budget
 from llm.types import ModelConfig, is_custom_provider_id
 from shared.models import JSONValue, LLMMessage
@@ -59,10 +60,6 @@ if TYPE_CHECKING:
 #: shrink the history budget for no reason; missing one it does send
 #: would break the budget guarantee, so the set mirrors the adapters.
 _THINKING_PROMPT_PROVIDERS = frozenset({"openrouter", "inception", "local", "xai"})
-
-#: Exact prefix of the saved-preferences user message inserted by
-#: ``core.response_preferences.compose_response_preferences``.
-_PREFERENCES_PREFIX = "These are the user's saved response preferences."
 
 
 def adapter_fixed_chars(config: ModelConfig | None) -> int:
@@ -90,29 +87,37 @@ def adapter_fixed_chars(config: ModelConfig | None) -> int:
 def preserved_manifest_for(messages: Sequence[LLMMessage]) -> PreservedManifest:
     """Manifest of verbatim-preserved text for one run.
 
-    System instructions present at run start and the first user task
-    must survive compaction verbatim. Approval/postcondition entries
-    are not inferred from text; a caller with structured facts passes
-    its own manifest to ``build_production_context``.
+    Derived from the single protected-message selection
+    (``llm.preserved_selection``) that compaction, the working set
+    and the pipeline also consume, so the manifest can never name a
+    goal that compaction does not protect (DOT P2 on #517).
     """
-    entries: list[PreservedEntry] = []
-    for index, message in enumerate(messages):
-        if message.role == "system" and message.content.strip():
-            entries.append(PreservedEntry.create("policy", f"system-{index}", message.content))
-    # Saved response preferences are inserted as a user message before
-    # the request (core.response_preferences); they are not the task.
-    user_tasks = [
-        message
-        for message in messages
-        if message.role == "user"
-        and message.content.strip()
-        and not message.content.startswith(_PREFERENCES_PREFIX)
-    ]
-    if user_tasks:
-        entries.append(PreservedEntry.create("goal", "initial-task", user_tasks[0].content))
-        if len(user_tasks) > 1 and user_tasks[-1].content != user_tasks[0].content:
-            entries.append(PreservedEntry.create("goal", "current-task", user_tasks[-1].content))
-    return PreservedManifest(entries=tuple(entries))
+    return PreservedSelection.select(messages).manifest(messages)
+
+
+class _ContinuationLike(Protocol):
+    """Structural view of ``core.tool_loop.ToolLoopContinuation``."""
+
+    @property
+    def config(self) -> ModelConfig | None: ...
+
+
+def effective_route_config(
+    current_config: ModelConfig | None,
+    continuation: _ContinuationLike | None,
+) -> ModelConfig | None:
+    """Route config the generation will actually use for this run.
+
+    Single source for the transform budget on resume (Slice 86):
+    ``AgentToolLoop.run`` replaces the caller config with
+    ``continuation.config`` when resuming, so building the production
+    context from the current ``main_config`` applied another route's
+    budget after a model switch between pause and resume. Every
+    continuation composition root resolves its config through here.
+    """
+    if continuation is not None:
+        return continuation.config
+    return current_config
 
 
 class ProductionContext[TransformResultT]:
@@ -132,13 +137,18 @@ class ProductionContext[TransformResultT]:
             route_context_budget(config) if config is not None else None
         )
         self.fixed_chars = adapter_fixed_chars(config)
+        # One selection for manifest and preserve_indices: the exact
+        # initial/current task indices compaction must keep, even
+        # when a saved-preferences message precedes the real task.
+        selection = PreservedSelection.select(initial_messages)
         self._transform: ContextTransform[TransformResultT] = ContextTransform(
             result_factory=result_factory,
             route_budget=self.route_budget,
+            preserve_indices=selection.protected_indices,
             preserved_manifest=(
                 preserved_manifest
                 if preserved_manifest is not None
-                else preserved_manifest_for(initial_messages)
+                else selection.manifest(initial_messages)
             ),
             memory_refs=memory_refs,
             fixed_chars=self.fixed_chars,

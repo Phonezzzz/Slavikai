@@ -373,6 +373,21 @@ loader (transport-тест тела запроса — на отдельной k
 storage/resume (K-7), cache hit, полный token admission и live
 acceptance маршрутов не заявляются.
 
+Slice 86 (2026-12-19) закрыл DOT P2 findings по Slice 85 (#517):
+выбор защищённых сообщений сведён в один источник
+`llm/preserved_selection.PreservedSelection` (system + saved
+preferences + initial/current task; preferences защищены как
+настройки, но не считаются задачей) — его потребляют wiring
+manifest/`preserve_indices`, compaction, working set и pipeline,
+прежде три независимых селектора расходились и compaction могла
+выбросить initial task с `preserved_missing`. Бюджет transform на
+resume берётся из `continuation.config` через
+`effective_route_config` во всех четырёх continuation-точках —
+тот же маршрут, что фактически генерирует; observer fault в plan
+compiler больше не блокирует генерацию; provenance refs требуют
+точного маркера строки слота, а не substring stable_key. Durable
+checkpoint/resume (K-7) по-прежнему не заявляется.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

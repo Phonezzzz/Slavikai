@@ -118,11 +118,14 @@ def compile_structured_plan_steps(
             message=f"Plan context transform failed: {exc}",
         ) from exc
     effective = list(transformed.messages) if transformed is not None else messages
-    context.observe(
-        GenerationRequestView(
-            iteration=1, stream=False, messages=tuple(effective), tools=(submit_plan,)
+    try:
+        context.observe(
+            GenerationRequestView(
+                iteration=1, stream=False, messages=tuple(effective), tools=(submit_plan,)
+            )
         )
-    )
+    except Exception:  # noqa: BLE001 - observer fault never blocks generation
+        pass
     result = brain.generate(
         effective,
         config=config,

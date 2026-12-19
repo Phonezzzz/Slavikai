@@ -704,10 +704,14 @@ class AgentMemoryMixin:
             pinned_slot = _append_slot(
                 "pinned_atoms", "\n".join(pinned_parts), budget.pinned_atoms_chars
             )
+            # Exact line marker, not substring: a stable_key appearing
+            # inside another atom's summary (or as a prefix of a
+            # longer key) must not claim provenance for a line the
+            # slot budget truncated away (Slice 86).
             _memory_refs.extend(
                 MemoryProvenanceRef(atom.stable_key, atom.revision or None)
                 for atom in pinned_atoms
-                if atom.stable_key in pinned_slot
+                if f"] {atom.stable_key}: " in pinned_slot
             )
 
         session_atoms = self._canonical_store.list_atoms(
@@ -734,7 +738,7 @@ class AgentMemoryMixin:
             _memory_refs.extend(
                 MemoryProvenanceRef(atom.stable_key, atom.revision or None)
                 for atom in session_atoms
-                if atom.stable_key in session_slot
+                if f"- {atom.stable_key}: " in session_slot
             )
 
         recent_notes = self.memory.get_recent(

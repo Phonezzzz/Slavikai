@@ -83,7 +83,6 @@ from llm.context_checkpoint import (
 from llm.history_compaction import (
     CompactionReport,
     compact_history,
-    is_compaction_stub,
     tool_pair_groups,
 )
 from llm.prefix_stability import (
@@ -97,6 +96,7 @@ from llm.preserved_manifest import (
     PreservedVerification,
     verify_preserved_manifest,
 )
+from llm.preserved_selection import PreservedSelection
 from llm.prompt_budget import (
     PromptBudgetReport,
     measure_prompt_budget,
@@ -206,19 +206,11 @@ def _expand_preserved_units(
     бы его ``tool`` результат от stub'а на второй стадии.
     """
     marked = set(preserve_indices)
-    # Авто-preserved compaction (system + первое user) тоже расширяется
-    # до tool-пары: working set сам защищает только сами эти сообщения.
-    user_indices = [
-        i
-        for i, message in enumerate(original)
-        if message.role == "user" and not is_compaction_stub(message)
-    ]
-    for index, message in enumerate(original):
-        if message.role == "system":
-            marked.add(index)
-    if user_indices:
-        marked.add(user_indices[0])
-        marked.add(user_indices[-1])
+    # Авто-preserved selection (system + saved preferences + initial/
+    # current task) тоже расширяется до tool-пары: working set сам
+    # защищает только сами эти сообщения. Single source (Slice 86):
+    # llm.preserved_selection, как manifest и compaction.
+    marked.update(PreservedSelection.select(original).protected_indices)
     if original:
         marked.add(len(original) - 1)
     expanded = set(marked)

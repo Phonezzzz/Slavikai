@@ -27,7 +27,8 @@ preserved set переживает сжатие всегда, выброшенн
 Preserved set
 -------------
 1. Все ``system`` сообщения (политика и слоты памяти).
-2. Первое и последнее не-stub ``user`` сообщения (цель и текущий запрос).
+2. Initial/current task и saved-preferences сообщения по единому
+   селектору ``llm.preserved_selection`` (тот же, что wiring manifest).
 3. Явные ``preserve_indices`` вызывающей стороны (обязательства,
    approvals, открытые postconditions помечает владелец Run — этот
    модуль их не угадывает по тексту).
@@ -56,6 +57,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
+from llm.preserved_selection import COMPACTION_STUB_PREFIX, PreservedSelection
 from llm.prompt_budget import BudgetUnit, message_chars
 from shared.models import LLMMessage
 
@@ -65,7 +67,7 @@ COMPACTION_FORMAT_VERSION = 1
 #: Префикс stub-сообщения. Модель и вызывающий код обязаны читать его
 #: как служебную запись о выброшенном сегменте, а не как инструкцию
 #: или факт из истории.
-STUB_PREFIX = "[COMPACTED HISTORY v1]"
+STUB_PREFIX = COMPACTION_STUB_PREFIX
 
 
 def is_compaction_stub(message: LLMMessage) -> bool:
@@ -324,22 +326,15 @@ def _build_units(
     sizes: Sequence[int],
     preserved_marks: set[int],
 ) -> list[_Unit]:
-    user_indices = [
-        i
-        for i, message in enumerate(messages)
-        if message.role == "user" and not is_compaction_stub(message)
-    ]
-    first_user = user_indices[0] if user_indices else None
-    last_user = user_indices[-1] if user_indices else None
+    # Single source (Slice 86): system + saved preferences + initial/
+    # current task, same selection as the wiring manifest. Picking the
+    # first user message here protected the preferences message and
+    # let compaction drop the real initial task (DOT P2 on #517).
+    protected = set(PreservedSelection.select(messages).protected_indices)
     units: list[_Unit] = []
     for indices in tool_pair_groups(messages):
         preserved = any(
-            i in preserved_marks
-            or messages[i].role == "system"
-            or i == first_user
-            or i == last_user
-            or i == len(messages) - 1
-            for i in indices
+            i in preserved_marks or i in protected or i == len(messages) - 1 for i in indices
         )
         units.append(
             _Unit(

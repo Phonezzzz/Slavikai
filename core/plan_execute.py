@@ -78,7 +78,7 @@ from core.tool_loop import (
     ToolLoopExecutionError,
 )
 from llm.brain_base import Brain
-from llm.context_wiring import build_production_context
+from llm.context_wiring import build_production_context, effective_route_config
 from llm.types import ModelConfig
 from shared.models import JSONValue, LLMMessage
 from tools.tool_registry import ToolRegistry
@@ -523,7 +523,9 @@ def _run_step_loop(
     step_budget = replace(budget, max_tool_calls=1)
     step_messages = _step_messages(plan=plan, step=step)
     context = build_production_context(
-        config=agent.main_config,
+        # On resume the loop generates with continuation.config;
+        # transform budget from the same route (Slice 86).
+        config=effective_route_config(agent.main_config, continuation),
         initial_messages=(continuation.history if continuation is not None else step_messages),
         result_factory=GenerationTransformResult,
     )
