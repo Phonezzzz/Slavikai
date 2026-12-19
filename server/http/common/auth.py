@@ -36,25 +36,29 @@ _UI_AUTH_COOKIE_CONTEXT = b"slavik-ui-auth-v1"
 
 
 def _extract_ui_session_id(request: web.Request) -> str | None:
-    header_value = request.headers.get("X-Slavik-Session", "").strip()
-    if header_value:
-        return header_value
-    match_value = (
-        request.match_info.get("session_id", "")
-        or request.match_info.get("thread_id", "")
-        or request.match_info.get("workspace_session_id", "")
-    ).strip()
-    if match_value:
-        return match_value
-    try:
-        query_value = (single_query_value(request.query, "session_id") or "").strip()
-    except ValueError:
-        # A duplicated session_id is an ambiguous binding, not a
-        # first-wins pick: no session is bound from the query.
-        return None
-    if query_value:
-        return query_value
-    return None
+    """The one session this request names, ``None`` when it names none.
+
+    Ambiguity raises ``ValueError`` instead of collapsing to
+    ``None``: downstream ``None`` is the command to create and
+    persist a new session, so a duplicated ``session_id`` (or
+    header/path/query naming different sessions) must refuse
+    before that side effect, not silently create one (DOT P2 on
+    #516).  Sources that agree are one binding.
+    """
+    declared = {
+        value
+        for value in (
+            request.headers.get("X-Slavik-Session", "").strip(),
+            request.match_info.get("session_id", "").strip(),
+            request.match_info.get("thread_id", "").strip(),
+            request.match_info.get("workspace_session_id", "").strip(),
+            (single_query_value(request.query, "session_id") or "").strip(),
+        )
+        if value
+    }
+    if len(declared) > 1:
+        raise ValueError("ambiguous session binding")
+    return next(iter(declared), None)
 
 
 def _extract_bearer_token(request: web.Request) -> str | None:
@@ -589,8 +593,22 @@ async def _resolve_ui_session_id_for_principal(
             ),
         )
     try:
+        requested_session_id = _extract_ui_session_id(request)
+    except ValueError:
+        # Refuse before get_or_create_session: an ambiguous binding
+        # is not an absent one and must not create a session.
+        return (
+            None,
+            error_response(
+                status=400,
+                message="Все переданные session_id должны совпадать.",
+                error_type="invalid_request_error",
+                code="session_scope_mismatch",
+            ),
+        )
+    try:
         session_id = await hub.get_or_create_session(
-            _extract_ui_session_id(request),
+            requested_session_id,
             principal_id=principal_id,
         )
     except PermissionError:

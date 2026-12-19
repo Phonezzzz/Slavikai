@@ -29,7 +29,7 @@ from aiohttp.test_utils import make_mocked_request
 from multidict import MultiDict
 
 from core.bridge_effect_store import BridgeEffectStore
-from server.http.common.auth import _extract_ui_session_id
+from server.http.common.auth import _extract_ui_session_id, _resolve_ui_session_id_for_principal
 from server.http.common.query_params import (
     parse_bool_query_param,
     parse_enum_query_param,
@@ -37,6 +37,8 @@ from server.http.common.query_params import (
 )
 from server.http.common.request_identity import RequestIdentity
 from server.http.handlers import effects
+from server.ui_hub import UIHub
+from server.ui_session_storage import InMemoryUISessionStorage
 
 
 def test_bool_absent_yields_default_and_canonical_spellings_parse() -> None:
@@ -148,10 +150,70 @@ def test_effects_bool_and_enum_query_params_are_canonical(tmp_path: Path) -> Non
 
 
 def test_duplicate_session_id_query_is_ambiguous_not_first_wins() -> None:
-    request = make_mocked_request("GET", "/ui/api/sessions?session_id=one&session_id=two")
-    assert _extract_ui_session_id(request) is None
+    # Ambiguous is an error, not "absent": absent means create a new
+    # session downstream, so collapsing the two created a session
+    # for a request that named two (DOT P2 on #516).
+    for query in ("session_id=one&session_id=two", "session_id=one&session_id=one"):
+        request = make_mocked_request("GET", f"/ui/api/sessions?{query}")
+        with pytest.raises(ValueError, match="duplicate|ambiguous"):
+            _extract_ui_session_id(request)
     single = make_mocked_request("GET", "/ui/api/sessions?session_id=one")
     assert _extract_ui_session_id(single) == "one"
+    absent = make_mocked_request("GET", "/ui/api/sessions")
+    assert _extract_ui_session_id(absent) is None
+
+
+def test_conflicting_session_binding_sources_are_ambiguous() -> None:
+    # Header/path/query naming different sessions used to resolve by
+    # silent precedence; agreeing sources stay one binding.
+    conflict = make_mocked_request(
+        "GET",
+        "/ui/api/sessions?session_id=query-one",
+        headers={"X-Slavik-Session": "header-one"},
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        _extract_ui_session_id(conflict)
+    agreeing = make_mocked_request(
+        "GET",
+        "/ui/api/sessions?session_id=same",
+        headers={"X-Slavik-Session": "same"},
+    )
+    assert _extract_ui_session_id(agreeing) == "same"
+    path_conflict = make_mocked_request("GET", "/ui/api/sessions?session_id=query-one")
+    path_conflict.match_info["session_id"] = "path-one"
+    with pytest.raises(ValueError, match="ambiguous"):
+        _extract_ui_session_id(path_conflict)
+
+
+def test_ambiguous_session_binding_refuses_before_creating_a_session() -> None:
+    async def scenario() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        for path, headers in (
+            ("/ui/api/workspace?session_id=one&session_id=two", {}),
+            ("/ui/api/workspace?session_id=one&session_id=one", {}),
+            (
+                "/ui/api/workspace?session_id=query-one",
+                {"X-Slavik-Session": "header-one"},
+            ),
+        ):
+            request = make_mocked_request("GET", path, headers=headers)
+            request["principal_id"] = "owner"
+            session_id, error = await _resolve_ui_session_id_for_principal(request, hub)
+            assert session_id is None
+            assert error is not None
+            assert error.status == 400
+            assert json.loads(error.text)["error"]["code"] == "session_scope_mismatch"
+            # The refusal precedes the side effect: no session record.
+            assert await hub.list_sessions("owner") == []
+        # Absent binding keeps its meaning: create exactly one.
+        request = make_mocked_request("GET", "/ui/api/workspace")
+        request["principal_id"] = "owner"
+        session_id, error = await _resolve_ui_session_id_for_principal(request, hub)
+        assert error is None
+        assert session_id
+        assert [item["session_id"] for item in await hub.list_sessions("owner")] == [session_id]
+
+    asyncio.run(scenario())
 
 
 def test_no_handler_reads_query_parameters_directly() -> None:

@@ -1137,13 +1137,18 @@ query-параметра везде разрешались первым знач
 `invalid_principal_id`, `invalid_run_id`, `memory_page_cursor_invalid` по
 аналогии с соседними); свободные значения (`path`, `provider`, `cursor`,
 `after`, `run_id`) смысл сохраняют, отказывается только дублирование;
-дублирующий `session_id` — неоднозначная привязка, сессия из query не
-привязывается вовсе. AST guard `tests/test_canonical_query_params.py`
+дублирующий `session_id` — неоднозначная привязка. Follow-up по DOT P2:
+неоднозначность не схлопывается в «отсутствует» (отсутствие — команда
+создать и сохранить новую сессию): дублирующий `session_id` и конфликт
+header/path/query, называющих разные сессии, — typed 400
+`session_scope_mismatch` до `get_or_create_session`, записи сессии не
+создаётся; совпадающие источники — одна привязка, отсутствующая привязка
+по-прежнему создаёт ровно одну сессию. AST guard `tests/test_canonical_query_params.py`
 запрещает прямое `.query.get` вне helper (пустой скан — fail). Вне класса
 честно: неизвестные query-параметры endpoint-ов по-прежнему игнорируются
 (неизвестный параметр не отказ), `provider` — открытый набор (custom
 instances), его значение валидирует существующий normalize. Claim
-`deployment.health_readiness` v27 остаётся partial: судьба shim (TD) и
+`deployment.health_readiness` v28 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
 ### Поддержание E02
