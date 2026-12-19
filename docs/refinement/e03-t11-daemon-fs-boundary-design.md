@@ -50,8 +50,11 @@ observe/screenshot/activate/click_at/type_text/press_key, bool и
 уже: broker relay `broker.cul_spill_read` — broker записывает
 basename-ы spill, которые CUL сам анонсировал в ответах этого
 handle, и читает обратно только записанное имя по
-handle+generation; FS-граница worker не расширяется, недоступность
-relay сохраняет честный `truncated`. (3) Indicator:
+handle+generation; чтение привязано к открытому объекту (pinned fd
+каталога trees, O_NOFOLLOW, identity st_dev/st_ino с момента анонса,
+кап байтов при чтении — DOT P2), подмена symlink/файла даёт отказ;
+FS-граница worker не расширяется, недоступность relay сохраняет
+честный `truncated`. (3) Indicator:
 `indicator_observed=true`, но Owner визуально не подтвердил pill до
 эффекта; вид/длительность pill — upstream CUL extension (auto-hide
 8 с, эмиссия внутри вызова, DEC-T11-F6-001), в нашей власти только

@@ -131,6 +131,7 @@ import os
 import queue
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -246,6 +247,74 @@ _GET_APP_STATE_MAX_DEPTH: Final[int] = 32
 # the editor tree compacts to 119 nodes, 97 inline, the textbox in the
 # tail). A spill file is tens of KB; anything over 1 MiB is refused.
 _SPILL_MAX_BYTES: Final[int] = 1_048_576
+
+
+def _read_pinned_spill(
+    trees_dir: str,
+    rel_parts: tuple[str, ...],
+    *,
+    expected_identity: tuple[int, int] | None = None,
+    read_bytes: bool = True,
+) -> tuple[bytes, tuple[int, int]] | None:
+    """Open a spill file pinned to the trees directory fd (DOT P2).
+
+    The check binds to the OPENED object, never to a path re-resolved
+    at read time: the trees directory is opened once, every component
+    below it is opened relative to that fd with O_NOFOLLOW (a swapped
+    symlink component or final symlink is refused, not followed),
+    the final object must be a regular file within _SPILL_MAX_BYTES
+    by fstat, its (st_dev, st_ino) identity must match
+    ``expected_identity`` when the broker recorded one at announce
+    time, and the bytes actually read are capped at the same bound
+    (a file growing past it mid-read is refused). Any failure is
+    None — the caller degrades to honest truncated/paging.
+    """
+    if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
+        return None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds: list[int] = []
+    try:
+        fd = os.open(trees_dir, dir_flags)
+        fds.append(fd)
+        for part in rel_parts[:-1]:
+            fd = os.open(part, dir_flags, dir_fd=fd)
+            fds.append(fd)
+        file_fd = os.open(
+            rel_parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=fd,
+        )
+        fds.append(file_fd)
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _SPILL_MAX_BYTES:
+            return None
+        identity = (info.st_dev, info.st_ino)
+        if expected_identity is not None and identity != expected_identity:
+            return None
+        if not read_bytes:
+            return b"", identity
+        chunks: list[bytes] = []
+        remaining = _SPILL_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(file_fd, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > _SPILL_MAX_BYTES:
+            return None
+        return data, identity
+    except OSError:
+        return None
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 # get_tree_page paging bounds (a misbehaving backend must not loop us).
 _TREE_PAGE_MAX_PAGES: Final[int] = 20
 _TREE_PAGE_MAX_NODES: Final[int] = 10000
@@ -2077,10 +2146,11 @@ class CulMcpBackend(DesktopBackend):
             resolved = os.path.realpath(path)
             if os.path.commonpath([resolved, trees_dir]) != trees_dir:
                 return None
-            if os.path.getsize(resolved) > _SPILL_MAX_BYTES:
+            rel = os.path.relpath(resolved, trees_dir)
+            pinned = _read_pinned_spill(trees_dir, tuple(rel.split(os.sep)))
+            if pinned is None:
                 return None
-            with open(resolved, encoding="utf-8") as fh:
-                data = json.load(fh)
+            data = json.loads(pinned[0].decode("utf-8"))
         except (OSError, ValueError, UnicodeDecodeError):
             return None
         if not isinstance(data, list):

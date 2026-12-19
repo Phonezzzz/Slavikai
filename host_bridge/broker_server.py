@@ -69,11 +69,11 @@ from host_bridge.cul_mcp import (
     _DBUS_SERVICE,
     _MAX_QUEUE_BYTES,
     _MAX_REPLY_LINE_CHARS,
-    _SPILL_MAX_BYTES,
     _STDERR_LINE_CHARS,
     _STDERR_TAIL_CHARS,
     _TRAMPOLINE_SRC,
     _parse_gdbus_string,
+    _read_pinned_spill,
 )
 from host_bridge.daemon import (
     _qualify_socket_dir,
@@ -125,20 +125,23 @@ class _CulChild:
         self.state_lock = threading.Lock()
         self.kill_signalled = False
         # Spill basenames CUL announced in THIS child's answers
-        # (§9.3 fix-pass relay): only these may be read back through
-        # broker.cul_spill_read. Bounded, oldest evicted.
-        self.spill_names: list[str] = []
+        # (§9.3 fix-pass relay), each bound to the (st_dev, st_ino)
+        # identity of the object opened at announce time: only these
+        # may be read back through broker.cul_spill_read, and only
+        # while the name still resolves (pinned, O_NOFOLLOW) to that
+        # same object. Bounded, oldest evicted.
+        self.spill_names: dict[str, tuple[int, int]] = {}
 
-    def record_spill_name(self, name: str) -> None:
+    def record_spill_name(self, name: str, identity: tuple[int, int]) -> None:
         with self.state_lock:
-            if name in self.spill_names:
-                return
-            self.spill_names.append(name)
-            del self.spill_names[:-16]
+            self.spill_names.pop(name, None)
+            self.spill_names[name] = identity
+            while len(self.spill_names) > 16:
+                self.spill_names.pop(next(iter(self.spill_names)))
 
-    def has_spill_name(self, name: str) -> bool:
+    def spill_identity(self, name: str) -> tuple[int, int] | None:
         with self.state_lock:
-            return name in self.spill_names
+            return self.spill_names.get(name)
 
     def stderr_text(self) -> str:
         with self.state_lock:
@@ -1021,7 +1024,13 @@ class BrokerServer:
         name = resolved.name
         if ".." in name or not SPILL_NAME_RE.match(name):
             return
-        child.record_spill_name(name)
+        # Bind the record to the opened object's identity now; a
+        # name that is already a symlink / non-regular / oversize at
+        # announce time is never recorded.
+        pinned = _read_pinned_spill(str(trees_dir), (name,), read_bytes=False)
+        if pinned is None:
+            return
+        child.record_spill_name(name, pinned[1])
 
     def _cul_spill_read(self, params: Mapping[str, object]) -> dict[str, object]:
         """Read back one recorded spill file for the confined worker.
@@ -1029,13 +1038,14 @@ class BrokerServer:
         Generation-bound like stdio; the name must have been
         announced by this child's CUL (``spill_not_recorded``
         otherwise — a guessed or foreign name is never read). The
-        file is re-validated at read time (realpath inside trees,
-        size cap, JSON array) exactly as the worker's direct read
-        validated it before confinement.
+        file is re-validated at read time on the opened object
+        (pinned trees fd, O_NOFOLLOW, recorded identity, size cap,
+        JSON array) — never by re-resolving the path.
         """
         child = self._cul_child_for(params)
         name = str(params["spill_name"])
-        if not child.has_spill_name(name):
+        identity = child.spill_identity(name)
+        if identity is None:
             raise BrokerError(
                 "spill_not_recorded",
                 "spill_name was not announced by this CUL handle; "
@@ -1044,16 +1054,20 @@ class BrokerServer:
         trees_dir = self._trees_dir()
         if trees_dir is None:
             raise BrokerError("spill_unavailable", "XDG_RUNTIME_DIR is not set for the broker")
-        resolved = Path(os.path.realpath(trees_dir / name))
+        # Pinned read (DOT P2): relative to the opened trees fd,
+        # O_NOFOLLOW, fstat type/size/identity on the opened object,
+        # bytes capped while reading. A swapped symlink or a
+        # replaced file is spill_unavailable — honest truncated in
+        # the worker — never the substituted content.
+        pinned = _read_pinned_spill(str(trees_dir), (name,), expected_identity=identity)
+        if pinned is None:
+            raise BrokerError(
+                "spill_unavailable",
+                "spill file is no longer the recorded object or exceeds the size cap",
+            )
         try:
-            if resolved.parent != trees_dir or resolved.stat().st_size > _SPILL_MAX_BYTES:
-                raise BrokerError(
-                    "spill_unavailable", "spill file is outside the trees directory or too large"
-                )
-            data = json.loads(resolved.read_text(encoding="utf-8"))
-        except BrokerError:
-            raise
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            data = json.loads(pinned[0].decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
             raise BrokerError("spill_unavailable", f"spill file cannot be read: {exc}") from exc
         if not isinstance(data, list):
             raise BrokerError("spill_unavailable", "spill file is not a JSON array")

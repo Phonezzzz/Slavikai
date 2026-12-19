@@ -196,8 +196,9 @@ indicator до эффекта визуально и password-role hard deny на
 элементе — нет. Офлайн fix-pass: `MAX_WINDOW_ID=2**32-1` классом
 по всем window_id поверхностям; spill через broker relay
 `broker.cul_spill_read` (только записанный из CUL-ответов handle
-basename, FS-граница worker не расширена, деградация честно
-truncated); indicator сэмплинг 0.1 с + timing evidence
+basename, чтение pinned-fd/O_NOFOLLOW с identity объекта, FS-граница
+worker не расширена, деградация честно
+`truncated`); indicator сэмплинг 0.1 с + timing evidence
 `indicator_first_observed_ms`/`indicator_observed_before_return`
 (вид pill — upstream CUL, pre-effect gate seam); password hard
 deny покрыт офлайн классом, метод live-повтора — одноразовое

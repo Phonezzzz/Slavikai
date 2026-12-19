@@ -1426,5 +1426,54 @@ def test_broker_cul_spill_read_relay_only_recorded(
             assert answer["ok"] is False
             error = answer["error"]
             assert isinstance(error, dict) and error["code"] == code, (params, answer)
+
+        # DOT P2: the relay binds to the opened object, not the
+        # path. Replacing the recorded spill with a symlink to a
+        # file outside trees, or with a different regular file,
+        # must refuse (spill_unavailable) — never serve the
+        # substituted content.
+        trees = env.runtime_dir / "computer-use-linux" / "trees"
+        spill_file = trees / "snap-test.json"
+        outside = env.home / "outside.json"
+        outside.write_text('[{"index": 0, "name": "secret"}]', encoding="utf-8")
+        spill_file.unlink()
+        spill_file.symlink_to(outside)
+        with pytest.raises(BrokerRemoteError) as swapped_link:
+            broker.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "snap-test.json",
+                },
+            )
+        assert swapped_link.value.code == "spill_unavailable"
+
+        spill_file.unlink()
+        spill_file.write_text('[{"index": 0, "name": "replaced"}]', encoding="utf-8")
+        with pytest.raises(BrokerRemoteError) as replaced:
+            broker.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "snap-test.json",
+                },
+            )
+        assert replaced.value.code == "spill_unavailable"
+
+        # A fresh announcement rebinds the record to the new object
+        # and the relay serves it again.
+        stdio_tool("get_app_state", 3)
+        relayed_again = broker.request(
+            BrokerCapability.CUL_SPILL_READ,
+            {
+                "handle_id": handle_id,
+                "generation": generation,
+                "spill_name": "snap-test.json",
+            },
+        )
+        assert isinstance(relayed_again["nodes"], list)
+        assert len(relayed_again["nodes"]) == 2
     finally:
         broker.close()
