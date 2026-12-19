@@ -16,10 +16,12 @@ _EXPLICIT_PREFIX = re.compile(r"^\s*(запомни|remember|/remember)\b[:\-\s]
 _PREFERENCE_RU = re.compile(r"\b(?:я\s+предпочитаю|предпочитаю)\s+(?P<value>.+)", re.IGNORECASE)
 _PREFERENCE_EN = re.compile(r"\b(?:i\s+prefer)\s+(?P<value>.+)", re.IGNORECASE)
 _POLICY_RU = re.compile(
-    r"\b(?:не\s+делай|избегай|всегда\s+делай|правило[:\s])\s*(?P<rule>.+)",
+    r"\b(?P<trigger>не\s+делай(?:те)?|избегай(?:те)?|всегда\s+делай(?:те)?|правило[:\s])\s*(?P<rule>.+)",
     re.IGNORECASE,
 )
-_POLICY_EN = re.compile(r"\b(?:do\s+not|don't|always|rule[:\s])\s*(?P<rule>.+)", re.IGNORECASE)
+_POLICY_EN = re.compile(
+    r"\b(?P<trigger>do\s+not|don['\u2019]?t|always|rule[:\s])\s*(?P<rule>.+)", re.IGNORECASE
+)
 
 _NON_WORD = re.compile(r"[^a-z0-9]+")
 _MULTI_SPACE = re.compile(r"\s+")
@@ -193,6 +195,26 @@ class _ExtractedValue:
     value: str
 
 
+def _enc(text: str) -> str:
+    """Encode symbols as codepoint tokens so slug normalization
+    cannot collapse distinct symbolic prefixes into one key.
+    Literal u<hex> words are escaped so they cannot collide
+    with an encoded symbol."""
+    out = []
+    for token in re.split(r"(\s+)", text):
+        if not token or token.isspace():
+            out.append(token)
+        elif re.fullmatch(r"u[0-9a-f]+", token):
+            out.append("x" + token)
+        else:
+            out.append("".join(c if c.isalnum() else f" u{ord(c):x} " for c in token))
+    return "".join(out)
+
+
+def _digest(*parts: str) -> str:
+    return "h" + hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:16]
+
+
 def _extract_preference(text: str) -> _ExtractedValue | None:
     match = _PREFERENCE_RU.search(text)
     if match is None:
@@ -202,6 +224,27 @@ def _extract_preference(text: str) -> _ExtractedValue | None:
     value = _normalize_text(match.group("value"))
     if not value:
         return None
+    # Negated/qualified preference ("я не предпочитаю…", "иногда
+    # предпочитаю…", "i prefer not…") must not mint the canonical
+    # directed key of the affirmative preference.
+    prefix = text[: match.start()].lower()
+    _allowed = {"запомни", "remember", "я", "i", "please", "пожалуйста"}
+    if (
+        re.search(r"[\d_]", prefix)
+        or re.search(r"[^\w\s.,!:;\-—()]", prefix)
+        or any(w not in _allowed for w in re.findall(r"[^\W\d_]+", prefix))
+    ):
+        return _ExtractedValue(
+            key_hint=f"raw {_enc(prefix)} {_enc(value)} {_digest(prefix, value)}", value=value
+        )
+    if re.search(
+        r"\bне\b|\bnot\b|\bnever\b|\bno longer\b|больше не|иногда"
+        r"|\bsometimes\b|\busually\b|обычно|\bif\b|\bесли\b",
+        prefix,
+    ) or re.match(r"(?:не|not|no)\b", value.lower()):
+        return _ExtractedValue(
+            key_hint=f"raw {_enc(prefix)} not {_enc(value)} {_digest(prefix, value)}", value=value
+        )
     key_hint = _preference_key_hint(value)
     return _ExtractedValue(key_hint=key_hint, value=value)
 
@@ -215,32 +258,260 @@ def _extract_policy(text: str) -> _ExtractedValue | None:
     value = _normalize_text(match.group("rule"))
     if not value:
         return None
-    key_hint = _policy_key_hint(value)
+    key_hint = _policy_key_hint(
+        value,
+        _policy_polarity(match.group("trigger"), value, text[: match.start()]),
+        text[: match.start()],
+    )
     return _ExtractedValue(key_hint=key_hint, value=value)
 
 
+def _policy_polarity(trigger: str, value: str, prefix: str = "") -> str:
+    """Effective polarity of a policy rule toward its topic.
+
+    Trigger polarity ("не делай"/"do not" vs "всегда делай"/"always")
+    is flipped by inner markers: "always avoid emoji" is negative
+    toward emoji, "do not avoid emoji" affirmative, "always include
+    no sources" / "всегда делай без источников" negative toward
+    sources. A neutral "правило:"/"rule:" defers to markers inside
+    the rule. Canonical keys are minted only on matching polarity.
+    """
+    trigger_lower = " ".join(trigger.lower().split())
+    if trigger_lower.startswith(("не ", "избегай", "do not", "don")):
+        base = "negative"
+    elif trigger_lower.startswith(("всегда", "always")):
+        base = "affirmative"
+    else:
+        base = "neutral"
+    if re.search(
+        r"не\s+всегда|not\s+always|never\s+always|not\s+necessarily|не\s+обязательно",
+        prefix.lower() + " " + trigger_lower + " " + value.lower(),
+    ) or (
+        trigger_lower.startswith(("всегда", "always"))
+        and re.search(r"(?:\bне|\bnot)\s*$", prefix.lower())
+    ):
+        # "не всегда делай" / "not always include" is neither the
+        # affirmative policy nor its negation -- mint no canonical.
+        return "neutral"
+    # Negation immediately before the trigger ("не избегай emoji",
+    # where the regex matched only "избегай") flips it.
+    if trigger_lower.startswith("избегай") and re.search(
+        r"(?:\bне|\bdo\s+not|\bdon['\u2019]?t)\s*$", prefix.lower()
+    ):
+        base = {"negative": "affirmative", "affirmative": "negative"}.get(base, base)
+    _contrast = re.split(r",\s*(?:not|а не|но не)\b", value.lower(), maxsplit=1)
+    lower = (
+        _contrast[0]
+        if len(_contrast) == 1
+        or re.fullmatch(
+            r"\s*(?:opinions?|sorry|plain text|text|words?|мнения|текст|слова)\s*", _contrast[1]
+        )
+        else value.lower()
+    )
+    lower = re.sub(
+        r"without (?:any )?exceptions?|with no exceptions?|no exceptions?"
+        r"|без (?:единого )?исключени\w*"
+        r"|without fail|no matter what|no doubt|без сомнени\w*",
+        "",
+        lower,
+    )
+    inner_avoid = bool(
+        re.search(
+            r"\b(?:avoid(?:s|ing)?|forbid(?:s|ding)?|forbidden|ban(?:s|ning)?|omit(?:s|ting)?|skip(?:s|ping)?|ignore(?:s)?|ignoring|exclude(?:s)?|excluding|drop(?:s|ping)?|remove(?:s)?|removing|disregard(?:s|ing)?|bypass(?:es|ing)?)\b"
+            r"|избегай(?:те)?|избегать|запрещай(?:те)?|запрещено|игнорируй(?:те)?|игнорировать|пропускай(?:те)?|убирай(?:те)?|исключай(?:те)?|обходи(?:те)?"
+            r"|leave\s+out",
+            lower,
+        )
+    )
+    inner_negation = bool(
+        re.search(
+            r"(?:\bне\b|\bбез\b|никогда|нельзя|\bnever\b|\bno\b|"
+            r"\bnot\b|\bwithout\b|(?:do|does|is|are|wo|ca|should|would|could|did|has|have|must|need)n['\u2019]?t|does\s+not|\bdo\s+not\b|неважн\w*|ненужн\w*|необязательн\w*|лишн\w*|\boptional\b|\bunnecessary\b|\birrelevant\b|ain['\u2019]t)",
+            lower,
+        )
+    )
+    if inner_avoid and inner_negation:
+        # "rule: do not avoid emoji" -- negation of avoid is
+        # affirmative toward the topic; triple negation is not guessed.
+        return "neutral"
+    if inner_avoid:
+        if base == "affirmative":
+            return "negative"
+        if base == "negative":
+            # "do not avoid X" is permission, not an obligation.
+            return "neutral"
+        return "negative"
+    if inner_negation:
+        # Affirmative/neutral rule negating its topic; a negative
+        # trigger plus inner negation is a double negation we do
+        # not guess at -- neutral mints no canonical key.
+        return "neutral" if base == "negative" else "negative"
+    if base != "neutral":
+        return base
+    if re.search(
+        r"\b(всегда|always|include|cite|add|required|must"
+        r"|обязательн\w*|with sources|с источниками"
+        r"|указывай(?:те)?|укажи(?:те)?|добавляй(?:те)?|"
+        r"приводи(?:те)?|используй(?:те)?|использовать)\b",
+        lower,
+    ):
+        return "affirmative"
+    return "neutral"
+
+
 def _preference_key_hint(value: str) -> str:
-    lower = value.lower()
-    if "корот" in lower or "concise" in lower or "short" in lower:
+    lower = value.lower().strip().rstrip(".!")
+    # Construction-bound minting only: the whole value must be the
+    # tied construction. "ответы не короткие", "plain text, not
+    # markdown", "short answers sometimes" do not mint.
+    if re.fullmatch(
+        r"(?:короткие|краткие|коротких) ответы|ответы (?:короткие|короче)"
+        r"|коротко|кратко|(?:short|shorter|concise|brief)(?: answers?| replies| responses?)?"
+        r"|answers? (?:short|brief)",
+        lower,
+    ):
         return "response_length"
-    if "рус" in lower or "russian" in lower:
+    if re.fullmatch(
+        r"(?:русский|английский)(?: язык| ответы)?|(?:russian|english)"
+        r"(?: language| answers?| replies)?|на русском|на английском"
+        r"|по-русски|in (?:russian|english)(?: please)?"
+        r"|(?:русский|english)(?:,? пожалуйста|,? please)?",
+        lower,
+    ):
         return "response_language"
-    if "англ" in lower or "english" in lower:
-        return "response_language"
-    if "markdown" in lower:
+    if re.fullmatch(
+        r"markdown(?: output| format)?"
+        r"(?: and (?:use|using) (?:neovim|vim|emacs|vscode|nano|helix))?",
+        lower,
+    ):
         return "response_format"
-    return value
+    return f"raw {_enc(value)} {_digest(value)}"
 
 
-def _policy_key_hint(value: str) -> str:
-    lower = value.lower()
-    if "emoji" in lower or "эмод" in lower:
-        return "avoid_emoji"
-    if "источник" in lower or "sources" in lower:
-        return "include_sources"
-    if "safe" in lower or "безопас" in lower:
-        return "safety_guardrails"
-    return value
+def _policy_key_hint(value: str, polarity: str, prefix: str = "") -> str:
+    lower = value.lower().rstrip(".!")
+    # Contrast tail ("include sources, not opinions") and idioms
+    # ("without fail", "no matter what") do not govern the topic.
+    _contrast = re.split(r",\s*(?:not|а не|но не)\b", lower, maxsplit=1)
+    if len(_contrast) == 1 or re.fullmatch(
+        r"\s*(?:opinions?|sorry|plain text|text|words?|мнения|текст|слова)\s*", _contrast[1]
+    ):
+        lower = _contrast[0]
+    lower = re.sub(r"without fail|no matter what|no doubt|без сомнени\w*", "", lower)
+    if re.search(
+        r"\bnot only\b|не только|\bnot \w+ but\b|\bне \w+ а\b"
+        r"|too many|is too much|\byou may\b|feel free|\bможно\b|\bможешь\b",
+        lower,
+    ):
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    if re.search(
+        r"\bforbidden\b|\bwrong\b|\bnobody\b|запрещено|неправильно"
+        r"|\byou can\b|it is okay|\boptionally\b"
+        r"|if you (?:want|like|wish|feel like it)|whenever you"
+        r"|as you wish|at your discretion|по желанию|если хочешь"
+        r"|разрешено|\bprohibited\b|\bmistake\b|bad idea"
+        r"|\bnonsense\b|\bfoolish\b|\bdisallowed\b"
+        r"|\bunacceptable\b|ошибка|недопустимо"
+        r"|(?:emojis?|sources?|unsafe)[-\u2010-\u2015\s](?:free|less)\b",
+        lower,
+    ):
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    if re.search(r"[^\w\s.,!:;\-—()]", prefix):
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    prefix_words = [
+        word
+        for word in re.findall(r"\w+", prefix.lower())
+        if word not in {"please", "пожалуйста", "do", "всегда", "always"}
+    ]
+    if prefix_words:
+        # Matrix/permission scope before the trigger ("it is
+        # forbidden to always ...") is not a canonical construction.
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    topics = sum(
+        bool(pattern)
+        for pattern in (
+            re.search(r"\bemojis?\b|эмод[зж]", lower),
+            re.search(r"\bsources?\b|источник", lower),
+            re.search(r"\b(?:un)?safe(?:ty|ly)?\b|безопасн", lower),
+        )
+    )
+    if topics > 1:
+        # Polarity is not topic-scoped; a rule mentioning several
+        # canonical topics mints none of them.
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    # Construction-bound minting: a canonical key only when a known
+    # predicate is syntactically tied to the topic noun. Anything
+    # else (other-object negation, unlisted verbs, permission,
+    # optional) falls back to a polarity-qualified key.
+    if re.search(r"\bemojis?\b|эмод[зж]", lower):
+        tied_negative = re.search(
+            r"^\s*(?:always\s+|do\s+)?(?:(?:avoid(?:s|ing)?|forbid(?:s|ding)?|forbidden|ban(?:s|ning)?|no)\s+(?:the\s+|all\s+|any\s+|use\s+|using\s+|add\s+)?|(?:never|not)\s+(?:the\s+|any\s+|use\s+|using\s+|add\s+)?)(?:emojis?|эмод\w*)(?:\s+(?:in|on)\s+(?:every\s+)?(?:answers?|replies|responses?)|\s+в\s+(?:каждом\s+)?ответ\w*)?\s*$",
+            lower,
+        ) or re.search(
+            r"^\s*(?:не|без|избегай(?:те)?|избегать|запрещай(?:те)?|запрещено)\s+(?:используй\s+|делай\s+|ставь\s+)?(?:эмод\w*|emoji)(?:\s+(?:in|on)\s+(?:every\s+)?(?:answers?|replies|responses?)|\s+в\s+(?:каждом\s+)?ответ\w*)?\s*$",
+            lower,
+        )
+        plain_use = re.fullmatch(
+            r"\s*(?:use|using|add|делай|используй|ставь)?\s*(?:emojis?|эмод\w*)"
+            r"(?:\s+(?:in|on)\s+(?:every\s+)?(?:answers?|replies|responses?)|\s+в\s+(?:каждом\s+)?ответ\w*)?\s*",
+            lower,
+        )
+        if tied_negative and polarity == "negative":
+            return "avoid_emoji"
+        if plain_use and polarity == "negative":
+            return "avoid_emoji"
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    if re.search(r"\bsources?\b|источник", lower):
+        tied_affirmative = (
+            re.search(
+                r"^\s*(?:always\s+)?(?:include|cite|add)\s+(?:the\s+|all\s+|any\s+)?sources?\b(?:\s+(?:in|on)\s+(?:every\s+)?(?:answers?|replies|responses?)|\s+в\s+(?:каждом\s+)?ответ\w*)?\s*$",
+                lower,
+            )
+            or re.search(
+                r"^\s*(?:указывай(?:те)?|укажи(?:те)?|добавляй(?:те)?|приводи(?:те)?)\s+(?:все\s+)?источник\w*(?:\s+(?:in|on)\s+(?:every\s+)?(?:answers?|replies|responses?)|\s+в\s+(?:каждом\s+)?ответ\w*)?\s*$",
+                lower,
+            )
+            or re.search(
+                r"^\s*sources?\s+(?:required|must)\s*$|^\s*источник\w*\s+обязательн\w*\s*$", lower
+            )
+            or re.search(
+                r"^\s*(?:answers?|ответы|делай\s+ответы)\s+(?:with sources|с источниками)\s*$",
+                lower,
+            )
+        )
+        if tied_affirmative and polarity == "affirmative":
+            return "include_sources"
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    unsafe = (
+        re.search(r"\bunsafe\b(?:\s+(?:operations?|actions?|операци\w*))?\s*$", lower)
+        or "небезопасн" in lower
+    )
+    safe = re.search(r"\bsafe(?:ty|ly)?\b", lower) or re.search(r"(?<!не)безопасн", lower)
+    if unsafe:
+        tied = re.search(
+            r"^\s*(?:always\s+)?(?:avoid(?:s|ing)?|forbid(?:s|ding)?|forbidden|no|never)\s+(?:the\s+|all\s+|any\s+)?unsafe\b(?:\s+(?:operations?|actions?|операци\w*))?\s*$",
+            lower,
+        ) or re.fullmatch(
+            r"\s*(?:run|do|делай|выполняй)?\s*(?:unsafe|небезопасн\w*)"
+            r"(?:\s+(?:operations?|actions?|операци\w*|действи\w*))?\s*",
+            lower,
+        )
+        if tied and polarity == "negative":
+            return "safety_guardrails"
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    if safe:
+        explicit = re.fullmatch(
+            r"\s*(?:be|act|stay)\s+safe(?:ly)?\s*"
+            r"|\s*safety\s+first\s*"
+            r"|\s*безопасность\s+прежде(?:\s+всего)?\s*"
+            r"|\s*будь\s+безопасн\w*\s*"
+            r"|\s*(?:safe|безопасно)\s*",
+            lower,
+        )
+        if explicit and polarity in ("affirmative", "neutral"):
+            return "safety_guardrails"
+        return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
+    return f"{polarity} {_enc(prefix)} {_enc(value)} {_digest(polarity, prefix, value)}"
 
 
 def _normalize_stable_key(

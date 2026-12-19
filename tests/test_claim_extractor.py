@@ -201,7 +201,7 @@ def test_russian_preferences_do_not_collapse() -> None:
     tea = _only_key("запомни: я предпочитаю чай")
     coffee = _only_key("запомни: я предпочитаю кофе")
     assert tea != coffee
-    assert tea.startswith("preference:h_")
+    assert tea.startswith("preference:raw_h")
     # Известные hint-ключи не меняются.
     assert _only_key("запомни: я предпочитаю короткие ответы") == ("preference:response_length")
 
@@ -244,3 +244,298 @@ def test_nfc_equivalent_text_same_key() -> None:
     precomposed = "запомни: йога по утрам"
     decomposed = "запомни: и\u0306ога по утрам"
     assert _only_key(precomposed) == _only_key(decomposed)
+
+
+def test_policy_canonical_key_requires_matching_polarity() -> None:
+    # Opposite policies must not mint the canonical key of their
+    # negation: identity would collide with the real atom.
+    assert _only_key("запомни: всегда делай emoji в каждом ответе") != ("policy:avoid_emoji")
+    assert _only_key("remember: do not include sources") != "policy:include_sources"
+    assert _only_key("запомни: всегда делай unsafe операции") != ("policy:safety_guardrails")
+    # Matching polarity keeps the canonical keys.
+    assert _only_key("запомни: не делай emoji в ответах") == "policy:avoid_emoji"
+    assert _only_key("remember: always include sources") == "policy:include_sources"
+    assert _only_key("запомни: правило: указывай источники") == ("policy:include_sources")
+    assert _only_key("remember: rule: no emoji") == "policy:avoid_emoji"
+    assert _only_key("remember: do not run unsafe operations") == ("policy:safety_guardrails")
+    assert _only_key("запомни: правило: безопасность прежде всего") == ("policy:safety_guardrails")
+
+
+def test_preference_hint_requires_word_context() -> None:
+    assert _only_key("запомни: я предпочитаю shortbread") != ("preference:response_length")
+    assert _only_key("remember i prefer short answers") == ("preference:response_length")
+    assert _only_key("запомни: я предпочитаю русский чай") != ("preference:response_language")
+    assert _only_key("запомни: я предпочитаю русский язык") == ("preference:response_language")
+    assert _only_key("remember i prefer english answers") == ("preference:response_language")
+
+
+def test_policy_inner_negation_blocks_canonical() -> None:
+    # Review FAIL cases: inner negation/avoid flips effective polarity.
+    assert _only_key("запомни: всегда делай ответы без источников") != ("policy:include_sources")
+    assert _only_key("remember: always include no sources") != ("policy:include_sources")
+    assert _only_key("запомни: правило: указывай без источников") != ("policy:include_sources")
+    assert _only_key("remember: do not avoid emoji") != "policy:avoid_emoji"
+    assert _only_key("запомни: не избегай emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: do not avoid unsafe operations") != ("policy:safety_guardrails")
+    assert _only_key("remember: rule: safety is not important") != ("policy:safety_guardrails")
+    assert _only_key("remember: rule: donut emoji") != "policy:avoid_emoji"
+    # Matching effective polarity keeps canonical keys.
+    assert _only_key("remember: always avoid emoji") == "policy:avoid_emoji"
+    assert _only_key("remember: do not use emojis") == "policy:avoid_emoji"
+    assert _only_key("запомни: правило: указывайте источники") == ("policy:include_sources")
+    assert _only_key("remember: rule: cite sources") == "policy:include_sources"
+    assert _only_key("remember: rule: be safe") == "policy:safety_guardrails"
+    assert _only_key("remember: always act safely") == "policy:safety_guardrails"
+    # Safe-topic mismatch is polarity-qualified, opposite rules differ.
+    assert _only_key("remember: do not be safe") != "policy:safety_guardrails"
+    assert _only_key("remember: do not be safe") != _only_key("remember: rule: be safe")
+
+
+def test_preference_context_variants() -> None:
+    assert _only_key("remember i prefer shorter answers") == ("preference:response_length")
+    assert _only_key("запомни: я предпочитаю ответы короче") == ("preference:response_length")
+    assert _only_key("запомни: я предпочитаю по-русски") == ("preference:response_language")
+    assert _only_key("remember i prefer in english please") == ("preference:response_language")
+    assert _only_key("remember i prefer english breakfast tea, answer quickly") != (
+        "preference:response_language"
+    )
+
+
+def test_policy_negated_avoid_and_contractions() -> None:
+    assert _only_key("remember: rule: do not avoid emoji") != "policy:avoid_emoji"
+    assert _only_key("запомни: правило: не избегай emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: never avoid emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: don't include sources") != ("policy:include_sources")
+    assert _only_key("remember: rule: sources aren't required") != ("policy:include_sources")
+    assert _only_key("remember: rule: safety isn't important") != ("policy:safety_guardrails")
+    assert _only_key("запомни: правило: безопасность неважна") != ("policy:safety_guardrails")
+    assert _only_key("запомни: не всегда делай emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: avoiding emoji") == "policy:avoid_emoji"
+    assert _only_key("запомни: правило: укажи источники") == ("policy:include_sources")
+
+
+def test_policy_conservative_minting() -> None:
+    assert _only_key("запомни: не всегда делай ответы с источниками") != ("policy:include_sources")
+    assert _only_key("remember: not always include sources") != ("policy:include_sources")
+    assert _only_key("remember: not always avoid emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: always use emoji without exception") != ("policy:avoid_emoji")
+    assert _only_key("remember: do not forbid emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: emoji are not forbidden") != ("policy:avoid_emoji")
+    assert _only_key("remember: always omit sources") != "policy:include_sources"
+    assert _only_key("remember: rule: ignore safety") != "policy:safety_guardrails"
+    assert _only_key("remember: rule: safety is optional") != ("policy:safety_guardrails")
+    assert _only_key("remember: rule: dont include sources") != ("policy:include_sources")
+    assert _only_key("remember: rule: safety isnt important") != ("policy:safety_guardrails")
+    assert _only_key("remember i prefer short") == "preference:response_length"
+    assert _only_key("remember i prefer english please") == ("preference:response_language")
+
+
+def test_policy_construction_bound_minting() -> None:
+    assert _only_key("remember: do not always use emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: not always use emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: always use emoji, no exceptions") != ("policy:avoid_emoji")
+    assert _only_key("remember: always exclude sources") != "policy:include_sources"
+    assert _only_key("remember: always disregard safety") != ("policy:safety_guardrails")
+    assert _only_key("remember: rule: safety is unnecessary") != ("policy:safety_guardrails")
+    assert _only_key("remember: rule: safety mustn't matter") != ("policy:safety_guardrails")
+    assert _only_key("remember: do not avoid sources") != "policy:include_sources"
+    assert _only_key("remember: always use emoji without sources") != ("policy:avoid_emoji")
+    assert _only_key("remember: always avoid unsafe operations and use emoji") != (
+        "policy:avoid_emoji"
+    )
+    # Explicit constructions still mint.
+    assert _only_key("remember: rule: be safe") == "policy:safety_guardrails"
+    assert _only_key("remember: always include sources") == "policy:include_sources"
+
+
+def test_policy_other_object_negation_no_mint() -> None:
+    assert _only_key("remember: always use emoji, not plain text") != ("policy:avoid_emoji")
+    assert _only_key("remember: always use emoji without fail") != ("policy:avoid_emoji")
+    assert _only_key("remember: always avoid plain text and use emoji") != ("policy:avoid_emoji")
+    assert _only_key("remember: do not forget emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: emoji are not required") != ("policy:avoid_emoji")
+    assert _only_key("remember: always delete sources") != "policy:include_sources"
+    assert _only_key("remember: always neglect safety") != ("policy:safety_guardrails")
+    assert _only_key("remember: rule: safety first is nonsense") != ("policy:safety_guardrails")
+    # Contrast tail does not break genuine constructions.
+    assert _only_key("remember: always include sources, not opinions") == ("policy:include_sources")
+    assert _only_key("remember: always be safe, not sorry") == ("policy:safety_guardrails")
+
+
+def test_policy_exception_scope_no_mint() -> None:
+    assert _only_key("remember: always avoid everything but emoji") != ("policy:avoid_emoji")
+    assert _only_key("remember: always include everything but sources") != (
+        "policy:include_sources"
+    )
+    assert _only_key("remember: always avoid everything but unsafe operations") != (
+        "policy:safety_guardrails"
+    )
+    assert _only_key("remember: always use not only emoji but also text") != ("policy:avoid_emoji")
+    assert _only_key("remember: rule: never too many emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: you may include sources") != ("policy:include_sources")
+    assert _only_key("remember: always avoid all emoji") == "policy:avoid_emoji"
+    assert _only_key("remember: always include all sources") == ("policy:include_sources")
+
+
+def test_policy_matrix_scope_no_mint() -> None:
+    assert _only_key("remember: rule: it is forbidden to avoid emoji") != ("policy:avoid_emoji")
+    assert _only_key("remember: rule: it is wrong to include sources") != ("policy:include_sources")
+    assert _only_key("remember: rule: nobody should include sources") != ("policy:include_sources")
+    assert _only_key("remember: always avoid emoji-free answers") != ("policy:avoid_emoji")
+    assert _only_key("remember: always include source-free answers") != ("policy:include_sources")
+    assert _only_key("remember: rule: you can include sources") != ("policy:include_sources")
+    assert _only_key("remember: rule: optionally include sources") != ("policy:include_sources")
+    assert _only_key("remember: always avoid emoji") == "policy:avoid_emoji"
+    assert _only_key("remember: always include sources") == "policy:include_sources"
+
+
+def test_policy_prefix_matrix_no_mint() -> None:
+    assert _only_key("remember: it is forbidden to always include sources") != (
+        "policy:include_sources"
+    )
+    assert _only_key("remember: you can always include sources") != ("policy:include_sources")
+    assert _only_key("remember: nobody should always include sources") != ("policy:include_sources")
+    assert _only_key("remember: always include sources-free answers") != ("policy:include_sources")
+    assert _only_key("remember: always include sources if you like") != ("policy:include_sources")
+    assert _only_key("remember: please always include sources") == ("policy:include_sources")
+
+
+def test_policy_evaluative_tail_no_mint() -> None:
+    assert _only_key("remember: rule: avoiding emoji is a mistake") != ("policy:avoid_emoji")
+    assert _only_key("remember: rule: include sources is a bad idea") != ("policy:include_sources")
+    assert _only_key("remember: always include sources whenever you want") != (
+        "policy:include_sources"
+    )
+    assert _only_key("remember: always avoid emoji\u2011free answers") != ("policy:avoid_emoji")
+
+
+def test_policy_tail_whitelist() -> None:
+    assert _only_key("remember: rule: avoiding emoji is stupid") != ("policy:avoid_emoji")
+    assert _only_key("remember: rule: include sources is pointless") != ("policy:include_sources")
+    assert _only_key("remember: always include sources if you prefer") != ("policy:include_sources")
+    assert _only_key("remember: always avoid emoji/free answers") != ("policy:avoid_emoji")
+    assert _only_key("remember: always avoid emoji in answers") == ("policy:avoid_emoji")
+    assert _only_key("remember: always include sources in answers") == ("policy:include_sources")
+
+
+def test_policy_with_sources_and_conditional_tail() -> None:
+    assert _only_key("remember: always delete answers with sources") != ("policy:include_sources")
+    assert _only_key("remember: always include sources in answers if asked") != (
+        "policy:include_sources"
+    )
+    assert _only_key("remember: always avoid emoji in answers rarely") != ("policy:avoid_emoji")
+    assert _only_key("remember: do not run unsafe operations sometimes") != (
+        _only_key("remember: always run unsafe operations sometimes")
+    )
+    assert _only_key("remember: always include sources in every answer") == (
+        "policy:include_sources"
+    )
+
+
+def test_policy_contrast_scope_tail() -> None:
+    assert _only_key("запомни: правило: указывай источники, но не в каждом ответе") != (
+        "policy:include_sources"
+    )
+    assert _only_key("remember: rule: be safe, not always") != ("policy:safety_guardrails")
+    assert _only_key("remember: do not use emoji in excess") != "policy:avoid_emoji"
+    assert _only_key("remember: always include sources.") == ("policy:include_sources")
+    assert _only_key("remember: always include sources, not opinions") == ("policy:include_sources")
+
+
+def test_policy_contrast_whitelist_only() -> None:
+    assert _only_key("remember: always include sources, not by default") != (
+        "policy:include_sources"
+    )
+    assert _only_key("remember: always include sources, not at work") != ("policy:include_sources")
+    assert _only_key("remember: always include sources, not opinions") == ("policy:include_sources")
+    assert _only_key("запомни: всегда избегай emoji") == "policy:avoid_emoji"
+
+
+def test_preference_negation_no_canonical() -> None:
+    assert _only_key("запомни: я не предпочитаю короткие ответы") != ("preference:response_length")
+    assert _only_key("запомни: я больше не предпочитаю русский язык") != (
+        "preference:response_language"
+    )
+    assert _only_key("запомни: я иногда предпочитаю markdown") != ("preference:response_format")
+    assert _only_key("remember i prefer not short answers") != ("preference:response_length")
+    assert _only_key("запомни: я предпочитаю короткие ответы") == ("preference:response_length")
+
+
+def test_preference_construction_bound() -> None:
+    assert _only_key("запомни: я предпочитаю ответы не короткие") != ("preference:response_length")
+    assert _only_key("remember i prefer plain text, not markdown") != ("preference:response_format")
+    assert _only_key("remember i prefer short answers sometimes") != ("preference:response_length")
+    assert _only_key("запомни: я редко предпочитаю короткие ответы") != (
+        "preference:response_length"
+    )
+    assert _only_key("remember i prefer markdown, not short answers") not in {
+        "preference:response_length",
+        "preference:response_format",
+    }
+    assert _only_key("remember i prefer markdown") == "preference:response_format"
+    assert _only_key("remember i prefer short answers") == ("preference:response_length")
+
+
+def test_markdown_and_tail_and_symbol_prefix() -> None:
+    assert _only_key("remember i prefer markdown and no markdown") != ("preference:response_format")
+    assert _only_key("remember i prefer markdown and only on fridays") != (
+        "preference:response_format"
+    )
+    assert _only_key("remember i prefer markdown output and use neovim") == (
+        "preference:response_format"
+    )
+    assert _only_key("remember: 🚫 always include sources") != ("policy:include_sources")
+    assert _only_key("🚫 remember i prefer short answers") != ("preference:response_length")
+
+
+def test_symbolic_prefix_encoded_in_fallback() -> None:
+    a = _only_key("remember: # always include sources")
+    b = _only_key("remember: $ always include sources")
+    assert a != b
+    assert a != "policy:include_sources"
+    assert _only_key("# i prefer short answers") != _only_key("$ i prefer short answers")
+
+
+def test_fallback_value_symbols_and_literal_canonical() -> None:
+    assert _only_key("remember: always include sources + emoji") != _only_key(
+        "remember: always include sources - emoji"
+    )
+    assert _only_key("remember i prefer response length") != ("preference:response_length")
+    assert _only_key("remember i prefer markdown and use no") != ("preference:response_format")
+    assert _only_key("remember: ? always include sources") != ("policy:include_sources")
+
+
+def test_fallback_marker_and_u_token_escape() -> None:
+    assert _only_key("response i prefer length") != "preference:response_length"
+    assert _only_key("remember: # always include sources") != _only_key(
+        "remember: u23 always include sources"
+    )
+    assert _only_key("remember i prefer tea + coffee") != _only_key(
+        "remember i prefer tea u2b coffee"
+    )
+
+
+def test_fallback_identity_digest() -> None:
+    assert _only_key("remember i prefer tea coffee") != _only_key("tea i prefer coffee")
+    assert _only_key("remember i prefer tea + coffee") != _only_key(
+        "remember i prefer tea U2B coffee"
+    )
+    assert _only_key("123 i prefer short answers") != "preference:response_length"
+    assert _only_key("remember i prefer markdown and use english") != ("preference:response_format")
+
+
+def test_stem_lookalikes_no_canonical() -> None:
+    assert _only_key("remember: rule: banana emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: bank emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: avoidable emoji") != "policy:avoid_emoji"
+    assert _only_key("запомни: правило: указывал источники") != ("policy:include_sources")
+    assert _only_key("remember: rule: ban emoji") == "policy:avoid_emoji"
+    assert _only_key("remember: rule: avoiding emoji") == "policy:avoid_emoji"
+
+
+def test_partial_negation_and_markdown_tail_whitelist() -> None:
+    assert _only_key("remember: rule: not all emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: never all emoji") != "policy:avoid_emoji"
+    assert _only_key("remember: rule: avoid all emoji") == "policy:avoid_emoji"
+    assert _only_key("remember i prefer markdown and use brief") != ("preference:response_format")
+    assert _only_key("remember i prefer markdown and use neovim") == ("preference:response_format")

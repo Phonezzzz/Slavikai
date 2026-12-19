@@ -416,6 +416,15 @@ Unicode-разделителем строки (U+2028/U+2029/NEL) остаётс
 записью, фрагмент не может занять бюджет слота и унести ref целого
 факта. Malformed entries пропускаются, а не размещаются без ref.
 
+Slice 90 (2026-12-19): канонический stable_key policy/preference
+чеканится только при совпадении полярности и контекста слова.
+Противоположная политика («всегда делай emoji», «do not include
+sources», «всегда делай unsafe») больше не получает ключ своего
+отрицания (avoid_emoji/include_sources/safety_guardrails) и не
+сталкивается с настоящим атомом; substring без границ слова
+(shortbread, «русский чай») не даёт response_length/language.
+Несовпадение — value-derived ключ с полярностью.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
