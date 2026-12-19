@@ -9,7 +9,9 @@ framing and MIME sniffing:
 
 - ``X-Frame-Options: DENY`` (legacy browsers),
 - ``Content-Security-Policy`` with the directives that do not fall
-  back to ``default-src`` forced on every response:
+  back to ``default-src`` (``frame-ancestors``, ``base-uri``,
+  ``form-action``) forced on every response, plus an explicit
+  ``object-src 'none'`` (stronger than any ``default-src 'self'``):
   ``frame-ancestors 'none'`` (modern anti-framing),
   ``base-uri 'none'`` (no injected ``<base>`` may retarget the
   document's relative URLs), ``object-src 'none'`` (no

@@ -1272,8 +1272,10 @@ download могли встраиваться cross-origin no-cors потреби
 
 **Двадцать третий срез.** CSP-директивы без fallback к `default-src`
 классом по всем ответам приложения: CSP нёс только
-`frame-ancestors 'none'`, а `base-uri`/`object-src`/`form-action` от
-`default-src` не наследуются — внедрённый `<base>` мог бы
+`frame-ancestors 'none'`, а `base-uri`/`form-action` от
+`default-src` не наследуются (и явного `object-src 'none'`, который
+строго сильнее любого handler `default-src 'self'`, не было) —
+внедрённый `<base>` мог бы
 перенаправить относительные URL документа, `<object>`/`<embed>` —
 загрузить плагинный/внешний контент, форма — отправить данные
 закрытой поверхности cross-origin. Аудит `ui/src` (включая ветку

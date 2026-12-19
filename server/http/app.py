@@ -221,7 +221,10 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     same-origin`` refuses cross-origin no-cors embedding of these
     responses (the UI is served by this app; no CORS is offered
     and no cross-origin consumer exists). The CSP directives that
-    do not fall back to ``default-src`` are forced:
+    do not fall back to ``default-src`` (``frame-ancestors``,
+    ``base-uri``, ``form-action``) are forced, plus an explicit
+    ``object-src 'none'`` (stronger than any ``default-src
+    'self'`` a handler might set):
     ``frame-ancestors 'none'``, ``base-uri 'none'`` (an injected
     ``<base>`` must not retarget the document's relative URLs; the
     UI has no ``<base>``), ``object-src 'none'`` (no
@@ -255,7 +258,8 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     # them); get() would keep only the first and assignment would
     # drop the rest, losing directives. Rewrite each in place:
     # handler directives survive, the forced set (the directives
-    # with no default-src fallback) is rewritten in every header,
+    # with no default-src fallback, plus explicit object-src) is
+    # rewritten in every header,
     # so a weaker handler value for any of them never survives.
     forced_csp = (
         "frame-ancestors 'none'",
