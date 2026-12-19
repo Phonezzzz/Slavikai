@@ -1471,6 +1471,44 @@ Content-Type — только в `json_body`, кроме единственно�
 восстановления.
 
 
+**Двадцать девятый срез.** Тело запроса на маршрутах, которые его
+никогда не читают, классом — честный остаток двадцать восьмого
+среза. Транзитивный AST-аудит handler-ов: из 111 API-маршрутов и
+`/healthz` тело не читают 52 (43 GET, 5 POST — logout,
+ollama/start, sessions create, workspace/index, terminal/close,
+3 DELETE и healthz), и присутствующее тело там молча
+игнорировалось: `POST /ui/api/sessions {"title": ...}` создавал
+сессию без title, GET с телом-фильтром отвечал без фильтра,
+DELETE с `{"force": true}` удалял без force — клиент был уверен,
+что параметры применены. Гейт по методу невозможен: GET
+`/ui/api/memory/items` и DELETE `/ui/api/workspace/file` тело
+читают. Теперь закрытый реестр `server/http/body_gate.py` называет
+все 52 маршрута, а middleware после auth, effects-disabled и
+unknown-query гейтов (precedence 401/503/unknown-query сохранена)
+отказывает объявленному framing-ом телу (`Content-Length` больше
+нуля или любой `Transfer-Encoding`, включая пустой chunked) typed
+400 `unexpected_body` до handler-а и любого side effect; тело для
+решения не читается, метрика `unexpected_body_denials_total` только
+по классу поверхности, содержимое клиенту не эхоится. Bodyless и
+явный `Content-Length: 0` работают как раньше — UI на всех пяти
+POST шлёт именно без тела (проверено по main, ветку #503 не
+трогала), один тест-клиент с `json={}` на sessions create приведён
+к тому же виду. Документ/статика честно вне класса, unmatched —
+404/405 роутера. Guard: реестр равен фактическому множеству
+нечитающих маршрутов по транзитивному AST (квалифицированные и
+прямые чтения, re-export через shim; посторонний `.read()` маршрут
+не освобождает), пустой скан — fail. Честный остаток:
+`Content-Encoding` обрабатывает транспорт aiohttp (gzip прозрачно
+распаковывается, размер ограничен `client_max_size`) и контрактом
+не закрыт — отказ от gzip мог бы сломать легитимных
+automation-клиентов, это отдельное решение; внешние
+markdown-картинки (`img-src http: https:`), `style-src
+'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение, HSTS за TLS-прокси. Claim
+`deployment.health_readiness` v40 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

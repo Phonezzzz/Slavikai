@@ -83,6 +83,12 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
     "unsupported_media_type_denials_total": {
         "surface": frozenset({"ui_api", "automation", "other"}),
     },
+    # E08 unexpected-body contract: refused bodies on routes whose
+    # handler never reads one, by surface class only -- never the
+    # route, body or principal.
+    "unexpected_body_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "health"}),
+    },
 }
 
 

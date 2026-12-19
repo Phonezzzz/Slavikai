@@ -53,6 +53,7 @@ from server.agent_provider import (
 )
 from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
+from server.http.body_gate import unexpected_body_middleware
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
 from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
@@ -546,6 +547,7 @@ def create_app(
             api.auth_gate_middleware,
             effects_disabled_middleware,
             unknown_query_parameter_middleware,
+            unexpected_body_middleware,
             _static_agent_refusal_middleware,
         ],
     )

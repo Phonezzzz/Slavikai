@@ -108,7 +108,7 @@ def test_sse_stream_is_no_store() -> None:
         client = TestClient(TestServer(_app()), headers=TEST_AUTH_HEADERS)
         await client.start_server()
         try:
-            created = await client.post("/ui/api/sessions", json={})
+            created = await client.post("/ui/api/sessions")
             payload = await created.json()
             session = payload.get("session")
             session_id = session.get("session_id") if isinstance(session, dict) else None
