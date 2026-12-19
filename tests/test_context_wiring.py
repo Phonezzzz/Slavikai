@@ -703,3 +703,26 @@ def test_provenance_ref_requires_exact_slot_line(tmp_path: Path) -> None:
     agent._build_context_messages([LLMMessage(role="user", content="hello")], "hello")
     refs = [ref.stable_key for ref in agent.last_memory_refs]
     assert refs == ["fact:alpha"]
+
+
+def test_slot_contains_atom_line_anchored() -> None:
+    from core.agent_memory import AgentMemoryMixin
+
+    contains = AgentMemoryMixin._slot_contains_atom_line
+    pinned = "\n".join(
+        [
+            "[[SLOT:pinned_atoms]]",
+            "Закрепленная память:",
+            "- [fact] fact:alpha: mentions ] fact:beta: inside",
+            "[[/SLOT]]",
+        ]
+    )
+    assert contains(pinned, "fact:alpha")
+    assert not contains(pinned, "fact:beta")
+    assert not contains(pinned, "fact:alp")
+    session = "- session:one: summary - session:two: nested"
+    assert contains(session, "session:one")
+    assert not contains(session, "session:two")
+    capsule = "Каноническая память:\n- [fact] fact:gamma: text"
+    assert contains(capsule, "fact:gamma")
+    assert not contains("", "fact:gamma")

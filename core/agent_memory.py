@@ -645,6 +645,28 @@ class AgentMemoryMixin:
             "pinned": atom.pinned,
         }
 
+    @staticmethod
+    def _slot_contains_atom_line(slot: str, stable_key: str) -> bool:
+        """True only if the slot holds this atom's own line.
+
+        Slot lines are ``- [type] key: summary`` (pinned/capsule) or
+        ``- key: summary`` (session). A stable_key mentioned inside
+        another atom's summary, or as a prefix of a longer key, must
+        not claim provenance for a line the slot budget truncated
+        away (Slice 86) — substring matching did exactly that.
+        """
+        for line in slot.splitlines():
+            if not line.startswith("- "):
+                continue
+            rest = line[2:]
+            if rest.startswith("["):
+                _, sep, rest = rest.partition("] ")
+                if not sep:
+                    continue
+            if rest.startswith(f"{stable_key}: "):
+                return True
+        return False
+
     def _build_context_messages(self, messages: list[LLMMessage], query: str) -> list[LLMMessage]:
         # Provenance of memory actually placed into slots, for the K-9
         # checkpoint of this run (Slice 85). Reset every build so a
@@ -704,14 +726,10 @@ class AgentMemoryMixin:
             pinned_slot = _append_slot(
                 "pinned_atoms", "\n".join(pinned_parts), budget.pinned_atoms_chars
             )
-            # Exact line marker, not substring: a stable_key appearing
-            # inside another atom's summary (or as a prefix of a
-            # longer key) must not claim provenance for a line the
-            # slot budget truncated away (Slice 86).
             _memory_refs.extend(
                 MemoryProvenanceRef(atom.stable_key, atom.revision or None)
                 for atom in pinned_atoms
-                if f"] {atom.stable_key}: " in pinned_slot
+                if self._slot_contains_atom_line(pinned_slot, atom.stable_key)
             )
 
         session_atoms = self._canonical_store.list_atoms(
@@ -738,7 +756,7 @@ class AgentMemoryMixin:
             _memory_refs.extend(
                 MemoryProvenanceRef(atom.stable_key, atom.revision or None)
                 for atom in session_atoms
-                if f"- {atom.stable_key}: " in session_slot
+                if self._slot_contains_atom_line(session_slot, atom.stable_key)
             )
 
         recent_notes = self.memory.get_recent(
@@ -809,7 +827,7 @@ class AgentMemoryMixin:
                         if (
                             isinstance(item, dict)
                             and isinstance(item.get("stable_key"), str)
-                            and item["stable_key"] in canonical_slot
+                            and self._slot_contains_atom_line(canonical_slot, item["stable_key"])
                         ):
                             revision = item.get("revision")
                             _memory_refs.append(
