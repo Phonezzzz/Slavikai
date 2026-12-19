@@ -69,3 +69,10 @@ def test_aiohttp_ssl_error_class_exists_and_maps_to_no_retry() -> None:
     failure = _classify_request_error(requests.exceptions.SSLError("Provider TLS handshake failed"))
     assert failure.dispatch_state == "not_sent"
     assert failure.retryable is False
+
+
+def test_stream_delta_list_content_keeps_str_parts() -> None:
+    content = [{"type": "text", "text": "a"}, "b", {"type": "image_url"}]
+    payload = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+    events = list(iter_openai_sse_events(["data: " + json.dumps(payload), "data: [DONE]"]))
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["ab"]

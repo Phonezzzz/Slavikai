@@ -498,7 +498,7 @@ def test_malformed_tool_arguments_rejected() -> None:
 
 
 def test_message_content_to_text_no_fabricated_repr() -> None:
-    from llm.brain_base import message_content_to_text
+    from llm.content_text import message_content_to_text
 
     assert message_content_to_text("hello") == "hello"
     assert message_content_to_text(None) == ""

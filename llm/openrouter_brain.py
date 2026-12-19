@@ -8,12 +8,13 @@ from typing import Final
 import requests
 
 from config.system_prompts import THINKING_PROMPT
-from llm.brain_base import Brain, message_content_to_text
+from llm.brain_base import Brain
 from llm.cancellation import (
     bind_cancellation_resource,
     cancellation_requested,
     iter_cancellable,
 )
+from llm.content_text import message_content_to_text
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import StreamEvent, iter_openai_sse_events
 from llm.types import LLMResult, ModelConfig, ToolSpec

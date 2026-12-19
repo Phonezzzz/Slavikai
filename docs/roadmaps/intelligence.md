@@ -435,6 +435,11 @@ message_content_to_text без фабрикации str(value): list-parts
 соединяются по text, None/числа/dict дают пустой текст вместо
 None/Python-repr (deepseek/local/openrouter/xai/inception).
 
+Slice 93 (2026-12-19): тот же message_content_to_text вынесен в
+llm/content_text.py и используется streaming-парсером вместо локального
+_content_text: str-части list-content в stream delta больше не теряются,
+семантика sync и stream одинакова.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

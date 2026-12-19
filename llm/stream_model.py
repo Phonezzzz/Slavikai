@@ -5,6 +5,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Literal
 
+from llm.content_text import message_content_to_text
 from llm.types import LLMResult, LLMUsage, ToolCall
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, ToolResult
@@ -102,7 +103,7 @@ class OpenAIStreamEventAdapter:
                     continue
                 delta_raw = choice.get("delta")
                 if isinstance(delta_raw, dict):
-                    text = _content_text(delta_raw.get("content"))
+                    text = message_content_to_text(delta_raw.get("content"))
                     if text:
                         events.append(TextDelta(text=text, mode=self.text_mode))
                     tool_calls_raw = delta_raw.get("tool_calls")
@@ -283,21 +284,6 @@ def stream_events_from_result(
     if result.usage is not None:
         yield Usage(usage=result.usage)
     yield Done()
-
-
-def _content_text(value: JSONValue) -> str:
-    if isinstance(value, str):
-        return value
-    if not isinstance(value, list):
-        return ""
-    parts: list[str] = []
-    for item in value:
-        if not isinstance(item, dict):
-            continue
-        text_raw = item.get("text")
-        if isinstance(text_raw, str):
-            parts.append(text_raw)
-    return "".join(parts)
 
 
 def _provider_error(payload: dict[str, JSONValue]) -> str | None:

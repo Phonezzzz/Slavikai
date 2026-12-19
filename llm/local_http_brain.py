@@ -11,13 +11,14 @@ from typing import Final
 import requests
 
 from config.system_prompts import THINKING_PROMPT
-from llm.brain_base import Brain, message_content_to_text
+from llm.brain_base import Brain
 from llm.cancellation import (
     GenerationCancelled,
     cancellation_requested,
     iter_cancellable,
 )
 from llm.capabilities import CapabilityEvidence, NativeToolCapability, NativeToolQualification
+from llm.content_text import message_content_to_text
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import (
