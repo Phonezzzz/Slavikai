@@ -21,6 +21,7 @@ back to the loader's CDN default).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -77,8 +78,8 @@ def test_no_cdn_host_in_ui_sources_or_server_csp() -> None:
 def test_monaco_setup_bundles_local_editor_and_workers() -> None:
     assert _SETUP.is_file(), "monaco-setup.ts missing -- loader falls back to CDN"
     text = _SETUP.read_text(encoding="utf-8")
-    assert "loader.config({ monaco })" in text
-    assert "from 'monaco-editor'" in text or 'from "monaco-editor"' in text
+    assert re.search(r"loader\.config\(\{\s*monaco\s*\}\)", text)
+    assert re.search(r"from\s+['\"]monaco-editor['\"]", text)
     assert "MonacoEnvironment" in text
     for worker in _WORKER_IMPORTS:
         assert worker in text, f"missing local worker import: {worker}"
@@ -86,4 +87,4 @@ def test_monaco_setup_bundles_local_editor_and_workers() -> None:
 
 def test_editor_pane_imports_monaco_setup() -> None:
     text = _EDITOR_PANE.read_text(encoding="utf-8")
-    assert "import './monaco-setup';" in text or 'import "./monaco-setup";' in text
+    assert re.search(r"import\s+['\"]\./monaco-setup['\"];?", text)
