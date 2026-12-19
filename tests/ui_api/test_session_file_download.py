@@ -19,6 +19,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from multidict import MultiDict
 
 import server.http_api as http_api
 from server.http.handlers.sessions import handle_ui_session_file_download
@@ -51,7 +52,9 @@ class _FakeRequest:
     def __init__(self, files: list[str], path: str) -> None:
         self.app = {"ui_hub": _StubHub(files)}
         self.match_info = {"session_id": "s1"}
-        self.query = {"path": path}
+        # Real aiohttp request.query is a MultiDict (getall); the
+        # canonical query helper requires that surface.
+        self.query = MultiDict({"path": path})
 
     def get(self, key: str, default=None):
         if key == "principal_id":
