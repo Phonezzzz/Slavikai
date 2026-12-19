@@ -26,6 +26,7 @@ from server.http.common.idempotency import (
     legacy_idempotency_key,
     normalize_idempotency_key,
 )
+from server.http.common.json_body import json_object_or_error
 from server.http.common.proxy_model import PUBLIC_PROXY_MODEL_ID
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -54,26 +55,21 @@ from shared.tool_capture import CaptureBinding
 from tools.workspace_tools import workspace_root_context
 
 
+def _last_raw_message(payload: dict[str, JSONValue]) -> JSONValue:
+    messages = payload.get("messages")
+    if isinstance(messages, list) and messages:
+        return cast(JSONValue, messages[-1])
+    return None
+
+
 async def handle_chat_completions(request: web.Request) -> web.Response:
     session_store = request.app["session_store"]
     hub = request.app["ui_hub"]
 
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
 
     parsed, error_text = _parse_chat_request(payload)
     if parsed is None:
@@ -347,7 +343,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                         goal=parsed.messages[-1].content
                         if parsed.messages[-1].content.strip()
                         else json.dumps(
-                            payload["messages"][-1], ensure_ascii=False, separators=(",", ":")
+                            _last_raw_message(payload), ensure_ascii=False, separators=(",", ":")
                         ),
                         mode=runtime_mode,
                         request_fingerprint=fingerprint_json_payload(binding),

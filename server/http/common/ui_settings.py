@@ -5,7 +5,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -523,7 +523,7 @@ def _save_embeddings_settings(
     save_ui_embeddings_settings(settings, path=ui_settings_path)
 
 
-def _user_plane_forbidden_settings_key(payload: dict[str, object]) -> str | None:
+def _user_plane_forbidden_settings_key(payload: Mapping[str, object]) -> str | None:
     invalid = sorted(
         {
             normalized

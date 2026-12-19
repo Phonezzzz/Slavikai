@@ -23,6 +23,11 @@ from server.http.common.auth import (
     _require_owner,
     _resolve_ui_session_id_for_principal,
 )
+from server.http.common.json_body import (
+    StrictJsonError,
+    json_object_or_error,
+    read_json_object,
+)
 from server.http.common.key_delegation import (
     KeyAccessContext,
 )
@@ -71,10 +76,10 @@ async def handle_ui_provider_probe(request: web.Request) -> web.Response:
     if owner_error is not None:
         return owner_error
     try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
+        body: dict[str, JSONValue] | None = await read_json_object(request)
+    except StrictJsonError:
         body = None
-    if not isinstance(body, dict):
+    if body is None:
         return error_response(
             status=400,
             message="Нужен JSON-объект.",
@@ -111,10 +116,10 @@ async def handle_ui_provider_create(request: web.Request) -> web.Response:
     if owner_error is not None:
         return owner_error
     try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
+        body: dict[str, JSONValue] | None = await read_json_object(request)
+    except StrictJsonError:
         body = None
-    if not isinstance(body, dict):
+    if body is None:
         return error_response(
             status=400,
             message="Нужен JSON-объект.",
@@ -321,22 +326,10 @@ async def handle_ui_settings(request: web.Request) -> web.Response:
 
 
 async def handle_ui_settings_update(request: web.Request) -> web.Response:
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     if set(payload) & PERSONAL_FIELDS:
         if set(payload) - PERSONAL_FIELDS:
             owner_error = _require_owner(request)
@@ -809,22 +802,10 @@ async def handle_admin_security_settings_update(request: web.Request) -> web.Res
     admin_error = api._require_admin_bearer(request)
     if admin_error is not None:
         return admin_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     invalid_keys = sorted(
         {
             str(key).strip()
@@ -964,22 +945,10 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return owner_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
 
     text_raw = payload.get("text")
     if not isinstance(text_raw, str) or not text_raw.strip():

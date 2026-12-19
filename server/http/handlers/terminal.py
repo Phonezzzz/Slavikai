@@ -5,6 +5,11 @@ from typing import cast
 
 from aiohttp import web
 
+from server.http.common.json_body import (
+    StrictJsonError,
+    json_object_or_error,
+    read_json_object,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.sse import encode_sse_event
 from server.http_api import (
@@ -93,19 +98,23 @@ async def handle_ui_terminal_create(request: web.Request) -> web.Response:
     yolo_error = await _require_terminal_yolo(request, session_id)
     if yolo_error is not None:
         return yolo_error
+    # Absent/empty/null/malformed body keeps the legacy default
+    # dimensions; a present non-object is still a typed refusal,
+    # and duplicate keys no longer pick a winner.
     try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
+        payload = await read_json_object(request, allow_empty=True, allow_null=True)
+    except StrictJsonError as exc:
+        if exc.reason != "not_object":
+            payload = {}
+        else:
+            return error_response(
+                status=400,
+                message="JSON должен быть объектом.",
+                error_type="invalid_request_error",
+                code="invalid_json",
+            )
     if payload is None:
         payload = {}
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
     workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
     rows = _normalize_dimension(payload.get("rows"), default=24)
     cols = _normalize_dimension(payload.get("cols"), default=80)
@@ -155,22 +164,10 @@ async def handle_ui_terminal_input(request: web.Request) -> web.Response:
     yolo_error = await _require_terminal_yolo(request, session_id)
     if yolo_error is not None:
         return yolo_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     input_raw = payload.get("input")
     if not isinstance(input_raw, str):
         return error_response(
@@ -216,22 +213,10 @@ async def handle_ui_terminal_resize(request: web.Request) -> web.Response:
     yolo_error = await _require_terminal_yolo(request, session_id)
     if yolo_error is not None:
         return yolo_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     rows_raw = payload.get("rows")
     cols_raw = payload.get("cols")
     if not isinstance(rows_raw, int) or not isinstance(cols_raw, int):

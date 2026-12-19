@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -92,7 +93,7 @@ def _validate_messages(
     return parsed, None, tool_calling_present
 
 
-def _parse_chat_request(payload: dict[str, object]) -> tuple[ChatRequest | None, str]:
+def _parse_chat_request(payload: Mapping[str, object]) -> tuple[ChatRequest | None, str]:
     structural_unknown: list[str] = []
     sampling_unknown: list[str] = []
 

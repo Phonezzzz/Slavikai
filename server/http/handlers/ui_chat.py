@@ -45,6 +45,11 @@ from server.http.common.idempotency import (
     legacy_idempotency_key,
     normalize_idempotency_key,
 )
+from server.http.common.json_body import (
+    StrictJsonError,
+    json_object_or_error,
+    read_json_object,
+)
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.responses import error_response, json_response
 from server.http.common.run_stop import (
@@ -2123,23 +2128,11 @@ async def _handle_ui_send_impl(
 
 
 async def _read_ui_send_payload(request: web.Request) -> dict[str, JSONValue] | web.Response:
-    try:
-        payload_raw = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload_raw, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    return dict(payload_raw)
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
+    return payload
 
 
 def _validate_endpoint_lane(
@@ -2231,20 +2224,19 @@ async def _read_expected_stream_id(
     stop whatever generation happens to be live, which is the
     exact failure the binding exists to prevent.
     """
-    raw = await request.text()
-    if not raw.strip():
-        return None, None
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = None
-    if not isinstance(payload, dict):
+        payload = await read_json_object(request, allow_empty=True)
+    except StrictJsonError:
+        # Present but unreadable body (including a duplicate
+        # expected id) refuses fail-closed; only absent is legacy.
         return None, error_response(
             status=400,
             message="Тело запроса отмены должно быть JSON-объектом.",
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if payload is None:
+        return None, None
     if "expected_stream_id" not in payload:
         return None, None
     expected = payload["expected_stream_id"]

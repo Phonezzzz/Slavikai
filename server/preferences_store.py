@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import stat
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -330,7 +331,7 @@ class PreferencesStore:
             return self._read(conn, principal_id)
 
     def update(
-        self, principal_id: str, *, expected_etag: str, payload: dict[str, object]
+        self, principal_id: str, *, expected_etag: str, payload: Mapping[str, object]
     ) -> PreferencesSnapshot:
         canonical = _canonical_principal(principal_id)
         with closing(self._connect()) as conn, conn:
@@ -339,7 +340,7 @@ class PreferencesStore:
             if current.etag != expected_etag:
                 raise PreferencesConflictError("Настройки изменились или сменился пользователь.")
             updated = PreferencesSnapshot(
-                current.value.patched(payload), current.revision + 1, canonical
+                current.value.patched(dict(payload)), current.revision + 1, canonical
             )
             conn.execute(
                 "INSERT INTO preferences VALUES (?, ?, ?) ON CONFLICT(principal_id) DO UPDATE "

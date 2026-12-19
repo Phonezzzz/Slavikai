@@ -6,6 +6,11 @@ from aiohttp import web
 
 from memory.categorized_memory_store import ListPage
 from memory.triage import TriagePlan, TriageSuggestion, triage_apply, triage_preview, triage_undo
+from server.http.common.json_body import (
+    StrictJsonError,
+    json_object_or_error,
+    read_json_object,
+)
 from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
@@ -220,22 +225,10 @@ async def _handle_ui_memory_pin_state(request: web.Request, *, pinned: bool) -> 
             code="memory_pin_not_supported",
         )
 
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     stable_key_raw = payload.get("stable_key")
     if not isinstance(stable_key_raw, str) or not stable_key_raw.strip():
         return error_response(
@@ -290,11 +283,11 @@ async def handle_ui_memory_triage_preview(request: web.Request) -> web.Response:
             error_type="not_supported",
             code="memory_triage_not_supported",
         )
+    # Read-only preview: any unreadable body keeps the legacy
+    # default limit/plan instead of failing the preview.
     try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
-    if not isinstance(payload, dict):
+        payload = await read_json_object(request)
+    except StrictJsonError:
         payload = {}
     limit_raw = payload.get("limit", 50)
     limit = 50
@@ -326,22 +319,10 @@ async def handle_ui_memory_triage_apply(request: web.Request) -> web.Response:
             error_type="not_supported",
             code="memory_triage_not_supported",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     plan_payload = payload.get("plan")
     if plan_payload is None:
         return error_response(
@@ -383,22 +364,10 @@ async def handle_ui_memory_triage_undo(request: web.Request) -> web.Response:
             error_type="not_supported",
             code="memory_triage_not_supported",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     tx_id_raw = payload.get("tx_id")
     if not isinstance(tx_id_raw, str) or not tx_id_raw.strip():
         return error_response(
@@ -433,22 +402,10 @@ async def handle_ui_memory_conflicts_resolve(request: web.Request) -> web.Respon
             code="memory_conflict_resolve_not_supported",
         )
 
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     stable_key_raw = payload.get("stable_key")
     action = _normalize_conflict_action(payload.get("action"))
     if not isinstance(stable_key_raw, str) or not stable_key_raw.strip():

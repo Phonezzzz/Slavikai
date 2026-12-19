@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import cast
+from typing import Literal, cast, overload
 
 from aiohttp import web
 
@@ -83,7 +83,30 @@ def _check_surrogates(value: JSONValue) -> None:
             stack.extend(current)
 
 
-def parse_strict_json_object(raw: bytes) -> dict[str, JSONValue]:
+@overload
+def parse_strict_json_object(
+    raw: bytes,
+    *,
+    allow_empty: Literal[False] = ...,
+    allow_null: Literal[False] = ...,
+) -> dict[str, JSONValue]: ...
+
+
+@overload
+def parse_strict_json_object(
+    raw: bytes,
+    *,
+    allow_empty: bool = ...,
+    allow_null: bool = ...,
+) -> dict[str, JSONValue] | None: ...
+
+
+def parse_strict_json_object(
+    raw: bytes,
+    *,
+    allow_empty: bool = False,
+    allow_null: bool = False,
+) -> dict[str, JSONValue] | None:
     """Parse one JSON object body strictly.
 
     Python's ``json`` (and therefore ``request.json()``) silently
@@ -96,6 +119,11 @@ def parse_strict_json_object(raw: bytes) -> dict[str, JSONValue]:
     Every one of those is a refusal here, at any depth. The body
     must be UTF-8 without a BOM, and the top level must be an
     object: every migrated handler already required that.
+
+    ``allow_empty``/``allow_null`` are the opt-in legacy shapes a
+    few handlers already accepted (absent body, explicit ``null``):
+    they return ``None`` instead of refusing, and never widen what
+    a present body may contain.
     """
     if raw.startswith(b"\xef\xbb\xbf"):
         raise StrictJsonError("bom")
@@ -104,6 +132,8 @@ def parse_strict_json_object(raw: bytes) -> dict[str, JSONValue]:
     except UnicodeDecodeError as exc:
         raise StrictJsonError("not_utf8") from exc
     if not text.strip():
+        if allow_empty:
+            return None
         raise StrictJsonError("empty")
     _check_depth(text)
     try:
@@ -117,6 +147,8 @@ def parse_strict_json_object(raw: bytes) -> dict[str, JSONValue]:
         raise
     except (ValueError, RecursionError) as exc:
         raise StrictJsonError("malformed") from exc
+    if parsed is None and allow_null:
+        return None
     if not isinstance(parsed, dict):
         raise StrictJsonError("not_object")
     result = cast(dict[str, JSONValue], parsed)
@@ -124,7 +156,30 @@ def parse_strict_json_object(raw: bytes) -> dict[str, JSONValue]:
     return result
 
 
-async def read_json_object(request: web.Request) -> dict[str, JSONValue]:
+@overload
+async def read_json_object(
+    request: web.Request,
+    *,
+    allow_empty: Literal[False] = ...,
+    allow_null: Literal[False] = ...,
+) -> dict[str, JSONValue]: ...
+
+
+@overload
+async def read_json_object(
+    request: web.Request,
+    *,
+    allow_empty: bool = ...,
+    allow_null: bool = ...,
+) -> dict[str, JSONValue] | None: ...
+
+
+async def read_json_object(
+    request: web.Request,
+    *,
+    allow_empty: bool = False,
+    allow_null: bool = False,
+) -> dict[str, JSONValue] | None:
     """Read and strictly parse the request body as one JSON object.
 
     ``web.HTTPException`` from the transport (for example the
@@ -132,15 +187,22 @@ async def read_json_object(request: web.Request) -> dict[str, JSONValue]:
     masked as a JSON syntax error.
     """
     raw = await request.read()
-    return parse_strict_json_object(raw)
+    return parse_strict_json_object(raw, allow_empty=allow_empty, allow_null=allow_null)
 
 
 async def json_object_or_error(
     request: web.Request,
+    *,
+    allow_empty: bool = False,
+    allow_null: bool = False,
 ) -> tuple[dict[str, JSONValue] | None, web.Response | None]:
-    """``read_json_object`` with the handlers' typed 400 shape."""
+    """``read_json_object`` with the handlers' typed 400 shape.
+
+    An allowed empty/null body reads as ``{}``: the handlers that
+    opt in already treated it as no fields.
+    """
     try:
-        return await read_json_object(request), None
+        payload = await read_json_object(request, allow_empty=allow_empty, allow_null=allow_null)
     except StrictJsonError as exc:
         message = (
             "JSON должен быть объектом." if exc.reason == "not_object" else "Некорректный JSON."
@@ -151,3 +213,4 @@ async def json_object_or_error(
             error_type="invalid_request_error",
             code="invalid_json",
         )
+    return (payload if payload is not None else {}), None

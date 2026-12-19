@@ -10,6 +10,7 @@ from config.http_server_config import HttpAuthConfig
 from memory.management import MemoryManagement
 from server import http_api as api
 from server.http.common.auth import _owner_principal_id, _request_principal_id
+from server.http.common.json_body import StrictJsonError, read_json_object
 from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.principal_storage import principal_storage_paths
@@ -54,8 +55,8 @@ async def _handle(
         if request.content_type != "application/json":
             return _error("memory_json_required", 415)
         try:
-            payload = await request.json()
-        except (ValueError, UnicodeError):
+            payload = await read_json_object(request)
+        except StrictJsonError:
             return _error("memory_payload_invalid")
     if action == "preview":
         if (

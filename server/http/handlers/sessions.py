@@ -21,6 +21,7 @@ from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
 from server.http.common.auth import _key_access_for_request, _request_identity, _require_owner
 from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.http.common.model_config_snapshot import build_model_config_snapshot
@@ -119,22 +120,10 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="unauthorized",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     sessions_raw = payload.get("sessions")
     if not isinstance(sessions_raw, list):
         return error_response(
@@ -471,22 +460,10 @@ async def handle_ui_local_ollama_start(request: web.Request) -> web.Response:
 
 async def handle_ui_session_model(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     provider_raw = str(payload.get("provider") or "").strip()
     model_raw = str(payload.get("model") or "").strip()
     if not provider_raw or not model_raw:
@@ -741,22 +718,10 @@ async def handle_ui_folders_create(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="unauthorized",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     name_raw = payload.get("name")
     if not isinstance(name_raw, str) or not name_raw.strip():
         return error_response(
@@ -1230,22 +1195,10 @@ async def handle_ui_session_title_update(request: web.Request) -> web.Response:
     ownership_error = await _ensure_session_owned(request, hub, session_id)
     if ownership_error is not None:
         return ownership_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     title_raw = payload.get("title")
     if not isinstance(title_raw, str) or not title_raw.strip():
         return error_response(
@@ -1286,22 +1239,10 @@ async def handle_ui_session_folder_update(request: web.Request) -> web.Response:
     ownership_error = await _ensure_session_owned(request, hub, session_id)
     if ownership_error is not None:
         return ownership_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     folder_raw = payload.get("folder_id")
     folder_id: str | None
     if folder_raw is None:

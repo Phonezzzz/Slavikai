@@ -16,6 +16,7 @@ from server.http.common.auth import (
     _request_principal_id,
     _require_owner,
 )
+from server.http.common.json_body import json_object_or_error
 from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -121,22 +122,10 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="PLAN_READ_ONLY_BLOCK",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     path_raw = payload.get("root_path")
     if not isinstance(path_raw, str) or not path_raw.strip():
         return error_response(
@@ -435,7 +424,13 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    payload = await request.json() if request.can_read_body else {}
+    if request.can_read_body:
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+    else:
+        payload = {}
     paths_raw = payload.get("paths") if isinstance(payload, dict) else None
     all_raw = payload.get("all") if isinstance(payload, dict) else None
     try:
@@ -480,7 +475,13 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    payload = await request.json() if request.can_read_body else {}
+    if request.can_read_body:
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+    else:
+        payload = {}
     paths_raw = payload.get("paths") if isinstance(payload, dict) else None
     all_raw = payload.get("all") if isinstance(payload, dict) else None
     try:
@@ -525,7 +526,13 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    payload = await request.json() if request.can_read_body else {}
+    if request.can_read_body:
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+    else:
+        payload = {}
     message = payload.get("message") if isinstance(payload, dict) else ""
     if not isinstance(message, str) or not message.strip():
         return error_response(
@@ -862,22 +869,10 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     path_raw = payload.get("path")
     content_raw = payload.get("content")
     expected_version_raw = payload.get("version")
@@ -978,22 +973,10 @@ async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     path_raw = payload.get("path")
     content_raw = payload.get("content", "")
     overwrite_raw = payload.get("overwrite", False)
@@ -1063,22 +1046,10 @@ async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     old_path_raw = payload.get("old_path")
     new_path_raw = payload.get("new_path")
     if not isinstance(old_path_raw, str) or not old_path_raw.strip():
@@ -1139,22 +1110,10 @@ async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     from_path_raw = payload.get("from_path")
     to_path_raw = payload.get("to_path")
     if not isinstance(from_path_raw, str) or not from_path_raw.strip():
@@ -1217,24 +1176,11 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
         return api._model_not_selected_response()
     payload: dict[str, object] = {}
     if request.can_read_body:
-        try:
-            payload_raw = await request.json()
-        except Exception as exc:  # noqa: BLE001
-            return error_response(
-                status=400,
-                message=f"Некорректный JSON: {exc}",
-                error_type="invalid_request_error",
-                code="invalid_json",
-            )
-        if payload_raw is not None and not isinstance(payload_raw, dict):
-            return error_response(
-                status=400,
-                message="JSON должен быть объектом.",
-                error_type="invalid_request_error",
-                code="invalid_json",
-            )
-        if isinstance(payload_raw, dict):
-            payload = payload_raw
+        payload_raw, payload_error = await json_object_or_error(request, allow_null=True)
+        if payload_error is not None:
+            return payload_error
+        assert payload_raw is not None
+        payload = dict(payload_raw)
 
     path_candidate = request.query.get("path")
     if not isinstance(path_candidate, str) or not path_candidate.strip():
@@ -1297,22 +1243,10 @@ async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     path_raw = payload.get("path")
     patch_raw = payload.get("patch")
     dry_run_raw = payload.get("dry_run", False)
@@ -1383,22 +1317,10 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     path_raw = payload.get("path")
     if not isinstance(path_raw, str) or not path_raw.strip():
         return error_response(
@@ -1459,22 +1381,10 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
         return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     command_raw = payload.get("command")
     cwd_mode_raw = payload.get("cwd_mode", "session_root")
     if not isinstance(command_raw, str) or not command_raw.strip():
@@ -1629,22 +1539,10 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
     principal_id = _request_principal_id(request)
     if principal_id is None:
         return _session_not_found_response()
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     invalid_top_keys = sorted(
         {str(key).strip() for key in payload if str(key).strip() not in {"tools", "policy"}}
     )

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from copy import deepcopy
 from typing import cast
@@ -16,6 +15,11 @@ from server.http.common.idempotency import (
     fingerprint_json_payload,
     idempotency_refusal,
     normalize_idempotency_key,
+)
+from server.http.common.json_body import (
+    StrictJsonError,
+    json_object_or_error,
+    read_json_object,
 )
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.plan_cancellation import PlanCancellationRegistry
@@ -143,22 +147,10 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="mode_not_plan",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     goal_raw = payload.get("goal")
     if not isinstance(goal_raw, str) or not goal_raw.strip():
         return error_response(
@@ -295,10 +287,8 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
         payload: dict[str, JSONValue] = {}
     else:
         try:
-            raw_payload = await request.json()
-        except ValueError:
-            raw_payload = None
-        if not isinstance(raw_payload, dict):
+            raw_payload = await read_json_object(request)
+        except StrictJsonError:
             return error_response(
                 status=400,
                 message="Ожидается JSON object с привязкой плана.",
@@ -366,22 +356,10 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="plan_not_found",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     binding_error = _plan_binding_error(payload, current_plan)
     if binding_error is not None:
         return binding_error
@@ -492,19 +470,17 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             code="plan_not_found",
         )
     if not request.can_read_body:
-        raw_payload = {}
+        raw_payload: dict[str, JSONValue] = {}
     else:
         try:
-            raw_payload = await request.json()
-        except ValueError:
-            raw_payload = None
-    if not isinstance(raw_payload, dict):
-        return error_response(
-            status=400,
-            message="Ожидается JSON object с привязкой плана.",
-            error_type="invalid_request_error",
-            code="invalid_plan_precondition",
-        )
+            raw_payload = await read_json_object(request)
+        except StrictJsonError:
+            return error_response(
+                status=400,
+                message="Ожидается JSON object с привязкой плана.",
+                error_type="invalid_request_error",
+                code="invalid_plan_precondition",
+            )
     normalized_payload = {
         str(key): _normalize_json_value(value) for key, value in raw_payload.items()
     }
@@ -955,14 +931,11 @@ async def _read_expected_plan_cancel_ids(
     stop whatever plan happens to be current, which is the exact
     failure the binding exists to prevent.
     """
-    raw = await request.text()
-    if not raw.strip():
-        return None, None, None
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = None
-    if not isinstance(payload, dict):
+        payload = await read_json_object(request, allow_empty=True)
+    except StrictJsonError:
+        # Present but unreadable body (including duplicate expected
+        # ids) refuses fail-closed; only an absent body is legacy.
         return (
             None,
             None,
@@ -973,6 +946,8 @@ async def _read_expected_plan_cancel_ids(
                 code="invalid_request_error",
             ),
         )
+    if payload is None:
+        return None, None, None
     expected: list[str | None] = []
     for field in ("expected_plan_id", "expected_task_id"):
         if field not in payload:

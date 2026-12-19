@@ -1063,6 +1063,37 @@ reverse-proxy seam. Claim `deployment.health_readiness` v24
 остаётся partial: судьба shim (TD), внешний остаток полного
 восстановления и остаток JSON-класса выше.
 
+**Пятнадцатый срез.** Строгие JSON-тела — остаток двенадцатого закрыт
+классом целиком: оставшиеся 38 сайтов `request.json()` в девяти
+handlers (chat, plan, sessions, settings, memory, memory_management,
+workspace, terminal, ui_chat) плюс два чтения тела отмены через
+`request.text()` + `json.loads` (plan `_read_expected_plan_cancel_ids`,
+ui_chat `_read_expected_stream_id`, где дублирующийся expected id
+last-wins связывал отмену с чужим значением) переведены на общий
+`server/http/common/json_body.py`. Парсер расширен параметрически, а
+не копиями: `allow_empty`/`allow_null` — opt-in легальные формы, которые
+handlers уже принимали (terminal create с defaults, memory triage
+preview, plan binding, workspace git, безымянная отмена без тела);
+present-but-unreadable тело везде отказ, включая memory delete confirm
+(`{"confirm": false, "confirm": true}` больше не подтверждает).
+Error codes handlers сохранены (`invalid_json`,
+`invalid_plan_precondition`, `invalid_request_error`,
+`memory_payload_invalid`), отражённый текст парсера в message ушёл
+(статичное сообщение, как в двенадцатом срезе). Два зафиксированных
+изменения формы отказа: malformed/non-object тело workspace git —
+typed 400 `invalid_json` вместо необработанного 500 / downstream
+normalize-ошибки; не-UTF8 тело отмены — 400 вместо 500; транспортный
+413 больше не маскируется под defaults/400 и в толерантных handlers
+(terminal create, memory triage, settings provider probe/create). Guard-тест
+расширен со списка файлов на весь `server/` (AST: `request.json()` и
+`request.text()` запрещены, скан привязан к корню репо, пустой скан —
+fail). Вне класса честно: исходящие `response.json()` (ответы внешних
+API) и парсинг собственных ответов/файлов (`json.loads` в decision,
+ui_settings, preferences_store, JWT-сегмент request_identity) — не
+тела запросов. Claim `deployment.health_readiness` v25 остаётся
+partial: судьба shim (TD) и внешний остаток полного восстановления;
+остатка JSON-класса больше нет.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
