@@ -1440,8 +1440,13 @@ def test_broker_cul_spill_read_relay_only_recorded(
         # coexists with the original, so its inode is guaranteed
         # different — unlink+create may reuse the freed inode and
         # make the identity check legitimately pass (CI flake).
+        # Create BOTH replacements while the original still exists:
+        # after the first rename-over frees the original inode, a
+        # later create could reuse it (Antigravity P3).
         link_tmp = trees / "snap-link.tmp"
         link_tmp.symlink_to(outside)
+        replacement = trees / "snap-replacement.tmp"
+        replacement.write_text('[{"index": 0, "name": "replaced"}]', encoding="utf-8")
         link_tmp.replace(spill_file)
         with pytest.raises(BrokerRemoteError) as swapped_link:
             broker.request(
@@ -1454,8 +1459,6 @@ def test_broker_cul_spill_read_relay_only_recorded(
             )
         assert swapped_link.value.code == "spill_unavailable"
 
-        replacement = trees / "snap-replacement.tmp"
-        replacement.write_text('[{"index": 0, "name": "replaced"}]', encoding="utf-8")
         replacement.replace(spill_file)
         with pytest.raises(BrokerRemoteError) as replaced:
             broker.request(
