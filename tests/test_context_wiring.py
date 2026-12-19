@@ -812,18 +812,21 @@ def test_provenance_session_and_canonical_pack_whole_entries(
     ]
     agent._canonical_store.list_pinned = lambda limit=20: []  # type: ignore[attr-defined]
     agent._canonical_store.list_atoms = lambda **kwargs: session_atoms  # type: ignore[attr-defined]
-    capsule_lines = [
-        "- [fact] fact:canon-big: " + "z" * 200,
-        "- [fact] fact:canon-small: ok",
-    ]
     monkeypatch.setattr(
         agent_memory_module,
         "build_memory_capsule_payload",
         lambda **kwargs: {
-            "text": "\n".join(capsule_lines),
-            "provenance": [
-                {"stable_key": "fact:canon-big", "revision": "rev-canon-big"},
-                {"stable_key": "fact:canon-small", "revision": "rev-canon-small"},
+            "entries": [
+                {
+                    "text": "- [fact] fact:canon-big: " + "z" * 200,
+                    "stable_key": "fact:canon-big",
+                    "revision": "rev-canon-big",
+                },
+                {
+                    "text": "- [fact] fact:canon-small: ok",
+                    "stable_key": "fact:canon-small",
+                    "revision": "rev-canon-small",
+                },
             ],
         },
     )
@@ -841,6 +844,52 @@ def test_provenance_session_and_canonical_pack_whole_entries(
     context_text = built[0].content
     assert "session:big" not in context_text
     assert "fact:canon-big" not in context_text
+
+
+def test_canonical_entry_with_line_separator_not_fragmented(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DOT P2 on #527: the fragment before U+2028 fits the slot
+    budget, the whole entry does not -- neither text nor ref placed,
+    and the next smaller entry still fits."""
+    from dataclasses import replace
+
+    import core.agent_memory as agent_memory_module
+
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    agent._canonical_store.list_pinned = lambda limit=20: []  # type: ignore[attr-defined]
+    agent._canonical_store.list_atoms = lambda **kwargs: []  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        agent_memory_module,
+        "build_memory_capsule_payload",
+        lambda **kwargs: {
+            "entries": [
+                {
+                    "text": "- [fact] fact:sep: first\u2028" + "x" * 200,
+                    "stable_key": "fact:sep",
+                    "revision": "rev-sep",
+                },
+                {
+                    "text": "- [fact] fact:small: ok",
+                    "stable_key": "fact:small",
+                    "revision": "rev-small",
+                },
+                {"text": "- [fact] fact:bad: ok", "stable_key": 42, "revision": None},
+                "not-a-dict",
+            ],
+        },
+    )
+    budget = agent.memory_config.context_budget
+    agent.memory_config = replace(
+        agent.memory_config,
+        context_budget=replace(budget, canonical_memory_chars=70),
+    )
+    built = agent._build_context_messages([LLMMessage(role="user", content="hi")], "hi")
+    refs = [(ref.stable_key, ref.revision) for ref in agent.last_memory_refs]
+    assert refs == [("fact:small", "rev-small")]
+    assert "fact:sep" not in built[0].content
+    assert "fact:bad" not in built[0].content
 
 
 # --- Slice 87: summary persisted on every production path ---

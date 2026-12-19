@@ -266,7 +266,7 @@ def test_pack_skips_oversized_and_exact_fit(tmp_path) -> None:
         status=AtomStatus.ACTIVE,
         summary_text="small",
     )
-    text, items = pack_context([big, small], max_chars=200)
+    text, items, _entries = pack_context([big, small], max_chars=200)
     assert [i["stable_key"] for i in items] == ["fact:small"]
-    exact, exact_items = pack_context([small], max_chars=len(text))
+    exact, exact_items, _exact_entries = pack_context([small], max_chars=len(text))
     assert exact == text and len(exact_items) == 1

@@ -423,9 +423,10 @@ def pack_context(
     max_chars: int,
     sources_by_key: Mapping[str, Sequence[AtomClaimSource]] | None = None,
     source_counts_by_key: Mapping[str, tuple[int, int]] | None = None,
-) -> tuple[str, list[dict[str, JSONValue]]]:
+) -> tuple[str, list[dict[str, JSONValue]], list[dict[str, JSONValue]]]:
     lines: list[str] = []
     items: list[dict[str, JSONValue]] = []
+    entries: list[dict[str, JSONValue]] = []
     used = 0
     for atom in atoms:
         compact_value = json.dumps(atom.value_json, ensure_ascii=False, sort_keys=True)
@@ -439,6 +440,18 @@ def pack_context(
             continue
         lines.append(line)
         used += line_len
+        # Whole entry paired with its ref by construction: a value may
+        # contain Unicode line separators (U+2028/U+2029/NEL), so a
+        # consumer must never recover entries by splitting the joined
+        # text -- a fragment could fit a slot budget while the whole
+        # entry does not, yet carry the ref (DOT P2 on #527).
+        entries.append(
+            {
+                "text": line,
+                "stable_key": atom.stable_key,
+                "revision": atom.revision or None,
+            }
+        )
         items.append(
             {
                 "stable_key": atom.stable_key,
@@ -453,7 +466,7 @@ def pack_context(
                 "provenance": _provenance_for(atom, sources_by_key, source_counts_by_key),
             }
         )
-    return "\n".join(lines), items
+    return "\n".join(lines), items, entries
 
 
 def build_memory_capsule(
@@ -491,7 +504,7 @@ def build_memory_capsule(
     )
     ranked_keys = [atom.stable_key for atom in ranked]
     sources_by_key = store.sources_for_atoms(ranked_keys)
-    packed_text, packed_items = pack_context(
+    packed_text, packed_items, packed_entries = pack_context(
         ranked,
         max_chars=config.max_context_chars,
         sources_by_key=sources_by_key,
@@ -503,6 +516,10 @@ def build_memory_capsule(
         "items": packed_items,
         "count": len(packed_items),
         "text": packed_text,
+        # Whole entries with refs, in text order; slot packing must
+        # use these, never split "text" (values may contain Unicode
+        # line separators).
+        "entries": packed_entries,
         # Provenance в том же порядке, что items/text: потребитель может
         # объяснить retrieval (источник+ревизия), не парся текст капсулы.
         "provenance": [item["provenance"] for item in packed_items],

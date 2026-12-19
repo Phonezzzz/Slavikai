@@ -854,29 +854,35 @@ class AgentMemoryMixin:
                 config=retrieval_config,
                 allow_vector_runtime_init=allow_vector_runtime_init,
             )
-            capsule_text = memory_capsule.get("text")
-            if isinstance(capsule_text, str) and capsule_text.strip():
-                # Capsule provenance is in the same order as its text
-                # lines (pack_context); pair by construction and pack
-                # whole lines, so a ref is claimed only for a line
-                # that reached the slot intact. A line whose paired
-                # key does not anchor it carries no ref.
-                provenance_items = memory_capsule.get("provenance")
-                if not isinstance(provenance_items, list):
-                    provenance_items = []
+            # Whole entries paired with refs come from the capsule
+            # builder (pack_context). Never recover them by splitting
+            # the joined text: a value containing a Unicode line
+            # separator (U+2028/U+2029/NEL) would fragment one entry,
+            # and a fragment fitting the slot budget would claim the
+            # ref of a fact the model never saw whole (DOT P2 on
+            # #527). Malformed entries are skipped, not placed.
+            raw_entries = memory_capsule.get("entries")
+            if isinstance(raw_entries, list) and raw_entries:
                 canonical_entries: list[tuple[str, MemoryProvenanceRef | None]] = []
-                for index, line in enumerate(capsule_text.splitlines()):
-                    ref: MemoryProvenanceRef | None = None
-                    item = provenance_items[index] if index < len(provenance_items) else None
-                    if isinstance(item, dict) and isinstance(item.get("stable_key"), str):
-                        _, sep, rest = line.partition("] ")
-                        if sep and rest.startswith(f"{item['stable_key']}: "):
-                            revision = item.get("revision")
-                            ref = MemoryProvenanceRef(
-                                item["stable_key"],
+                for entry in raw_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    text = entry.get("text")
+                    stable_key = entry.get("stable_key")
+                    if not isinstance(text, str) or not text.strip():
+                        continue
+                    if not isinstance(stable_key, str) or not stable_key:
+                        continue
+                    revision = entry.get("revision")
+                    canonical_entries.append(
+                        (
+                            text,
+                            MemoryProvenanceRef(
+                                stable_key,
                                 revision if isinstance(revision, str) and revision else None,
-                            )
-                    canonical_entries.append((line, ref))
+                            ),
+                        )
+                    )
                 _memory_refs.extend(
                     _append_slot_entries(
                         "canonical_memory",

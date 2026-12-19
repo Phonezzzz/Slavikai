@@ -83,7 +83,7 @@ def test_atom_provenance_missing_revision_is_none_not_empty() -> None:
 
 
 def test_pack_context_text_unchanged_and_provenance_attached() -> None:
-    text, items = pack_context([_atom()], max_chars=500)
+    text, items, entries = pack_context([_atom()], max_chars=500)
     assert text == (
         '- [preference] preference:response_length: {"value": "short"} '
         "(confidence=0.90, support=3, contradict=1, status=active)"
@@ -92,6 +92,9 @@ def test_pack_context_text_unchanged_and_provenance_attached() -> None:
     # Существующие поля item сохранены как были.
     assert items[0]["stable_key"] == "preference:response_length"
     assert items[0]["summary_text"] == "prefer short responses"
+    assert entries == [
+        {"text": text, "stable_key": "preference:response_length", "revision": "rev-123"}
+    ]
 
 
 def test_pack_context_keeps_provenance_for_conflict_and_deprecated() -> None:
@@ -101,7 +104,7 @@ def test_pack_context_keeps_provenance_for_conflict_and_deprecated() -> None:
     deprecated = _atom(
         atom_id="a3", stable_key="fact:y", status=AtomStatus.DEPRECATED, revision="rev-d"
     )
-    _, items = pack_context([conflict, deprecated], max_chars=2000)
+    _, items, _entries = pack_context([conflict, deprecated], max_chars=2000)
     by_key = {item["stable_key"]: item["provenance"] for item in items}
     assert by_key["policy:x"]["status"] == "conflict"  # type: ignore[index]
     assert by_key["policy:x"]["revision"] == "rev-c"  # type: ignore[index]
@@ -196,3 +199,44 @@ def test_capsule_provenance_does_not_cross_principal_stores(tmp_path) -> None:
     keys_a = [entry["stable_key"] for entry in capsule_a["provenance"]]  # type: ignore[union-attr]
     assert keys_a == ["fact:only_a"]
     assert "only_b" not in str(capsule_a)
+
+
+def test_capsule_entries_whole_despite_unicode_line_separator(tmp_path) -> None:
+    """DOT P2 on #527: a value with U+2028 must stay one entry.
+
+    Splitting the joined capsule text would fragment the entry; the
+    builder hands consumers whole (text, ref) pairs instead.
+    """
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    store.create_atom(
+        atom_id="a1",
+        stable_key="fact:separator",
+        claim_type=ClaimType.FACT,
+        value_json={"value": "first\u2028second"},
+        confidence=0.9,
+        support_count=1,
+        contradict_count=0,
+        last_seen_at="2026-12-01T00:00:00+00:00",
+        status=AtomStatus.ACTIVE,
+        summary_text="separator value",
+    )
+    store.create_atom(
+        atom_id="a2",
+        stable_key="fact:next",
+        claim_type=ClaimType.FACT,
+        value_json={"value": "ok"},
+        confidence=0.9,
+        support_count=1,
+        contradict_count=0,
+        last_seen_at="2026-12-01T00:00:00+00:00",
+        status=AtomStatus.ACTIVE,
+        summary_text="next value",
+    )
+    capsule = _capsule(store)
+    entries = capsule["entries"]
+    assert isinstance(entries, list) and len(entries) == 2
+    by_key = {entry["stable_key"]: entry for entry in entries}  # type: ignore[index]
+    assert "\u2028" in by_key["fact:separator"]["text"]  # type: ignore[operator]
+    assert "second" in by_key["fact:separator"]["text"]  # type: ignore[operator]
+    assert by_key["fact:separator"]["revision"]
+    assert "\n".join(entry["text"] for entry in entries) == capsule["text"]  # type: ignore[index]

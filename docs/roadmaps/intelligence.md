@@ -408,6 +408,14 @@ provenance: pinned/session/canonical слоты упаковываются це�
 не попадает (session-запись по-прежнему строится из явного
 500-символьного excerpt summary до упаковки).
 
+Slice 89 (2026-12-19) закрыл DOT P2 по #527: canonical slot больше
+не восстанавливает записи делением текста капсулы по строкам.
+`pack_context` и капсула отдают целые пары «запись + ref»
+(`entries`), потребитель упаковывает только их; значение с
+Unicode-разделителем строки (U+2028/U+2029/NEL) остаётся одной
+записью, фрагмент не может занять бюджет слота и унести ref целого
+факта. Malformed entries пропускаются, а не размещаются без ref.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
