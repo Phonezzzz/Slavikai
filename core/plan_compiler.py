@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from core.tool_loop import GenerationRequestView, GenerationTransformResult
 from llm.brain_base import Brain
+from llm.context_transform import ContextTransformError
+from llm.context_wiring import build_production_context
 from llm.types import ModelConfig, ToolSpec
 from shared.models import JSONValue, LLMMessage
 
@@ -83,21 +86,45 @@ def compile_structured_plan_steps(
             "required": ["steps"],
         },
     )
+    messages = [
+        LLMMessage(
+            role="system",
+            content=(
+                "You are the Plan runtime. Return exactly one submit_plan tool call. "
+                "Plan only: do not claim that any operation was executed. Each step must be "
+                "directly executable through one runtime tool with complete JSON arguments."
+            ),
+        ),
+        LLMMessage(
+            role="user",
+            content=f"Goal:\n{goal}\n\nRead-only audit:\n{audit_log}",
+        ),
+    ]
+    # K-9/K-13 (Slice 85): same context policy as Agent/Auto; a known
+    # char budget is enforced fail-closed before the provider call.
+    context = build_production_context(
+        config=config,
+        initial_messages=messages,
+        result_factory=GenerationTransformResult,
+    )
+    view = GenerationRequestView(
+        iteration=1, stream=False, messages=tuple(messages), tools=(submit_plan,)
+    )
+    try:
+        transformed = context.transform(view)
+    except ContextTransformError as exc:
+        raise PlanCompilationError(
+            code="generation_transform_failed",
+            message=f"Plan context transform failed: {exc}",
+        ) from exc
+    effective = list(transformed.messages) if transformed is not None else messages
+    context.observe(
+        GenerationRequestView(
+            iteration=1, stream=False, messages=tuple(effective), tools=(submit_plan,)
+        )
+    )
     result = brain.generate(
-        [
-            LLMMessage(
-                role="system",
-                content=(
-                    "You are the Plan runtime. Return exactly one submit_plan tool call. "
-                    "Plan only: do not claim that any operation was executed. Each step must be "
-                    "directly executable through one runtime tool with complete JSON arguments."
-                ),
-            ),
-            LLMMessage(
-                role="user",
-                content=f"Goal:\n{goal}\n\nRead-only audit:\n{audit_log}",
-            ),
-        ],
+        effective,
         config=config,
         tools=[submit_plan],
     )

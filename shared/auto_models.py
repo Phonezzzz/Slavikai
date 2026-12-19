@@ -120,6 +120,39 @@ class AutoState:
         }
 
 
+_CONTEXT_TRANSFORM_KEYS = frozenset(
+    {
+        "provider",
+        "model",
+        "k9_active",
+        "budget_state",
+        "limit_source",
+        "input_budget_chars",
+        "context_limit_tokens",
+        "output_reserve_tokens",
+        "output_reserve_sent",
+        "fixed_chars",
+        "transform_decisions",
+        "transformed",
+        "observe_only",
+        "transform_failed",
+        "last_transform_state",
+        "last_original_chars",
+        "last_final_chars",
+        "last_over_budget",
+        "checkpoint_digest",
+        "observations",
+        "max_total_chars",
+        "over_budget_iterations",
+        "unknown_budget_iterations",
+        "min_prefix_reuse_ratio",
+        "last_observed_total_chars",
+        "last_observed_over_budget",
+        "preserved_missing",
+    }
+)
+
+
 def normalize_auto_state(value: object) -> dict[str, JSONValue] | None:
     if not isinstance(value, dict):
         return None
@@ -166,7 +199,21 @@ def normalize_auto_state(value: object) -> dict[str, JSONValue] | None:
         normalized["execution_metrics"] = metrics
     context_transform = _normalize_object(value.get("context_transform"))
     if context_transform is not None:
-        normalized["context_transform"] = context_transform
+        # Bounded allowlist: summary is producer-shaped scalars only.
+        normalized["context_transform"] = {
+            key: item
+            for key, item in context_transform.items()
+            if key in _CONTEXT_TRANSFORM_KEYS
+            and (
+                item is None
+                or isinstance(item, (str, int, float, bool))
+                or (
+                    isinstance(item, list)
+                    and len(item) <= 20
+                    and all(isinstance(entry, str) for entry in item)
+                )
+            )
+        }
     return normalized
 
 

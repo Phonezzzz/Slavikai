@@ -417,3 +417,92 @@ def test_production_route_config_example_activates_budget(tmp_path: Path) -> Non
     assert context.k9_active is True
     assert context.summary_dict()["limit_source"] == "route_configuration"
     assert context.summary_dict()["input_budget_chars"] == config.input_budget_chars
+
+
+def test_manifest_goal_skips_saved_preferences() -> None:
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(
+            role="user",
+            content="These are the user's saved response preferences. Apply them.",
+        ),
+        LLMMessage(role="user", content="GOAL-TASK"),
+    ]
+    manifest = preserved_manifest_for(messages)
+    goals = [entry.content for entry in manifest.entries if entry.kind == "goal"]
+    assert goals == ["GOAL-TASK"]
+
+
+def test_observer_and_transform_budget_verdicts_agree() -> None:
+    config = ModelConfig(
+        provider="deepseek",
+        model="deepseek-v4-flash",
+        system_prompt="1234567890",
+        input_budget_chars=1000,
+        context_limit_source="route_configuration",
+    )
+    messages = _long_history(pairs=4, size=800)
+    context = _context(config, messages)
+    result = context.transform(_view(messages))
+    assert result is not None
+    context.observe(_view(result.messages))
+    summary = context.summary_dict()
+    assert summary["last_over_budget"] is False
+    assert summary["last_observed_over_budget"] is False
+    assert summary["last_observed_total_chars"] <= 1000
+
+
+def test_plan_compiler_known_budget_fail_closed_and_compacts() -> None:
+    from core.plan_compiler import PlanCompilationError, compile_structured_plan_steps
+
+    class PlanBrain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen: list[LLMMessage] = []
+
+        def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+            del config, tools
+            self.calls += 1
+            self.seen = list(messages)
+            return LLMResult(
+                text="plan",
+                tool_calls=[
+                    ToolCall(
+                        id="p1",
+                        name="submit_plan",
+                        arguments={
+                            "steps": [
+                                {
+                                    "title": "t",
+                                    "description": "d",
+                                    "operation": "echo",
+                                    "tool_args": {},
+                                    "expected_outputs": ["o"],
+                                    "acceptance_checks": ["c"],
+                                }
+                            ]
+                        },
+                    )
+                ],
+            )
+
+    tools = [ToolSpec(name="echo", description="echo", parameters_schema={"type": "object"})]
+    brain = PlanBrain()
+    tiny = ModelConfig(
+        provider="deepseek",
+        model="deepseek-v4-flash",
+        input_budget_chars=300,
+        context_limit_source="route_configuration",
+    )
+    with pytest.raises(PlanCompilationError) as excinfo:
+        compile_structured_plan_steps(
+            brain=brain,
+            config=tiny,
+            goal="g" * 5000,
+            audit_log=[],
+            available_tools=tools,
+        )
+    assert excinfo.value.code == "generation_transform_failed"
+    assert brain.calls == 0

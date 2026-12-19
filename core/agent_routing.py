@@ -1054,9 +1054,14 @@ class AgentRoutingMixin:
             self._log_context_summary(context, "chat_direct")
             raise RuntimeError(f"generation_transform_failed: {exc}") from exc
         effective = list(result.messages) if result is not None else messages
-        context.observe(
-            GenerationRequestView(iteration=1, stream=stream, messages=tuple(effective), tools=None)
-        )
+        try:
+            context.observe(
+                GenerationRequestView(
+                    iteration=1, stream=stream, messages=tuple(effective), tools=None
+                )
+            )
+        except Exception:  # noqa: BLE001 - observer fault never blocks generation
+            pass
         self._log_context_summary(context, "chat_direct")
         return effective
 

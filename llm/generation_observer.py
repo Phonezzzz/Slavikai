@@ -37,6 +37,7 @@ from llm.prefix_stability import (
     compare_prefixes,
     tool_schemas_segment,
 )
+from llm.prompt_budget import message_chars, tool_schemas_chars
 from llm.route_limits import RouteContextBudget
 from llm.types import ToolSpec
 from shared.models import LLMMessage
@@ -138,23 +139,30 @@ class GenerationObserver:
     def __call__(self, view: GenerationRequestViewLike) -> GenerationObservation:
         snapshot = _snapshot(view)
         prefix = compare_prefixes(self._previous, snapshot) if self._previous is not None else None
+        # Budget verdict uses the same unit as the transform consumer
+        # (llm.prompt_budget.message_chars + tool_schemas_chars + fixed
+        # adapter chars), so observer and transform cannot disagree on
+        # over_budget for the same input. Prefix stability keeps its
+        # own serialized-text unit inside the prefix report.
         system_chars = sum(
-            len(segment.text) for segment in snapshot.segments if segment.kind == "system"
+            _observed_message_chars(message)
+            for message in view.messages
+            if message.role == "system"
         )
-        tool_schema_chars = sum(
-            len(segment.text) for segment in snapshot.segments if segment.kind == "tool_schemas"
+        history_chars = sum(
+            _observed_message_chars(message)
+            for message in view.messages
+            if message.role != "system"
         )
-        # Adapter-injected system prompt/thinking chars are part of the
-        # measured input even though they are not in the loop messages;
-        # without them the budget verdict would undercount (Slice 85).
-        total_chars = snapshot.total_chars + self._fixed_chars
+        tool_schema_chars = tool_schemas_chars(view.tools)
+        total_chars = system_chars + history_chars + tool_schema_chars + self._fixed_chars
         over_budget = None if self._budget_chars is None else total_chars > self._budget_chars
         observation = GenerationObservation(
             iteration=view.iteration,
             stream=view.stream,
             message_count=len(view.messages),
             system_chars=system_chars,
-            history_chars=total_chars - system_chars - tool_schema_chars - self._fixed_chars,
+            history_chars=history_chars,
             fixed_chars=self._fixed_chars,
             tool_schema_chars=tool_schema_chars,
             total_chars=total_chars,
@@ -230,3 +238,11 @@ def _message_text(message: LLMMessage) -> str:
         # exactly the long tool loops this observer exists for.
         payload = {**payload, "responses_items": list(message.responses_items)}
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _observed_message_chars(message: LLMMessage) -> int:
+    """Transform-unit size of one message, incl. Responses items."""
+    total = message_chars(message)
+    if message.responses_items:
+        total += len(json.dumps(list(message.responses_items), ensure_ascii=False))
+    return total

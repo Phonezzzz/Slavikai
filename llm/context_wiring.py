@@ -60,6 +60,10 @@ if TYPE_CHECKING:
 #: would break the budget guarantee, so the set mirrors the adapters.
 _THINKING_PROMPT_PROVIDERS = frozenset({"openrouter", "inception", "local", "xai"})
 
+#: Exact prefix of the saved-preferences user message inserted by
+#: ``core.response_preferences.compose_response_preferences``.
+_PREFERENCES_PREFIX = "These are the user's saved response preferences."
+
 
 def adapter_fixed_chars(config: ModelConfig | None) -> int:
     """Chars the brain adapter adds outside the loop messages.
@@ -76,6 +80,10 @@ def adapter_fixed_chars(config: ModelConfig | None) -> int:
         config.provider in _THINKING_PROMPT_PROVIDERS or is_custom_provider_id(config.provider)
     ):
         fixed += len(THINKING_PROMPT)
+    if config.provider == "xai" and config.web_search_enabled:
+        # Adapter adds tools=[{"type": "web_search"}] + include fields
+        # outside the loop tool list (llm/xai_brain.py).
+        fixed += len('{"tools": [{"type": "web_search"}], "include": []}')
     return fixed
 
 
@@ -91,11 +99,19 @@ def preserved_manifest_for(messages: Sequence[LLMMessage]) -> PreservedManifest:
     for index, message in enumerate(messages):
         if message.role == "system" and message.content.strip():
             entries.append(PreservedEntry.create("policy", f"system-{index}", message.content))
-    for message in messages:
-        if message.role == "user":
-            if message.content.strip():
-                entries.append(PreservedEntry.create("goal", "initial-task", message.content))
-            break
+    # Saved response preferences are inserted as a user message before
+    # the request (core.response_preferences); they are not the task.
+    user_tasks = [
+        message
+        for message in messages
+        if message.role == "user"
+        and message.content.strip()
+        and not message.content.startswith(_PREFERENCES_PREFIX)
+    ]
+    if user_tasks:
+        entries.append(PreservedEntry.create("goal", "initial-task", user_tasks[0].content))
+        if len(user_tasks) > 1 and user_tasks[-1].content != user_tasks[0].content:
+            entries.append(PreservedEntry.create("goal", "current-task", user_tasks[-1].content))
     return PreservedManifest(entries=tuple(entries))
 
 

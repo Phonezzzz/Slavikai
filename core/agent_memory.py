@@ -658,16 +658,16 @@ class AgentMemoryMixin:
         filled_slots: list[str] = []
         slot_sizes: dict[str, int] = {}
 
-        def _append_slot(name: str, raw_text: str, max_chars: int) -> None:
+        def _append_slot(name: str, raw_text: str, max_chars: int) -> str:
             nonlocal remaining
             text = raw_text.strip()
             if not text or max_chars <= 0:
                 slot_sizes[name] = 0
-                return
+                return ""
             if remaining <= 0:
                 slot_sizes[name] = 0
                 self.tracer.log("context_budget_exhausted", name, {"slot": name})
-                return
+                return ""
 
             text = text[:max_chars].rstrip()
             prefix = f"[[SLOT:{name}]]\n"
@@ -681,17 +681,18 @@ class AgentMemoryMixin:
                     name,
                     {"slot": name, "remaining": remaining},
                 )
-                return
+                return ""
 
             allowed_payload = min(len(text), remaining - overhead)
             text = text[:allowed_payload].rstrip()
             if not text:
                 slot_sizes[name] = 0
-                return
+                return ""
             slot = f"{prefix}{text}{suffix}"
             filled_slots.append(slot)
             slot_sizes[name] = len(slot)
             remaining -= len(slot) + separator_len
+            return slot
 
         pinned_atoms = self._canonical_store.list_pinned(limit=20)
         if pinned_atoms:
@@ -700,12 +701,14 @@ class AgentMemoryMixin:
                 pinned_parts.append(
                     f"- [{atom.claim_type.value}] {atom.stable_key}: {atom.summary_text}"
                 )
-            _append_slot("pinned_atoms", "\n".join(pinned_parts), budget.pinned_atoms_chars)
-            if slot_sizes.get("pinned_atoms"):
-                _memory_refs.extend(
-                    MemoryProvenanceRef(atom.stable_key, atom.revision or None)
-                    for atom in pinned_atoms
-                )
+            pinned_slot = _append_slot(
+                "pinned_atoms", "\n".join(pinned_parts), budget.pinned_atoms_chars
+            )
+            _memory_refs.extend(
+                MemoryProvenanceRef(atom.stable_key, atom.revision or None)
+                for atom in pinned_atoms
+                if atom.stable_key in pinned_slot
+            )
 
         session_atoms = self._canonical_store.list_atoms(
             statuses={AtomStatus.ACTIVE},
@@ -723,16 +726,16 @@ class AgentMemoryMixin:
                     if isinstance(raw_text, str) and raw_text.strip():
                         summary_text = raw_text.strip()
                 session_parts.append(f"- {atom.stable_key}: {summary_text[:500]}")
-            _append_slot(
+            session_slot = _append_slot(
                 "session_summary",
                 "\n".join(session_parts),
                 budget.session_summary_chars,
             )
-            if slot_sizes.get("session_summary"):
-                _memory_refs.extend(
-                    MemoryProvenanceRef(atom.stable_key, atom.revision or None)
-                    for atom in session_atoms
-                )
+            _memory_refs.extend(
+                MemoryProvenanceRef(atom.stable_key, atom.revision or None)
+                for atom in session_atoms
+                if atom.stable_key in session_slot
+            )
 
         recent_notes = self.memory.get_recent(
             max(1, budget.legacy_notes_chars // 200),
@@ -791,15 +794,19 @@ class AgentMemoryMixin:
             capsule_text = memory_capsule.get("text")
             if isinstance(capsule_text, str) and capsule_text.strip():
                 canonical_text = "\n".join(["Каноническая память:", *capsule_text.splitlines()])
-                _append_slot(
+                canonical_slot = _append_slot(
                     "canonical_memory",
                     canonical_text,
                     budget.canonical_memory_chars,
                 )
-                if slot_sizes.get("canonical_memory"):
+                if canonical_slot:
                     provenance_items = memory_capsule.get("provenance")
                     for item in provenance_items if isinstance(provenance_items, list) else []:
-                        if isinstance(item, dict) and isinstance(item.get("stable_key"), str):
+                        if (
+                            isinstance(item, dict)
+                            and isinstance(item.get("stable_key"), str)
+                            and item["stable_key"] in canonical_slot
+                        ):
                             revision = item.get("revision")
                             _memory_refs.append(
                                 MemoryProvenanceRef(

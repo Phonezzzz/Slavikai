@@ -945,28 +945,32 @@ class AutoPresetRunner:
             # start (``tool_specs``), while ``continuation.tools`` only keeps the
             # allowlist of a batch restored from a pause, so a pending call that
             # was already generated is not rejected as not-exposed.
-            loop_result = AgentToolLoop(
-                **run_budget.loop_kwargs(started_monotonic=started_monotonic)
-            ).run(
-                brain=brain,
-                gateway=gateway,
-                messages=auto_messages,
-                tools=tool_specs,
-                config=self.parent.main_config,
-                continuation=continuation,
-                on_generation_request=context.observe,
-                transform_generation_request=context.transform,
-                cancellation_token=cancellation_token,
-                record_model_usage=True,
-                capture_binding=frame.capture_binding,
-                # E04-T04: a proven runtime loss mid-run re-reads the list
-                # instead of advertising a tool that just refused.
-                tool_specs_provider=lambda: (
-                    self.parent.tool_registry.list_tool_specs_snapshot(policy=gateway.run_policy)
-                ),
-                hidden_tools=snapshot.hidden,
-            )
-            state["context_transform"] = context.summary_dict()
+            try:
+                loop_result = AgentToolLoop(
+                    **run_budget.loop_kwargs(started_monotonic=started_monotonic)
+                ).run(
+                    brain=brain,
+                    gateway=gateway,
+                    messages=auto_messages,
+                    tools=tool_specs,
+                    config=self.parent.main_config,
+                    continuation=continuation,
+                    on_generation_request=context.observe,
+                    transform_generation_request=context.transform,
+                    cancellation_token=cancellation_token,
+                    record_model_usage=True,
+                    capture_binding=frame.capture_binding,
+                    # E04-T04: a proven runtime loss mid-run re-reads the list
+                    # instead of advertising a tool that just refused.
+                    tool_specs_provider=lambda: (
+                        self.parent.tool_registry.list_tool_specs_snapshot(
+                            policy=gateway.run_policy
+                        )
+                    ),
+                    hidden_tools=snapshot.hidden,
+                )
+            finally:
+                state["context_transform"] = context.summary_dict()
             state["execution_metrics"] = {
                 "tool_calls_used": len(loop_result.tool_calls),
                 "iterations": loop_result.iterations,

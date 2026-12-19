@@ -366,8 +366,9 @@ char-бюджета — observe-only без статуса допуска (`k9_a
 `responses_items` — явный `unsupported_history`, не теряется.
 Активация маршрута требует сконфигурированного бюджета с источником:
 `config/model_config.example.json` — production-shaped конфигурация
-DeepSeek с `route_configuration` char-бюджетом, загружается штатным
-loader и доказана transport-тестом тела запроса; текущая локальная
+DeepSeek с `route_configuration` char-бюджетом и загружается штатным
+loader (transport-тест тела запроса — на отдельной known-budget
+конфигурации того же маршрута); текущая локальная
 конфигурация без бюджета остаётся observe-only. Durable checkpoint
 storage/resume (K-7), cache hit, полный token admission и live
 acceptance маршрутов не заявляются.

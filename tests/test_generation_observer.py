@@ -45,7 +45,8 @@ def test_append_only_iteration_reuses_full_previous_prefix() -> None:
 
     assert second.prefix is not None
     assert second.prefix.cause == "append_only"
-    assert second.prefix.common_prefix_chars == first.total_chars
+    # Prefix unit is serialized text; budget total_chars is transform unit.
+    assert second.prefix.common_prefix_chars == second.prefix.previous_total_chars
     summary = observer.summary()
     assert summary.observations == 2
     assert summary.max_total_chars == second.total_chars

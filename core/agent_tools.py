@@ -893,7 +893,10 @@ class AgentToolsMixin:
                 config=self.main_config,
                 initial_messages=pending.continuation.history,
                 result_factory=GenerationTransformResult,
-                memory_refs=getattr(self, "last_memory_refs", ()),
+                # Provenance of the original run is not carried in the
+                # continuation; claiming the latest chat refs would
+                # attribute another context to this checkpoint.
+                memory_refs=(),
             )
             result = AgentToolLoop(max_iterations=pending.continuation.max_iterations).run(
                 brain=pending.brain,
