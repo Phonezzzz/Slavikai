@@ -104,11 +104,7 @@ def test_no_bare_isinstance_int_in_server_http() -> None:
             if len(node.args) != 2:
                 continue
             type_arg = node.args[1]
-            names: list[str] = []
-            if isinstance(type_arg, ast.Name):
-                names = [type_arg.id]
-            elif isinstance(type_arg, ast.Tuple):
-                names = [e.id for e in type_arg.elts if isinstance(e, ast.Name)]
+            names = [n.id for n in ast.walk(type_arg) if isinstance(n, ast.Name)]
             if "int" in names or "float" in names:
                 offenders.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
     assert scanned > 0, "empty scan"
