@@ -426,13 +426,21 @@ async def unknown_query_parameter_middleware(
     """
     route = request.match_info.route
     resource = route.resource if route is not None else None
-    if resource is None or not request.path.startswith(_API_PREFIXES):
+    if resource is None:
+        return await handler(request)
+    # Classify by the matched route canonical path, never the raw
+    # request path: alternate spellings (duplicate slashes, dot
+    # segments) either fail to match a route at all (router 404, no
+    # handler runs) or match this canonical route, and the registry
+    # key must be the same string either way.
+    canonical = resource.canonical
+    if not canonical.startswith(_API_PREFIXES):
         return await handler(request)
     method = "GET" if request.method == "HEAD" else request.method
-    allowed = QUERY_PARAMETERS.get((method, resource.canonical), frozenset())
+    allowed = QUERY_PARAMETERS.get((method, canonical), frozenset())
     if all(name in allowed for name in request.query):
         return await handler(request)
-    increment_metric("unknown_query_parameter_denials_total", surface=_surface(request.path))
+    increment_metric("unknown_query_parameter_denials_total", surface=_surface(canonical))
     return error_response(
         status=400,
         message="Unknown query parameter for this endpoint.",

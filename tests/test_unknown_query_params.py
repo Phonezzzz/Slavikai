@@ -264,15 +264,20 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
             and isinstance(node.func, ast.Attribute)
             and node.func.attr.startswith("add_")
             and len(node.args) >= 2
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[1], ast.Attribute)
-            and isinstance(node.args[1].value, ast.Name)
         ):
             continue
+        # A registration the scanner cannot read must fail loudly,
+        # never silently leave an API route outside the guard.
+        assert isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str), (
+            f"routes.py:{node.lineno}: non-literal route path"
+        )
         method = node.func.attr[4:].upper()
         path = str(node.args[0].value)
         if not path.startswith(("/ui/api/", "/v1/", "/slavik/")):
             continue
+        assert isinstance(node.args[1], ast.Attribute) and isinstance(
+            node.args[1].value, ast.Name
+        ), f"routes.py:{node.lineno}: unsupported handler pattern for {method} {path}"
         handler_module = "server.http.handlers." + node.args[1].value.id
         actual[(method, path)] = closure((handler_module, node.args[1].attr))
     assert actual
