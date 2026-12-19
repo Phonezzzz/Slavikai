@@ -143,6 +143,24 @@ def _import_map(path: Path) -> dict[str, tuple[str, str]]:
     return mapping
 
 
+def _module_import_map(path: Path) -> dict[str, str]:
+    """Local name -> dotted module for import a.b [as c] and
+    from a import b where the call site uses b.func(...)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    mapping: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    mapping[alias.asname] = alias.name
+                else:
+                    mapping[alias.name.split(".")[0]] = alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                mapping[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return mapping
+
+
 def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
     """Route -> query names its handler actually reads (transitive).
 
@@ -169,6 +187,7 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
         scanned += 1
         module = ".".join(path.with_suffix("").relative_to(ROOT).parts)
         imports = _import_map(path)
+        module_imports = _module_import_map(path)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for fn in ast.walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -204,6 +223,21 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
                         callees.add(resolve(*imports[name]))
                     else:
                         callees.add((module, name))
+                elif isinstance(node.func, ast.Attribute):
+                    # Qualified call module.func(...): resolve the
+                    # base name through the module imports so the
+                    # transitive closure cannot silently stop at a
+                    # helper that reads query parameters.
+                    base: ast.expr = node.func.value
+                    parts: list[str] = []
+                    while isinstance(base, ast.Attribute):
+                        parts.append(base.attr)
+                        base = base.value
+                    if isinstance(base, ast.Name) and base.id in module_imports:
+                        dotted = module_imports[base.id]
+                        if parts:
+                            dotted += "." + ".".join(reversed(parts))
+                        callees.add(resolve(dotted, node.func.attr))
             functions[(module, fn.name)] = (params, callees)
     assert scanned > 0
     assert functions
