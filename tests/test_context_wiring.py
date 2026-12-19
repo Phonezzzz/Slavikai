@@ -705,27 +705,142 @@ def test_provenance_ref_requires_exact_slot_line(tmp_path: Path) -> None:
     assert refs == ["fact:alpha"]
 
 
-def test_slot_contains_atom_line_anchored() -> None:
-    from core.agent_memory import AgentMemoryMixin
+def test_provenance_ref_requires_whole_entry_in_slot(tmp_path: Path) -> None:
+    """DOT P2 on #521: char truncation could keep an atom's ``key:``
+    marker while dropping its value, and the checkpoint then claimed
+    a fact the model never saw. Entries are packed whole: an entry
+    that does not fit intact yields no ref and no partial line, while
+    a later smaller entry still fits."""
+    from dataclasses import replace
+    from enum import Enum
+    from types import SimpleNamespace
 
-    contains = AgentMemoryMixin._slot_contains_atom_line
-    pinned = "\n".join(
-        [
-            "[[SLOT:pinned_atoms]]",
-            "Закрепленная память:",
-            "- [fact] fact:alpha: mentions ] fact:beta: inside",
-            "[[/SLOT]]",
-        ]
+    class _ClaimType(Enum):
+        FACT = "fact"
+
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    atoms = [
+        SimpleNamespace(
+            claim_type=_ClaimType.FACT,
+            stable_key="fact:big",
+            summary_text="value-that-must-not-be-claimed " + "x" * 200,
+            revision="rev-big",
+        ),
+        SimpleNamespace(
+            claim_type=_ClaimType.FACT,
+            stable_key="fact:small",
+            summary_text="small value",
+            revision="rev-small",
+        ),
+    ]
+    agent._canonical_store.list_pinned = lambda limit=20: atoms  # type: ignore[attr-defined]
+    agent._canonical_store.list_atoms = lambda **kwargs: []  # type: ignore[attr-defined]
+    budget = agent.memory_config.context_budget
+    # Header + small line fit; the big line's marker alone would have
+    # survived the old char truncation at this budget.
+    agent.memory_config = replace(
+        agent.memory_config,
+        context_budget=replace(budget, pinned_atoms_chars=80),
     )
-    assert contains(pinned, "fact:alpha")
-    assert not contains(pinned, "fact:beta")
-    assert not contains(pinned, "fact:alp")
-    session = "- session:one: summary - session:two: nested"
-    assert contains(session, "session:one")
-    assert not contains(session, "session:two")
-    capsule = "Каноническая память:\n- [fact] fact:gamma: text"
-    assert contains(capsule, "fact:gamma")
-    assert not contains("", "fact:gamma")
+    built = agent._build_context_messages([LLMMessage(role="user", content="hello")], "hello")
+    refs = [(ref.stable_key, ref.revision) for ref in agent.last_memory_refs]
+    assert refs == [("fact:small", "rev-small")]
+    context_text = built[0].content
+    assert "fact:small: small value" in context_text
+    assert "fact:big" not in context_text
+    assert "value-that-must-not-be-claimed" not in context_text
+
+
+def test_provenance_no_ref_when_no_entry_fits(tmp_path: Path) -> None:
+    """A slot budget too small for any whole entry emits no slot and
+    no refs, instead of a truncated marker line."""
+    from dataclasses import replace
+    from enum import Enum
+    from types import SimpleNamespace
+
+    class _ClaimType(Enum):
+        FACT = "fact"
+
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    atoms = [
+        SimpleNamespace(
+            claim_type=_ClaimType.FACT,
+            stable_key="fact:only",
+            summary_text="some value here",
+            revision="rev-only",
+        )
+    ]
+    agent._canonical_store.list_pinned = lambda limit=20: atoms  # type: ignore[attr-defined]
+    agent._canonical_store.list_atoms = lambda **kwargs: []  # type: ignore[attr-defined]
+    budget = agent.memory_config.context_budget
+    agent.memory_config = replace(
+        agent.memory_config,
+        context_budget=replace(budget, pinned_atoms_chars=40),
+    )
+    built = agent._build_context_messages([LLMMessage(role="user", content="hello")], "hello")
+    assert agent.last_memory_refs == ()
+    assert all("fact:only" not in message.content for message in built)
+
+
+def test_provenance_session_and_canonical_pack_whole_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session and canonical slots use the same whole-entry packing:
+    refs only for lines placed intact, paired by construction."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import core.agent_memory as agent_memory_module
+
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    session_atoms = [
+        SimpleNamespace(
+            stable_key="session:big",
+            summary_text="session value " + "y" * 200,
+            value_json=None,
+            revision="rev-session-big",
+        ),
+        SimpleNamespace(
+            stable_key="session:small",
+            summary_text="tiny",
+            value_json=None,
+            revision="rev-session-small",
+        ),
+    ]
+    agent._canonical_store.list_pinned = lambda limit=20: []  # type: ignore[attr-defined]
+    agent._canonical_store.list_atoms = lambda **kwargs: session_atoms  # type: ignore[attr-defined]
+    capsule_lines = [
+        "- [fact] fact:canon-big: " + "z" * 200,
+        "- [fact] fact:canon-small: ok",
+    ]
+    monkeypatch.setattr(
+        agent_memory_module,
+        "build_memory_capsule_payload",
+        lambda **kwargs: {
+            "text": "\n".join(capsule_lines),
+            "provenance": [
+                {"stable_key": "fact:canon-big", "revision": "rev-canon-big"},
+                {"stable_key": "fact:canon-small", "revision": "rev-canon-small"},
+            ],
+        },
+    )
+    budget = agent.memory_config.context_budget
+    agent.memory_config = replace(
+        agent.memory_config,
+        context_budget=replace(budget, session_summary_chars=60, canonical_memory_chars=70),
+    )
+    built = agent._build_context_messages([LLMMessage(role="user", content="hi")], "hi")
+    refs = [(ref.stable_key, ref.revision) for ref in agent.last_memory_refs]
+    assert refs == [
+        ("session:small", "rev-session-small"),
+        ("fact:canon-small", "rev-canon-small"),
+    ]
+    context_text = built[0].content
+    assert "session:big" not in context_text
+    assert "fact:canon-big" not in context_text
 
 
 # --- Slice 87: summary persisted on every production path ---

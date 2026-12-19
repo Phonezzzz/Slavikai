@@ -645,28 +645,6 @@ class AgentMemoryMixin:
             "pinned": atom.pinned,
         }
 
-    @staticmethod
-    def _slot_contains_atom_line(slot: str, stable_key: str) -> bool:
-        """True only if the slot holds this atom's own line.
-
-        Slot lines are ``- [type] key: summary`` (pinned/capsule) or
-        ``- key: summary`` (session). A stable_key mentioned inside
-        another atom's summary, or as a prefix of a longer key, must
-        not claim provenance for a line the slot budget truncated
-        away (Slice 86) — substring matching did exactly that.
-        """
-        for line in slot.splitlines():
-            if not line.startswith("- "):
-                continue
-            rest = line[2:]
-            if rest.startswith("["):
-                _, sep, rest = rest.partition("] ")
-                if not sep:
-                    continue
-            if rest.startswith(f"{stable_key}: "):
-                return True
-        return False
-
     def _build_context_messages(self, messages: list[LLMMessage], query: str) -> list[LLMMessage]:
         # Provenance of memory actually placed into slots, for the K-9
         # checkpoint of this run (Slice 85). Reset every build so a
@@ -716,20 +694,80 @@ class AgentMemoryMixin:
             remaining -= len(slot) + separator_len
             return slot
 
+        def _append_slot_entries(
+            name: str,
+            header: str,
+            entries: list[tuple[str, MemoryProvenanceRef | None]],
+            max_chars: int,
+        ) -> list[MemoryProvenanceRef]:
+            """Pack whole entries into a slot; return refs actually placed.
+
+            Provenance must name only memory whose whole entry reached
+            the model input. Char-truncating a joined slot could keep
+            an atom's ``key:`` marker while dropping its value, and
+            inferring refs from the surviving text then claimed a fact
+            the model never saw (DOT P2 on #521). Entries that do not
+            fit whole are skipped, later smaller entries may still fit
+            (same policy as ``pack_context``).
+            """
+            nonlocal remaining
+            if max_chars <= 0 or not entries:
+                slot_sizes[name] = 0
+                return []
+            if remaining <= 0:
+                slot_sizes[name] = 0
+                self.tracer.log("context_budget_exhausted", name, {"slot": name})
+                return []
+            prefix = f"[[SLOT:{name}]]\n"
+            suffix = "\n[[/SLOT]]"
+            separator_len = 2 if filled_slots else 0
+            overhead = separator_len + len(prefix) + len(suffix)
+            payload_budget = min(max_chars, remaining - overhead)
+            if payload_budget <= len(header):
+                slot_sizes[name] = 0
+                self.tracer.log(
+                    "context_budget_exhausted",
+                    name,
+                    {"slot": name, "remaining": remaining},
+                )
+                return []
+            lines = [header]
+            used = len(header)
+            refs: list[MemoryProvenanceRef] = []
+            for line, ref in entries:
+                if not line.strip():
+                    continue
+                cost = len(line) + 1
+                if used + cost > payload_budget:
+                    continue
+                lines.append(line)
+                used += cost
+                if ref is not None:
+                    refs.append(ref)
+            if len(lines) == 1:
+                slot_sizes[name] = 0
+                return []
+            slot = f"{prefix}" + "\n".join(lines) + f"{suffix}"
+            filled_slots.append(slot)
+            slot_sizes[name] = len(slot)
+            remaining -= len(slot) + separator_len
+            return refs
+
         pinned_atoms = self._canonical_store.list_pinned(limit=20)
         if pinned_atoms:
-            pinned_parts = ["Закрепленная память:"]
-            for atom in pinned_atoms:
-                pinned_parts.append(
-                    f"- [{atom.claim_type.value}] {atom.stable_key}: {atom.summary_text}"
-                )
-            pinned_slot = _append_slot(
-                "pinned_atoms", "\n".join(pinned_parts), budget.pinned_atoms_chars
-            )
             _memory_refs.extend(
-                MemoryProvenanceRef(atom.stable_key, atom.revision or None)
-                for atom in pinned_atoms
-                if self._slot_contains_atom_line(pinned_slot, atom.stable_key)
+                _append_slot_entries(
+                    "pinned_atoms",
+                    "Закрепленная память:",
+                    [
+                        (
+                            f"- [{atom.claim_type.value}] {atom.stable_key}: {atom.summary_text}",
+                            MemoryProvenanceRef(atom.stable_key, atom.revision or None),
+                        )
+                        for atom in pinned_atoms
+                    ],
+                    budget.pinned_atoms_chars,
+                )
             )
 
         session_atoms = self._canonical_store.list_atoms(
@@ -739,7 +777,7 @@ class AgentMemoryMixin:
             limit=3,
         )
         if session_atoms:
-            session_parts = ["Резюме прошлых сессий:"]
+            session_entries: list[tuple[str, MemoryProvenanceRef | None]] = []
             for atom in session_atoms:
                 summary_text = atom.summary_text
                 value = atom.value_json
@@ -747,16 +785,19 @@ class AgentMemoryMixin:
                     raw_text = value.get("text")
                     if isinstance(raw_text, str) and raw_text.strip():
                         summary_text = raw_text.strip()
-                session_parts.append(f"- {atom.stable_key}: {summary_text[:500]}")
-            session_slot = _append_slot(
-                "session_summary",
-                "\n".join(session_parts),
-                budget.session_summary_chars,
-            )
+                session_entries.append(
+                    (
+                        f"- {atom.stable_key}: {summary_text[:500]}",
+                        MemoryProvenanceRef(atom.stable_key, atom.revision or None),
+                    )
+                )
             _memory_refs.extend(
-                MemoryProvenanceRef(atom.stable_key, atom.revision or None)
-                for atom in session_atoms
-                if self._slot_contains_atom_line(session_slot, atom.stable_key)
+                _append_slot_entries(
+                    "session_summary",
+                    "Резюме прошлых сессий:",
+                    session_entries,
+                    budget.session_summary_chars,
+                )
             )
 
         recent_notes = self.memory.get_recent(
@@ -815,27 +856,35 @@ class AgentMemoryMixin:
             )
             capsule_text = memory_capsule.get("text")
             if isinstance(capsule_text, str) and capsule_text.strip():
-                canonical_text = "\n".join(["Каноническая память:", *capsule_text.splitlines()])
-                canonical_slot = _append_slot(
-                    "canonical_memory",
-                    canonical_text,
-                    budget.canonical_memory_chars,
-                )
-                if canonical_slot:
-                    provenance_items = memory_capsule.get("provenance")
-                    for item in provenance_items if isinstance(provenance_items, list) else []:
-                        if (
-                            isinstance(item, dict)
-                            and isinstance(item.get("stable_key"), str)
-                            and self._slot_contains_atom_line(canonical_slot, item["stable_key"])
-                        ):
+                # Capsule provenance is in the same order as its text
+                # lines (pack_context); pair by construction and pack
+                # whole lines, so a ref is claimed only for a line
+                # that reached the slot intact. A line whose paired
+                # key does not anchor it carries no ref.
+                provenance_items = memory_capsule.get("provenance")
+                if not isinstance(provenance_items, list):
+                    provenance_items = []
+                canonical_entries: list[tuple[str, MemoryProvenanceRef | None]] = []
+                for index, line in enumerate(capsule_text.splitlines()):
+                    ref: MemoryProvenanceRef | None = None
+                    item = provenance_items[index] if index < len(provenance_items) else None
+                    if isinstance(item, dict) and isinstance(item.get("stable_key"), str):
+                        _, sep, rest = line.partition("] ")
+                        if sep and rest.startswith(f"{item['stable_key']}: "):
                             revision = item.get("revision")
-                            _memory_refs.append(
-                                MemoryProvenanceRef(
-                                    item["stable_key"],
-                                    revision if isinstance(revision, str) and revision else None,
-                                )
+                            ref = MemoryProvenanceRef(
+                                item["stable_key"],
+                                revision if isinstance(revision, str) and revision else None,
                             )
+                    canonical_entries.append((line, ref))
+                _memory_refs.extend(
+                    _append_slot_entries(
+                        "canonical_memory",
+                        "Каноническая память:",
+                        canonical_entries,
+                        budget.canonical_memory_chars,
+                    )
+                )
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("Canonical memory retrieval failed: %s", exc)
 
