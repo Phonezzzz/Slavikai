@@ -325,8 +325,34 @@ stale/unknown явными фактами, обязательное содерж
   один битый LLM-item не теряет остальные. По K-8 требуется явное approve, автозаписи в curated memory нет;
 - постепенная интеграция, а не одномоментная замена истории.
 
+Slice 84 (2026-12-19) подключил чистый pipeline к transform-seam
+Execution (#510) со стороны Intelligence: `llm/context_transform.py` —
+callable consumer `transform_generation_request` без импорта
+`core.tool_loop` (композиция инжектит `result_factory`, бюджет маршрута
+K-13, preserved manifest и fixed chars адаптера). Неизвестный char-бюджет
+(включая token-only partial) — observe-only с явным unknown, без
+компакции по выдуманному лимиту и без пересчёта chars<->tokens; резерв
+ответа остаётся в токенах. Известный `input_budget_chars`: tool schemas
+и fixed chars считаются до генерации, остаток — бюджет истории для
+pipeline (compaction → working set → preserved manifest → checkpoint);
+within-budget история не заменяется, изменённая заменяет только вызов
+адаптера. Infeasible fixed-часть, preserved история сверх известного
+бюджета или отсутствующая запись manifest — fail-closed
+`ContextTransformError` (seam даёт `generation_transform_failed`,
+провайдер не вызывается), а не отправка сверх бюджета или потеря
+защищённых фактов. История с `responses_items` не трансформируется
+(`unsupported_history`): checkpoint-формат не сериализует stateless
+Responses-контекст. Последний checkpoint payload/digest exposed
+композиции; durable storage и resume — Execution (K-7), manifest
+approval и checkpoint не являются approval. Граница: production wiring
+в композицию Agent/Auto Run — шаг Execution (владелец
+`core/agent_routing.py`/`core/auto_preset.py`), значения лимитов по
+маршрутам не заданы, поэтому production-маршрут сегодня шёл бы
+observe-only; consumer доказан тестами, включая настоящий
+`AgentToolLoop`.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
-- точка вызова компакции в `core/tool_loop.py`;
+- точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring в композицию Agent/Auto Run остаётся за Execution;
 - формат RunState/checkpoint;
 - проба бюджета на каждой итерации tool loop — hook `on_before_generate` в
   `core/tool_loop.py` (см. `intelligence-memory-inventory.md` §6). Подключено (measure-only,
@@ -533,9 +559,11 @@ tests-пути с `..`.
 Порядок — намеренный, не очередь.
 
 1. Инвентаризация выполнена. Для выбора схемы использовать её результаты и K-8.
-2. Execution реализует transform до генерации и хранение checkpoint по K-7.
-3. Intelligence подключает чистый pipeline после появления transform и
-   проверенного лимита маршрута по K-9/K-13. До этого observe-only.
+2. Execution реализовал transform до генерации (#510); хранение checkpoint
+   и resume по K-7 остаются за Execution.
+3. Intelligence подключила чистый pipeline к seam (Slice 84). До проверенных
+   значений лимита маршрута и production wiring композицией Execution —
+   observe-only с явным unknown.
    Нужны проверки сохранения защищённых фактов и tool-пар, отказа при
    неизвестном бюджете от гарантий допуска и восстановления без повышения прав.
 
