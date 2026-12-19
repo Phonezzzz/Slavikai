@@ -82,8 +82,10 @@ dispatch через тот же upstream indicator helper (datagram, agent +
 tool из закрытого набора, без text/keys/coords; broker — закрытый
 `indicator_announce` enum, agent из конфига broker), ждёт наблюдения
 pill в extension state с таймаутом и dwell 0.3 с до эффекта
-(click_at — без dwell, там CUL glide 350 мс); ненаблюдаемый announce
-— typed отказ до dispatch. Evidence:
+(click_at — без dwell, там CUL glide 350 мс) и перечитывает state
+после dwell непосредственно перед dispatch (pill заменён/скрыт во
+время dwell — отказ); ненаблюдаемый announce — typed отказ до
+dispatch. Evidence:
 `indicator_announced_before_dispatch=true`, отрицательный
 `indicator_first_observed_ms`. (4) click_at password deny — node
 bounds дерева все у origin окна, point->node неоднозначен, dispatch
@@ -91,8 +93,12 @@ bounds дерева все у origin окна, point->node неоднознач�
 (`backend_error`, input not sent; multi-monitor: portal session
 shared не весь desktop / нет capture size). Исправление классом:
 любой содержащий точку password node — deny; геометрия, не исключающая
-точку надёжно (bounds нет/вырождены/на всё окно/все content nodes с
-одним origin) — `password_field` deny до dispatch; scale/coordinate
+точку надёжно (bounds нет/вырождены/на всё окно/content bounds с одним
+origin, включая единственный content node — сам password, без
+cross-check его bounds/password bounds ровно у origin окна при varied
+соседях — неотличимо от degenerate extents-at-origin) —
+`password_field` deny до dispatch; allow только при ≥2 content bounds
+с varied origins и password bounds не у origin окна; scale/coordinate
 несогласованность и окно вне coordinate space кадра — отказ до
 dispatch; CUL portal mapping отказ — typed `coordinate_unmapped`.
 Офлайн тесты на оба класса; live-повтор двух пунктов и default-on —

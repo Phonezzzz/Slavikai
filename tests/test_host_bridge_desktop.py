@@ -13828,12 +13828,13 @@ def test_password_hard_deny_all_input_ops_offline(
 # its portal coordinate mapping refused (backend_error, input not sent).
 
 
-def test_indicator_announce_dwells_before_dispatch_all_ops(
+def test_indicator_announce_dwells_before_dispatch_semantic_click(
     scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Production dwell restored: the backend dispatch call must start
-    # at least the dwell after the announce, for every control op
-    # class (semantic click here; click_at dwells via CUL glide).
+    # at least the dwell after the announce (semantic click here;
+    # press_key has its own dwell/order test below, click_at dwells
+    # via the CUL glide).
     monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_DWELL_S", 0.3)
     monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_TIMEOUT_S", 2.0)
     observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
@@ -13853,6 +13854,85 @@ def test_indicator_announce_dwells_before_dispatch_all_ops(
     assert names.index("announce_indicator") < names.index("click_element")
     announce = [entry for entry in fake.calls if entry[0] == "announce_indicator"]
     assert announce[-1][1] == {"tool": "click"}
+
+
+def test_indicator_announce_dwells_before_dispatch_press_key(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Per-op dwell + announce order for press_key (the semantic-click
+    # dwell test does not cover it): the backend press_key call must
+    # start at least the production dwell after the announce, and the
+    # announce must name press_key.
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_DWELL_S", 0.3)
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_TIMEOUT_S", 2.0)
+    stamps: dict[str, float] = {}
+    real_announce = fake.announce_indicator
+    real_press = fake.press_key
+
+    def announce(*, tool: str, token: CancelToken | None = None) -> None:
+        stamps["announce"] = time.monotonic()
+        real_announce(tool=tool, token=token)
+
+    def press(
+        *, key: str, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        stamps["press_key"] = time.monotonic()
+        return real_press(key=key, window_id=window_id, token=token)
+
+    fake.announce_indicator = announce  # type: ignore[method-assign]
+    fake.press_key = press  # type: ignore[method-assign]
+    result = _call(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+    assert stamps["press_key"] - stamps["announce"] >= 0.3
+    names = [entry[0] for entry in fake.calls]
+    assert names.index("announce_indicator") < names.index("press_key")
+    announce_calls = [entry for entry in fake.calls if entry[0] == "announce_indicator"]
+    assert announce_calls[-1][1] == {"tool": "press_key"}
+    assert result["indicator_announced_before_dispatch"] is True
+    assert result["indicator_observed_before_return"] is True
+
+
+@pytest.mark.parametrize("mode", ["hidden", "replaced"])
+def test_indicator_pill_lost_during_dwell_refuses_before_dispatch(
+    scoped_service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    # Post-dwell re-read: a pill hidden or replaced during the dwell
+    # (concurrent agent/event) must not dispatch on the pre-dwell
+    # observation — typed indicator_unavailable, no backend call.
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_DWELL_S", 0.4)
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_TIMEOUT_S", 2.0)
+    observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    if mode == "hidden":
+        # Pill auto-hides 0.15 s after the announce emission, i.e.
+        # during the 0.4 s dwell.
+        fake.indicator_hide_after_s = 0.15
+    else:
+        real_announce = fake.announce_indicator
+
+        def announce_then_replace(*, tool: str, token: CancelToken | None = None) -> None:
+            real_announce(tool=tool, token=token)
+
+            def replace() -> None:
+                fake.indicator_state = {
+                    "visible": True,
+                    "agent": "slavikai-desktop",
+                    "tool": "screenshot",
+                }
+
+            threading.Timer(0.15, replace).start()
+
+        fake.announce_indicator = announce_then_replace  # type: ignore[method-assign]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
 
 
 def test_click_at_password_degenerate_bounds_deny_before_dispatch(
@@ -13994,6 +14074,109 @@ def test_click_at_password_sound_geometry_allows_other_point(
     )
     assert result["ok"] is True
     assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+@pytest.mark.parametrize("boundless_button", [False, True])
+def test_click_at_password_single_content_node_denies_before_dispatch(
+    scoped_service: HostDesktopService, fake: FakeBackend, boundless_button: bool
+) -> None:
+    # Regression (independent review P2): frame + password only — the
+    # password node is the ONLY content node with bounds (a boundless
+    # button is filtered out of the content bounds), so there is no
+    # varied geometry to cross-check its bounds against. A point
+    # outside the password bounds must still refuse password_field
+    # pre-dispatch; the whole-window frame under the point proves
+    # nothing about the password field.
+    fake.windows = [_window(bounds={"x": 100, "y": 100, "width": 800, "height": 600})]
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Login",
+            bounds={"x": 100, "y": 100, "width": 800, "height": 600},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="password text",
+            name="Password",
+            states=("editable",),
+            bounds={"x": 200, "y": 200, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-5",
+        ),
+    ]
+    if boundless_button:
+        fake.tree_nodes.append(
+            TreeNode(
+                index=6,
+                role="push button",
+                name="OK",
+                actions=("click",),
+                bounds=None,
+                object_ref=":1.1/org/test/button-6",
+            )
+        )
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screen (500,400) -> image (250,200) at scale 0.5: outside the
+    # password bounds, over the frame only.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 250, "y": 200},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_password_at_window_origin_denies_despite_varied_neighbours(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Partial degenerate origins: password bounds exactly at the
+    # window origin while other content nodes have varied origins.
+    # Indistinguishable from the degenerate extents-at-origin live
+    # shape — varied neighbours prove their own geometry, not the
+    # password node's — so click_at refuses fail-closed; semantic
+    # click on the button remains the route.
+    fake.windows = [_window(bounds={"x": 100, "y": 100, "width": 800, "height": 600})]
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Login",
+            bounds={"x": 100, "y": 100, "width": 800, "height": 600},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="password text",
+            name="Password",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-5",
+        ),
+        TreeNode(
+            index=6,
+            role="push button",
+            name="OK",
+            actions=("click",),
+            bounds={"x": 200, "y": 400, "width": 120, "height": 40},
+            object_ref=":1.1/org/test/button-6",
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screen (260,420) -> image (130,210) at scale 0.5: on the button,
+    # outside the reported password bounds.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 130, "y": 210},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
 
 
 def test_click_at_partial_monitor_frame_refused_before_dispatch(

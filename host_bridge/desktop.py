@@ -5000,6 +5000,20 @@ class HostDesktopService:
                 if remaining <= 0:
                     break
                 time.sleep(min(remaining, 0.05))
+        # Post-dwell re-read: a pill replaced or hidden during the
+        # dwell (concurrent agent/event) must not dispatch on the
+        # strength of the pre-dwell observation. One extra state read
+        # immediately before dispatch; anything but this exact pill
+        # still visible refuses typed, fail-closed.
+        token.check()
+        final = self._read_indicator_state(backend, token)
+        if not final.get("visible") or final.get("tool") != op:
+            raise DesktopError(
+                "indicator_unavailable",
+                f"announced indicator pill for operation {op!r} was "
+                "replaced or hidden before dispatch; refusing before "
+                "dispatch",
+            )
         return IndicatorBaseline(state=baseline_state, announced_observed_at_mono=observed_at)
 
     def _sample_indicator(
@@ -6526,9 +6540,15 @@ class HostDesktopService:
           not only the deepest/smallest node under it;
         - a password node whose geometry cannot reliably EXCLUDE the
           point denies too: bounds missing/degenerate, bounds covering
-          the whole window, or a tree where every content node shares
-          one origin (degenerate extents — no point in the window can
-          be proven outside the password field);
+          the whole window, a tree whose content bounds share a single
+          origin (degenerate extents — including the single-content-
+          node tree, where the password node is the only bounded
+          content and there is no cross-check that its bounds are
+          screen geometry at all), or password bounds sitting exactly
+          at the window origin (indistinguishable from the degenerate
+          extents-at-origin live shape even when other content nodes
+          have varied origins — varied neighbours prove their own
+          geometry, not the password node's);
         - a password node present but no node at all under the point
           is password_status_unverified, never a dispatch.
         A password node with sound bounds that exclude the point, in
@@ -6555,11 +6575,15 @@ class HostDesktopService:
             for node in nodes
             if node.bounds is not None and node.role not in CHROME_ROLES
         ]
-        degenerate_origins = (
-            len(content_bounds) >= 2
-            and len({(bounds["x"], bounds["y"]) for bounds in content_bounds}) == 1
-        )
+        # A single shared origin is degenerate regardless of count:
+        # with one bounded content node (the password node itself)
+        # there is no varied geometry to cross-check its bounds
+        # against, so no point can be proven outside it. Allow only
+        # when at least two content bounds with varied origins exist
+        # (and the password bounds are not at the window origin).
+        degenerate_origins = len({(bounds["x"], bounds["y"]) for bounds in content_bounds}) == 1
         window_tuple = _bounds_tuple(window.bounds)
+        window_origin = (window.bounds["x"], window.bounds["y"])
         for node in password_nodes:
             bounds = node.bounds
             if (
@@ -6567,6 +6591,7 @@ class HostDesktopService:
                 or bounds["width"] <= 0
                 or bounds["height"] <= 0
                 or _bounds_tuple(bounds) == window_tuple
+                or (bounds["x"], bounds["y"]) == window_origin
                 or degenerate_origins
             ):
                 raise DesktopError(
