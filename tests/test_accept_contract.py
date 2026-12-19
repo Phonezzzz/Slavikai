@@ -112,6 +112,8 @@ def test_acceptable_json_spellings_keep_working() -> None:
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 # Accept extensions after q do not narrow the range.
                 "application/json;q=0.9;level=1",
+                # HTAB is legal qdtext inside a quoted string.
+                'application/json;q=0.9;note="a\tb"',
                 # Empty list elements are ignored by the list rule.
                 "application/json,,",
             ):
@@ -179,6 +181,10 @@ def test_malformed_accept_is_a_typed_400() -> None:
                 # Contradictory duplicate range.
                 "application/json, application/json;q=0.5",
                 "application/json;q=0.5;q=0.6",
+                # Duplicate parameter across the q boundary, and
+                # duplicated accept extension.
+                "application/json;charset=utf-8;q=1;charset=utf-8",
+                "application/json;q=1;level=1;level=2",
             ):
                 resp = await client.get("/ui/api/folders", headers={"Accept": accept})
                 assert resp.status == 400, accept

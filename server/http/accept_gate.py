@@ -144,11 +144,17 @@ def _parameter_value(raw: str) -> str:
         escaped = False
         for char in inner:
             if escaped:
+                # quoted-pair: HTAB / SP / VCHAR / obs-text only.
+                if not (char in "\t " or 0x21 <= ord(char) <= 0x7E or ord(char) >= 0x80):
+                    raise _InvalidAccept("bad quoted string")
                 value.append(char)
                 escaped = False
             elif char == "\\":
                 escaped = True
-            elif char == '"' or ord(char) < 0x20 or ord(char) == 0x7F:
+            elif char == '"' or (ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F:
+                # qdtext: HTAB / SP / %x21 / %x23-5B / %x5D-7E /
+                # obs-text; the quote and backslash cases are the
+                # branches above, other controls are refused.
                 raise _InvalidAccept("bad quoted string")
             else:
                 value.append(char)
@@ -209,7 +215,7 @@ def _parse_accept(value: str) -> tuple[_MediaRange, ...]:
                 # Accept extensions do not narrow the range, but a
                 # second q is a contradictory weight, not an
                 # extension.
-                if name == "q" or name in extensions:
+                if name == "q" or name in extensions or name in parameters:
                     raise _InvalidAccept("duplicate parameter")
                 extensions.add(name)
             else:
