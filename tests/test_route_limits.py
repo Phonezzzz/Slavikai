@@ -194,18 +194,18 @@ def test_observer_known_budget_verdict_and_conflict() -> None:
             model="qwen",
             max_tokens=100,
             context_limit_tokens=1000,
-            input_budget_chars=50,
+            input_budget_chars=10,
             context_limit_source="route_configuration",
         )
     )
     observation = GenerationObserver(route_budget=budget)(_view("system", "hello"))
     assert observation.over_budget is True
     assert observation.budget_state == "known"
-    assert observation.budget_chars == 50
+    assert observation.budget_chars == 10
     with pytest.raises(ValueError, match="conflicts"):
-        GenerationObserver(budget_chars=51, route_budget=budget)
+        GenerationObserver(budget_chars=11, route_budget=budget)
     # Совпадающий явный бюджет допустим.
-    GenerationObserver(budget_chars=50, route_budget=budget)
+    GenerationObserver(budget_chars=10, route_budget=budget)
 
 
 def test_route_assembly_unknown_budget_builds_no_plan() -> None:
