@@ -9,6 +9,7 @@ import pytest
 
 from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop, GenerationTransformResult
+from llm.context_checkpoint import MemoryProvenanceRef
 from llm.context_transform import ContextTransform, ContextTransformError
 from llm.preserved_manifest import PreservedManifest
 from llm.route_limits import RouteContextBudget
@@ -219,7 +220,7 @@ def test_responses_items_history_is_not_transformed() -> None:
     last = transform.summary().last
     assert last is not None
     assert last.state == "unsupported_history"
-    assert last.over_budget is None
+    assert last.over_budget is False
 
 
 class _Brain:
@@ -281,3 +282,113 @@ def test_known_budget_failure_fails_closed_in_real_loop() -> None:
     )
     assert result.error == "generation_transform_failed"
     assert brain.seen == []
+
+
+def _responses_history(blob_chars: int) -> tuple[LLMMessage, ...]:
+    return (
+        LLMMessage(role="user", content="goal"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            responses_items=({"type": "reasoning", "blob": "r" * blob_chars},),
+        ),
+    )
+
+
+def test_responses_items_over_known_budget_fails_closed() -> None:
+    transform = _transform(route_budget=_budget(100))
+    with pytest.raises(ContextTransformError, match="responses_items"):
+        transform(_View(1, True, _responses_history(5_000)))
+    last = transform.summary().last
+    assert last is not None
+    assert last.state == "over_budget"
+    assert last.over_budget is True
+    assert last.original_chars > 5_000
+    assert transform.summary().failed == 1
+
+
+def test_responses_items_within_known_budget_passes_measured() -> None:
+    transform = _transform(route_budget=_budget(10_000))
+    assert transform(_View(1, True, _responses_history(100))) is None
+    last = transform.summary().last
+    assert last is not None
+    assert last.state == "unsupported_history"
+    assert last.over_budget is False
+    assert last.history_budget_chars == 10_000
+    assert last.original_chars > 100
+
+
+def test_responses_items_infeasible_tools_fail_closed() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        "lookup",
+        lambda request: ToolResult.success({"echo": request.name}),
+        capability="read",
+    )
+    transform = _transform(route_budget=_budget(50))
+    with pytest.raises(ContextTransformError, match="infeasible"):
+        transform(_View(1, True, _responses_history(10), tuple(registry.list_tool_specs())))
+
+
+def test_responses_items_unknown_budget_measured_honestly() -> None:
+    transform = _transform(route_budget=None)
+    assert transform(_View(1, True, _responses_history(5_000))) is None
+    last = transform.summary().last
+    assert last is not None
+    assert last.state == "unsupported_history"
+    assert last.over_budget is None
+    assert last.original_chars > 5_000
+
+
+def test_checkpoint_not_exposed_after_failed_checks() -> None:
+    history = (
+        LLMMessage(role="system", content="S" * 500),
+        LLMMessage(role="user", content="goal " + "g" * 500),
+        LLMMessage(role="assistant", content="x" * 500),
+    )
+    transform = _transform(route_budget=_budget(200))
+    with pytest.raises(ContextTransformError):
+        transform(_View(1, False, history))
+    assert transform.last_checkpoint_payload is None
+
+
+def test_preserve_indices_and_memory_refs_reach_pipeline() -> None:
+    history = _long_history()
+    preserved_index = len(history) - 4  # APPROVAL user message
+    assert history[preserved_index].content == "APPROVAL: deploy allowed"
+    transform = _transform(
+        route_budget=_budget(1_200),
+        preserve_indices=(preserved_index,),
+        memory_refs=(MemoryProvenanceRef("fact:a", "rev-1"),),
+    )
+    result = transform(_View(1, False, tuple(history)))
+    assert isinstance(result, GenerationTransformResult)
+    assert "APPROVAL: deploy allowed" in [m.content for m in result.messages]
+    payload = transform.last_checkpoint_payload
+    assert payload is not None
+    assert "fact:a" in str(payload)
+    last = transform.summary().last
+    assert last is not None
+    assert last.history_budget_chars == 1_200
+
+
+def test_factory_failure_counts_as_failure() -> None:
+    def broken_factory(*, messages: tuple[LLMMessage, ...]) -> GenerationTransformResult:
+        raise RuntimeError("factory boom")
+
+    transform = ContextTransform(
+        result_factory=broken_factory,
+        route_budget=_budget(1_200),
+    )
+    with pytest.raises(RuntimeError, match="factory boom"):
+        transform(_View(1, False, tuple(_long_history())))
+    summary = transform.summary()
+    assert summary.transformed == 0
+    assert summary.failed == 1
+    assert summary.last is not None
+    assert summary.last.state == "error"
+
+
+def test_min_stub_chars_validated() -> None:
+    with pytest.raises(ValueError, match="min_stub_chars"):
+        _transform(route_budget=None, min_stub_chars=0)
