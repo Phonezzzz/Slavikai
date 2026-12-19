@@ -12,7 +12,7 @@ import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 // so the CSP needs no external script/style/font origin. Importing
 // this module (the editor pane does, before Editor can mount) is what
 // switches the loader from its CDN default to the bundled copy.
-self.MonacoEnvironment = {
+globalThis.MonacoEnvironment = {
   getWorker(_workerId: string, label: string): Worker {
     switch (label) {
       case 'json':
