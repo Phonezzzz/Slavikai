@@ -37,9 +37,13 @@ Boundaries:
   the checkpoint produced by the pipeline is not an approval either.
 - History carrying ``responses_items`` is not transformed: the
   checkpoint format cannot serialize stateless Responses context, so
-  compaction could silently drop it. The consumer records
-  ``unsupported_history`` and returns ``None``; supporting that shape
-  is a separate slice, not a silent loss here.
+  compaction could silently drop it. With an unknown budget the
+  consumer records ``unsupported_history`` (measured including the
+  ``responses_items`` JSON, never undercounted) and returns ``None``.
+  With a known budget the limit is still enforced fail-closed: an
+  over-budget or infeasible request raises instead of being sent
+  untransformed; only a within-budget request passes unchanged.
+  Supporting transformation of that shape is a separate slice.
 - No durable storage: the last pipeline checkpoint payload/digest is
   exposed for the composition root; storing it and deciding resume
   stay with Execution (K-7). Wiring the consumer into Agent/Auto Run
@@ -49,6 +53,7 @@ Boundaries:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -76,6 +81,7 @@ TransformState = Literal[
     "infeasible",
     "over_budget",
     "preserved_missing",
+    "error",
 ]
 
 TransformResultT = TypeVar("TransformResultT")
@@ -148,6 +154,12 @@ class ContextTransform[TransformResultT]:
     ) -> None:
         if isinstance(fixed_chars, bool) or not isinstance(fixed_chars, int) or fixed_chars < 0:
             raise ValueError("fixed_chars must be a non-negative int")
+        if (
+            isinstance(min_stub_chars, bool)
+            or not isinstance(min_stub_chars, int)
+            or min_stub_chars <= 0
+        ):
+            raise ValueError("min_stub_chars must be a positive int")
         preserve = tuple(preserve_indices)
         for index in preserve:
             if isinstance(index, bool) or not isinstance(index, int) or index < 0:
@@ -199,17 +211,68 @@ class ContextTransform[TransformResultT]:
         if any(message.responses_items for message in messages):
             # Stateless Responses context cannot round-trip through
             # the checkpoint format; transforming could drop it
-            # silently. Record the boundary, change nothing.
+            # silently. Measure it honestly (including the
+            # responses_items JSON) and still enforce a known
+            # budget fail-closed; only unknown stays observe-only.
+            full_chars = sum(_full_message_chars(message) for message in messages)
+            if input_budget is None:
+                self._record(
+                    view,
+                    state="unsupported_history",
+                    budget_state=budget_state,
+                    input_budget_chars=None,
+                    history_budget_chars=None,
+                    tool_schema_chars=tool_chars,
+                    original_chars=full_chars,
+                    final_chars=full_chars,
+                    over_budget=None,
+                    checkpoint_digest=None,
+                )
+                self._observe_only += 1
+                return None
+            history_budget = input_budget - tool_chars - self._fixed_chars
+            if history_budget <= 0:
+                self._fail(
+                    view,
+                    state="infeasible",
+                    budget_state=budget_state,
+                    input_budget_chars=input_budget,
+                    history_budget_chars=None,
+                    tool_schema_chars=tool_chars,
+                    original_chars=full_chars,
+                    final_chars=full_chars,
+                    message=(
+                        "context transform infeasible: fixed chars and tool "
+                        "schemas leave no history budget within the known "
+                        f"input budget ({input_budget} chars)"
+                    ),
+                )
+            if full_chars > history_budget:
+                self._fail(
+                    view,
+                    state="over_budget",
+                    budget_state=budget_state,
+                    input_budget_chars=input_budget,
+                    history_budget_chars=history_budget,
+                    tool_schema_chars=tool_chars,
+                    original_chars=full_chars,
+                    final_chars=full_chars,
+                    message=(
+                        "context transform cannot transform responses_items "
+                        f"history ({full_chars} chars) and it exceeds the "
+                        f"known history budget ({history_budget} chars)"
+                    ),
+                )
             self._record(
                 view,
                 state="unsupported_history",
                 budget_state=budget_state,
                 input_budget_chars=input_budget,
-                history_budget_chars=None,
+                history_budget_chars=history_budget,
                 tool_schema_chars=tool_chars,
-                original_chars=original_chars,
-                final_chars=original_chars,
-                over_budget=None,
+                original_chars=full_chars,
+                final_chars=full_chars,
+                over_budget=False,
                 checkpoint_digest=None,
             )
             self._observe_only += 1
@@ -268,17 +331,32 @@ class ContextTransform[TransformResultT]:
                 ),
             )
 
-        result = run_context_pipeline(
-            messages,
-            budget_chars=history_budget,
-            preserve_indices=self._preserve_indices,
-            memory_refs=self._memory_refs,
-            previous_prefix_snapshot=self._previous_snapshot,
-            min_stub_chars=self._min_stub_chars,
-            preserved_manifest=self._preserved_manifest,
-        )
+        try:
+            result = run_context_pipeline(
+                messages,
+                budget_chars=history_budget,
+                preserve_indices=self._preserve_indices,
+                memory_refs=self._memory_refs,
+                previous_prefix_snapshot=self._previous_snapshot,
+                min_stub_chars=self._min_stub_chars,
+                preserved_manifest=self._preserved_manifest,
+            )
+        except Exception:
+            self._record(
+                view,
+                state="error",
+                budget_state=budget_state,
+                input_budget_chars=input_budget,
+                history_budget_chars=history_budget,
+                tool_schema_chars=tool_chars,
+                original_chars=original_chars,
+                final_chars=None,
+                over_budget=None,
+                checkpoint_digest=None,
+            )
+            self._failed += 1
+            raise
         self._previous_snapshot = result.prefix_snapshot
-        self._last_checkpoint_payload = result.serialized_payload
         final_chars = sum(message_chars(message) for message in result.messages)
         missing = (
             result.preserved_verification.missing
@@ -317,6 +395,7 @@ class ContextTransform[TransformResultT]:
                 ),
             )
 
+        self._last_checkpoint_payload = result.serialized_payload
         if result.messages == messages:
             self._record(
                 view,
@@ -332,6 +411,23 @@ class ContextTransform[TransformResultT]:
             )
             return None
 
+        try:
+            transformed = self._result_factory(messages=result.messages)
+        except Exception:
+            self._record(
+                view,
+                state="error",
+                budget_state=budget_state,
+                input_budget_chars=input_budget,
+                history_budget_chars=history_budget,
+                tool_schema_chars=tool_chars,
+                original_chars=original_chars,
+                final_chars=final_chars,
+                over_budget=False,
+                checkpoint_digest=result.digest,
+            )
+            self._failed += 1
+            raise
         self._record(
             view,
             state="transformed",
@@ -345,7 +441,7 @@ class ContextTransform[TransformResultT]:
             checkpoint_digest=result.digest,
         )
         self._transformed += 1
-        return self._result_factory(messages=result.messages)
+        return transformed
 
     def _record(
         self,
@@ -412,6 +508,20 @@ class ContextTransform[TransformResultT]:
         )
         self._failed += 1
         raise ContextTransformError(message)
+
+
+def _full_message_chars(message: LLMMessage) -> int:
+    """Message size including stateless Responses context.
+
+    ``message_chars`` omits ``responses_items``; the adapter does
+    send them, so measuring without them would undercount exactly
+    the long native tool loops this consumer exists for (same
+    precedent as ``llm.generation_observer``).
+    """
+    if not message.responses_items:
+        return message_chars(message)
+    payload = {**message.to_provider_dict(), "responses_items": list(message.responses_items)}
+    return len(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 __all__ = [

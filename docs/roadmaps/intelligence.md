@@ -341,8 +341,10 @@ within-budget история не заменяется, изменённая з�
 `ContextTransformError` (seam даёт `generation_transform_failed`,
 провайдер не вызывается), а не отправка сверх бюджета или потеря
 защищённых фактов. История с `responses_items` не трансформируется
-(`unsupported_history`): checkpoint-формат не сериализует stateless
-Responses-контекст. Последний checkpoint payload/digest exposed
+(checkpoint-формат не сериализует stateless Responses-контекст), но
+известный бюджет и для неё enforced fail-closed с честным замером,
+включая JSON `responses_items`; within-budget проходит без изменений
+(`unsupported_history`), неизвестный бюджет — observe-only. Последний checkpoint payload/digest exposed
 композиции; durable storage и resume — Execution (K-7), manifest
 approval и checkpoint не являются approval. Граница: production wiring
 в композицию Agent/Auto Run — шаг Execution (владелец
