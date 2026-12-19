@@ -29,7 +29,11 @@ if (typeof globalThis.CSS === "undefined" || typeof globalThis.CSS.escape !== "f
       return `\\${ch}`;
     });
   };
-  globalThis.CSS = { ...(globalThis.CSS ?? {}), escape: cssEscape } as typeof CSS;
+  globalThis.CSS = {
+    ...(globalThis.CSS ?? {}),
+    escape: cssEscape,
+    supports: () => false,
+  } as typeof CSS;
 }
 
 // jsdom has no matchMedia; Monaco queries it for theme detection.
