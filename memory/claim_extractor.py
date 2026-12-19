@@ -318,15 +318,15 @@ def _policy_polarity(trigger: str, value: str, prefix: str = "") -> str:
     inner_avoid = bool(
         re.search(
             r"\b(?:avoid(?:s|ing)?|forbid(?:s|ding)?|forbidden|ban(?:s|ning)?|omit(?:s|ting)?|skip(?:s|ping)?|ignore(?:s)?|ignoring|exclude(?:s)?|excluding|drop(?:s|ping)?|remove(?:s)?|removing|disregard(?:s|ing)?|bypass(?:es|ing)?)\b"
-            r"|избегай(?:те)?|избегать|запрещай(?:те)?|запрещено|игнорируй(?:те)?|игнорировать|пропускай(?:те)?|убирай(?:те)?|исключай(?:те)?|обходи(?:те)?"
-            r"|leave\s+out",
+            r"|\b(?:избегай(?:те)?|избегать|запрещай(?:те)?|запрещено|игнорируй(?:те)?|игнорировать|пропускай(?:те)?|убирай(?:те)?|исключай(?:те)?|обходи(?:те)?)\b"
+            r"|\bleave\s+out\b",
             lower,
         )
     )
     inner_negation = bool(
         re.search(
-            r"(?:\bне\b|\bбез\b|никогда|нельзя|\bnever\b|\bno\b|"
-            r"\bnot\b|\bwithout\b|(?:do|does|is|are|wo|ca|should|would|could|did|has|have|must|need)n['\u2019]?t|does\s+not|\bdo\s+not\b|неважн\w*|ненужн\w*|необязательн\w*|лишн\w*|\boptional\b|\bunnecessary\b|\birrelevant\b|ain['\u2019]t)",
+            r"(?:\bне\b|\bбез\b|\bникогда\b|\bнельзя\b|\bnever\b|\bno\b|"
+            r"\bnot\b|\bwithout\b|\b(?:do|does|is|are|wo|ca|should|would|could|did|has|have|must|need)n['\u2019]?t\b|does\s+not|\bdo\s+not\b|\bневажн\w*|\bненужн\w*|\bнеобязательн\w*|\bлишн\w*|\boptional\b|\bunnecessary\b|\birrelevant\b|\bain['\u2019]t\b)",
             lower,
         )
     )

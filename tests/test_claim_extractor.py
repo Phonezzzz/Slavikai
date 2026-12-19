@@ -314,6 +314,38 @@ def test_policy_negated_avoid_and_contractions() -> None:
     assert _only_key("запомни: правило: укажи источники") == ("policy:include_sources")
 
 
+def test_policy_contractions_need_word_boundary() -> None:
+    # DOT P2: contraction stems inside ordinary words ("arent" in
+    # "transparent"/"parent", "cant" in "scant") are not negation and
+    # must not flip polarity or block the canonical key.
+    assert not _only_key("remember: always be transparent about sources").startswith(
+        "policy:negative"
+    )
+    assert _only_key("remember: do not use parent emoji").startswith("policy:negative")
+    assert not _only_key("remember: rule: scant emoji").startswith("policy:negative")
+    # Real contractions, with and without the apostrophe, still negate:
+    # the qualified key must carry negative polarity, not merely differ
+    # from the canonical key.
+    for rule in (
+        "don't include sources",
+        "dont include sources",
+        "sources aren't required",
+        "sources arent required",
+        "safety can't matter",
+        "safety cant matter",
+        "safety ain't important",
+    ):
+        assert _only_key(f"remember: rule: {rule}").startswith("policy:negative"), rule
+    # Russian markers and avoid verbs keep negating on a word boundary.
+    assert _only_key("запомни: правило: никогда не указывай источники").startswith(
+        "policy:negative"
+    )
+    assert _only_key("запомни: правило: избегай emoji") == "policy:avoid_emoji"
+    # "leave out" is an avoid marker only as whole words, not in "output".
+    assert not _only_key("remember: rule: leave output as is").startswith("policy:negative")
+    assert _only_key("remember: rule: leave out emoji").startswith("policy:negative")
+
+
 def test_policy_conservative_minting() -> None:
     assert _only_key("запомни: не всегда делай ответы с источниками") != ("policy:include_sources")
     assert _only_key("remember: not always include sources") != ("policy:include_sources")

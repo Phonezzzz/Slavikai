@@ -440,6 +440,14 @@ llm/content_text.py и используется streaming-парсером вм�
 _content_text: str-части list-content в stream delta больше не теряются,
 семантика sync и stream одинакова.
 
+Slice 94 (2026-12-19): сокращения-отрицания в детерминированном
+экстракторе (don't/dont, aren't/arent, can't/cant, ain't) и русские
+маркеры полярности распознаются только на границе слова: основа
+сокращения внутри обычного слова (arent в transparent/parent, cant
+в scant) больше не переворачивает полярность правила и не блокирует
+канонический ключ. Настоящие сокращения с апострофом и без него
+по-прежнему отрицают (DOT P2).
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
