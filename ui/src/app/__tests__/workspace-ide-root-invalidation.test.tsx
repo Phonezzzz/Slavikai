@@ -36,6 +36,15 @@ const treeResult = (path: string) => ({
   },
 });
 
+// This suite covers root-scope invalidation, not the editor itself:
+// stub Monaco out so the lazy editor pane loads without transforming
+// the whole monaco-editor bundle (which timed this suite out in CI).
+vi.mock('@monaco-editor/react', () => ({
+  default: () => null,
+  loader: { config: () => {} },
+}));
+vi.mock('../../features/workspace/monaco-setup', () => ({}));
+
 vi.mock('../../features/workspace/workspace-api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../features/workspace/workspace-api')>();
   return {
