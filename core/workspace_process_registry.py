@@ -39,6 +39,8 @@ DEFAULT_MAX_ACTIVE_PROCESSES = 4
 DEFAULT_MAX_RECORDS = 32
 DEFAULT_RETENTION_SECONDS = 600.0
 DEFAULT_MAX_LOG_CHUNK_BYTES = 65_536
+SPAWN_ATTEMPT_LEASE_S = 30.0
+SPAWN_ATTEMPT_HEARTBEAT_S = 5.0
 
 ProcessState = Literal["starting", "running", "exited", "killed", "timed_out", "lost", "unknown"]
 LogStream = Literal["stdout", "stderr"]
@@ -46,7 +48,7 @@ _ACTIVE_STATES = frozenset({"starting", "running", "unknown"})
 _TERMINAL_STATES = frozenset({"exited", "killed", "timed_out", "lost"})
 _ALL_STATES = _ACTIVE_STATES | _TERMINAL_STATES
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _IDENTITY_FIELDS = ("pid", "start_ticks", "cgroup")
 
 
@@ -393,13 +395,11 @@ class WorkspaceProcessRegistry:
         self.backend = backend
         self.limits = limits or ProcessRegistryLimits()
         self._clock: Callable[[], datetime] = now or (lambda: datetime.now(UTC))
-        self._in_flight_lock = threading.Lock()
-        self._spawn_in_flight: set[str] = set()
         self._prepare_path()
         try:
             with self._connection() as conn:
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-                if version not in (0, _SCHEMA_VERSION):
+                if version not in (0, 1, _SCHEMA_VERSION):
                     raise ProcessRegistryCorrupt("unsupported process registry schema version")
                 conn.execute(
                     """
@@ -435,6 +435,15 @@ class WorkspaceProcessRegistry:
                     """
                     CREATE INDEX IF NOT EXISTS processes_scope_idx
                     ON processes(principal_id, run_id, created_at)
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS process_spawn_attempts (
+                        process_id TEXT PRIMARY KEY,
+                        owner_token TEXT NOT NULL,
+                        lease_expires_at REAL NOT NULL
+                    )
                     """
                 )
                 conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
@@ -643,11 +652,14 @@ class WorkspaceProcessRegistry:
             raise ProcessRegistryCorrupt("process registry update lost its row")
 
     def _delete(self, conn: sqlite3.Connection, process_id: str) -> None:
+        conn.execute("DELETE FROM process_spawn_attempts WHERE process_id = ?", (process_id,))
         conn.execute("DELETE FROM processes WHERE process_id = ?", (process_id,))
 
     def _prune_locked(self, conn: sqlite3.Connection) -> None:
         now = _now(self._clock)
-        cutoff = now.timestamp() - float(self.limits.retention_s)
+        now_ts = now.timestamp()
+        conn.execute("DELETE FROM process_spawn_attempts WHERE lease_expires_at <= ?", (now_ts,))
+        cutoff = now_ts - float(self.limits.retention_s)
         rows = conn.execute("SELECT * FROM processes ORDER BY created_at, process_id").fetchall()
         records = [self._row_to_record(row) for row in rows]
         for record in records:
@@ -707,17 +719,46 @@ class WorkspaceProcessRegistry:
         if not self.backend.is_available():
             raise ProcessBackendUnavailable("process backend is unavailable")
 
-    def _mark_spawn_in_flight(self, process_id: str) -> None:
-        with self._in_flight_lock:
-            self._spawn_in_flight.add(process_id)
+    def _attempt_is_active(self, conn: sqlite3.Connection, process_id: str, now_ts: float) -> bool:
+        row = conn.execute(
+            "SELECT lease_expires_at FROM process_spawn_attempts WHERE process_id = ?",
+            (process_id,),
+        ).fetchone()
+        return row is not None and float(row["lease_expires_at"]) > now_ts
 
-    def _clear_spawn_in_flight(self, process_id: str) -> None:
-        with self._in_flight_lock:
-            self._spawn_in_flight.discard(process_id)
+    def _renew_spawn_attempt(
+        self, process_id: str, owner_token: str, stop_event: threading.Event
+    ) -> None:
+        while not stop_event.wait(SPAWN_ATTEMPT_HEARTBEAT_S):
+            try:
+                now_ts = _now(self._clock).timestamp()
+                with self._connection() as conn:
+                    with self._transaction(conn):
+                        conn.execute(
+                            """
+                            UPDATE process_spawn_attempts
+                            SET lease_expires_at = ?
+                            WHERE process_id = ? AND owner_token = ?
+                            """,
+                            (now_ts + SPAWN_ATTEMPT_LEASE_S, process_id, owner_token),
+                        )
+            except Exception:  # noqa: BLE001 - lease expiry remains fail-closed
+                logger.warning("workspace process attempt lease renewal failed", exc_info=True)
+                return
 
-    def _is_spawn_in_flight(self, process_id: str) -> bool:
-        with self._in_flight_lock:
-            return process_id in self._spawn_in_flight
+    def _clear_spawn_attempt(self, process_id: str, owner_token: str) -> None:
+        try:
+            with self._connection() as conn:
+                with self._transaction(conn):
+                    conn.execute(
+                        """
+                        DELETE FROM process_spawn_attempts
+                        WHERE process_id = ? AND owner_token = ?
+                        """,
+                        (process_id, owner_token),
+                    )
+        except Exception:  # noqa: BLE001 - an expired marker is still fail-closed
+            logger.warning("workspace process attempt marker cleanup failed", exc_info=True)
 
     def launch(
         self,
@@ -742,68 +783,78 @@ class WorkspaceProcessRegistry:
         _optional_text(binding.environment_revision, "binding.environment_revision")
         argv_digest = _argv_sha256(argv)
         self._require_backend()
-        now = _now(self._clock).isoformat()
+        now_obj = _now(self._clock)
+        now = now_obj.isoformat()
+        lease_until = now_obj.timestamp() + SPAWN_ATTEMPT_LEASE_S
 
         process_id: str | None = None
-        marked_in_flight = False
+        attempt_token: str | None = None
         record: ProcessRecord | None = None
-        try:
-            with self._connection() as conn:
-                with self._transaction(conn):
-                    if self._active_count(conn) >= self.limits.max_active_processes:
-                        raise ProcessQuotaExceeded("too many active processes")
-                    self._prune_locked(conn)
-                    total = int(
-                        conn.execute("SELECT COUNT(*) AS count FROM processes").fetchone()["count"]
-                    )
-                    if total >= self.limits.max_records:
-                        raise ProcessRegistryFull("process registry is full")
-                    process_id = self._new_process_id(conn)
-                    record = ProcessRecord(
-                        process_id=process_id,
-                        state="starting",
-                        owner=REGISTRY_OWNER,
-                        principal_id=binding.principal_id,
-                        session_id=binding.session_id,
-                        run_id=run_id,
-                        workspace_id=binding.workspace_id,
-                        workspace_revision=binding.revision,
-                        environment_revision=binding.environment_revision,
-                        argv_sha256=argv_digest,
-                        backend=self.backend.name,
-                        created_at=now,
-                        started_at=None,
-                        ended_at=None,
-                        identity=None,
-                        exit_code=None,
-                        signal=None,
-                        reason_code=None,
-                    )
-                    self._insert(conn, record)
-                    # The marker is installed before commit so every observer
-                    # of the starting row knows an active launch owns it.
-                    self._mark_spawn_in_flight(process_id)
-                    marked_in_flight = True
-        except BaseException:
-            if marked_in_flight and process_id is not None:
-                self._clear_spawn_in_flight(process_id)
-            raise
-        if process_id is None or record is None:  # pragma: no cover - defensive
+        with self._connection() as conn:
+            with self._transaction(conn):
+                if self._active_count(conn) >= self.limits.max_active_processes:
+                    raise ProcessQuotaExceeded("too many active processes")
+                self._prune_locked(conn)
+                total = int(
+                    conn.execute("SELECT COUNT(*) AS count FROM processes").fetchone()["count"]
+                )
+                if total >= self.limits.max_records:
+                    raise ProcessRegistryFull("process registry is full")
+                process_id = self._new_process_id(conn)
+                record = ProcessRecord(
+                    process_id=process_id,
+                    state="starting",
+                    owner=REGISTRY_OWNER,
+                    principal_id=binding.principal_id,
+                    session_id=binding.session_id,
+                    run_id=run_id,
+                    workspace_id=binding.workspace_id,
+                    workspace_revision=binding.revision,
+                    environment_revision=binding.environment_revision,
+                    argv_sha256=argv_digest,
+                    backend=self.backend.name,
+                    created_at=now,
+                    started_at=None,
+                    ended_at=None,
+                    identity=None,
+                    exit_code=None,
+                    signal=None,
+                    reason_code=None,
+                )
+                self._insert(conn, record)
+                attempt_token = uuid.uuid4().hex
+                # The durable attempt marker is committed with the starting
+                # row, so every registry instance on this SQLite database can
+                # tell an active launch from a stale post-crash starting row.
+                conn.execute(
+                    """
+                    INSERT INTO process_spawn_attempts
+                        (process_id, owner_token, lease_expires_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (process_id, attempt_token, lease_until),
+                )
+        if process_id is None or attempt_token is None or record is None:  # pragma: no cover
             raise ProcessRegistryError("process launch did not allocate a record")
 
-        # Spawn outside the SQLite write lock.  The durable starting row and
-        # the in-flight marker exist first, so a crash cannot leave an
-        # unrecorded launched process, while concurrent observers do not
-        # mistake an active launch for a stale row after restart.
-        request = ProcessSpawnRequest(
-            process_id=process_id,
-            binding=binding,
-            run_id=run_id,
-            argv=tuple(argv),
+        stop_event = threading.Event()
+        heartbeat = threading.Thread(
+            target=self._renew_spawn_attempt,
+            args=(process_id, attempt_token, stop_event),
+            daemon=True,
+            name=f"process-attempt-{process_id[:8]}",
         )
+        heartbeat.start()
         try:
             try:
-                spawned = self.backend.spawn(request)
+                spawned = self.backend.spawn(
+                    ProcessSpawnRequest(
+                        process_id=process_id,
+                        binding=binding,
+                        run_id=run_id,
+                        argv=tuple(argv),
+                    )
+                )
                 if not isinstance(spawned, ProcessSpawned):
                     raise TypeError("backend spawn result is invalid")
                 identity = spawned.identity
@@ -824,11 +875,12 @@ class WorkspaceProcessRegistry:
                 raise ProcessSpawnUnconfirmed(
                     "process spawn was not confirmed", process_id=process_id
                 ) from exc
-
             started = _now(self._clock).isoformat()
             return self._confirm_spawn_running(record, identity, started)
         finally:
-            self._clear_spawn_in_flight(process_id)
+            stop_event.set()
+            heartbeat.join(timeout=2.0)
+            self._clear_spawn_attempt(process_id, attempt_token)
 
     def _validate_spawn_identity(self, record: ProcessRecord, identity: ProcessIdentity) -> None:
         if not isinstance(identity, ProcessIdentity):
@@ -857,22 +909,28 @@ class WorkspaceProcessRegistry:
         self, record: ProcessRecord, identity: ProcessIdentity, started: str
     ) -> ProcessRecord:
         now = _now(self._clock).isoformat()
+        evicted = False
         conflict = False
-        missing: ProcessRecord | None = None
         with self._connection() as conn:
             with self._transaction(conn):
                 row = conn.execute(
                     "SELECT * FROM processes WHERE process_id = ?", (record.process_id,)
                 ).fetchone()
                 if row is None:
-                    missing = replace(
+                    # Another actor removed the starting row while the backend
+                    # already returned identity.  Restore the record as
+                    # unknown with the proof and slot preserved; never lose it
+                    # through a best-effort kill whose result is not stored.
+                    recovered = replace(
                         record,
                         state="unknown",
                         started_at=started,
                         ended_at=now,
                         identity=identity,
-                        reason_code="process_spawn_state_conflict",
+                        reason_code="process_spawn_record_evicted",
                     )
+                    self._insert(conn, recovered)
+                    evicted = True
                 else:
                     current = self._row_to_record(row)
                     if current.state == "starting":
@@ -883,10 +941,6 @@ class WorkspaceProcessRegistry:
                         return running
                     if current.state == "running" and current.identity == identity:
                         return current
-                    # The durable row moved away from starting while the
-                    # backend already returned identity.  Preserve the proof
-                    # and slot in unknown; never leave a live process as a
-                    # free-slot terminal lost row.
                     self._save(
                         conn,
                         replace(
@@ -899,14 +953,10 @@ class WorkspaceProcessRegistry:
                         ),
                     )
                     conflict = True
-        if missing is not None:
-            try:
-                if self.backend.is_available():
-                    self.backend.kill(missing)
-            except Exception:  # noqa: BLE001 - best effort when the row vanished
-                logger.warning("workspace process cleanup after vanished row failed", exc_info=True)
+        if evicted:
             raise ProcessSpawnUnconfirmed(
-                "process record disappeared after spawn", process_id=record.process_id
+                "process record was evicted; identity preserved in unknown",
+                process_id=record.process_id,
             )
         if conflict:
             raise ProcessSpawnUnconfirmed(
@@ -916,6 +966,36 @@ class WorkspaceProcessRegistry:
         raise ProcessSpawnUnconfirmed(  # pragma: no cover - defensive
             "process spawn state changed", process_id=record.process_id
         )
+
+    def _settle_stale_starting(self, record: ProcessRecord) -> ProcessRecord:
+        now_obj = _now(self._clock)
+        now = now_obj.isoformat()
+        with self._connection() as conn:
+            with self._transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM processes WHERE process_id = ?", (record.process_id,)
+                ).fetchone()
+                if row is None:
+                    raise ProcessNotFound(
+                        "process disappeared during refresh", process_id=record.process_id
+                    )
+                current = self._row_to_record(row)
+                if current != record:
+                    return current
+                if self._attempt_is_active(conn, record.process_id, now_obj.timestamp()):
+                    return current
+                updated = replace(
+                    record,
+                    state="lost",
+                    ended_at=now,
+                    reason_code="process_identity_unproven",
+                )
+                self._save(conn, updated)
+                conn.execute(
+                    "DELETE FROM process_spawn_attempts WHERE process_id = ?",
+                    (record.process_id,),
+                )
+                return updated
 
     def _write_if_unchanged(self, expected: ProcessRecord, updated: ProcessRecord) -> ProcessRecord:
         if updated == expected:
@@ -1073,17 +1153,9 @@ class WorkspaceProcessRegistry:
     def _refresh_one(self, record: ProcessRecord, *, resolve_unknown: bool) -> ProcessRecord:
         now = _now(self._clock).isoformat()
         if record.state == "starting":
-            if self._is_spawn_in_flight(record.process_id):
-                # An active launch owns this starting row; observers must not
-                # settle it to lost or release its quota slot.
-                return record
-            updated = replace(
-                record,
-                state="lost",
-                ended_at=now,
-                reason_code="process_identity_unproven",
-            )
-            return self._write_if_unchanged(record, updated)
+            # An active durable attempt marker on this database protects the
+            # row even from another WorkspaceProcessRegistry instance.
+            return self._settle_stale_starting(record)
         if record.state == "unknown":
             if resolve_unknown:
                 return self._resolve_unknown(record)
@@ -1306,9 +1378,15 @@ class WorkspaceProcessRegistry:
                 if record.state in _TERMINAL_STATES:
                     return record
                 if record.state == "starting":
-                    if self._is_spawn_in_flight(record.process_id):
+                    if self._attempt_is_active(
+                        conn, record.process_id, _now(self._clock).timestamp()
+                    ):
                         refusal = "process launch is still in progress"
                     else:
+                        conn.execute(
+                            "DELETE FROM process_spawn_attempts WHERE process_id = ?",
+                            (record.process_id,),
+                        )
                         self._save(
                             conn,
                             replace(

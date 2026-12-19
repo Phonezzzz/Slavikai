@@ -93,9 +93,12 @@ offsets/`retained_from`/EOF/bounded output, идемпотентным подт�
 `starting` без identity и identity mismatch/исчезнувший PID дают `lost`,
 потеря связи — `unknown` со слотом, недоступный backend — typed отказ, никогда
 не `running`. Файл SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверка
-`0o077`); in-flight маркер защищает активный `launch()` от ложного `lost` при
-concurrent reconcile/poll; `unknown` разрешается через `reconcile()`/повторный
-`kill()` только по подтверждению backend; backend вызовы не держат SQLite lock.
+`0o077`); durable in-flight маркер попытки в SQLite (`process_spawn_attempts`
+с lease/heartbeat) виден всем экземплярам на той же базе и защищает активный
+`launch()` от ложного `lost` при concurrent reconcile/poll; вытесненная запись
+при подтверждении identity сохраняется как `unknown` со слотом; `unknown`
+разрешается через `reconcile()`/повторный `kill()` только по подтверждению
+backend; backend вызовы не держат SQLite lock.
 Claim `runtime.execution.workspace_process_registry` — `partial`.
 
 **Остаток.** Реальный backend E04-T03/workspace execution и model-facing

@@ -724,6 +724,148 @@ def test_spawn_identity_preserved_in_unknown_on_state_conflict(tmp_path: Path) -
     assert _launch(registry).state == "running"
 
 
+def test_second_registry_instance_sees_inflight_spawn_marker(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+    second_registry = WorkspaceProcessRegistry(db_path, backend=backend, limits=limits)
+    started = threading.Event()
+    release = threading.Event()
+    backend.spawn_started = started
+    backend.spawn_release = release
+    outcome: dict[str, Any] = {}
+
+    def do_launch() -> None:
+        try:
+            outcome["record"] = _launch(registry)
+        except BaseException as exc:  # noqa: BLE001 - test captures thread failure
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=do_launch)
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        rows = second_registry.list_for_run(ALICE)
+        assert len(rows) == 1
+        process_id = rows[0].process_id
+        assert rows[0].state == "starting"
+
+        reconciled = second_registry.reconcile()
+        assert len(reconciled) == 1
+        assert reconciled[0].process_id == process_id
+        assert reconciled[0].state == "starting"
+        assert reconciled[0].live is False
+
+        poll = second_registry.poll(ALICE, process_id)
+        assert poll.record.state == "starting"
+        assert poll.stdout.data == b""
+        with pytest.raises(ProcessQuotaExceeded):
+            _launch(second_registry)
+        with pytest.raises(ProcessKillUnconfirmed):
+            second_registry.kill(ALICE, process_id)
+        assert second_registry.poll(ALICE, process_id).record.state == "starting"
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    record = outcome["record"]
+    assert record.state == "running"
+    assert second_registry.poll(ALICE, record.process_id).record.state == "running"
+    assert second_registry.reconcile()[0].state == "running"
+    with sqlite3.connect(db_path) as conn:
+        attempts = conn.execute("SELECT COUNT(*) FROM process_spawn_attempts").fetchone()[0]
+    assert attempts == 0
+
+
+def test_confirm_spawn_restores_evicted_record_as_unknown(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+
+    def evict_hook(request: ProcessSpawnRequest) -> None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("DELETE FROM processes WHERE process_id = ?", (request.process_id,))
+
+    backend.after_spawn = evict_hook
+    with pytest.raises(ProcessSpawnUnconfirmed) as launch_error:
+        _launch(registry)
+    process_id = launch_error.value.process_id
+    assert process_id is not None
+    poll = registry.poll(ALICE, process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.identity == backend.processes[process_id].identity
+    assert poll.record.reason_code == "process_spawn_record_evicted"
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+
+    backend.after_spawn = None
+    reconciled = registry.reconcile()
+    assert len(reconciled) == 1
+    assert reconciled[0].process_id == process_id
+    assert reconciled[0].state == "killed"
+    assert reconciled[0].live is False
+    assert backend.kill_calls == [process_id]
+    assert _launch(registry).state == "running"
+
+
+def test_expired_attempt_lease_fails_closed_and_preserves_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.workspace_process_registry.SPAWN_ATTEMPT_HEARTBEAT_S", 60.0)
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+    second_registry = WorkspaceProcessRegistry(db_path, backend=backend, limits=limits)
+    started = threading.Event()
+    release = threading.Event()
+    backend.spawn_started = started
+    backend.spawn_release = release
+    outcome: dict[str, Any] = {}
+
+    def do_launch() -> None:
+        try:
+            outcome["record"] = _launch(registry)
+        except BaseException as exc:  # noqa: BLE001 - test captures thread failure
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=do_launch)
+    thread.start()
+    process_id: str | None = None
+    try:
+        assert started.wait(timeout=5)
+        rows = second_registry.list_for_run(ALICE)
+        assert len(rows) == 1
+        process_id = rows[0].process_id
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE process_spawn_attempts SET lease_expires_at = 0 WHERE process_id = ?",
+                (process_id,),
+            )
+        reconciled = second_registry.reconcile()
+        assert len(reconciled) == 1
+        assert reconciled[0].state == "lost"
+        assert reconciled[0].reason_code == "process_identity_unproven"
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert isinstance(outcome.get("error"), ProcessSpawnUnconfirmed)
+    assert process_id is not None
+    poll = registry.poll(ALICE, process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.identity == backend.processes[process_id].identity
+    assert poll.record.reason_code == "process_spawn_state_conflict"
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    reconciled = registry.reconcile()
+    assert len(reconciled) == 1
+    assert reconciled[0].state == "killed"
+    assert reconciled[0].live is False
+
+
 def test_probe_does_not_hold_sqlite_write_lock(tmp_path: Path) -> None:
     limits = ProcessRegistryLimits(max_active_processes=2, max_records=10)
     registry, backend = _registry(tmp_path, limits=limits)
