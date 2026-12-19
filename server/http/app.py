@@ -78,6 +78,7 @@ from server.http.common.runtime_model_state import (
     build_runtime_model_state_from_persisted,
 )
 from server.http.effects_gate import effects_disabled_middleware
+from server.http.query_gate import unknown_query_parameter_middleware
 from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
 from server.principal_storage import (
@@ -564,6 +565,7 @@ def create_app(
         middlewares=[
             api.auth_gate_middleware,
             effects_disabled_middleware,
+            unknown_query_parameter_middleware,
             _static_agent_refusal_middleware,
         ],
     )

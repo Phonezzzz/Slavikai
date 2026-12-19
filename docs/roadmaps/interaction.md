@@ -1363,6 +1363,40 @@ markdown-картинки (`img-src http: https:`), `style-src 'unsafe-inline'`,
 Claim `deployment.health_readiness` v36 остаётся partial: судьба shim
 (TD) и внешний остаток полного восстановления.
 
+**Двадцать шестой срез.** Неизвестные query-параметры классом по
+API-поверхностям — честный остаток семнадцатого/двадцать пятого срезов
+закрыт. Все параметры, которые API читает, уже каноничны (написания,
+границы, дубли отказаны), но параметр, которого endpoint не знает,
+молча игнорировался везде: опечатка `?summry=1`/`?limt=5` тихо меняла
+смысл запроса, а `session_id` на endpoint-е без session-привязки молча
+не привязывал ничего. Теперь контракт закрыт по прецеденту
+`effects_gate`: реестр `server/http/query_gate.py` называет каждую
+API-маршрутизацию (`/ui/api/`, `/v1/`, `/slavik/`; 110 маршрутов) с
+точным набором имён параметров, которые читает её handler, включая
+транзитивную привязку `session_id` через
+`_resolve_ui_session_id_for_principal` (в том числе memory
+delete preview/confirm, чей общий `_handle` парсит `limit`/`cursor`
+для всех действий), а middleware в одной точке после auth и
+effects-gate отказывает неизвестному имени typed 400
+`unknown_query_parameter` до handler-а — до создания сессии и любого
+side effect; имя параметра клиенту не эхоится, метрика считает только
+класс поверхности. Inventory+AST guard
+`tests/test_unknown_query_params.py` сверяет реестр с
+зарегистрированными маршрутами и с фактическими чтениями handler-ов
+(транзитивно, с разрешением реэкспортов shim `server.http_api`, пустой
+скан — fail); совпавший API-маршрут вне реестра не допускает
+ни одного параметра. Аудит UI на main и в ветке #503 (только чтение): клиент
+шлёт только известные параметры. Честно вне класса: документ,
+статика и `/healthz` — deep-link, tracking-параметры, возврат
+Cloudflare Access и health-пробы не ломаются, UI `location.search` не
+читает; несовпавшие пути сохраняют роутерные 404/405. Честный
+остаток: внешние markdown-картинки (`img-src http: https:`),
+`style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение, HSTS за TLS-прокси. Claim
+`deployment.health_readiness` v37 остаётся partial: судьба shim (TD)
+и внешний остаток полного восстановления.
+
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

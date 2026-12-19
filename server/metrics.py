@@ -66,6 +66,11 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
     "effects_disabled_denials_total": {
         "surface": frozenset({"ui_api", "automation", "other"}),
     },
+    # E08 closed query contract: refused unknown-parameter requests
+    # by surface class only -- never the parameter name or route.
+    "unknown_query_parameter_denials_total": {
+        "surface": frozenset({"ui_api", "automation"}),
+    },
 }
 
 
