@@ -96,6 +96,13 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
         "surface": frozenset({"ui_api", "automation", "health"}),
         "reason": frozenset({"not_acceptable", "invalid_accept"}),
     },
+    # E08 conditional-request contract: refused declared
+    # preconditions nobody evaluates, by surface class and reason
+    # only -- never the declared value, route or principal.
+    "conditional_request_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "health"}),
+        "reason": frozenset({"unsupported_precondition", "duplicate_if_match"}),
+    },
 }
 
 

@@ -41,6 +41,7 @@ from server.http.common.runtime_contract import (
     _agent_scope,
     _resolve_agent,
 )
+from server.http.conditional_gate import conditional_refusal
 from server.http.handlers.chatgpt_plan import chatgpt_plan_context
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PERSONAL_FIELDS, PreferencesConflictError, PreferencesStore
@@ -381,6 +382,12 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return owner_error
+    # Installation settings evaluate no precondition: an If-Match
+    # here was silently ignored while the write ran (E08
+    # conditional-request contract).  The personal branch above is
+    # the CAS consumer; this branch refuses the declaration.
+    if "If-Match" in request.headers:
+        return conditional_refusal("/ui/api/settings", reason="unsupported_precondition")
     memory_input = payload.get("memory")
     if set(payload) & {"context_budget_snapshot", "context_budget"} or (
         isinstance(memory_input, dict) and "context_budget" in memory_input

@@ -1552,6 +1552,50 @@ markdown-картинки (`img-src http: https:`),
 (TD) и внешний остаток полного восстановления.
 
 
+
+**Тридцать первый срез.** Условные запросы (precondition headers)
+классом — кандидат из остатка тридцатого среза. Из 111 машинных
+маршрутов (`/ui/api/`, `/v1/`, `/slavik/`, `/healthz`) `If-Match`
+читали только три CAS-маршрута (личные настройки, session security,
+delete-last-message), а `If-None-Match`, `If-Modified-Since`,
+`If-Unmodified-Since` и `If-Range` не читались нигде в `server/`:
+`ETag` отдаёт один маршрут, `Last-Modified` — ни одного, ответы
+`no-store`, валидатора для ревалидации нет. Объявленное предусловие
+(`If-Match` на обычной мутации, `If-None-Match: *` на создании,
+`If-Unmodified-Since` на записи) молча получало безусловное
+выполнение; дубль `If-Match` на CAS-маршруте молча оставлял первое
+значение, installation-ветка `POST /ui/api/settings` `If-Match`
+игнорировала. Теперь закрытый реестр
+`server/http/conditional_gate.py` называет три CAS-потребителя, а
+middleware после auth/effects/unknown-query/unexpected-body/accept
+(precedence 401/503/400/406 сохранена) отказывает typed 400
+`unsupported_conditional_request` до handler-а и side effect любому
+объявлению, которое никто не оценивает: четыре заголовка выше на
+любом машинном маршруте, `If-Match` вне CAS-реестра, дубль
+`If-Match` на CAS-маршруте; installation-ветка settings отказывает
+`If-Match` в handler-е до мутации. Три CAS-маршрута сохраняют точную
+прежнюю семантику и коды (428/400/409). Это строже RFC-правил
+игнорирования для части комбинаций, сознательно: объявленное
+условие, которое API не оценивает, — явный отказ, а не тихое
+расхождение. `Range` сам по себе честно вне отказа: RFC 9110
+разрешает серверу его игнорировать, download-resume получает полный
+200 как раньше; `If-Range` отказывается, потому что обусловленный
+им диапазон никогда не оценивается. Документ/статика вне класса
+(FileResponse оценивает условия сам), unmatched — 404/405, метрика
+`conditional_request_denials_total` только surface+reason,
+объявленное не эхоится. Guard: AST-скан литералов условных и
+validator-заголовков в `server/` равен известным сайтам (гейт, три
+CAS-чтения, одна `ETag`-эмиссия), пустой скан — fail; реестр обязан
+существовать в реальной таблице маршрутов. Честный остаток:
+`Content-Encoding` обрабатывает транспорт aiohttp (gzip прозрачно
+распаковывается, размер ограничен `client_max_size`) и контрактом
+не закрыт — отказ от gzip отдельное решение; внешние
+markdown-картинки (`img-src http: https:`),
+`style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение, HSTS за TLS-прокси. Claim
+`deployment.health_readiness` v42 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
