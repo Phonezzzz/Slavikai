@@ -55,6 +55,10 @@ from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.accept_gate import accept_middleware, accept_vary_header
 from server.http.body_gate import unexpected_body_middleware
+from server.http.client_intent_gate import (
+    ClientIntentUrlDispatcher,
+    client_intent_middleware,
+)
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
 from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
@@ -543,6 +547,7 @@ def create_app(
     config_max_bytes = max_request_bytes or DEFAULT_MAX_REQUEST_BYTES
     resolved_auth_config = auth_config or resolve_http_auth_config()
     app = web.Application(
+        router=ClientIntentUrlDispatcher(),
         client_max_size=config_max_bytes,
         middlewares=[
             router_error_middleware,
@@ -552,6 +557,7 @@ def create_app(
             unexpected_body_middleware,
             accept_middleware,
             conditional_request_middleware,
+            client_intent_middleware,
             _static_agent_refusal_middleware,
         ],
     )

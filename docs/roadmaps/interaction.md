@@ -1645,6 +1645,45 @@ markdown-картинки (`img-src http: https:`),
 `deployment.health_readiness` v42 остаётся partial: судьба shim
 (TD) и внешний остаток полного восстановления.
 
+**Тридцать второй срез.** Объявленные намерения клиента
+(`Prefer` / `Expect` / `only-if-cached`) классом — кандидат из
+остатка тридцать первого среза. `Prefer`, `Expect` и запросный
+`Cache-Control` не читались нигде в `server/` (`Cache-Control`
+только эмитится `no-store`), `Preference-Applied` не отдавал ни
+один маршрут: клиент, объявивший `Prefer: return=minimal`,
+`wait=N`, `handling=strict` или `respond-async`, молча получал
+синхронное полное выполнение и полную репрезентацию; `Expect` с
+любым значением кроме `100-continue` транспорт aiohttp отказывал
+до auth голым `text/plain` 417 с эхом объявленного значения;
+`Cache-Control: only-if-cached` молча получал свежий ответ
+origin-а, хотя кэша нет и RFC 9111 требует 504. Теперь закрытый
+гейт `server/http/client_intent_gate.py` после conditional
+(precedence 401/503/400/406 сохранена): любой `Prefer` на
+машинном маршруте — typed 400 `unsupported_preference`, `Expect`
+не ровно один `100-continue` — typed 417 `expectation_failed`,
+`only-if-cached` — typed 504 `only_if_cached_unsatisfied`, всё до
+handler-а и side effect, объявленное не эхоится, метрика
+`client_intent_denials_total` только surface+reason. Отказ по
+`Prefer` строже advisory-модели RFC 7240, сознательно, та же
+позиция, что у conditional-среза. Суд `Expect` вынесен из
+транспорта за гейты: `ClientIntentUrlDispatcher` регистрирует
+машинные маршруты с deferring expect-handler-ом (ровно один
+`100-continue` отвечает как раньше) и переоборачивает router
+404/405 на машинных путях, чтобы pre-auth 417 не предвосхищал
+typed отказ. Честно вне отказа: сам `100-continue`, остальные
+директивы запросного `Cache-Control` (`no-cache`/`no-store`/
+`max-age` уже удовлетворены — ответы свежие и `no-store`, fetch
+cache modes не ломаются), `Accept-Language`/`Priority` (браузер
+шлёт сам); документ/статика вне класса (транспортный 417 там
+остаётся), unmatched — 404/405. Guard: AST-скан литералов
+`prefer`/`expect`/`preference-applied`/`only-if-cached` в
+`server/` равен сайтам гейта, пустой скан — fail. Честный
+остаток: `Accept-Encoding`/`Content-Encoding` — отдельное решение
+о сжатии, внешние markdown-картинки (`img-src http: https:`),
+`style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение, HSTS за TLS-прокси. Claim
+`deployment.health_readiness` v44 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
 **Тридцать третий срез.** Дубли singleton-заголовков запроса классом —
 остаток класса дублей после query/Content-Type/If-Match/X-Slavik-Session.
 Остальные singleton-заголовки, которые читает сервер, читались

@@ -103,6 +103,16 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
         "surface": frozenset({"ui_api", "automation", "health"}),
         "reason": frozenset({"unsupported_precondition", "duplicate_if_match"}),
     },
+    # E08 declared-client-intent contract: refused preferences,
+    # expectations and only-if-cached declarations nobody
+    # evaluates, by surface class and reason only -- never the
+    # declared value, route or principal.
+    "client_intent_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "health"}),
+        "reason": frozenset(
+            {"unsupported_preference", "unsupported_expectation", "only_if_cached"}
+        ),
+    },
 }
 
 
