@@ -176,15 +176,31 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
             params: set[str] = set()
             callees: set[tuple[str, str]] = set()
             for node in ast.walk(fn):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if not isinstance(node, ast.Call):
+                    continue
+                # Bare helper name or module-attribute form
+                # (query_params.parse_int_query_param(...)): both are
+                # query reads the registry must account for.
+                if isinstance(node.func, ast.Name):
                     name = node.func.id
-                    if (
-                        name in _HELPERS
-                        and len(node.args) >= 2
-                        and isinstance(node.args[1], ast.Constant)
-                    ):
-                        params.add(str(node.args[1].value))
-                    elif name in imports:
+                elif isinstance(node.func, ast.Attribute):
+                    name = node.func.attr
+                else:
+                    continue
+                if name in _HELPERS:
+                    # The parameter name may be positional or the
+                    # name= keyword; anything non-literal fails the
+                    # guard loudly instead of silently undercounting
+                    # the handler reads.
+                    literal: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+                    if literal is None:
+                        literal = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                    assert isinstance(literal, ast.Constant) and isinstance(literal.value, str), (
+                        f"{path}:{node.lineno}: non-literal query parameter name"
+                    )
+                    params.add(literal.value)
+                elif isinstance(node.func, ast.Name):
+                    if name in imports:
                         callees.add(resolve(*imports[name]))
                     else:
                         callees.add((module, name))
