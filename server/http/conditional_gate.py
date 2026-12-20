@@ -36,10 +36,13 @@ some combinations, deliberately: a declared condition this API
 does not evaluate is an explicit refusal, never a silent
 divergence between what the client asked and what ran.
 
-``Range`` alone is honestly outside the refusal: RFC 9110 lets a
-server ignore it, and a download resume that receives the full
-200 keeps working.  ``If-Range`` is refused because the range it
-conditions is never evaluated.  Document and static-asset
+``Range`` alone is honestly outside the refusal: the download
+representations evaluate it (206/416/typed 400 as a class, see
+``download_response``), and on every other machine route RFC 9110
+lets a server ignore it, so a declared range there keeps receiving
+the full representation.  ``If-Range`` is still refused because no
+validator is emitted for it to condition on: the condition itself
+is never evaluated.  Document and static-asset
 surfaces are outside the class (the static file response
 evaluates conditions itself), and unmatched paths keep the
 router's 404/405.  The guard test keeps the registry equal to

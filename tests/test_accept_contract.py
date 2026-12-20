@@ -420,13 +420,9 @@ def test_registry_matches_the_actual_response_constructions() -> None:
         ("server/http/handlers/events.py", "_handle_ui_events_stream", "StreamResponse"),
         ("server/http/handlers/terminal.py", "handle_ui_terminal_stream", "StreamResponse"),
         ("server/http/handlers/settings.py", "handle_ui_tts_speak", "Response"),
-        ("server/http/handlers/sessions.py", "handle_ui_session_file_download", "Response"),
-        ("server/http/handlers/sessions.py", "handle_ui_session_artifact_download", "Response"),
-        (
-            "server/http/handlers/sessions.py",
-            "handle_ui_session_artifacts_download_all",
-            "Response",
-        ),
+        # The three download routes build through the one
+        # range-honouring helper, not per-handler constructions.
+        ("server/http/common/responses.py", "download_response", "Response"),
         ("server/http/handlers/workspace.py", "handle_ui_index", "FileResponse"),
     }
 

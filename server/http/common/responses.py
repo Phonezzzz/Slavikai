@@ -100,3 +100,134 @@ def content_disposition(disposition: str, filename: str | None) -> str:
     if fallback != cleaned:
         value += f"; filename*=UTF-8''{quote(cleaned, safe=_ATTR_CHAR_SAFE)}"
     return value
+
+
+INVALID_RANGE_CODE = "invalid_range"
+RANGE_NOT_SATISFIABLE_CODE = "range_not_satisfiable"
+
+# A range bound with more digits than this is larger than any body
+# this server holds; it is judged by that fact alone, never by
+# converting an unbounded digit string (which Python refuses past
+# its int-conversion limit) into a number.
+_MAX_RANGE_DIGITS = 18
+
+
+class _InvalidRange(ValueError):
+    """The Range header does not declare one honourable byte range."""
+
+
+class _UnsatisfiableRange(ValueError):
+    """The declared range selects no byte of this representation."""
+
+
+def _range_bound(raw: str) -> int | None:
+    """One decimal bound, ``None`` when the side is open.
+
+    Anything that is not a plain non-negative decimal integer is
+    refused rather than reinterpreted; a bound too large to matter
+    saturates instead of raising.
+    """
+    if not raw:
+        return None
+    if not raw.isascii() or not raw.isdigit():
+        raise _InvalidRange("bad range bound")
+    if len(raw) > _MAX_RANGE_DIGITS:
+        return 10**_MAX_RANGE_DIGITS
+    return int(raw)
+
+
+def _parse_byte_range(value: str, length: int) -> tuple[int, int]:
+    """The (first, last) byte positions ``value`` selects.
+
+    Exactly one ``bytes`` range is honoured -- closed, open-ended
+    or suffix.  A multi-range declaration, an unknown unit and
+    anything malformed raise :class:`_InvalidRange`: answering a
+    silent full body to a client that declared ranges would let a
+    resuming download splice the whole representation onto its
+    partial file.  A well-formed range that selects nothing
+    raises :class:`_UnsatisfiableRange`.
+    """
+    unit, equals, spec = value.strip(" \t").partition("=")
+    if not equals or unit.lower() != "bytes":
+        raise _InvalidRange("unknown range unit")
+    if "," in spec:
+        raise _InvalidRange("multi-range is not honoured")
+    first_raw, dash, last_raw = spec.partition("-")
+    if not dash or "-" in last_raw:
+        raise _InvalidRange("bad byte range")
+    first = _range_bound(first_raw)
+    last = _range_bound(last_raw)
+    if first is None:
+        if last is None:
+            raise _InvalidRange("empty byte range")
+        # Suffix range: the last ``last`` bytes.
+        if last == 0:
+            raise _InvalidRange("zero suffix range")
+        if length == 0:
+            raise _UnsatisfiableRange
+        return (max(0, length - last), length - 1)
+    if last is not None and last < first:
+        raise _InvalidRange("range end before start")
+    if first >= length:
+        raise _UnsatisfiableRange
+    return (first, length - 1 if last is None else min(last, length - 1))
+
+
+def download_response(
+    request: web.Request,
+    *,
+    body: bytes,
+    content_type: str,
+    filename: str | None,
+) -> web.Response:
+    """One download representation, range-honouring as a class.
+
+    Every attachment download (session file, artifact, artifacts
+    download-all) is built here, so the three routes cannot drift:
+    a full answer advertises ``Accept-Ranges: bytes``, one
+    satisfiable declared range answers 206 with exactly those
+    bytes, an unsatisfiable one a typed 416 and a malformed or
+    multi-range declaration a typed 400 -- the declared value is
+    never echoed.  A duplicated ``Range`` header is ambiguous even
+    when both occurrences agree, the same rule as the singleton
+    headers.  The body is already fully materialised by the
+    handler (bounded reads, generated zip), so honouring a range
+    is a slice, not a second read path.
+    """
+    values = request.headers.getall("Range", [])
+    if not values:
+        response = web.Response(body=body, content_type=content_type)
+        response.headers["Accept-Ranges"] = "bytes"
+        response.headers["Content-Disposition"] = content_disposition("attachment", filename)
+        return response
+    if len(values) > 1:
+        return error_response(
+            status=400,
+            message="The Range header is malformed.",
+            error_type="invalid_request_error",
+            code=INVALID_RANGE_CODE,
+        )
+    try:
+        first, last = _parse_byte_range(values[0], len(body))
+    except _InvalidRange:
+        return error_response(
+            status=400,
+            message="The Range header is malformed.",
+            error_type="invalid_request_error",
+            code=INVALID_RANGE_CODE,
+        )
+    except _UnsatisfiableRange:
+        response = error_response(
+            status=416,
+            message="The Range header selects no byte of this download.",
+            error_type="invalid_request_error",
+            code=RANGE_NOT_SATISFIABLE_CODE,
+        )
+        response.headers["Content-Range"] = f"bytes */{len(body)}"
+        response.headers["Accept-Ranges"] = "bytes"
+        return response
+    response = web.Response(body=body[first : last + 1], status=206, content_type=content_type)
+    response.headers["Content-Range"] = f"bytes {first}-{last}/{len(body)}"
+    response.headers["Accept-Ranges"] = "bytes"
+    response.headers["Content-Disposition"] = content_disposition("attachment", filename)
+    return response

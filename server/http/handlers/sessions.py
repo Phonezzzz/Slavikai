@@ -36,7 +36,7 @@ from server.http.common.query_params import (
     parse_enum_query_param,
     single_query_value,
 )
-from server.http.common.responses import content_disposition, error_response, json_response
+from server.http.common.responses import download_response, error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
     RuntimeModelStateProtocol,
@@ -1167,8 +1167,7 @@ async def handle_ui_session_file_download(request: web.Request) -> web.Response:
     safe_name = _sanitize_download_filename(path_raw)
     ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
     mime = _artifact_mime_from_ext(ext)
-    response = web.Response(body=content, content_type=mime)
-    response.headers["Content-Disposition"] = content_disposition("attachment", safe_name)
+    response = download_response(request, body=content, content_type=mime, filename=safe_name)
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
@@ -1220,8 +1219,9 @@ async def handle_ui_session_artifact_download(request: web.Request) -> web.Respo
             code="artifact_not_file",
         )
 
-    response = web.Response(body=file_content.encode("utf-8"), content_type=mime)
-    response.headers["Content-Disposition"] = content_disposition("attachment", file_name)
+    response = download_response(
+        request, body=file_content.encode("utf-8"), content_type=mime, filename=file_name
+    )
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
@@ -1276,8 +1276,9 @@ async def handle_ui_session_artifacts_download_all(request: web.Request) -> web.
     force_zip = format_query == "zip"
     if len(file_items) == 1 and not force_zip:
         file_name, file_content, mime = file_items[0]
-        response = web.Response(body=file_content.encode("utf-8"), content_type=mime)
-        response.headers["Content-Disposition"] = content_disposition("attachment", file_name)
+        response = download_response(
+            request, body=file_content.encode("utf-8"), content_type=mime, filename=file_name
+        )
         response.headers[UI_SESSION_HEADER] = session_id
         return response
 
@@ -1296,10 +1297,14 @@ async def handle_ui_session_artifacts_download_all(request: web.Request) -> web.
                     entry_name = f"{base_name}_{suffix}"
                 suffix += 1
             used_names.add(entry_name)
-            archive.writestr(entry_name, file_content)
+            info = zipfile.ZipInfo(entry_name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o600 << 16
+            archive.writestr(info, file_content)
     zip_bytes = zip_buffer.getvalue()
-    response = web.Response(body=zip_bytes, content_type="application/zip")
-    response.headers["Content-Disposition"] = content_disposition("attachment", "artifacts.zip")
+    response = download_response(
+        request, body=zip_bytes, content_type="application/zip", filename="artifacts.zip"
+    )
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
