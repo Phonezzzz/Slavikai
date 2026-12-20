@@ -70,6 +70,7 @@ _READ_GET_ROUTES: frozenset[str] = frozenset(
         "/ui/api/sessions",
         "/ui/api/sessions/{session_id}/runs/recovery",
         "/ui/api/sessions/{session_id}/runs/{run_id}/recovery-evidence",
+        "/ui/api/sessions/{session_id}/runs/{run_id}/projection",
         "/ui/api/sessions/{session_id}",
         "/ui/api/sessions/{session_id}/history",
         "/ui/api/sessions/{session_id}/output",

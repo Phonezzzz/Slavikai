@@ -121,6 +121,10 @@ def register_routes(app: web.Application) -> None:
         "/ui/api/sessions/{session_id}/runs/{run_id}/recovery-evidence",
         recovery.handle_recovery_evidence,
     )
+    app.router.add_get(
+        "/ui/api/sessions/{session_id}/runs/{run_id}/projection",
+        recovery.handle_run_projection,
+    )
     app.router.add_get("/ui/api/sessions/{session_id}", sessions.handle_ui_session_get)
     app.router.add_get(
         "/ui/api/sessions/{session_id}/history",

@@ -436,10 +436,17 @@ run под новой идентичностью (caller-supplied durable key н
 отдельный ключ TaskRunStore), а legacy-отказ не возвращает результат pre-upgrade run,
 только запрещает повторное исполнение.
 
-**Осталось.** Стабильный delivery ID (`task_run_id`+attempt+outcome revision) и
-read-only RunState projection по K-7 — Execution seam: без них replay терминала
-строится из event buffer и snapshot сообщений, а не из сохранённого состояния Run.
-Также открыт семантический progress/wait/final поверх projection. Identity/version/retention системных артефактов закрыты Interaction-срезом: стабильный id + монотонная version + серверный content digest, идемпотентный append по id+digest, stale replay не откатывает артефакт, `artifact.append`/`artifacts.removed` — must-deliver SSE (второй таб применяет финал ровно один раз без reload, stale snapshot не затирает живой финал), retention — новейшие 100 на сессию с явным removed-событием; та же нормализация на builder/append/restore/export/import и клиентском parse/merge, legacy без version/digest принимается как version 1. Вытесненный id оставляет bounded tombstone (новейшие 500 id+version+digest на сессию, персистится в SQLite schema v3 и едет в export/import; legacy payload без поля читается): replay той же/старой version подавляется и не вытесняет живые, новое содержимое того же id принимается по той же merge-семантике, что и живой артефакт (equal version + другой digest — следующая version, higher version — как есть) и снимает tombstone; за пределами tombstone-окна id честно забыт. Клиентский snapshot tombstone не получает и parse/merge не меняется; idempotent replay `chat/send` освежает список артефактов из текущей проекции, а не возвращает сохранённый.
+**Осталось.** Read-only RunState projection по K-7 реализована Execution и
+подключена серверно первым Interaction-потребителем:
+`GET /ui/api/sessions/{session_id}/runs/{run_id}/projection` отдаёт
+InteractionProjection владельцу сессии (scope только из доверенного principal
+и проверенной сессии пути, чужое/отсутствующее — один typed 404 без oracle,
+canonical `after`/`limit`, corrupt — typed 409 без эха, route классифицирован
+read в E08 gate-классах и обслуживается в effects-disabled boot). Открыты:
+стабильный delivery ID (`task_run_id`+attempt+outcome revision; в projection
+его нет) — без него replay терминала по-прежнему строится из event buffer и
+snapshot сообщений, а не из сохранённого состояния Run; UI-отображение
+projection и семантический progress/wait/final поверх неё. Identity/version/retention системных артефактов закрыты Interaction-срезом: стабильный id + монотонная version + серверный content digest, идемпотентный append по id+digest, stale replay не откатывает артефакт, `artifact.append`/`artifacts.removed` — must-deliver SSE (второй таб применяет финал ровно один раз без reload, stale snapshot не затирает живой финал), retention — новейшие 100 на сессию с явным removed-событием; та же нормализация на builder/append/restore/export/import и клиентском parse/merge, legacy без version/digest принимается как version 1. Вытесненный id оставляет bounded tombstone (новейшие 500 id+version+digest на сессию, персистится в SQLite schema v3 и едет в export/import; legacy payload без поля читается): replay той же/старой version подавляется и не вытесняет живые, новое содержимое того же id принимается по той же merge-семантике, что и живой артефакт (equal version + другой digest — следующая version, higher version — как есть) и снимает tombstone; за пределами tombstone-окна id честно забыт. Клиентский snapshot tombstone не получает и parse/merge не меняется; idempotent replay `chat/send` освежает список артефактов из текущей проекции, а не возвращает сохранённый.
 
 **Приёмка.** Повторное подключение не создаёт дубликат финального сообщения; устаревший
 progress не перекрывает финал; терминальное состояние воспроизводимо из сохранённого
@@ -461,8 +468,10 @@ prepare/replay отписывает подписчика на обеих пов�
 SSE-поля; событие уходит без id-строки, курсор клиента на нём не двигается),
 terminal, удалённый между snapshot-проверкой и subscribe, — typed 404
 `terminal_not_started`, не 500. Общий энкодер — `server/http/common/sse.py`,
-тесты — `tests/test_sse_replay_boundary.py`. Claim `ui.result_delivery` v5,
-по-прежнему partial. Честный остаток: переполненная bounded-очередь terminal
+тесты — `tests/test_sse_replay_boundary.py`. Claim `ui.result_delivery` v6
+(серверный потребитель K-7 projection, тесты
+`tests/ui_api/test_run_projection.py`), по-прежнему partial: UI-отображение
+projection и delivery-ID replay из RunState открыты. Честный остаток: переполненная bounded-очередь terminal
 подписчика молча выбрасывается менеджером без resync-сигнала, видимого handler'у
 (seam владельца `tools/terminal_tool.py` — Execution), cursorless terminal
 connect ничего не replay'ит (refetch — snapshot output).

@@ -7,13 +7,25 @@ from uuid import UUID
 from aiohttp import web
 
 from core.managed_workspace import ManagedWorkspacePool
+from core.run_outcome import Disposition, RunPhase, TerminalReason, VerificationOutcome
+from core.run_state_projection import MAX_TRANSITIONS, InteractionProjection
 from core.task_run_storage import TaskRunStore
-from server.http.common.auth import _ensure_session_owned, _request_principal_id
-from server.http.common.query_params import single_query_value
+from server.http.common.auth import (
+    _ensure_session_owned,
+    _request_principal_id,
+    _session_not_found_response,
+)
+from server.http.common.query_params import parse_int_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
 from server.ui_hub import UIHub
 from shared.models import JSONValue
-from shared.task_run import RunScope
+from shared.task_run import (
+    RunApprovalState,
+    RunScope,
+    RunState,
+    RunStateCorruptError,
+    TransitionAuthority,
+)
 
 
 async def handle_recovery_evidence(request: web.Request) -> web.Response:
@@ -97,5 +109,198 @@ async def handle_recovery_runs(request: web.Request) -> web.Response:
         store.recovery_runs, RunScope(principal, session_id), after=after
     )
     response = json_response(evidence)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+_WAITING_FOR = frozenset({"approval", "user_auth", "user_input"})
+
+
+def _projection_payload(projection: InteractionProjection) -> dict[str, JSONValue]:
+    """Stable wire shape of the K-7 Interaction projection.
+
+    The projection is already the safe consumer view (opaque refs, no
+    paths, secrets or producer text); this layer only refuses values
+    outside the closed enum sets instead of inventing a state, and it
+    never echoes the scope (principal/session) back to the caller.
+    Unknown or unreadable facts raise ``ValueError`` and the handler
+    maps them to the same typed refusal as a corrupt stored record.
+    """
+    run = projection.run
+    if (
+        not isinstance(run.state, RunState)
+        or type(run.version) is not int
+        or type(run.evidence_truncated) is not bool
+        or not all(
+            isinstance(value, str)
+            for value in (run.task_run_id, run.attempt_id, run.goal, run.revision)
+        )
+        or (run.submission_id is not None and not isinstance(run.submission_id, str))
+    ):
+        raise ValueError("unreadable run snapshot")
+    evidence: list[JSONValue] = []
+    for ref in run.evidence:
+        if not isinstance(ref.operation_id, str) or not isinstance(ref.tool_attempt_id, str):
+            raise ValueError("unreadable evidence ref")
+        if ref.result_id is not None and not isinstance(ref.result_id, str):
+            raise ValueError("unreadable evidence ref")
+        evidence.append(
+            {
+                "operation_id": ref.operation_id,
+                "tool_attempt_id": ref.tool_attempt_id,
+                "result_id": ref.result_id,
+            }
+        )
+    if projection.waiting_for is not None and projection.waiting_for not in _WAITING_FOR:
+        raise ValueError("unknown waiting_for")
+    last_approval: dict[str, JSONValue] | None = None
+    if projection.last_approval is not None:
+        approval = projection.last_approval
+        if approval.decision not in RunApprovalState.DECISIONS or not all(
+            isinstance(value, str) for value in (approval.subject_ref, approval.recorded_at)
+        ):
+            raise ValueError("unreadable approval fact")
+        last_approval = {
+            "subject_ref": approval.subject_ref,
+            "decision": approval.decision,
+            "recorded_at": approval.recorded_at,
+        }
+    outcome: dict[str, JSONValue] | None = None
+    if projection.outcome is not None:
+        fact = projection.outcome
+        if (
+            not isinstance(fact.phase, RunPhase)
+            or (
+                fact.terminal_reason is not None
+                and not isinstance(fact.terminal_reason, TerminalReason)
+            )
+            or not isinstance(fact.disposition, Disposition)
+            or not isinstance(fact.verification, VerificationOutcome)
+            or type(fact.state_changing) is not bool
+        ):
+            raise ValueError("unreadable outcome fact")
+        outcome = {
+            "phase": fact.phase.value,
+            "terminal_reason": fact.terminal_reason.value if fact.terminal_reason else None,
+            "disposition": fact.disposition.value,
+            "verification": fact.verification.value,
+            "state_changing": fact.state_changing,
+        }
+    processes: list[JSONValue] = []
+    for process in projection.processes:
+        # A stored ref proves registration, never liveness: the only
+        # honest status is "unknown" (K-7), anything else is refused.
+        if process.status != "unknown" or not isinstance(process.ref, str):
+            raise ValueError("unreadable process status")
+        processes.append({"ref": process.ref, "status": process.status})
+    transitions: list[JSONValue] = []
+    for event in projection.transitions:
+        if (
+            type(event.version) is not int
+            or (event.prior_state is not None and not isinstance(event.prior_state, RunState))
+            or not isinstance(event.state, RunState)
+            or not isinstance(event.authority, TransitionAuthority)
+            or not isinstance(event.reason_code, str)
+            or not isinstance(event.occurred_at, str)
+            or (event.submission_id is not None and not isinstance(event.submission_id, str))
+        ):
+            raise ValueError("unreadable transition")
+        transitions.append(
+            {
+                "version": event.version,
+                "prior_state": event.prior_state.value if event.prior_state else None,
+                "state": event.state.value,
+                "authority": event.authority.value,
+                "reason_code": event.reason_code,
+                "occurred_at": event.occurred_at,
+                "submission_id": event.submission_id,
+            }
+        )
+    if projection.next_cursor is not None and type(projection.next_cursor) is not int:
+        raise ValueError("unreadable cursor")
+    return {
+        "run": {
+            "task_run_id": run.task_run_id,
+            "attempt_id": run.attempt_id,
+            "state": run.state.value,
+            "version": run.version,
+            "goal": run.goal,
+            "submission_id": run.submission_id,
+            "evidence": evidence,
+            "evidence_truncated": run.evidence_truncated,
+            "revision": run.revision,
+        },
+        "waiting_for": projection.waiting_for,
+        "last_approval": last_approval,
+        "outcome": outcome,
+        "processes": processes,
+        "transitions": transitions,
+        "next_cursor": projection.next_cursor,
+    }
+
+
+def _run_projection_corrupt_response() -> web.Response:
+    # One stable typed refusal; the stored record's details and the
+    # exception text are never echoed to the caller.
+    return error_response(
+        status=409,
+        message="Состояние запуска повреждено и не может быть показано.",
+        error_type="invalid_request_error",
+        code="run_projection_corrupt",
+    )
+
+
+async def handle_run_projection(request: web.Request) -> web.Response:
+    """First Interaction consumer of the K-7 RunState projection.
+
+    Read-only pull: the scope is built only from the verified caller
+    principal and the session named in the path after the same
+    ownership check the recovery handlers use. A foreign session, a
+    foreign run and a missing run are the same typed 404 (no oracle);
+    reading creates neither a session nor a run and writes nothing.
+    """
+    session_id = request.match_info["session_id"]
+    denied = await _ensure_session_owned(request, cast(UIHub, request.app["ui_hub"]), session_id)
+    if denied is not None:
+        return denied
+    principal = _request_principal_id(request)
+    assert principal is not None  # The session ownership check requires a verified principal.
+
+    run_id = request.match_info["run_id"]
+    try:
+        after = parse_int_query_param(
+            request.query, "after", default=-1, minimum=-1, maximum=2**63 - 1
+        )
+        limit = parse_int_query_param(
+            request.query, "limit", default=MAX_TRANSITIONS, minimum=1, maximum=MAX_TRANSITIONS
+        )
+        if str(UUID(run_id)) != run_id:
+            raise ValueError("Non-canonical UUID")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Некорректный идентификатор запуска или курсор.",
+            error_type="invalid_request_error",
+            code="invalid_run_projection_request",
+        )
+    assert after is not None and limit is not None
+    store = cast(TaskRunStore, request.app["task_run_store"])
+    try:
+        projection = await asyncio.to_thread(
+            store.interaction_projection,
+            RunScope(principal, session_id),
+            run_id,
+            after_version=after,
+            limit=limit,
+        )
+    except LookupError:
+        return _session_not_found_response()
+    except RunStateCorruptError:
+        return _run_projection_corrupt_response()
+    try:
+        payload = _projection_payload(projection)
+    except ValueError:
+        return _run_projection_corrupt_response()
+    response = json_response(payload)
     response.headers["Cache-Control"] = "no-store"
     return response

@@ -101,6 +101,17 @@ Projection — только чтение: Interaction не пишет в RunStat
   здесь; end-to-end replay терминала из RunState не доказан.
 - Семантический progress/wait/final поверх projection — после seam.
 
+**Статус потребителя (2026-12-20).** Execution реализовал K-7 projection v1
+(`core/run_state_projection.py`, `TaskRunStore.interaction_projection`), и
+Interaction подключил первого серверного потребителя §3.2:
+`GET /ui/api/sessions/{session_id}/runs/{run_id}/projection` (scope только из
+доверенного principal и проверенной сессии пути; чужое/отсутствующее — один
+typed 404 без oracle; bounded transitions курсором `after`/`limit`; opaque
+revision; waiting/last_approval/outcome; процессы — честный `unknown`;
+corrupt — typed 409 без эха). Delivery ID §3.1 в projection нет: end-to-end
+replay терминала из RunState по delivery ID и UI-отображение projection
+остаются открытыми.
+
 ## 5. Проверено / не подтверждено
 
 Проверено тестами этого PR: overflow/must-deliver, идемпотентный append,

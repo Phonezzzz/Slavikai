@@ -69,3 +69,6 @@ K-7 Execution: привязка effects/verification/outcome к RunState —
 audit_log плана или MWV report как доказательство результата.
 Acceptance: read-only RunState projection от Execution; Interaction
 рендерит fail-closed (unknown явный, свежесть, denial без oracle).
+Статус 2026-12-20: projection подключена серверно
+(`GET /ui/api/sessions/{session_id}/runs/{run_id}/projection`, denial без
+oracle, unknown процессов явный); UI-рендер поверх неё ещё открыт.

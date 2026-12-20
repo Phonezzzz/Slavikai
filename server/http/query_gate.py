@@ -199,6 +199,12 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
             "after",
         }
     ),
+    ("GET", "/ui/api/sessions/{session_id}/runs/{run_id}/projection"): frozenset(
+        {
+            "after",
+            "limit",
+        }
+    ),
     ("GET", "/ui/api/sessions/{session_id}"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/history"): frozenset(
         {
