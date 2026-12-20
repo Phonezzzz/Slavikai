@@ -48,7 +48,7 @@ from shared.workspace_binding import (
 
 logger = logging.getLogger(__name__)
 
-ProcessHandleState = Literal["exited", "timed_out", "killed", "unknown"]
+ProcessHandleState = Literal["exited", "timed_out", "unknown"]
 ProcessOutcomeState = Literal["exited", "timed_out", "unknown", "unavailable", "conflict"]
 
 
@@ -133,10 +133,12 @@ class RootlessProcessExecutor:
     """Единственный generic process primitive ниже Gateway/Tool layer.
 
     Принимает только доверенные ``QualifiedProcessProfile`` из собственного
-    зарегистрированного набора; argv вне allowlist, cwd вне workspace и
-    профиль вне allowlist отказываются до capture/staging/engine. Результат
-    процесса не публикуется в canonical workspace (staged snapshot
-    освобождается после settlement).
+    зарегистрированного набора; argv вне allowlist, синтаксически некорректный
+    cwd (абсолютный или с выходом из workspace) и профиль вне allowlist
+    отказываются до capture/staging/engine; cwd, отсутствующий в captured
+    snapshot, — после capture, до staging/engine. Результат процесса не
+    публикуется в canonical workspace (staged snapshot освобождается после
+    settlement).
     """
 
     profile: RootlessPodmanProfile
@@ -582,7 +584,7 @@ class RootlessProcessExecutor:
                 handle=handle,
             )
 
-        if removed and reason == "workspace_process_timeout":
+        if stop_confirmed and removed and reason == "workspace_process_timeout":
             handle = make_handle("timed_out", None, None)
             try:
                 stage.mark_settled()
