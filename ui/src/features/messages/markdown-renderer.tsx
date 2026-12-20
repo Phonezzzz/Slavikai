@@ -1,3 +1,4 @@
+import { createContext, useContext } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
@@ -47,6 +48,14 @@ const isInlineImageSource = (src: string): boolean =>
 const urlTransform = (url: string, key: string): string =>
   key === 'src' && isInlineImageSource(url) ? url : defaultUrlTransform(url);
 
+// A linked image ([![alt](img)](href)) must keep the outer link's
+// destination: the placeholder for a non-inline image inside a
+// link is a plain label, never a second interactive element
+// nested in the existing <a> (which would also be invalid HTML
+// and would send the click to the image URL instead of the page
+// the markdown linked to).
+const InsideLinkContext = createContext(false);
+
 const imageHost = (src: string): string => {
   try {
     return new URL(src.startsWith('//') ? `https:${src}` : src).hostname;
@@ -67,17 +76,20 @@ export function MarkdownRenderer({ context, markdown }: MarkdownRendererProps) {
             const normalizedHref = typeof href === 'string' ? href : '';
             const external = isExternalLink(normalizedHref);
             return (
-              <a
-                {...props}
-                href={normalizedHref || undefined}
-                target={external ? '_blank' : undefined}
-                rel={external ? 'noopener noreferrer' : undefined}
-              >
-                {children}
-              </a>
+              <InsideLinkContext.Provider value={true}>
+                <a
+                  {...props}
+                  href={normalizedHref || undefined}
+                  target={external ? '_blank' : undefined}
+                  rel={external ? 'noopener noreferrer' : undefined}
+                >
+                  {children}
+                </a>
+              </InsideLinkContext.Provider>
             );
           },
           img: ({ src, alt, title }) => {
+            const insideLink = useContext(InsideLinkContext);
             const normalizedSrc = typeof src === 'string' ? src.trim() : '';
             const normalizedAlt = typeof alt === 'string' ? alt.trim() : '';
             if (isInlineImageSource(normalizedSrc)) {
@@ -114,7 +126,7 @@ export function MarkdownRenderer({ context, markdown }: MarkdownRendererProps) {
               isExternalLink(schemeProbe) ||
               schemeProbe.startsWith('//') ||
               !/^[a-z][a-z0-9+.-]*:/i.test(schemeProbe);
-            if (!linkable) {
+            if (!linkable || insideLink) {
               return <span>{label}</span>;
             }
             return (

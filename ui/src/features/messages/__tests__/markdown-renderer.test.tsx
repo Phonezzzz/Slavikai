@@ -113,6 +113,18 @@ describe('MarkdownRenderer images', () => {
     expect(container.querySelector('img')).toBeNull();
   });
 
+  it('keeps the outer destination for a linked external image', () => {
+    const { container } = renderMarkdown(
+      '[![badge](https://img.example/badge.svg)](https://example.com/report)',
+    );
+    expect(container.querySelector('img')).toBeNull();
+    const links = container.querySelectorAll('a');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute('href')).toBe('https://example.com/report');
+    expect(links[0]?.textContent).toContain('badge');
+    expect(links[0]?.textContent).toContain('img.example');
+  });
+
   it('keeps external links click-only with noopener noreferrer', () => {
     const { container } = renderMarkdown('[site](https://example.com/page)');
     const link = container.querySelector('a');
