@@ -480,6 +480,10 @@ keys (<<:) сохраняют стандартную семантику YAML (ex
 переопределяет merged, в последовательности раньше — сильнее),
 нехешируемый ключ — чистая YAMLError вместо TypeError.
 
+Slice 101 (2026-12-20): aint без апострофа в _policy_polarity
+отрицает наравне с остальными сокращениями; граница слова
+по-прежнему не даёт saint/paint флипнуть полярность.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

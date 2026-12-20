@@ -334,8 +334,11 @@ def test_policy_contractions_need_word_boundary() -> None:
         "safety can't matter",
         "safety cant matter",
         "safety ain't important",
+        "safety aint important",
     ):
         assert _only_key(f"remember: rule: {rule}").startswith("policy:negative"), rule
+    # "aint" inside ordinary words is not negation either.
+    assert not _only_key("remember: rule: safety saint important").startswith("policy:negative")
     # Russian markers and avoid verbs keep negating on a word boundary.
     assert _only_key("запомни: правило: никогда не указывай источники").startswith(
         "policy:negative"
