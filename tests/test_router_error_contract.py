@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
+from server.http import app as http_app
 from server.http_api import create_app
 from server.ui_session_storage import InMemoryUISessionStorage
 from tests.ui_api.fakes import DummyAgent
@@ -163,7 +166,21 @@ def test_every_api_route_refuses_options_typed_with_full_allow() -> None:
     asyncio.run(run())
 
 
-def test_document_and_static_surfaces_keep_the_router_refusal() -> None:
+@pytest.mark.parametrize("with_assets", [False, True])
+def test_document_and_static_surfaces_keep_the_router_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_assets: bool
+) -> None:
+    # Keep route registration independent of the developer's local UI build.
+    # An unregistered asset prefix is a router miss; a mounted static route
+    # returns aiohttp's FileResponse 404 for a missing file.
+    monkeypatch.setattr(http_app.api, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(http_app, "_load_project_dotenv", lambda: None)
+    monkeypatch.setattr(http_app, "load_model_configs", lambda: None)
+    if with_assets:
+        assets = tmp_path / "ui" / "dist" / "assets"
+        assets.mkdir(parents=True)
+        (assets / "present.js").write_text("console.log(1)", encoding="utf-8")
+
     async def run() -> None:
         client = TestClient(TestServer(_local_bypass_app()))
         await client.start_server()
@@ -172,9 +189,18 @@ def test_document_and_static_surfaces_keep_the_router_refusal() -> None:
             document = await client.get("/no-such-page")
             assert document.status == 404
             assert document.content_type == "text/plain"
+            if with_assets:
+                present = await client.get("/ui/assets/present.js")
+                assert present.status == 200
+                assert await present.text() == "console.log(1)"
             static = await client.get("/ui/assets/nope.js")
             assert static.status == 404
-            assert static.content_type == "text/plain"
+            assert static.headers.getall("Cache-Control", []) == ["no-store"]
+            if with_assets:
+                assert static.content_type != "application/json"
+                assert await static.read() == b""
+            else:
+                assert static.content_type == "text/plain"
             wrong_method = await client.delete("/", headers={"Origin": origin})
             assert wrong_method.status == 405
             assert wrong_method.content_type == "text/plain"
