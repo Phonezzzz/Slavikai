@@ -434,7 +434,9 @@ error или cleanup не изменяет другой чат и не сним�
 3. Изменить один canonical contract, реализацию и проверку в одном PR либо оставить честный
    статус `partial`/`target`.
 4. Запустить `make preflight` на чистой новой ветке, targeted tests во время работы,
-   `make check` перед commit, синхронизировать PR-ветку с `origin/main`, push и выполнить
+   `make check` перед commit (в [очереди автора](workflow/integration.md) до commit
+   достаточно `make candidate-check` и целевых тестов, полный `make check` выполняется внутри
+   `make git-check`), синхронизировать PR-ветку с `origin/main`, push и выполнить
    `make git-check` последним gate перед merge.
 
 Guides не могут повышать статус claim. Новые compatibility layers, fallback runtime или

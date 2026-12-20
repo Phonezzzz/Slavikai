@@ -65,7 +65,8 @@ help:
 	@echo
 	@echo "Git:"
 	@echo "  make guard-main      Fail if current branch is main"
-	@echo "  make preflight       Clean local PR branch baseline (upstream not required)"
+	@echo "  make preflight       Clean branch + candidate-check (no upstream)"
+	@echo "  make candidate-check Contracts, skills, lint, formatting and types"
 	@echo "  make git-check       Clean, fully pushed PR branch plus canonical check"
 	@echo
 	@echo "Run:"
@@ -217,8 +218,11 @@ test: venv
 test-behavior: venv
 	"$(VENV_PY)" -m pytest --no-cov -m behavior
 
+.PHONY: candidate-check
+candidate-check: check-no-legacy-ui check-contracts skills-check lint format-check type ui-type
+
 .PHONY: check
-check: check-no-legacy-ui check-contracts skills-check lint format-check type ui-type ui-test test
+check: candidate-check ui-test test
 
 .PHONY: check-no-legacy-ui
 check-no-legacy-ui:
@@ -256,8 +260,8 @@ preflight: guard-main
 		git status --short; \
 		exit 1; \
 	fi
-	$(MAKE) check
-	@echo "OK: clean local PR branch baseline passed."
+	$(MAKE) candidate-check
+	@echo "OK: clean local PR branch passed static checks."
 
 .PHONY: git-check
 git-check:
@@ -308,10 +312,7 @@ git-check:
 	fi; \
 	$(MAKE) check; \
 	echo "OK: PR branch is ready to merge."; \
-	echo "Next:"; \
-	echo "  git checkout main"; \
-	echo "  git merge --ff-only $$branch"; \
-	echo "  git push origin main"
+	echo "Confirm current CI, independent review and acceptance before fast-forward."
 
 .PHONY: ci
 CI_ARTIFACT_DIR ?= .run/ci-artifacts
