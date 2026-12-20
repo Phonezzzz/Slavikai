@@ -75,6 +75,7 @@ EVENT_CODES = frozenset(
         "host_bridge.read_malformed",
         "host_bridge.stop_failed",
         "server.cleanup_failed",
+        "server.connection_limit",
         "server.destructive_reset_enabled",
         "server.effects_disabled",
         "server.request_head_timeout",

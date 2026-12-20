@@ -18,6 +18,7 @@ from typing import Any, cast
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from aiohttp.http_exceptions import BadHttpMessage
+from aiohttp.http_parser import RawRequestMessage
 from aiohttp.streams import EMPTY_PAYLOAD
 from aiohttp.web_log import AccessLogger
 from aiohttp.web_protocol import RequestHandler, _ErrInfo
@@ -424,6 +425,49 @@ MAX_REQUEST_FIELD_BYTES = 8190
 MAX_REQUEST_HEADERS = 100
 REQUEST_HEAD_TIMEOUT_SECONDS = 30.0
 
+# E08 aggregate resource bounds: slice 43 bounded each request, but
+# the aggregate class was still transport defaults -- measured on
+# the real application, 200 silent connections were all accepted
+# and held, 301 pipelined heads on one connection were all queued
+# and answered, and a head of 97 fields just under the per-field
+# bound (767 KB total) was served.  The contract now also bounds
+# the aggregate: one head is at most MAX_REQUEST_HEAD_BYTES on the
+# wire (a Cloudflare Access cookie and a browser header set fit
+# with an order of magnitude to spare), at most
+# MAX_QUEUED_REQUEST_HEADS complete heads may wait in one
+# connection's pipeline queue (browsers do not pipeline and the
+# tunnel proxies sequentially; the queue exists for batch tooling,
+# not as an unbounded buffer), and one serving instance holds at
+# most MAX_CONCURRENT_CONNECTIONS connections (a closed
+# owner/member group: a handful of browsers, their SSE streams
+# and the tunnel pool fit with room; beyond it the connection is
+# refused before any request exists, so no response is invented).
+# Each bound is enforced at the same handler points as the
+# per-request ones, so every serving path inherits all of them.
+MAX_REQUEST_HEAD_BYTES = 65536
+MAX_QUEUED_REQUEST_HEADS = 32
+MAX_CONCURRENT_CONNECTIONS = 256
+
+
+def _request_head_bytes(message: RawRequestMessage) -> int:
+    """Wire size of a parsed request head, as a bound judgement.
+
+    Request line plus each field with its colon, space and CRLF.
+    Header text is measured UTF-8-encoded: the parser hands back
+    decoded text, and re-encoding restores the byte count for
+    UTF-8 input and overestimates (fail-closed) for latin-1 input.
+    The judgement only needs to separate a legitimate head (a few
+    KB) from the 767 KB the per-field bound alone allowed, so the
+    approximation is stated rather than hidden.
+    """
+    total = len(message.method) + len(message.path) + 16
+    for name, value in message.headers.items():
+        total += len(name.encode("utf-8", "surrogatepass"))
+        total += len(value.encode("utf-8", "surrogatepass")) + 4
+        if total > MAX_REQUEST_HEAD_BYTES:
+            break
+    return total
+
 
 class _SecurityHeadersRequestHandler(RequestHandler):
     """RequestHandler whose pre-routing errors carry the contract.
@@ -459,6 +503,7 @@ class _SecurityHeadersRequestHandler(RequestHandler):
     """
 
     _head_deadline_handle: asyncio.TimerHandle | None = None
+    _queue_overflowed: bool = False
 
     def _arm_head_deadline(self) -> None:
         self._disarm_head_deadline()
@@ -496,6 +541,27 @@ class _SecurityHeadersRequestHandler(RequestHandler):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         super().connection_made(transport)
+        # Aggregate bound (see the constants above): the manager's
+        # registry already includes this connection, and
+        # connection_made runs sequentially on the loop, so the
+        # count is exact.  A refused connection has sent no
+        # request yet; like a head timeout it is closed without an
+        # invented response, counted and logged without the
+        # remote address.
+        manager = self._manager
+        if manager is not None and len(manager.connections) > MAX_CONCURRENT_CONNECTIONS:
+            increment_metric("request_resource_denials_total", reason="connection_limit")
+            log_event(
+                logger,
+                logging.WARNING,
+                "server.connection_limit",
+                "Refused connection beyond the concurrent connection bound",
+                component="server",
+                state="connection_limit",
+                reason_code="connection_limit",
+            )
+            self.force_close()
+            return
         self._arm_head_deadline()
 
     def connection_lost(self, exc: BaseException | None) -> None:
@@ -521,6 +587,7 @@ class _SecurityHeadersRequestHandler(RequestHandler):
             if isinstance(message, _ErrInfo):
                 continue
             if len(message.headers) > MAX_REQUEST_HEADERS:
+                increment_metric("request_resource_denials_total", reason="head_count")
                 self._messages[index] = (
                     _ErrInfo(
                         status=400,
@@ -529,11 +596,63 @@ class _SecurityHeadersRequestHandler(RequestHandler):
                     ),
                     EMPTY_PAYLOAD,
                 )
+            elif _request_head_bytes(message) > MAX_REQUEST_HEAD_BYTES:
+                increment_metric("request_resource_denials_total", reason="head_bytes")
+                self._messages[index] = (
+                    _ErrInfo(
+                        status=400,
+                        exc=BadHttpMessage("Request head too large"),
+                        message="Request head too large",
+                    ),
+                    EMPTY_PAYLOAD,
+                )
+
+    def _enforce_queue_bound(self) -> None:
+        """Bound the pipelined queue waiting on this connection.
+
+        Heads already queued up to the bound are served in order;
+        the first head beyond it is answered through the same
+        parser-error path as an over-limit head (400, force-close,
+        shared security headers) and everything queued behind it
+        is dropped unread -- the connection closes after the
+        error, so those requests have no answer coming and must
+        not be served late.  Once overflowed, further bytes are
+        dropped in data_received instead of queueing new heads
+        behind an error that already ended the connection.
+        """
+        if len(self._messages) <= MAX_QUEUED_REQUEST_HEADS:
+            return
+        if not self._queue_overflowed:
+            # One refusal per connection, however many queueing
+            # points re-judge the overflowed queue.
+            increment_metric("request_resource_denials_total", reason="pipeline_limit")
+        self._queue_overflowed = True
+        index = MAX_QUEUED_REQUEST_HEADS
+        message, _payload = self._messages[index]
+        if not isinstance(message, _ErrInfo):
+            self._messages[index] = (
+                _ErrInfo(
+                    status=400,
+                    exc=BadHttpMessage("Too many pipelined requests"),
+                    message="Too many pipelined requests",
+                ),
+                EMPTY_PAYLOAD,
+            )
+        # _messages is a deque: drop from the right, keeping the
+        # bound heads plus the error that ends the connection.
+        while len(self._messages) > index + 1:
+            self._messages.pop()
 
     def data_received(self, data: bytes) -> None:
+        if self._queue_overflowed:
+            # The queue bound already ended this connection with a
+            # parser error; bytes still arriving are dropped, not
+            # parsed into heads queued behind that error.
+            return
         queued_before = len(self._messages)
         super().data_received(data)
         self._refuse_over_limit_heads(queued_before)
+        self._enforce_queue_bound()
         if self._messages:
             # A complete head (or a parser error standing in for
             # one) is queued: the head deadline is met.  Body bytes
@@ -552,6 +671,7 @@ class _SecurityHeadersRequestHandler(RequestHandler):
         # re-judging that slice is bounded by arrivals during
         # this response, not by the whole queue.
         self._refuse_over_limit_heads(queued_before)
+        self._enforce_queue_bound()
         # The next head is owed from here -- unless a complete
         # pipelined head is already queued (its handler is about
         # to run and must not be cut) or the connection is closing
