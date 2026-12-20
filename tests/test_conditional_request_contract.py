@@ -5,11 +5,13 @@ residual is the precondition nobody evaluates: of the 111 machine
 routes (``/ui/api/``, ``/v1/``, ``/slavik/``, ``/healthz``) only
 three read ``If-Match`` as an application-level compare-and-swap
 (personal settings, session security, delete-last-message), and
-``If-None-Match`` / ``If-Modified-Since`` / ``If-Unmodified-Since`` /
-``If-Range`` are read nowhere in ``server/``.  One route emits an
-``ETag``, none emits ``Last-Modified``, and machine responses are
-``no-store`` -- there is no validator a client could revalidate
-against.  A client that declared a precondition (``If-Match`` on an
+``If-None-Match`` / ``If-Modified-Since`` / ``If-Unmodified-Since``
+are read nowhere in ``server/``; ``If-Range`` is evaluated only on
+the three download routes, against the strong ``ETag`` the one
+download helper emits (the validator slice), and no route emits
+``Last-Modified``.  Machine responses are ``no-store``, so apart
+from the download validator there is nothing a client could
+revalidate against.  A client that declared a precondition (``If-Match`` on an
 ordinary mutation, ``If-None-Match: *`` on a create,
 ``If-Unmodified-Since`` on a write) therefore got unconditional
 execution: the mutation had already run while the client believed
@@ -21,14 +23,16 @@ The contract is closed by registry (``server/http/conditional_gate.py``):
 the three CAS routes keep their exact existing ``If-Match``
 semantics (428 when required and absent, their own 400/409 codes),
 and every other declared precondition on a matched machine route --
-the four headers nobody evaluates anywhere, ``If-Match`` on a
-non-CAS route, a duplicate ``If-Match`` on a CAS route, and
+the three headers nobody evaluates anywhere, ``If-Range`` on a
+non-download route, ``If-Match`` on a non-CAS route, a duplicate
+``If-Match`` on a CAS route, and
 ``If-Match`` on the installation branch of settings -- is a typed
 400 ``unsupported_conditional_request`` before the handler runs,
 hence before any side effect.  ``Range`` alone is honestly outside
 the refusal: RFC 9110 lets a server ignore it, and a download
 resume that receives the full 200 keeps working; ``If-Range`` is
-refused because the range it conditions is never evaluated.
+evaluated on the download routes against their strong ``ETag``
+and refused everywhere else, where no validator is emitted.
 Document and static surfaces are outside the class (the static
 file response evaluates conditions itself), and unmatched paths
 keep the router's 404/405.
@@ -348,12 +352,17 @@ def test_registry_matches_the_actual_conditional_reads() -> None:
     too: a guard that scanned nothing proves nothing.  The
     registry routes must also exist in the actual route table.
     """
-    from server.http.conditional_gate import IF_MATCH_ROUTES
+    from server.http.conditional_gate import IF_MATCH_ROUTES, IF_RANGE_ROUTES
 
     assert set(IF_MATCH_ROUTES) == {
         ("POST", "/ui/api/settings"),
         ("POST", "/ui/api/session/security"),
         ("DELETE", "/ui/api/sessions/{session_id}/messages/last"),
+    }
+    assert set(IF_RANGE_ROUTES) == {
+        ("GET", "/ui/api/sessions/{session_id}/files/download"),
+        ("GET", "/ui/api/sessions/{session_id}/artifacts/download-all"),
+        ("GET", "/ui/api/sessions/{session_id}/artifacts/{artifact_id}/download"),
     }
 
     names = {
@@ -388,6 +397,8 @@ def test_registry_matches_the_actual_conditional_reads() -> None:
         ("server/http/handlers/settings.py", "if-match"),
         ("server/http/handlers/workspace.py", "if-match"),
         ("server/http/handlers/workspace.py", "etag"),
+        ("server/http/common/responses.py", "if-range"),
+        ("server/http/common/responses.py", "etag"),
     }
 
     # Registry routes exist in the real route table, and the
@@ -408,3 +419,4 @@ def test_registry_matches_the_actual_conditional_reads() -> None:
                 machine.add((node.func.attr[4:].upper(), canonical))
     assert machine
     assert set(IF_MATCH_ROUTES) <= machine
+    assert set(IF_RANGE_ROUTES) <= machine

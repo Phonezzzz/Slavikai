@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 from aiohttp import web
@@ -103,6 +105,7 @@ def content_disposition(disposition: str, filename: str | None) -> str:
 
 
 INVALID_RANGE_CODE = "invalid_range"
+INVALID_IF_RANGE_CODE = "invalid_if_range"
 RANGE_NOT_SATISFIABLE_CODE = "range_not_satisfiable"
 
 # A range bound with more digits than this is larger than any body
@@ -177,6 +180,58 @@ def _parse_byte_range(value: str, length: int) -> tuple[int, int]:
     return (first, length - 1 if last is None else min(last, length - 1))
 
 
+class _InvalidIfRange(ValueError):
+    """The If-Range header declares no honourable validator."""
+
+
+def _download_etag(body: bytes) -> str:
+    """Strong validator of the exact bytes being served.
+
+    Domain-separated SHA-256 of the materialised body: the same
+    bytes always carry the same validator (the download-all zip is
+    byte-deterministic, so its validator is stable across
+    generations), and any change to the file, artifact or archive
+    set changes it.  The routes serving it are principal-scoped
+    and the caller receives the bytes themselves, so the digest
+    discloses nothing the response does not.
+    """
+    digest = hashlib.sha256(b"slavikai-download-etag\x00" + body).hexdigest()
+    return f'"{digest}"'
+
+
+def _if_range_matches(value: str, etag: str) -> bool:
+    """Whether an ``If-Range`` validator names the current bytes.
+
+    Exactly one validator is honourable (RFC 9110 section 13.1.5):
+    a strong entity-tag matches only byte-for-byte, a weak
+    entity-tag never matches a range condition, and an HTTP-date
+    never matches because no download emits ``Last-Modified`` for
+    it to name -- both answer the full representation, which is
+    the safe resume outcome.  Anything else (an unquoted token,
+    ``*``, a list, a malformed date) declares a condition nobody
+    can evaluate and raises, the same closed stance as a malformed
+    ``Range``.
+    """
+    declared = value.strip(" \t")
+    weak = declared.startswith("W/")
+    opaque = declared[2:] if weak else declared
+    if len(opaque) >= 2 and opaque[0] == '"' and opaque[-1] == '"':
+        inner = opaque[1:-1]
+        # etagc: printable ASCII except the quote itself.
+        if all(0x21 <= ord(char) <= 0x7E and char != '"' for char in inner):
+            return not weak and declared == etag
+        raise _InvalidIfRange("bad entity-tag")
+    if weak:
+        raise _InvalidIfRange("bad weak entity-tag")
+    try:
+        parsed = parsedate_to_datetime(declared)
+    except (TypeError, ValueError):
+        raise _InvalidIfRange("not an entity-tag or HTTP-date") from None
+    if parsed is None:
+        raise _InvalidIfRange("not an entity-tag or HTTP-date")
+    return False
+
+
 def download_response(
     request: web.Request,
     *,
@@ -197,11 +252,50 @@ def download_response(
     headers.  The body is already fully materialised by the
     handler (bounded reads, generated zip), so honouring a range
     is a slice, not a second read path.
+
+    Every answer that carries the representation (200, 206, 416)
+    also carries its strong ``ETag`` -- a digest of the exact
+    bytes -- and ``If-Range`` is evaluated against it: a resume
+    conditioned on the validator it started from is honoured only
+    while the bytes are unchanged; a stale, weak or date validator
+    answers the full current representation instead of splicing
+    two versions together (RFC 9110 section 13.1.5).  A malformed
+    or duplicated ``If-Range`` is a typed 400
+    ``invalid_if_range``, judged even without a ``Range`` -- a
+    declared condition this API cannot evaluate is refused, never
+    silently dropped.  The conditional gate admits ``If-Range``
+    only on these download routes; everywhere else it stays the
+    typed refusal it was.
     """
+    etag = _download_etag(body)
+    if_range_values = request.headers.getall("If-Range", [])
+    if_range_matches: bool | None = None
+    if len(if_range_values) > 1:
+        return error_response(
+            status=400,
+            message="The If-Range header is malformed.",
+            error_type="invalid_request_error",
+            code=INVALID_IF_RANGE_CODE,
+        )
+    if if_range_values:
+        try:
+            if_range_matches = _if_range_matches(if_range_values[0], etag)
+        except _InvalidIfRange:
+            return error_response(
+                status=400,
+                message="The If-Range header is malformed.",
+                error_type="invalid_request_error",
+                code=INVALID_IF_RANGE_CODE,
+            )
     values = request.headers.getall("Range", [])
-    if not values:
+    if not values or if_range_matches is False:
+        # No range declared, or the declared validator does not
+        # name the current bytes: the full representation answers
+        # and the range declaration is ignored whole, as RFC 9110
+        # requires for a non-matching If-Range.
         response = web.Response(body=body, content_type=content_type)
         response.headers["Accept-Ranges"] = "bytes"
+        response.headers["ETag"] = etag
         response.headers["Content-Disposition"] = content_disposition("attachment", filename)
         return response
     if len(values) > 1:
@@ -229,9 +323,11 @@ def download_response(
         )
         response.headers["Content-Range"] = f"bytes */{len(body)}"
         response.headers["Accept-Ranges"] = "bytes"
+        response.headers["ETag"] = etag
         return response
     response = web.Response(body=body[first : last + 1], status=206, content_type=content_type)
     response.headers["Content-Range"] = f"bytes {first}-{last}/{len(body)}"
     response.headers["Accept-Ranges"] = "bytes"
+    response.headers["ETag"] = etag
     response.headers["Content-Disposition"] = content_disposition("attachment", filename)
     return response

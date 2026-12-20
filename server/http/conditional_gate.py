@@ -27,8 +27,9 @@ routes keep their exact existing ``If-Match`` semantics (428 when
 required and absent, their own 400/409 codes); what is refused
 with a typed 400 ``unsupported_conditional_request`` before the
 handler runs, hence before any side effect, is every declaration
-nobody evaluates -- the four headers above on any machine route,
-``If-Match`` on a non-CAS route, a duplicate ``If-Match`` on a
+nobody evaluates -- the three headers above on any machine route,
+``If-Range`` on a non-download route, ``If-Match`` on a non-CAS
+route, a duplicate ``If-Match`` on a
 CAS route, and (in the handler, where the branch is known)
 ``If-Match`` on the installation branch of settings.  This is a
 stricter application contract than RFC 9110's ignore rules for
@@ -40,10 +41,14 @@ divergence between what the client asked and what ran.
 representations evaluate it (206/416/typed 400 as a class, see
 ``download_response``), and on every other machine route RFC 9110
 lets a server ignore it, so a declared range there keeps receiving
-the full representation.  ``If-Range`` is still refused because no
-validator is emitted for it to condition on: the condition itself
-is never evaluated.  Document and static-asset
-surfaces are outside the class (the static file response
+the full representation.  ``If-Range`` is evaluated exactly where
+a validator is emitted for it to condition on -- the three
+download routes in ``IF_RANGE_ROUTES``, whose strong ``ETag`` the
+one download helper judges (match honours the range, stale/weak/
+date answers the full current bytes, malformed or duplicated is
+its typed 400) -- and refused on every other machine route, where
+no validator exists and the condition would never be evaluated.
+Document and static-asset surfaces are outside the class (the static file response
 evaluates conditions itself), and unmatched paths keep the
 router's 404/405.  The guard test keeps the registry equal to
 the actual conditional reads in ``server/``, so a new read or a
@@ -84,13 +89,27 @@ IF_MATCH_ROUTES: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-# Preconditions no machine route evaluates.  If-Match is judged
-# separately because the registry routes do evaluate it.
+# (method, canonical path) for every machine route whose handler
+# evaluates If-Range against the strong ETag download_response
+# emits.  HEAD mirrors GET as with IF_MATCH_ROUTES.  A duplicated
+# or malformed If-Range on these routes is the helper's typed
+# refusal, so the gate passes the declaration through untouched
+# exactly like a single CAS If-Match.
+IF_RANGE_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/ui/api/sessions/{session_id}/files/download"),
+        ("GET", "/ui/api/sessions/{session_id}/artifacts/download-all"),
+        ("GET", "/ui/api/sessions/{session_id}/artifacts/{artifact_id}/download"),
+    }
+)
+
+# Preconditions no machine route evaluates.  If-Match and If-Range
+# are judged separately because their registry routes do evaluate
+# them.
 _UNEVALUATED_HEADERS = (
     "If-None-Match",
     "If-Modified-Since",
     "If-Unmodified-Since",
-    "If-Range",
 )
 
 
@@ -145,6 +164,10 @@ async def conditional_request_middleware(
         return await handler(request)
     if any(name in request.headers for name in _UNEVALUATED_HEADERS):
         return conditional_refusal(canonical, reason="unsupported_precondition")
+    if "If-Range" in request.headers:
+        method = "GET" if request.method == "HEAD" else request.method
+        if (method, canonical) not in IF_RANGE_ROUTES:
+            return conditional_refusal(canonical, reason="unsupported_precondition")
     if_match = request.headers.getall("If-Match", [])
     if if_match:
         method = "GET" if request.method == "HEAD" else request.method
