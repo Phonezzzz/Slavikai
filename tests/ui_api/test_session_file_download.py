@@ -19,7 +19,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from multidict import MultiDict
+from multidict import CIMultiDict, MultiDict
 
 import server.http_api as http_api
 from server.http.handlers.sessions import handle_ui_session_file_download
@@ -55,6 +55,9 @@ class _FakeRequest:
         # Real aiohttp request.query is a MultiDict (getall); the
         # canonical query helper requires that surface.
         self.query = MultiDict({"path": path})
+        # The download helper reads the Range header off the real
+        # request surface (getall); no range declared here.
+        self.headers = CIMultiDict()
 
     def get(self, key: str, default=None):
         if key == "principal_id":
