@@ -1211,9 +1211,7 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
         if isinstance(audio_filename_raw, str) and audio_filename_raw.strip():
             audio_filename = audio_filename_raw.strip()
         part_content_types = part.headers.getall("Content-Type", [])
-        part_content_type = (
-            part_content_types[0] if len(part_content_types) == 1 else None
-        )
+        part_content_type = part_content_types[0] if len(part_content_types) == 1 else None
         if isinstance(part_content_type, str) and part_content_type.strip():
             audio_content_type = part_content_type.strip()
         chunks: list[bytes] = []

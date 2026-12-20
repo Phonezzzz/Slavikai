@@ -398,8 +398,10 @@ def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Respo
         fetch_site = None
         origin_raw = None
         ambiguous = True
-    foreign = ambiguous or fetch_site in _FOREIGN_FETCH_SITES or (
-        origin_raw is not None and not _is_same_origin(origin_raw, request.host)
+    foreign = (
+        ambiguous
+        or fetch_site in _FOREIGN_FETCH_SITES
+        or (origin_raw is not None and not _is_same_origin(origin_raw, request.host))
     )
     if mutating and not foreign:
         attested = fetch_site == "same-origin" or (
