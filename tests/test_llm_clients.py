@@ -546,6 +546,67 @@ def test_xai_web_search_substring_names_are_not_evidence(monkeypatch) -> None:
     assert result.web_search_evidence.tool_call_seen is False
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        ["web_search"],
+        ["web_search_call"],
+        [{"type": "web_search_call"}],
+        [{"name": "web_search_calls"}],
+        ["code_interpreter", {"type": "web_search"}],
+        {"web_search": True},
+        {"web_search_calls": ["call-1"]},
+        {"web_search": {"calls": 1}},
+        # A zero/false entry must not veto a later positive entry.
+        {"web_search": 0, "web_search_calls": 2},
+        {"web_search": False, "web_search_calls": 1},
+    ],
+)
+def test_xai_web_search_list_and_dict_usage_evidence(monkeypatch, usage) -> None:
+    def fake_post(url, json, headers, timeout, allow_redirects):
+        del url, json, headers, timeout, allow_redirects
+        return _mock_response({"output_text": "answer", "server_side_tool_usage": usage})
+
+    monkeypatch.setattr("llm.xai_brain.requests.post", fake_post)
+    config = ModelConfig(provider="xai", model="xai-model", web_search_enabled=True)
+    brain = XAiBrain(api_key="test-key", default_config=config)
+
+    result = brain.generate([LLMMessage(role="user", content="latest")])
+
+    assert result.web_search_evidence is not None
+    assert result.web_search_evidence.executed is True
+    assert result.web_search_evidence.tool_call_seen is True
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        [],
+        ["not_web_search"],
+        [{"type": "web_search_disabled"}],
+        [{"name": "code_interpreter"}],
+        {"web_search_calls": 0},
+        {"web_search": False},
+        {"web_search_calls": []},
+        {"web_search": {}},
+    ],
+)
+def test_xai_web_search_empty_usage_is_not_evidence(monkeypatch, usage) -> None:
+    def fake_post(url, json, headers, timeout, allow_redirects):
+        del url, json, headers, timeout, allow_redirects
+        return _mock_response({"output_text": "answer", "server_side_tool_usage": usage})
+
+    monkeypatch.setattr("llm.xai_brain.requests.post", fake_post)
+    config = ModelConfig(provider="xai", model="xai-model", web_search_enabled=True)
+    brain = XAiBrain(api_key="test-key", default_config=config)
+
+    result = brain.generate([LLMMessage(role="user", content="latest")])
+
+    assert result.web_search_evidence is not None
+    assert result.web_search_evidence.executed is False
+    assert result.web_search_evidence.tool_call_seen is False
+
+
 def test_xai_web_search_without_evidence_marks_not_executed(monkeypatch) -> None:
     def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout

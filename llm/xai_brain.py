@@ -175,14 +175,17 @@ def _xai_server_side_usage_seen(data: dict[str, JSONValue]) -> bool:
         for key, value in usage_raw.items():
             if not _xai_tool_name_matches(key):
                 continue
+            # Any positive entry is evidence; a zero/false/empty
+            # entry does not veto a later positive one.
             if isinstance(value, bool):
-                return value
-            if isinstance(value, int | float):
-                return value > 0
-            if isinstance(value, list):
-                return len(value) > 0
-            if isinstance(value, dict):
-                return len(value) > 0
+                if value:
+                    return True
+            elif isinstance(value, int | float):
+                if value > 0:
+                    return True
+            elif isinstance(value, list | dict):
+                if len(value) > 0:
+                    return True
     if isinstance(usage_raw, list):
         for item in usage_raw:
             if _xai_tool_name_matches(item):

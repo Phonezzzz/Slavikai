@@ -484,6 +484,12 @@ Slice 101 (2026-12-20): aint без апострофа в _policy_polarity
 отрицает наравне с остальными сокращениями; граница слова
 по-прежнему не даёт saint/paint флипнуть полярность.
 
+Slice 102 (2026-12-20): list- и dict-формы xAI
+server_side_tool_usage закреплены тестами как evidence web_search
+(строка, type/name записи, положительное значение); нулевая/false/
+пустая запись в dict больше не veto-ит позднюю положительную, а
+пустой usage evidence не даёт.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
