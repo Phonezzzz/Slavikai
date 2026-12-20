@@ -9,6 +9,7 @@ otherwise, including a host without Podman binaries.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -541,6 +542,41 @@ def test_stop_owned_confirms_engine_stop_and_returns_typed_confirmation(
     monkeypatch.setattr(RootlessPodmanProfile, "control", failed_stop)
     assert profile.stop_owned(prepared) is False
 
+    def warned_stop(
+        self: RootlessPodmanProfile, args: list[str], *, timeout: float = 15
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(list(args))
+        if args[0] == "inspect":
+            payload = json.dumps([running if len(calls) == 1 else exited]).encode()
+            return subprocess.CompletedProcess(args, 0, payload, b"")
+        if args[0] == "stop":
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                b"",
+                b'level=warning msg="StopSignal SIGTERM failed to stop container; '
+                b'resorting to SIGKILL"',
+            )
+        raise AssertionError(f"unexpected engine call: {args}")
+
+    calls.clear()
+    monkeypatch.setattr(RootlessPodmanProfile, "control", warned_stop)
+    assert profile.stop_owned(prepared) is True
+    assert [args[0] for args in calls] == ["inspect", "stop", "inspect"]
+
+    def still_running_stop(
+        self: RootlessPodmanProfile, args: list[str], *, timeout: float = 15
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[0] == "inspect":
+            payload = json.dumps([running]).encode()
+            return subprocess.CompletedProcess(args, 0, payload, b"")
+        if args[0] == "stop":
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        raise AssertionError(f"unexpected engine call: {args}")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "control", still_running_stop)
+    assert profile.stop_owned(prepared) is False
+
 
 # --- executor lifecycle through the fake engine -----------------------------
 
@@ -627,6 +663,263 @@ def _stub_lifecycle(
         "core.workspace_process_execution._collect", lambda *args, **kwargs: attached
     )
     return events
+
+
+def _process_inspect_record(
+    profile: RootlessPodmanProfile, prepared: PreparedProcessContainer
+) -> dict[str, object]:
+    return {
+        "Id": prepared.container_id,
+        "Name": prepared.name,
+        "Image": QUALIFIED_PYTHON_IMAGE,
+        "OCIRuntime": "runc",
+        "State": {"Status": "created", "Running": False, "Pid": 0},
+        "Config": {
+            "WorkingDir": prepared.working_dir,
+            "User": f"{profile.uid}:{profile.gid}",
+            "Cmd": list(prepared.argv),
+            "Tty": False,
+            "OpenStdin": False,
+            "AttachStdin": False,
+            "Entrypoint": None,
+            "Volumes": None,
+            "Labels": {
+                "slavikai.workspace.operation": prepared.name,
+                "slavikai.process.id": prepared.process_id,
+            },
+            "Env": [
+                "PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "container=podman",
+                "GPG_KEY=7169605F62C751356D054A26A821E680E5FA6305",
+                "PYTHON_VERSION=3.12.16",
+                "PYTHON_SHA256=b5796915dc45ff745cfb4e990a7e7c93d6f546328a102ce31448d69ebc37575c",
+                "LANG=C.UTF-8",
+                "HOME=/tmp/home",
+            ],
+        },
+        "HostConfig": {
+            "NetworkMode": "none",
+            "PortBindings": {},
+            "PublishAllPorts": False,
+            "Privileged": False,
+            "ReadonlyRootfs": True,
+            "PidMode": "private",
+            "IpcMode": "private",
+            "UTSMode": "private",
+            "CgroupMode": "private",
+            "UsernsMode": "private",
+            "Devices": [],
+            "CapAdd": [],
+            "GroupAdd": [],
+            "VolumesFrom": None,
+            "Links": None,
+            "Memory": 268435456,
+            "PidsLimit": 64,
+            "SecurityOpt": ["no-new-privileges"],
+            "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
+            "AutoRemove": False,
+            "LogConfig": {"Type": "none"},
+            "Tmpfs": {"/tmp": "rw,nosuid,nodev,noexec,size=32m,rprivate,tmpcopyup"},
+        },
+        "Mounts": [
+            {
+                "Type": "bind",
+                "Source": str(prepared.bounded.engine_root),
+                "Destination": "/workspace",
+                "RW": True,
+                "Propagation": "rprivate",
+                "Options": ["nosuid", "nodev", "rbind"],
+            }
+        ],
+        "EffectiveCaps": None,
+        "BoundingCaps": None,
+    }
+
+
+def test_create_process_container_builds_qualified_argv_and_verifies_effective_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, bounded = _bounded_stage(tmp_path)
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda self: None)
+    process_profile = QualifiedProcessProfile("smoke", (OK_CMD,))
+    process_id = "a" * 32
+    container_id = "c" * 64
+    name = f"slavikai-workspace-{process_id}"
+    expected_prepared = PreparedProcessContainer(
+        container_id,
+        name,
+        bounded,
+        process_id,
+        OK_CMD,
+        "sub",
+        "/workspace/sub",
+        process_profile.profile_id,
+        process_profile.revision,
+        profile.revision,
+    )
+    record = _process_inspect_record(profile, expected_prepared)
+    calls: list[list[str]] = []
+
+    def control(
+        self: RootlessPodmanProfile, args: list[str], *, timeout: float = 15
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(list(args))
+        if args[0] == "create":
+            return subprocess.CompletedProcess(args, 0, (container_id + "\n").encode(), b"")
+        if args[0] == "inspect":
+            return subprocess.CompletedProcess(args, 0, json.dumps([record]).encode(), b"")
+        raise AssertionError(f"unexpected engine call: {args}")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "control", control)
+    prepared = profile.create_process_container(
+        bounded,
+        OK_CMD,
+        cwd="sub",
+        process_profile=process_profile,
+        process_id=process_id,
+    )
+    assert prepared == expected_prepared
+    assert len(calls) == 2
+    assert calls[0] == [
+        "create",
+        "--name",
+        name,
+        "--label",
+        f"slavikai.workspace.operation={name}",
+        "--label",
+        f"slavikai.process.id={process_id}",
+        "--pull=never",
+        "--log-driver=none",
+        "--network=none",
+        "--pid=private",
+        "--ipc=private",
+        "--uts=private",
+        "--userns=keep-id",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,noexec,size=32m",
+        "--pids-limit=64",
+        "--memory=256m",
+        "--workdir=/workspace/sub",
+        "--env=HOME=/tmp/home",
+        "--http-proxy=false",
+        "--image-volume=ignore",
+        "--mount",
+        f"type=bind,src={bounded.engine_root},dst=/workspace,rw,nosuid,nodev",
+        QUALIFIED_PYTHON_IMAGE,
+        *OK_CMD,
+    ]
+    assert calls[1] == ["inspect", container_id]
+
+
+def test_create_process_container_discards_container_when_effective_spec_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, bounded = _bounded_stage(tmp_path)
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda self: None)
+    process_profile = QualifiedProcessProfile("smoke", (OK_CMD,))
+    process_id = "b" * 32
+    container_id = "d" * 64
+    expected = PreparedProcessContainer(
+        container_id,
+        f"slavikai-workspace-{process_id}",
+        bounded,
+        process_id,
+        OK_CMD,
+        ".",
+        "/workspace",
+        process_profile.profile_id,
+        process_profile.revision,
+        profile.revision,
+    )
+    record = _process_inspect_record(profile, expected)
+    host = record["HostConfig"]
+    assert isinstance(host, dict)
+    host["ReadonlyRootfs"] = False
+    calls: list[list[str]] = []
+
+    def control(
+        self: RootlessPodmanProfile, args: list[str], *, timeout: float = 15
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(list(args))
+        if args[0] == "create":
+            return subprocess.CompletedProcess(args, 0, (container_id + "\n").encode(), b"")
+        if args[0] == "inspect":
+            return subprocess.CompletedProcess(args, 0, json.dumps([record]).encode(), b"")
+        if args[0] == "rm":
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        raise AssertionError(f"unexpected engine call: {args}")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "control", control)
+    with pytest.raises(WorkspaceUnavailable, match="differs from qualified profile"):
+        profile.create_process_container(
+            bounded,
+            OK_CMD,
+            cwd=".",
+            process_profile=process_profile,
+            process_id=process_id,
+        )
+    assert [args[0] for args in calls] == ["create", "inspect", "rm"]
+    assert calls[-1] == ["rm", "--force", "--time=1", "--ignore", container_id]
+
+
+def test_verify_created_process_accepts_and_rejects_effective_spec_mismatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, prepared = _prepared_for_identity(tmp_path)
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda self: None)
+    valid = _process_inspect_record(profile, prepared)
+    calls: list[list[str]] = []
+    active: dict[str, object] = {"record": valid}
+
+    def control(
+        self: RootlessPodmanProfile, args: list[str], *, timeout: float = 15
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps([active["record"]]).encode(), b"")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "control", control)
+    profile.verify_created_process(prepared)
+    assert calls == [["inspect", prepared.container_id]]
+
+    def mutated(path: tuple[str | int, ...], value: object) -> dict[str, object]:
+        candidate: object = json.loads(json.dumps(valid))
+        target = candidate
+        for key in path[:-1]:
+            target = target[key]  # type: ignore[index]
+        target[path[-1]] = value  # type: ignore[index]
+        assert isinstance(candidate, dict)
+        return candidate
+
+    cases = [
+        ("working_dir", mutated(("Config", "WorkingDir"), "/workspace/other")),
+        ("process_label", mutated(("Config", "Labels", "slavikai.process.id"), "b" * 32)),
+        ("cmd", mutated(("Config", "Cmd"), list(OTHER_CMD))),
+        ("image", mutated(("Image",), QUALIFIED_COMMAND_IMAGE)),
+        ("read_only", mutated(("HostConfig", "ReadonlyRootfs"), False)),
+        ("network", mutated(("HostConfig", "NetworkMode"), "bridge")),
+        ("caps", mutated(("HostConfig", "CapAdd"), ["NET_RAW"])),
+        ("mount", mutated(("Mounts", 0, "Source"), str(tmp_path))),
+    ]
+    for name, record in cases:
+        active["record"] = record
+        with pytest.raises(WorkspaceUnavailable, match="differs from qualified profile"):
+            profile.verify_created_process(prepared)
+        assert calls[-1] == ["inspect", prepared.container_id], name
+
+
+def test_running_identity_uses_prepared_profile_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, prepared = _prepared_for_identity(tmp_path)
+    profile = replace(profile, command_revision="command-rev")
+    prepared = replace(prepared, profile_revision="command-rev")
+    record = _process_record(prepared=prepared, status="running", running=True, pid=os.getpid())
+    monkeypatch.setattr(RootlessPodmanProfile, "json_control", lambda self, args: [record])
+    identity = profile.running_identity(prepared)
+    assert identity.engine_revision == "command-rev"
 
 
 def test_execute_process_happy_path_returns_handle_and_releases_stage(
@@ -739,6 +1032,36 @@ def test_execute_process_timeout_with_unconfirmed_removal_is_unknown_and_retaine
     assert outcome.retained_stage is not None
     assert outcome.container_id == "c" * 64
     assert outcome.retained_operation == f"slavikai-workspace-{outcome.process_id}"
+    assert outcome.handle is not None and outcome.handle.state == "unknown"
+    assert pool.released_unpublished == []
+
+
+def test_execute_process_timeout_without_confirmed_stop_is_unknown_and_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _workspace_, _profile, pool, executor, process_profile, binding = _executor_fixture(
+        tmp_path, monkeypatch
+    )
+    from core.workspace_process_execution import _AttachedCapture
+
+    events = _stub_lifecycle(
+        monkeypatch,
+        attached=_AttachedCapture(b"", b"", None, "workspace_process_timeout"),
+        finished_exit=None,
+        stop=False,
+        remove=True,
+    )
+    outcome = executor.execute_process(
+        binding, SLEEP_CMD, process_profile=process_profile, timeout=1
+    )
+    assert events["calls"] == ["stop", "remove"]
+    assert outcome.state == "unknown"
+    assert outcome.reason_code == "workspace_process_timeout"
+    assert outcome.execution_started is True
+    assert outcome.publication == "retained"
+    assert outcome.retained_stage is not None
+    assert outcome.container_id is None
+    assert outcome.retained_operation is None
     assert outcome.handle is not None and outcome.handle.state == "unknown"
     assert pool.released_unpublished == []
 

@@ -1092,7 +1092,7 @@ class RootlessPodmanProfile:
         return EngineProcessIdentity(
             prepared.container_id,
             prepared.name,
-            self.revision,
+            prepared.profile_revision,
             host_pid=pid,
             start_ticks=start_ticks,
             cgroup_path=cgroup_path,
@@ -1103,7 +1103,7 @@ class RootlessPodmanProfile:
         try:
             self._owned_record(prepared)
             result = self.control(["stop", "--time", "1", prepared.container_id])
-            if result.returncode != 0 or result.stderr:
+            if result.returncode != 0:
                 return False
             record = self._owned_record(prepared)
             status = _required_field(record, "State", "Status")
