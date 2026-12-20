@@ -497,6 +497,12 @@ Slice 103 (2026-12-20): policy trigger детерминированного
 фабрикует policy claim с искажённым rule ("hing about emoji").
 Настоящие триггеры и "правило:"/"rule:" не изменены.
 
+Slice 104 (2026-12-20): front matter skill-кандидата пишется
+настоящим YAML-дампом вместо ручной интерполяции: production title
+всегда содержит ": " ("Unknown request: ...", "Tool error: ..."),
+plain scalar с ": " не парсился, fingerprint/cooldown кандидата
+после рестарта не читался и кандидат переписывал себя.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

@@ -134,3 +134,31 @@ def test_duplicate_fingerprint_lines_do_not_claim_cooldown(tmp_path: Path) -> No
 
     fresh_writer = SkillCandidateWriter(candidates_dir=candidates_dir, now=lambda: fixed_time)
     assert fresh_writer.write_once("key", draft) is not None
+
+
+def test_candidate_front_matter_parses_with_colon_title(tmp_path: Path) -> None:
+    # Production titles always contain ": " ("Unknown request: ...",
+    # "Tool error: ..."); unquoted YAML plain scalars with ": " do not
+    # parse, so the fingerprint/cooldown identity was unreadable after
+    # a restart and every such candidate rewrote itself.
+    fixed_time = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
+    candidates_dir = tmp_path / "skills" / "_candidates"
+    draft = CandidateDraft(
+        title="Unknown request: сделай: что-нибудь #срочно",
+        reason="unknown_request",
+        requests=["сделай: что-нибудь"],
+        patterns=["сделай: что-нибудь"],
+        entrypoints=["unknown"],
+        expected_behavior=["do something"],
+        risk="low",
+        notes=["error=boom: bad"],
+    )
+    writer = SkillCandidateWriter(
+        candidates_dir=candidates_dir, now=lambda: fixed_time, cooldown_seconds=3600
+    )
+    path = writer.write_once("key-a", draft)
+    assert path is not None
+    fresh_writer = SkillCandidateWriter(
+        candidates_dir=candidates_dir, now=lambda: fixed_time, cooldown_seconds=3600
+    )
+    assert fresh_writer.write_once("key-b", draft) is None

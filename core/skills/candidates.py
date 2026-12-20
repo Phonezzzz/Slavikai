@@ -161,22 +161,30 @@ def suggest_patterns(text: str, *, limit: int = 3) -> list[str]:
 def _render_candidate(draft: CandidateDraft, timestamp: str, fingerprint: str) -> str:
     notes = draft.notes or []
     notes_lines = [f"- {line}" for line in notes] if notes else ["- none"]
+    # Front matter через настоящий YAML-дамп: production title всегда
+    # содержит ": " ("Unknown request: ..."), а plain scalar с ": "
+    # не парсится — fingerprint/cooldown после рестарта не читался.
+    front_matter = yaml.safe_dump(
+        {
+            "id": f"candidate-{timestamp}",
+            "version": "0.0.0",
+            "title": draft.title,
+            "risk": draft.risk,
+            "created_at": timestamp,
+            "fingerprint": fingerprint,
+            "entrypoints": draft.entrypoints,
+            "patterns": draft.patterns,
+            "requires": [],
+            "tests": [],
+            "status": "candidate",
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    ).rstrip("\n")
     return "\n".join(
         [
             "---",
-            f"id: candidate-{timestamp}",
-            "version: 0.0.0",
-            f"title: {draft.title}",
-            f"risk: {draft.risk}",
-            f"created_at: {timestamp}",
-            f"fingerprint: {fingerprint}",
-            "entrypoints:",
-            *_format_list(draft.entrypoints),
-            "patterns:",
-            *_format_list(draft.patterns),
-            "requires: []",
-            "tests: []",
-            "status: candidate",
+            front_matter,
             "---",
             "",
             "# Candidate Skill Draft",
