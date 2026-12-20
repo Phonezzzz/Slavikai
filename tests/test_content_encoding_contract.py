@@ -27,7 +27,8 @@ is a typed 400 ``content_decoding_failed`` from the one JSON
 body reader, and the one multipart reader (STT) keeps its typed
 refusal the same way.  ``br``/``zstd`` never reach the gate: the
 aiohttp parser refuses them before auth with its own bare 400 --
-the parser seam, honestly outside this class.  Document/static
+the parser seam, honestly outside this typed class (its headers
+still carry the shared contract).  Document/static
 surfaces are outside the class; unmatched paths keep 404/405.
 
 Auth, effects-disabled, unknown-query, unexpected-body, Accept

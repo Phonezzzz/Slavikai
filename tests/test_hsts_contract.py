@@ -19,9 +19,11 @@ a deployment decision, not an application default).  On plain
 HTTP the header is absent so local development does not pin
 itself (user agents ignore HSTS over insecure transport anyway),
 and a handler-set value never survives in either direction.
-Scope limit, same as the other security headers: aiohttp answers
-HTTP parser errors before routing, without the hook; a
-whole-ingress guarantee belongs to the reverse proxy.
+Scope limit: aiohttp answers HTTP parser errors before routing,
+without the hook; those carry the shared header contract via
+handle_error, but the error request has no parsed headers, so
+behind the TLS proxy the forwarded scheme is unknown there and
+HSTS is not invented on parser errors (direct TLS still pins).
 """
 
 from __future__ import annotations

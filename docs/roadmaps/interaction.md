@@ -1903,6 +1903,48 @@ whole-ingress за reverse proxy; DOT P3 по #556 (`run.goal` приватны�
 `deployment.health_readiness` v49 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Тридцать девятый срез.** Заголовок-контракт на parser-error
+ответах aiohttp — названный остаток всех срезов заголовков
+безопасности (1, 28–38). Malformed HTTP до маршрутизации
+отвечался мимо `Application._handle`: `on_response_prepare` не
+применялся, ответ нёс стандартный `Server` с версиями
+Python/aiohttp и ни одного security-заголовка. Теперь приложение
+служится через подклассы без monkeypatch:
+`_SlavikApplication._make_handler` возвращает
+`_SecurityHeadersServer` (protocol factory, зеркалит
+`Server.__call__` с его failsafe), тот создаёт
+`_SecurityHeadersRequestHandler`, чей `handle_error` после
+построения ответа aiohttp применяет ту же одну точку контракта
+`_apply_security_headers` (выделена из хука: Server без версий,
+CSP/COOP/CORP/COEP/framing/Permissions-Policy/Referrer-Policy/
+nosniff) плюс `Cache-Control: no-store` (у parser error нет
+классифицированного пути, ответ-ошибка не хранится). Статус,
+тело, force-close и лог — семантика aiohttp без изменений, debug
+traceback не включается; `run_app`/`AppRunner`/`TCPSite` идут
+через тот же `_make_handler`, shutdown — наследованный
+`Server.shutdown`. Тем же override классом закрыты остальные
+ответы мимо хука: unhandled-exception 500 и handler-timeout 504.
+Честная граница HSTS: error request parser-ошибки строится без
+распарсенных заголовков, поэтому за TLS-прокси forwarded scheme
+там неизвестен и pin не выдумывается (прямой TLS пинит через
+`request.secure`; 500/504 с распарсенным запросом пинят как
+обычно). Доказано сырым сокетом против реального сервера на
+ephemeral port: восемь классов parser-ошибок (bad method,
+malformed request line/header, header без двоеточия, oversized
+header, дубль `Content-Length`, `br` на headers-complete, bad
+HTTP version) — статус 400 сохранён, версий Python/aiohttp в
+ответе нет, заголовки равны контракту живого ответа приложения
+(значения в тесте не дублируются); red на базе зафиксирован
+(`Server: Python/3.12 aiohttp/3.13.3`, заголовков нет).
+Guard-тест пинит seam aiohttp (сигнатура `handle_error`,
+`_make_handler`, `Server.__call__`, проводка классов), чтобы
+апгрейд, сдвинувший internals, падал тестом, а не молчаливым
+leak-ом. Честный остаток: ошибки, которые reverse proxy
+генерирует сам и которые не доходят до процесса, — его seam;
+`style-src 'unsafe-inline'`, внешние markdown-картинки.
+Claim `deployment.health_readiness` v50 остаётся partial:
+судьба shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -46,8 +46,8 @@ auth and routing, with its own bare 400 naming the coding; a
 body that does not decode under its declared coding can fail
 the same way when it arrives in the same segment as the
 headers, before dispatch (the same parser seam as duplicate
-Content-Length and malformed request lines; a
-whole-ingress guarantee is the reverse proxy's to provide).
+Content-Length and malformed request lines; the body stays
+aiohttp's plain 400, the headers carry the shared contract).
 What reaches the gate or a body reader is always judged
 typed.  Document and static-asset surfaces are
 outside the class, and unmatched paths keep the router's

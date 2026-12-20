@@ -12,9 +12,14 @@ from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from aiohttp import web
+from aiohttp.abc import AbstractAccessLogger
+from aiohttp.web_log import AccessLogger
+from aiohttp.web_protocol import RequestHandler
+from aiohttp.web_request import BaseRequest
+from aiohttp.web_server import Server
 
 from config.computer_backend_config import resolve_computer_backend_config
 from config.http_server_config import (
@@ -63,7 +68,10 @@ from server.http.common.auth import _legacy_owner_principal_aliases, _owner_prin
 from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.desktop_health import DesktopHealthReader
-from server.http.common.effective_https import request_is_effectively_https
+from server.http.common.effective_https import (
+    headers_are_effectively_https,
+    request_is_effectively_https,
+)
 from server.http.common.host_diag import HostDiagReader
 from server.http.common.host_processes import HostProcessesReader
 from server.http.common.idempotency import IdempotencyStore
@@ -185,7 +193,7 @@ _PERMISSIONS_POLICY = (
 )
 
 
-async def _response_security_headers(request: web.Request, response: web.StreamResponse) -> None:
+def _apply_security_headers(response: web.StreamResponse, *, effectively_https: bool) -> None:
     """Neutral Server header plus anti-framing / nosniff on every response.
 
     aiohttp's default Server header fingerprints the runtime stack
@@ -309,12 +317,15 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     survive; a handler CSP keeps its other directives, only the
     forced directives are rewritten.
 
-    Registered via on_response_prepare so error responses from the
+    Applied from on_response_prepare so error responses from the
     router/middleware, redirects, static assets and streams are
-    covered too. Scope limit: aiohttp answers HTTP parser errors
-    (malformed requests) before routing, without this hook, so those
-    keep the defaults - a whole-ingress guarantee would need the
-    reverse proxy in front to set them.
+    covered, and from _SecurityHeadersRequestHandler.handle_error
+    for the answers aiohttp builds before routing (HTTP parser
+    errors) or outside Application._handle (unhandled-exception
+    500, handler-timeout 504), which never reach the hook. This
+    function is the single point both paths share; the only
+    whole-ingress remainder is errors the reverse proxy in front
+    generates itself, which never reach this process.
     """
     response.headers["Server"] = "SlavikAI"
     response.headers["X-Frame-Options"] = "DENY"
@@ -329,7 +340,7 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     # value never survives -- removed on plain HTTP, replaced by
     # the single contract value on effective HTTPS.
     response.headers.popall("Strict-Transport-Security", None)
-    if request_is_effectively_https(request):
+    if effectively_https:
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
@@ -372,6 +383,102 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
             response.headers.add("Content-Security-Policy", "; ".join(directives))
 
 
+async def _response_security_headers(request: web.Request, response: web.StreamResponse) -> None:
+    """on_response_prepare adapter for _apply_security_headers."""
+    _apply_security_headers(response, effectively_https=request_is_effectively_https(request))
+
+
+class _SecurityHeadersRequestHandler(RequestHandler):
+    """RequestHandler whose pre-routing errors carry the contract.
+
+    aiohttp answers HTTP parser errors (malformed request
+    line/headers, bad method, oversized header, duplicate
+    Content-Length, unsupported content-encoding at
+    headers-complete) and unhandled handler failures (500, and
+    504 on handler timeout) through handle_error, bypassing
+    Application._handle and therefore on_response_prepare: those
+    answers used to fingerprint the runtime in Server and skip
+    every security header. The override lets aiohttp build the
+    response exactly as before -- status, body, force-close and
+    logging are upstream semantics, debug tracebacks stay off --
+    then applies the one shared header contract plus
+    Cache-Control: no-store (a parser error has no classified
+    path, and an error answer must never be stored). Setting
+    Server here also stops aiohttp prepare from adding its
+    versioned default. HSTS follows the shared effective-HTTPS
+    judgement on what is known: for parser errors aiohttp
+    builds the error request without parsed headers, so behind
+    the TLS proxy the forwarded scheme is unknown and no pin
+    is invented (direct TLS still pins via request.secure);
+    500/504 requests are fully parsed and pin as usual.
+    """
+
+    def handle_error(
+        self,
+        request: BaseRequest,
+        status: int = 500,
+        exc: BaseException | None = None,
+        message: str | None = None,
+    ) -> web.StreamResponse:
+        response = super().handle_error(request, status, exc, message)
+        _apply_security_headers(
+            response,
+            effectively_https=headers_are_effectively_https(request.secure, request.headers),
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+class _SecurityHeadersServer(Server):
+    """Server (protocol factory) creating the contract handler.
+
+    Mirrors aiohttp Server.__call__ including its failsafe: if a
+    custom handler argument is rejected, retry with only the
+    arguments upstream itself keeps. The seam (Server.__call__
+    creating the per-connection RequestHandler, handle_error
+    building every pre-routing answer) is pinned by
+    tests/test_parser_error_headers_contract.py so an aiohttp
+    upgrade that moves it fails a test instead of silently
+    leaking the fingerprint again.
+    """
+
+    def __call__(self) -> _SecurityHeadersRequestHandler:
+        try:
+            return _SecurityHeadersRequestHandler(self, loop=self._loop, **self._kwargs)
+        except TypeError:
+            kwargs = {k: v for k, v in self._kwargs.items() if k in ["debug", "access_log_class"]}
+            return _SecurityHeadersRequestHandler(self, loop=self._loop, **kwargs)
+
+
+class _SlavikApplication(web.Application):
+    """Application serving through _SecurityHeadersServer.
+
+    _make_handler is where aiohttp turns the application into
+    the Server the runner hands to TCPSite (and whose shutdown
+    AppRunner.cleanup awaits); run_app/AppRunner/TCPSite all go
+    through it, so this one override wires the contract handler
+    into every serving path without monkeypatching. Upstream
+    still validates, freezes and assembles the handler
+    arguments; only the Server class changes.
+    """
+
+    def _make_handler(
+        self,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+        access_log_class: type[AbstractAccessLogger] = AccessLogger,
+        **kwargs: Any,
+    ) -> Server:
+        server = super()._make_handler(loop=loop, access_log_class=access_log_class, **kwargs)
+        return _SecurityHeadersServer(
+            server.request_handler,
+            request_factory=server.request_factory,
+            handler_cancellation=server.handler_cancellation,
+            loop=server._loop,
+            **server._kwargs,
+        )
+
+
 # API surfaces carrying principal-scoped data: the browser UI API,
 # the Bearer automation lane and the /slavik diagnostics lane.
 _PRIVATE_API_PREFIXES = ("/ui/api/", "/v1/", "/slavik/")
@@ -402,9 +509,9 @@ async def _private_api_cache_header(request: web.Request, response: web.StreamRe
     duplicate headers collapse into that single value, and the
     per-view ``Vary`` pairs are untouched. Non-API responses
     (UI index, static assets, /healthz with its own explicit
-    directive) are not modified. Scope limit: aiohttp answers
-    HTTP parser errors before routing, without this hook -- the
-    same whole-ingress seam as the Server header above.
+    directive) are not modified. Parser errors never reach this
+    hook; _SecurityHeadersRequestHandler puts no-store on them
+    directly (no classified path exists for them).
     """
     path = classification_path(request.path)
     if path not in _PRIVATE_API_PATHS and not path.startswith(_PRIVATE_API_PREFIXES):
@@ -593,7 +700,7 @@ def create_app(
     )
     config_max_bytes = max_request_bytes or DEFAULT_MAX_REQUEST_BYTES
     resolved_auth_config = auth_config or resolve_http_auth_config()
-    app = web.Application(
+    app = _SlavikApplication(
         router=ClientIntentUrlDispatcher(),
         client_max_size=config_max_bytes,
         middlewares=[

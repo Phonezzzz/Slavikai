@@ -29,7 +29,8 @@ existence does not leak), and a cross-site mutation still refuses 403
 ``invalid_origin`` even when the method is also wrong.  No CORS is
 invented: ``OPTIONS`` is a typed 405 naming the allowed methods.
 HTTP parser errors are answered by aiohttp before routing, without
-middleware -- the same whole-ingress seam as the ``Server`` header.
+middleware; they keep aiohttp's plain body but carry the shared
+security-header contract (see _SecurityHeadersRequestHandler).
 """
 
 from __future__ import annotations

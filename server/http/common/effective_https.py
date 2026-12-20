@@ -24,6 +24,8 @@ not sent back over plain HTTP.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from aiohttp import web
 
 
@@ -36,5 +38,15 @@ def request_is_effectively_https(request: web.Request) -> bool:
     that element are tolerated; anything else (``http``, garbage,
     an empty first element, no header) is not HTTPS.
     """
-    forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip()
-    return request.secure or forwarded_proto.lower() == "https"
+    return headers_are_effectively_https(request.secure, request.headers)
+
+
+def headers_are_effectively_https(secure: bool, headers: Mapping[str, str]) -> bool:
+    """The same judgement from the raw facts, without a Request.
+
+    Parser-error answers are built before routing from a
+    ``BaseRequest``; the HSTS decision for them must be this one
+    predicate, not a second copy of the forwarded-proto rule.
+    """
+    forwarded_proto = headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip()
+    return secure or forwarded_proto.lower() == "https"

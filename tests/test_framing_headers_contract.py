@@ -108,8 +108,10 @@ forced directives above are rewritten, in every CSP header the
 handler set (browsers intersect several CSP headers, so none may be
 dropped or left weaker). Scope limit,
 same as the Server header: aiohttp answers HTTP parser errors before
-routing, without the hook; a whole-ingress guarantee belongs to the
-reverse proxy.
+routing, without the hook -- those now carry the same contract via
+_SecurityHeadersRequestHandler.handle_error (pinned by
+tests/test_parser_error_headers_contract.py); only errors the
+reverse proxy generates itself remain outside this process.
 """
 
 from __future__ import annotations
