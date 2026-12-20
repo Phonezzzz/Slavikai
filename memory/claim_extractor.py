@@ -326,7 +326,7 @@ def _policy_polarity(trigger: str, value: str, prefix: str = "") -> str:
     inner_negation = bool(
         re.search(
             r"(?:\bне\b|\bбез\b|\bникогда\b|\bнельзя\b|\bnever\b|\bno\b|"
-            r"\bnot\b|\bwithout\b|\b(?:do|does|is|are|wo|ca|should|would|could|did|has|have|must|need)n['\u2019]?t\b|does\s+not|\bdo\s+not\b|\bневажн\w*|\bненужн\w*|\bнеобязательн\w*|\bлишн\w*|\boptional\b|\bunnecessary\b|\birrelevant\b|\bain['\u2019]t\b)",
+            r"\bnot\b|\bwithout\b|\b(?:do|does|is|are|wo|ca|should|would|could|did|has|have|must|need)n['\u2019]?t\b|\bdoes\s+not\b|\bdo\s+not\b|\bневажн\w*|\bненужн\w*|\bнеобязательн\w*|\bлишн\w*|\boptional\b|\bunnecessary\b|\birrelevant\b|\bain['\u2019]t\b)",
             lower,
         )
     )

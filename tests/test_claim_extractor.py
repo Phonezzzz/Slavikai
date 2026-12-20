@@ -344,6 +344,9 @@ def test_policy_contractions_need_word_boundary() -> None:
     # "leave out" is an avoid marker only as whole words, not in "output".
     assert not _only_key("remember: rule: leave output as is").startswith("policy:negative")
     assert _only_key("remember: rule: leave out emoji").startswith("policy:negative")
+    # "does not" negates only as whole words, not inside "does nothing".
+    assert not _only_key("remember: rule: safety does nothing").startswith("policy:negative")
+    assert _only_key("remember: rule: safety does not matter").startswith("policy:negative")
 
 
 def test_policy_conservative_minting() -> None:

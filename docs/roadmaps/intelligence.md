@@ -465,6 +465,9 @@ canonical: char-обрезка могла оставить частичное п
 last_hints_used/meta называют только подсказки, реально попавшие
 в слот. Векторные и workspace выдержки остаются char-обрезаемыми.
 
+Slice 98 (2026-12-20): \bdoes\s+not\b в _policy_polarity —
+"does nothing" больше не читается как отрицание (residual Slice 94).
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
