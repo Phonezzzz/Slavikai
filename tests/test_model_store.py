@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -268,3 +269,41 @@ def test_load_model_configs_rejects_double_bom(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         load_model_configs(path)
+
+
+def test_load_model_configs_logs_present_but_corrupt_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "model.json"
+    path.write_text('{"main": {"provider": "a", "api_key": "s3cr3t-value",}', encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="SlavikAI.ModelConfig"):
+        with pytest.raises(ValueError):
+            load_model_configs(path)
+    assert "present but unusable" in caplog.text
+    assert "JSONDecodeError" in caplog.text
+    assert "s3cr3t-value" not in caplog.text
+
+
+def test_load_model_configs_log_does_not_name_unknown_keys(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "model.json"
+    path.write_text(
+        json.dumps({"s3cr3t-key-name": {"provider": "a", "model": "m"}}), encoding="utf-8"
+    )
+    with caplog.at_level(logging.WARNING, logger="SlavikAI.ModelConfig"):
+        with pytest.raises(ValueError, match="unknown model config file keys"):
+            load_model_configs(path)
+    assert "present but unusable" in caplog.text
+    assert "s3cr3t-key-name" not in caplog.text
+
+
+def test_load_model_configs_missing_and_empty_stay_silent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    empty = tmp_path / "model.json"
+    empty.write_text("{}", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="SlavikAI.ModelConfig"):
+        assert load_model_configs(tmp_path / "missing.json") is None
+        assert load_model_configs(empty) is None
+    assert caplog.records == []

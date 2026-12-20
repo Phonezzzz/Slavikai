@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,8 @@ from config.private_json import write_private_json
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 
 MODEL_CONFIG_PATH = Path("config/model_config.json")
+
+logger = logging.getLogger("SlavikAI.ModelConfig")
 
 
 def model_config_to_dict(config: ModelConfig) -> dict[str, Any]:
@@ -82,18 +85,30 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
     if not path.exists():
         return None
-    data = json.loads(
-        path.read_text(encoding="utf-8-sig"),
-        object_pairs_hook=_object_without_duplicates,
-    )
-    if not isinstance(data, dict):
-        raise ValueError("model config file must contain an object")
-    unknown = set(data) - {"main"}
-    if unknown:
-        raise ValueError(f"unknown model config file keys: {sorted(unknown)}")
-    if "main" in data:
-        return model_config_from_dict(data["main"])
-    return None
+    try:
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_object_without_duplicates,
+        )
+        if not isinstance(data, dict):
+            raise ValueError("model config file must contain an object")
+        unknown = set(data) - {"main"}
+        if unknown:
+            raise ValueError(f"unknown model config file keys: {sorted(unknown)}")
+        if "main" in data:
+            return model_config_from_dict(data["main"])
+        return None
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        # Callers degrade to "no saved config"; without this signal a
+        # corrupt file is indistinguishable from a missing one and the
+        # route silently stays observe-only. Type only: the message
+        # may name operator keys, values must never reach the log.
+        logger.warning(
+            "model config file %s is present but unusable (%s); treating as no saved model config",
+            path,
+            type(exc).__name__,
+        )
+        raise
 
 
 def save_model_configs(main: ModelConfig | None, path: Path = MODEL_CONFIG_PATH) -> None:
