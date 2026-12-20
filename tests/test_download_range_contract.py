@@ -410,7 +410,11 @@ def test_if_range_conditions_the_resume_on_the_started_version(tmp_path: Path) -
                 for validator in (
                     '"stale-validator"',
                     f"W/{etag}",
+                    # All three HTTP-date spellings a recipient
+                    # must parse (RFC 9110 section 5.6.7).
                     "Wed, 01 Jan 2025 00:00:00 GMT",
+                    "Wednesday, 01-Jan-25 00:00:00 GMT",
+                    "Wed Jan  1 00:00:00 2025",
                 ):
                     stale = await client.get(
                         url, headers={"Range": "bytes=2-5", "If-Range": validator}
@@ -484,6 +488,16 @@ def test_malformed_and_duplicate_if_range_are_typed_400(tmp_path: Path) -> None:
                 # C long: a malformed validator, never a 500.
                 "Wed, 01 Jan 999999999999999999999999 00:00:00 GMT",
                 "Wed, 99 Jan 2025 00:00:00 GMT",
+                "Wed, 30 Feb 2025 00:00:00 GMT",
+                # A valid date followed by junk is not a validator:
+                # the stdlib date parser alone is a prefix parser
+                # and would accept both of these (and a second date
+                # folded into the same header by a proxy).
+                "Wed, 01 Jan 2025 00:00:00 GMT junk",
+                "Wed, 01 Jan 2025 00:00:00 GMT, Thu, 02 Jan 2025 00:00:00 GMT",
+                "01 Jan 2025 00:00:00 GMT",
+                "Wed, 01 Jan 2025 00:00 GMT",
+                "Wed, 01 Jan 2025 00:00:00 +0000",
             ):
                 for headers in (
                     {"Range": "bytes=0-1", "If-Range": validator},

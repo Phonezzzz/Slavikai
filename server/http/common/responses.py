@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
@@ -180,6 +181,20 @@ def _parse_byte_range(value: str, length: int) -> tuple[int, int]:
     return (first, length - 1 if last is None else min(last, length - 1))
 
 
+# The three HTTP-date spellings a recipient must parse (RFC 9110
+# section 5.6.7): IMF-fixdate, RFC 850 and asctime.  Full-match
+# only -- a date followed by anything else is not a validator.
+_DAY_NAME = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+_DAY_NAME_L = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+_TIME_OF_DAY = r"[0-9]{2}:[0-9]{2}:[0-9]{2}"
+_HTTP_DATE = re.compile(
+    rf"(?:{_DAY_NAME}, [0-9]{{2}} {_MONTH} [0-9]{{4}} {_TIME_OF_DAY} GMT"
+    rf"|{_DAY_NAME_L}, [0-9]{{2}}-{_MONTH}-[0-9]{{2}} {_TIME_OF_DAY} GMT"
+    rf"|{_DAY_NAME} {_MONTH} (?:[0-9]{{2}}| [0-9]) {_TIME_OF_DAY} [0-9]{{4}})"
+)
+
+
 class _InvalidIfRange(ValueError):
     """The If-Range header declares no honourable validator."""
 
@@ -223,15 +238,18 @@ def _if_range_matches(value: str, etag: str) -> bool:
         raise _InvalidIfRange("bad entity-tag")
     if weak:
         raise _InvalidIfRange("bad weak entity-tag")
-    try:
-        parsed = parsedate_to_datetime(declared)
-    except (TypeError, ValueError, OverflowError):
-        # OverflowError: a year with unbounded digits overflows the
-        # C long inside the date parser -- a malformed validator,
-        # not a server error.
-        raise _InvalidIfRange("not an entity-tag or HTTP-date") from None
-    if parsed is None:
+    if _HTTP_DATE.fullmatch(declared) is None:
         raise _InvalidIfRange("not an entity-tag or HTTP-date")
+    try:
+        # The grammar above bounds every field, so this only judges
+        # calendar validity (day 99, 30 February) -- a malformed
+        # validator, not a server error.  parsedate_to_datetime
+        # alone would be a prefix parser: it accepts a valid date
+        # followed by junk, including a second date a proxy folded
+        # into the same header.
+        parsedate_to_datetime(declared)
+    except (TypeError, ValueError, OverflowError):
+        raise _InvalidIfRange("not an entity-tag or HTTP-date") from None
     return False
 
 
