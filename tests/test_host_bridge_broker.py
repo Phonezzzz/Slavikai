@@ -266,7 +266,8 @@ def _raw_broker_frame(env: _Env, payload: dict[str, object]) -> dict[str, object
 
 
 def test_parse_broker_env() -> None:
-    assert parse_broker_env({}) is False
+    # Default-on (§9.3 proven 2026-12-19/20): unset means enforced.
+    assert parse_broker_env({}) is True
     assert parse_broker_env({BROKER_ENV_VAR: "enforced"}) is True
     assert parse_broker_env({BROKER_ENV_VAR: "disabled"}) is False
     with pytest.raises(BridgeConfigError):
@@ -635,6 +636,9 @@ def test_confined_worker_without_broker_still_refuses_spawn_surfaces(
     env = _Env(tmp_path)
     proc_env = dict(env.env)
     proc_env[CONFINEMENT_ENV_VAR] = "enforced"
+    # Broker default-on: the "not enabled" refusal is now the
+    # explicit opt-out path.
+    proc_env[BROKER_ENV_VAR] = "disabled"
     completed = subprocess.run(
         [sys.executable, "-m", "host_bridge"],
         env=proc_env,
@@ -646,6 +650,31 @@ def test_confined_worker_without_broker_still_refuses_spawn_surfaces(
     assert completed.returncode == 2
     assert "broker not enabled" in completed.stderr
     assert not env.worker_socket.exists()
+
+
+def test_broker_default_on_absent_refuses_worker_start(tmp_path: Path) -> None:
+    # Both flags unset (default-on) and no broker running: the
+    # worker refuses startup typed, never serves unconfined.
+    env = _Env(tmp_path)
+    proc_env = dict(env.env)
+    proc_env.pop(CONFINEMENT_ENV_VAR, None)
+    proc_env.pop(BROKER_ENV_VAR, None)
+    completed = subprocess.run(
+        [sys.executable, "-m", "host_bridge"],
+        env=proc_env,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 2
+    assert "broker" in completed.stderr
+    # The socket file was bound before the broker connect, but
+    # nothing serves on it after the typed refusal.
+    with pytest.raises((ConnectionRefusedError, FileNotFoundError)):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(2.0)
+            conn.connect(str(env.worker_socket))
 
 
 def test_broker_enabled_but_absent_refuses_worker_start(tmp_path: Path) -> None:

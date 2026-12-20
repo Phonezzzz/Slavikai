@@ -4,11 +4,14 @@ First slice of ``docs/refinement/e03-t11-daemon-fs-boundary-design.md``
 §9.1: the worker (today's daemon minus spawn surfaces) can apply a
 narrow Landlock ruleset to itself plus a seccomp ban on new
 outbound socket calls (connect/sendto/sendmsg) and path-based
-metadata syscalls Landlock does not restrict. Confinement is opt-in only
-(``SLAVIK_HOST_BRIDGE_CONFINEMENT=enforced``); the default path is
-unchanged, and enabling it while process profiles or a desktop
-section are configured refuses startup typed until the broker slice
-(§9.2) exists — desktop/process spawn is never silently degraded.
+metadata syscalls Landlock does not restrict. Confinement is ON by
+default since the §9.3 owner-live check proved the split boundary
+(2026-12-19/20); opting out is explicit
+(``SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled``) and an invalid value is
+a config error. With confinement on, configured process profiles or
+a desktop section require the broker (§9.2, also default-on) —
+desktop/process spawn is never silently degraded, and unavailable
+Landlock refuses startup typed (fail-closed, design §8).
 
 Grant matrix (design §5.1), deliberately narrower than the union a
 common boundary would need (§3):
@@ -290,16 +293,17 @@ class ConfinementState:
 
 
 def parse_confinement_env(env: Mapping[str, str]) -> bool:
-    """Parse the explicit opt-in flag; invalid values are config errors.
+    """Parse the confinement flag; invalid values are config errors.
 
-    Unset means disabled (the default path of this slice). The only
-    accepted values are ``enforced`` and ``disabled`` — anything else
+    Unset means ENFORCED: confinement is default-on since the §9.3
+    owner-live proof (2026-12-19/20). Opting out is explicit
+    (``disabled``); ``enforced`` stays accepted. Anything else
     (``1``, ``true``, a typo) refuses startup instead of silently
     running unconfined or confined by accident.
     """
     raw = env.get(CONFINEMENT_ENV_VAR)
     if raw is None:
-        return False
+        return True
     value = raw.strip()
     if value == _CONFINEMENT_ENFORCED:
         return True

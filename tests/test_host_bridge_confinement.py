@@ -1,7 +1,8 @@
 """Worker confinement + broker contract (E03-T11 split, slice 1).
 
 Design: docs/refinement/e03-t11-daemon-fs-boundary-design.md §5/§9.1.
-Confinement is opt-in; the default daemon path is unchanged. The
+Confinement+broker are default-on since the §9.3 owner-live proof;
+opting out is explicit (``=disabled``). The
 real-Landlock integration runs in a subprocess against isolated tmp
 roots/socket/home — never against the owner's live session.
 """
@@ -146,11 +147,12 @@ def test_grant_matrix_requires_socket_dir(tmp_path: Path) -> None:
         build_grant_matrix(registry)
 
 
-# --- opt-in parsing -----------------------------------------------------
+# --- default-on / opt-out parsing ---------------------------------------
 
 
 def test_parse_confinement_env() -> None:
-    assert parse_confinement_env({}) is False
+    # Default-on (§9.3 proven 2026-12-19/20): unset means enforced.
+    assert parse_confinement_env({}) is True
     assert parse_confinement_env({CONFINEMENT_ENV_VAR: "disabled"}) is False
     assert parse_confinement_env({CONFINEMENT_ENV_VAR: "enforced"}) is True
     for bad in ("1", "true", "yes", "", "ENFORCED", "on"):
@@ -262,6 +264,9 @@ def _main_with_registry(
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     (tmp_path / "run").mkdir(exist_ok=True)
     monkeypatch.setenv(CONFINEMENT_ENV_VAR, env_value)
+    # Broker is default-on too; these refusal tests exercise the
+    # explicit broker opt-out path, so disable it explicitly.
+    monkeypatch.setenv("SLAVIK_HOST_BRIDGE_BROKER", "disabled")
     monkeypatch.setattr(entry, "load_registry", lambda **kwargs: registry)
     return main()
 
@@ -285,6 +290,51 @@ def test_main_refuses_invalid_confinement_value(
 ) -> None:
     registry = _registry(tmp_path)
     assert _main_with_registry(tmp_path, monkeypatch, registry, "yes") == 2
+
+
+def test_main_default_on_refuses_when_broker_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Both flags unset = confinement+broker default-on. No broker
+    # socket exists in the isolated runtime dir, so startup refuses
+    # typed (fail-closed) instead of serving unconfined.
+    import host_bridge.__main__ as entry
+
+    registry = _registry(tmp_path, has_process_profiles=True)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    (tmp_path / "run").mkdir(exist_ok=True)
+    monkeypatch.delenv(CONFINEMENT_ENV_VAR, raising=False)
+    monkeypatch.delenv("SLAVIK_HOST_BRIDGE_BROKER", raising=False)
+    monkeypatch.setattr(entry, "load_registry", lambda **kwargs: registry)
+    assert main() == 2
+    assert "broker" in capsys.readouterr().err
+
+
+def test_main_explicit_opt_out_reaches_daemon_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both flags explicitly disabled: main() must get past the
+    # confinement/broker gates (daemon construction is stubbed to a
+    # typed refusal so the test never serves).
+    import host_bridge.__main__ as entry
+
+    registry = _registry(tmp_path, has_process_profiles=True)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    (tmp_path / "run").mkdir(exist_ok=True)
+    monkeypatch.setenv(CONFINEMENT_ENV_VAR, "disabled")
+    monkeypatch.setenv("SLAVIK_HOST_BRIDGE_BROKER", "disabled")
+    monkeypatch.setattr(entry, "load_registry", lambda **kwargs: registry)
+    seen: dict[str, object] = {}
+
+    class _StubDaemon:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            seen.update(kwargs)
+            raise BridgeConfigError("stub: construction reached")
+
+    monkeypatch.setattr(entry, "HostBridgeDaemon", _StubDaemon)
+    assert main() == 2
+    assert seen["worker_confinement"] is False
+    assert seen["broker_client"] is None
 
 
 def test_daemon_refuses_confinement_with_desktop_service(tmp_path: Path) -> None:
@@ -344,7 +394,7 @@ def _capabilities(tmp_path: Path, *, confinement: bool) -> dict[str, object]:
         thread.join(timeout=2.0)
 
 
-def test_capabilities_report_confinement_disabled_by_default(tmp_path: Path) -> None:
+def test_capabilities_report_confinement_disabled_when_opted_out(tmp_path: Path) -> None:
     result = _capabilities(tmp_path, confinement=False)
     assert result["confinement"] == "disabled"
 
@@ -841,6 +891,9 @@ def _daemon_e2e_env(
             "PYTHONPATH": str(_REPO_ROOT),
             CONFIG_ENV_VAR: str(config),
             CONFINEMENT_ENV_VAR: "enforced",
+            # Broker is default-on; this e2e is the confined fs-only
+            # worker, so opt the broker out explicitly.
+            "SLAVIK_HOST_BRIDGE_BROKER": "disabled",
         }
     )
     return env, socket_path, home, rw_root

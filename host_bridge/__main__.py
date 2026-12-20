@@ -35,14 +35,15 @@ def main() -> int:
         # Roots config is read once at startup; changing roots requires
         # a daemon restart (no protocol surface for roots, E03-T04).
         registry = load_registry(env=os.environ, socket_dir=socket_path.parent)
-        # Worker confinement opt-in (E03-T11 split §9.1): explicit
-        # env flag, invalid value is a config error. Default off;
-        # enabling by default waits for the broker slice and the
-        # owner-live check (§9.2/§9.3).
+        # Worker confinement (E03-T11 split §9.1): DEFAULT-ON since
+        # the §9.3 owner-live proof (2026-12-19/20); explicit opt-out
+        # SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled, invalid value is a
+        # config error, unavailable Landlock refuses startup typed.
         worker_confinement = parse_confinement_env(os.environ)
-        # Broker opt-in (E03-T11 split §9.2): explicit env flag,
-        # invalid value is a config error. The broker is a separate
-        # user service; the worker connects before restrict.
+        # Broker (E03-T11 split §9.2): also DEFAULT-ON, explicit
+        # opt-out SLAVIK_HOST_BRIDGE_BROKER=disabled. The broker is a
+        # separate user service; the worker connects before restrict
+        # and an unavailable broker refuses startup (fail-closed).
         broker_enabled = parse_broker_env(os.environ)
     except BridgeConfigError as exc:
         print(f"host-bridge: {exc}", file=sys.stderr)

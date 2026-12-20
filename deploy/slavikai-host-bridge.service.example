@@ -48,27 +48,32 @@
 # devices controller is delegated to the user slice; enabling them
 # must re-run the probe (tests/test_host_bridge_systemd.py).
 #
-# Split boundary (E03-T11 §9.2, opt-in): with
-#   Environment=SLAVIK_HOST_BRIDGE_CONFINEMENT=enforced
-#   Environment=SLAVIK_HOST_BRIDGE_BROKER=enforced
-# this worker Landlock/seccomp-confines itself after startup and
-# routes every spawn (CUL, gdbus, process profiles, systemctl,
-# cgroup.kill) through the separate broker user service
-# (deploy/slavikai-host-bridge-broker.service.example, start it
-# BEFORE this unit). Confined + configured spawn surfaces without
-# the broker refuse startup typed. Default (both unset) is the
-# unconfined daemon. Default-on waits for the owner-live check
-# (§9.3).
+# Split boundary (E03-T11 §9.2, DEFAULT-ON since the §9.3 owner-live
+# proof 2026-12-19/20): with both flags unset this worker
+# Landlock/seccomp-confines itself after startup and routes every
+# spawn (CUL, gdbus, process profiles, systemctl, cgroup.kill)
+# through the separate broker user service
+# (deploy/slavikai-host-bridge-broker.service.example). The Wants=
+# below pulls the broker unit in and After= orders it first; an
+# unavailable broker or unavailable Landlock refuses startup typed
+# (fail-closed, design §8) — there is no silent unconfined fallback.
+# Explicit opt-out only:
+#   Environment=SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled
+#   Environment=SLAVIK_HOST_BRIDGE_BROKER=disabled
+# (confined + configured spawn surfaces with the broker disabled
+# still refuse startup typed).
 #
 # The OS-level filesystem isolation the T09 ticket originally asked
 # for ("daemon has no access to forbidden roots" as a physical
-# property) is NOT provided by this file: the filesystem boundary
-# stays in daemon code (RootsRegistry + fs.py). See ROADMAP.md §E03-T09
-# (open architectural gap, carried into T11 acceptance).
+# property) is NOT provided by this file: it comes from the worker's
+# own Landlock/seccomp restrict (default-on, above), not from unit
+# mount directives. The broker itself has no OS FS boundary — the
+# named §5.4 exception (see the broker example).
 
 [Unit]
 Description=SlavikAI Owner Host Bridge (AF_UNIX daemon)
-After=default.target
+After=default.target slavikai-host-bridge-broker.service
+Wants=slavikai-host-bridge-broker.service
 
 [Service]
 Type=simple

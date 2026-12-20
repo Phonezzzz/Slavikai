@@ -29,9 +29,14 @@ confinement); confined + profiles/desktop с broker больше не
 отказываются на старте, без broker — прежний typed отказ, дефолт без
 opt-in не изменён. Смерть broker — typed недоступность desktop/process
 при живом fs/diag, reconnect нет (цена seccomp-запрета connect).
-Broker без OS FS-границы — честное исключение §5.4. Confinement по
-умолчанию не включён: default-on только после owner-live §9.3 со
-свежим согласием Owner, claim остаётся `partial`, T11 acceptance не
+Broker без OS FS-границы — честное исключение §5.4. Owner-live §9.3
+завершён (прогоны 2026-12-19 и 2026-12-20, детали ниже): confinement
+и broker включены по умолчанию, opt-out только явный
+(`SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled` /
+`SLAVIK_HOST_BRIDGE_BROKER=disabled`), недоступные Landlock/broker —
+typed отказ старта (fail-closed §8). Claim остаётся `partial`
+(broker без OS FS-границы, verified-flag семантического клика не
+получен, GUI separation вне split design), T11 acceptance не
 заявляется.
 
 **Owner-live §9.3, первый прогон 2026-12-19 (частично proven).**
@@ -110,6 +115,25 @@ dispatch; CUL portal mapping отказ — typed `coordinate_unmapped`.
 Офлайн тесты на оба класса; live-повтор двух пунктов и default-on —
 только после merge и proven (визуальное подтверждение Owner
 отдельно), до этого claim partial и default-on не заявляется.
+
+**Финальный live 2026-12-20 ~02:08 EET на main `8609a085`, откат
+полный — §9.3 proven в объёме чеклиста.** Indicator: Owner у экрана
+видел окно/pill (подтвердил в чате 02:06–02:09, счётчик и скриншоты
+видел); программно `indicator_observed=true`,
+`announced_before_dispatch=true`, `observed_before_return=true`,
+`first_observed_ms=-320/-306`. Semantic click: эффект по счётчику
+3 (Owner сам) → 4 → 5 → 6; verified flag НЕ получен (focused window
+changed after action) — verified-click не заявляется, остаток назван.
+Password `click_at`: `password_field` hard deny до dispatch
+(ambiguous geometry, A19), input не отправлялся. Ранее proven
+19.12 вечером: targeted screenshot по реальному `window_id`, spill
+relay, password click/set_text deny; первый прогон 19.12: enforced
+старт, health, STOP settlement, restart/`live_handles`, отказ вне
+матрицы. После этого confinement+broker включены по умолчанию
+(default-on PR), opt-out явный `=disabled`, fail-closed при
+недоступных Landlock/broker. Остатки честно: broker без OS
+FS-границы (§5.4), verified-flag клика, GUI separation вне split,
+T11 acceptance не заявляется, claim `partial`.
 
 ## 1. Цель и фактическое состояние
 
@@ -648,9 +672,11 @@ namespace-префикса unit-а. Исходные вопросы сохран
    click+indicator, password-role, spill, STOP CUL и process target-а,
    restart worker-а и broker-а по отдельности. Только после неё
    confinement включается по умолчанию и claim называет доказанное и
-   исключение по §5.4. Первый прогон 2026-12-19 — частично proven
-   (статус и fix-pass в шапке); остаток — повторная узкая проверка
-   четырёх пунктов со свежим согласием Owner по чеклисту:
+   исключение по §5.4. **Выполнена: прогоны 2026-12-19 (первый +
+   вечерний повтор) и финальный 2026-12-20 на `8609a085` — чеклист
+   proven в названном объёме (статус, evidence и остатки в шапке);
+   confinement+broker default-on, opt-out явный.** Исторический
+   чеклист повторной проверки:
    - targeted screenshot/click/activate по реальному `window_id`
      из discovery (> `2**31-1`, если такой выпадет): запрос доходит
      до backend, кадр/эффект подтверждаются, чужой/закрытый id —

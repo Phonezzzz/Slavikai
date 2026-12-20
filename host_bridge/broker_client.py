@@ -52,16 +52,19 @@ _DEFAULT_TIMEOUT_S: Final[float] = 30.0
 
 
 def parse_broker_env(env: Mapping[str, str]) -> bool:
-    """Parse the explicit broker opt-in; invalid values are config errors.
+    """Parse the broker flag; invalid values are config errors.
 
-    Unset means disabled (the default path is unchanged). Only
-    ``enforced``/``disabled`` are accepted, mirroring the confinement
-    flag: a typo refuses startup instead of silently running with or
-    without the broker.
+    Unset means ENFORCED: the broker is default-on alongside worker
+    confinement since the §9.3 owner-live proof (2026-12-19/20), so
+    a missing/unreachable broker refuses worker startup typed
+    (fail-closed, design §8) instead of silently serving spawn
+    surfaces unconfined. Opting out is explicit (``disabled``);
+    only ``enforced``/``disabled`` are accepted, mirroring the
+    confinement flag.
     """
     raw = env.get(BROKER_ENV_VAR)
     if raw is None:
-        return False
+        return True
     value = raw.strip()
     if value == _BROKER_ENFORCED:
         return True

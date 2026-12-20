@@ -5342,6 +5342,12 @@ def test_live_crash_recovery_whole_tree(
         "XDG_CONFIG_HOME": str(home / ".config"),
     }
     env.pop("SLAVIK_HOST_BRIDGE_CONFIG", None)
+    # Confinement+broker are default-on; this crash-recovery test
+    # exercises the unconfined daemon path (the split boundary has
+    # its own e2e), so opt both out explicitly — otherwise the
+    # daemon would refuse startup for the absent broker.
+    env["SLAVIK_HOST_BRIDGE_CONFINEMENT"] = "disabled"
+    env["SLAVIK_HOST_BRIDGE_BROKER"] = "disabled"
     # The daemon's scopes carry the namespace of its socket
     # directory (runtime_dir / "slavikai").
     namespace = scope_namespace_for(runtime_dir / "slavikai")

@@ -16,12 +16,16 @@
 # owner's UID (never root) and loads the same host-bridge.json config
 # as the worker (desktop pin, process profiles).
 #
-# Start order: broker BEFORE the worker. The worker connects before
-# its Landlock/seccomp restrict (SLAVIK_HOST_BRIDGE_CONFINEMENT=
-# enforced + SLAVIK_HOST_BRIDGE_BROKER=enforced in the worker unit);
-# broker death makes desktop/process capabilities typed-unavailable
-# in the worker while fs/diag keep serving, and there is no
-# reconnect — restart the worker after restarting the broker.
+# Start order: broker BEFORE the worker (the worker unit Wants=
+# this unit and is After= it). Confinement+broker are DEFAULT-ON in
+# the worker since the §9.3 owner-live proof (2026-12-19/20): the
+# worker connects before its Landlock/seccomp restrict and refuses
+# startup typed if this broker is unavailable (fail-closed); opting
+# out is explicit (SLAVIK_HOST_BRIDGE_BROKER=disabled in the worker
+# unit). Broker death makes desktop/process capabilities
+# typed-unavailable in the worker while fs/diag keep serving, and
+# there is no reconnect — restart the worker after restarting the
+# broker.
 #
 # Honest exception (design §5.4): the broker itself has NO OS FS
 # boundary. The split narrows the spawn surface to this small
@@ -32,8 +36,8 @@
 # user namespace where the spawn helper's unshare fails EPERM (see
 # slavikai-host-bridge.service.example).
 #
-# Enabling confinement+broker by default waits for the owner-live
-# check (§9.3); until then both flags are explicit opt-ins.
+# Install BOTH units: with the worker default-on, a worker without
+# this broker unit refuses to start (by design, not a bug).
 
 [Unit]
 Description=SlavikAI Owner Host Bridge broker (split-boundary spawn surface)

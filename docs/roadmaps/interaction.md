@@ -212,11 +212,23 @@ point->node неоднозначен, отказал portal mapping). Офлай
 (agent+tool закрытый набор, ожидание наблюдения + dwell, evidence
 `indicator_announced_before_dispatch`) и fail-closed password
 геометрия click_at + coordinate mapping валидация/typed
-`coordinate_unmapped` до dispatch. Claim
-`runtime.host_bridge.daemon` v42, по-прежнему partial: узкий
-live-повтор двух пунктов по стоящему согласию Owner, включение
-confinement по умолчанию только после proven (включая визуальное
-подтверждение indicator) и T11 acceptance остаются открытыми.
+`coordinate_unmapped` до dispatch. Финальный owner-live §9.3
+2026-12-20 ~02:08 EET на main `8609a085`, откат полный: indicator
+proven (Owner видел окно/pill у экрана, подтвердил в чате;
+`indicator_observed=true`, `announced_before_dispatch=true`,
+`observed_before_return=true`, `first_observed_ms=-320/-306`),
+semantic click эффект по счётчику 3→4→5→6, но verified flag не
+получен (focused window changed after action) и не заявляется;
+password `click_at` — `password_field` hard deny до dispatch
+(ambiguous geometry A19), input не отправлялся. Confinement+broker
+включены по умолчанию (unset = enforced), opt-out явный
+`SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled` /
+`SLAVIK_HOST_BRIDGE_BROKER=disabled`, недоступные Landlock/broker —
+typed отказ старта (fail-closed §8), worker unit тянет broker unit
+(`Wants=`/`After=`). Claim `runtime.host_bridge.daemon` v43,
+по-прежнему partial: broker без OS FS-границы (§5.4), verified-flag
+клика, GUI separation вне split design и T11 acceptance остаются
+открытыми.
 
 **Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 

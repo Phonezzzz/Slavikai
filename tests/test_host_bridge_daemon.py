@@ -697,6 +697,11 @@ def test_main_exits_nonzero_when_sweep_fails(
         "HOME": str(tmp_path / "home"),
         "XDG_RUNTIME_DIR": str(runtime_dir),
         "PATH": f"{shim_dir}:{os.environ['PATH']}",
+        # Confinement+broker are default-on; this test exercises the
+        # orphan sweep, which runs after the broker connect, so opt
+        # both out explicitly to reach it.
+        "SLAVIK_HOST_BRIDGE_CONFINEMENT": "disabled",
+        "SLAVIK_HOST_BRIDGE_BROKER": "disabled",
     }
     (tmp_path / "home").mkdir()
     repo_root = Path(__file__).resolve().parents[1]

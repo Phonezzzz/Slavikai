@@ -685,6 +685,12 @@ def _service_properties(xdg: Path, config: Path) -> list[str]:
     props.append(f"--property=WorkingDirectory={REPO}")
     props.append(f"--property=Environment=XDG_RUNTIME_DIR={xdg}")
     props.append(f"--property=Environment=SLAVIK_HOST_BRIDGE_CONFIG={config}")
+    # Confinement+broker are default-on in the daemon; this fixture
+    # exercises the T09 unit profile only (the split boundary has
+    # its own e2e), so opt both out explicitly — otherwise the
+    # daemon refuses startup for the absent broker.
+    props.append("--property=Environment=SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled")
+    props.append("--property=Environment=SLAVIK_HOST_BRIDGE_BROKER=disabled")
     return props
 
 

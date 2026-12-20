@@ -1260,7 +1260,7 @@ class HostBridgeDaemon:
                 "profiles": profiles,
                 # Honest confinement state (E03-T11 §4.2): "enforced"
                 # only after a successful restrict + self-probe in
-                # start(); an opt-in that failed never reaches serve.
+                # start(); a failed restrict never reaches serve.
                 "confinement": ("enforced" if self._confinement_state is not None else "disabled"),
                 # Honest broker state (§9.2): "connected" only while
                 # the pre-restrict connection lives; broker death
