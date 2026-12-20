@@ -574,13 +574,16 @@ async def _document_static_cache_header(request: web.Request, response: web.Stre
     router classify as the surface they spell, the same rule the
     private-API contract applies. A 304 carries the directive
     the 200 would, so revalidation refreshes the stored policy.
-    The machine surfaces (``_private_api_cache_header``) and
-    ``/healthz`` (its own explicit directive) are not modified.
+    The machine surfaces (``_private_api_cache_header``) are not
+    modified. A ``/healthz`` success keeps its handler's explicit
+    ``no-store`` (it is neither document nor static, so it falls
+    through unclassified below), but its errors are errors like
+    any other: a respelled ``//healthz`` 404 or a ``POST /healthz``
+    405 is a heuristic-cacheable status and must not be stored
+    just because the canonical success carries its own directive.
     """
     path = classification_path(request.path)
     if path in _PRIVATE_API_PATHS or path.startswith(_PRIVATE_API_PREFIXES):
-        return
-    if path == "/healthz":
         return
     is_static = path.startswith(_STATIC_ASSETS_PREFIX)
     is_document = path in _DOCUMENT_PATHS or (path.startswith("/ui/") and not is_static)

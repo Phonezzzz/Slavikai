@@ -123,6 +123,9 @@ def test_full_downloads_advertise_ranges_and_keep_their_contract(tmp_path: Path)
             ):
                 resp = await client.get(url)
                 assert resp.status == 200, url
+                # Private representation: the strong ETag is an
+                # If-Range validator, never a storage licence.
+                assert resp.headers.get("Cache-Control") == "no-store", url
                 assert resp.headers.get("Accept-Ranges") == "bytes", url
                 assert "Content-Range" not in resp.headers, url
                 assert "attachment" in resp.headers.get("Content-Disposition", ""), url
@@ -162,6 +165,7 @@ def test_single_ranges_answer_exactly_those_bytes(tmp_path: Path) -> None:
             for header, expected, content_range in cases:
                 resp = await client.get(url, headers={"Range": header})
                 assert resp.status == 206, header
+                assert resp.headers.get("Cache-Control") == "no-store", header
                 assert resp.headers.get("Content-Range") == content_range, header
                 assert resp.headers.get("Accept-Ranges") == "bytes", header
                 assert resp.headers.get("Content-Length") == str(len(expected)), header
