@@ -248,18 +248,18 @@ def _apply_security_headers(response: web.StreamResponse, *, effectively_https: 
     same-origin`` refuses cross-origin no-cors embedding of these
     responses (the UI is served by this app; no CORS is offered
     and no cross-origin consumer exists), and
-    ``Cross-Origin-Embedder-Policy: credentialless`` closes the
-    embedder side: the audit below shows the only cross-origin
-    subresource class the document loads is external markdown
-    images, which ``require-corp`` would block outright (they
-    carry no CORP) while ``credentialless`` loads them without
-    credentials -- an image that needs the viewer's cookies on
-    its own origin breaks, honestly, and untrusted markdown
-    content stops receiving credentials it never needed. With
-    COOP ``same-origin`` the document is cross-origin isolated
-    where the browser supports the value; Safari does not
-    implement ``credentialless`` and ignores it, so there is no
-    isolation there and no breakage either. The CSP is forced as a
+    ``Cross-Origin-Embedder-Policy: require-corp`` closes the
+    embedder side: the audit below shows the document loads no
+    cross-origin subresource at all -- external markdown images,
+    the last such class, no longer auto-load (the markdown
+    renderer turns them into a click-through placeholder link;
+    only data:/blob: sources render inline), so the stricter
+    value costs nothing and a future cross-origin embed without
+    CORP/CORS fails closed instead of loading credentialless.
+    With COOP ``same-origin`` the document is cross-origin
+    isolated where the browser supports the value; Safari does
+    not implement COEP and ignores it, so there is no isolation
+    there and no breakage either. The CSP is forced as a
     whole from an audit of what the UI actually loads:
     ``default-src 'self'``; ``script-src 'self'`` (the vite bundle
     has no inline script and no eval, shiki runs on its JavaScript
@@ -274,10 +274,14 @@ def _apply_security_headers(response: web.StreamResponse, *, effectively_https: 
     CDN and this policy names no external origin);
     ``style-src 'self' 'unsafe-inline'`` (React style attributes,
     shiki span styles and Monaco's injected styles);
-    ``img-src 'self' data: blob: http: https:`` (bundled logo,
-    attachment previews and the external images react-markdown
-    renders from message markdown); ``font-src 'self' data:``
-    (the product ships no webfont; Monaco's codicon font is part
+    ``img-src 'self' data: blob:`` (bundled logo and attachment
+    previews; external images in message markdown do not
+    auto-load -- untrusted markdown must not make the viewer's
+    browser contact an arbitrary host, leak IP/UA/timing to a
+    tracking pixel, or issue cleartext requests to LAN/loopback
+    services -- the renderer shows a placeholder link instead,
+    and this directive is the second wall if that regresses);
+    ``font-src 'self' data:`` (the product ships no webfont; Monaco's codicon font is part
     of the local bundle); ``connect-src 'self'`` (fetch and the
     chat EventSource only ever call ``/ui/api``);
     ``media-src 'self' blob: data:`` (TTS playback from a blob
@@ -335,7 +339,7 @@ def _apply_security_headers(response: web.StreamResponse, *, effectively_https: 
     response.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-    response.headers["Cross-Origin-Embedder-Policy"] = "credentialless"
+    response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
     # HSTS only over effective HTTPS (see docstring): a handler
     # value never survives -- removed on plain HTTP, replaced by
     # the single contract value on effective HTTPS.
@@ -354,7 +358,7 @@ def _apply_security_headers(response: web.StreamResponse, *, effectively_https: 
         "default-src 'self'",
         "script-src 'self'",
         "style-src 'self' 'unsafe-inline'",
-        "img-src 'self' data: blob: http: https:",
+        "img-src 'self' data: blob:",
         "font-src 'self' data:",
         "connect-src 'self'",
         "media-src 'self' blob: data:",

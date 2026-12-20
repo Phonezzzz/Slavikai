@@ -1945,6 +1945,41 @@ leak-ом. Честный остаток: ошибки, которые reverse p
 Claim `deployment.health_readiness` v50 остаётся partial:
 судьба shim (TD) и внешний остаток полного восстановления.
 
+**Сороковой срез.** Внешние markdown-картинки больше не
+автозагружаются — названный остаток срезов заголовков безопасности
+(28–39). Аудит: `markdown-renderer.tsx` не имел img-override,
+react-markdown рендерил внешний `<img>` из недоверенного markdown
+сообщения (модель/tool output) как есть: браузер зрителя сам
+ходил на произвольный хост из markdown (tracking pixel — утечка
+IP/UA/timing; `http:` в `img-src` дополнительно разрешал cleartext
+запросы на LAN/loopback сервисы; same-origin относительный src —
+ambient-auth GET, который зритель не выбирал), COEP
+`credentialless` и `no-referrer` лишь ограничивали ущерб. Теперь
+inline рендерятся только `data:image` и `blob:` (сети не касаются;
+sanitize-схема и URL-transform пропущены ровно для них, компонент
+перепроверяет источник — не-картинный `data:` не рендерится ни
+картинкой, ни href), любой другой src становится placeholder-
+ссылкой с видимым до клика хостом (`noopener noreferrer`, клик —
+выбор зрителя). Forced CSP сужена второй стеной:
+`img-src 'self' data: blob:`, guard-скан `server/` на возврат
+сетевого allowance (пустой скан — fail). Cross-origin подресурсов
+у документа не осталось вовсе (script/style/font/connect/media/
+worker — self/blob/data, Monaco локальный, frame-src none),
+поэтому COEP ужесточён с `credentialless` до `require-corp`:
+будущий cross-origin embed без CORP/CORS падает закрыто. Sweep
+того же класса: markdown-ссылки — только клик с noopener, raw HTML
+не рендерится, document-viewer картинок/ссылок не строит,
+thumbnail в artifacts-sidebar никем не передаётся (default пуст) и
+теперь ещё и закрыт CSP, attachment/TTS — blob. Честный остаток:
+серверный image proxy не делается (SSRF-поверхность, отдельное
+проектирование), стилизация placeholder — `messages.css` в
+открытом #503, `style-src 'unsafe-inline'` (split elem/attr
+выигрыша не даёт: Monaco инжектит `<style>`-элементы, React/shiki
+нужны style-атрибуты — проверено заново в этом срезе), ошибки
+reverse proxy — его seam. Claim `deployment.health_readiness` v51
+остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

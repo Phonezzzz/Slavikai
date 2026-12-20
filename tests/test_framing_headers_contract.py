@@ -29,9 +29,13 @@ framing and MIME sniffing:
   is bundled locally via ``loader.config`` with vite ``?worker``
   workers, so no external origin is named); ``style-src 'self'
   'unsafe-inline'`` (React style attributes, shiki span styles and
-  Monaco's injected styles); ``img-src 'self' data: blob: http:
-  https:`` (bundled logo, attachment previews and external
-  markdown images, which react-markdown renders);
+  Monaco's injected styles); ``img-src 'self' data: blob:``
+  (bundled logo and attachment previews; external images in
+  message markdown do not auto-load -- the renderer turns them
+  into a click-through placeholder link, so untrusted markdown
+  cannot make the viewer's browser contact an arbitrary host,
+  leak IP/UA/timing to a tracking pixel, or issue cleartext
+  requests to LAN/loopback services);
   ``font-src 'self' data:`` (no webfont of our own, Monaco codicon
   from the local bundle); ``connect-src 'self'`` (fetch and the
   chat EventSource only ever call ``/ui/api``);
@@ -85,21 +89,19 @@ framing and MIME sniffing:
   ``Cross-Origin-Resource-Policy: same-origin`` (no cross-origin
   no-cors consumer may embed these responses; the UI is served by
   this app and no CORS is offered) and
-  ``Cross-Origin-Embedder-Policy: credentialless``. The audit
-  behind the value: the only cross-origin subresource class the
-  document loads is external markdown images (``img-src http:
-  https:``); script, style, font, connect, media and worker are
-  ``'self'``/blob/data (Monaco is bundled locally), and
+  ``Cross-Origin-Embedder-Policy: require-corp``. The audit
+  behind the value: the document loads no cross-origin
+  subresource at all -- script, style, font, connect, media,
+  worker and img are ``'self'``/blob/data (Monaco is bundled
+  locally, external markdown images are placeholder links), and
   ``frame-src 'none'`` means no cross-origin iframe exists to
-  refuse. ``require-corp`` would block those images outright
-  (they carry no CORP); ``credentialless`` loads them without
-  credentials instead -- an image that needs the viewer's cookies
-  on its own origin breaks, honestly, and untrusted markdown
-  content stops receiving credentials it never needed. With COOP
-  ``same-origin`` the document is cross-origin isolated where the
-  browser supports the value (Safari does not implement
-  ``credentialless`` and ignores it: no isolation there, and no
-  breakage either).
+  refuse. ``credentialless`` was the earlier value while external
+  markdown images still auto-loaded; with that class gone the
+  stricter value costs nothing and a future cross-origin embed
+  without CORP/CORS fails closed. With COOP ``same-origin`` the
+  document is cross-origin isolated where the browser supports
+  the value (Safari does not implement COEP and ignores it: no
+  isolation there, and no breakage either).
 
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
@@ -164,7 +166,7 @@ _FORCED_CSP_DIRECTIVES = [
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob: http: https:",
+    "img-src 'self' data: blob:",
     "font-src 'self' data:",
     "connect-src 'self'",
     "media-src 'self' blob: data:",
@@ -227,7 +229,7 @@ def _assert_contract(headers: object) -> None:
     assert headers.getall("Permissions-Policy", []) == [_PERMISSIONS_POLICY]
     assert headers.getall("Cross-Origin-Opener-Policy", []) == ["same-origin"]
     assert headers.getall("Cross-Origin-Resource-Policy", []) == ["same-origin"]
-    assert headers.getall("Cross-Origin-Embedder-Policy", []) == ["credentialless"]
+    assert headers.getall("Cross-Origin-Embedder-Policy", []) == ["require-corp"]
     csp = get("Content-Security-Policy") or ""
     directives = [part.strip() for part in csp.split(";") if part.strip()]
     for forced in _FORCED_CSP_DIRECTIVES:
@@ -480,3 +482,27 @@ def test_no_wasm_engine_creeps_back_into_ui_or_csp() -> None:
         if "wasm-unsafe-eval" in path.read_text(encoding="utf-8")
     ]
     assert csp_offenders == []
+
+
+def test_no_external_img_allowance_creeps_back_into_csp() -> None:
+    """img-src names no network scheme: markdown images do not load.
+
+    External images in message markdown render as a placeholder
+    link (ui/src/features/messages/markdown-renderer.tsx), so the
+    forced CSP needs no http:/https: img allowance. If a future
+    change re-adds one anywhere in server/, untrusted markdown
+    regains the tracking / LAN-request channel -- this guard fails
+    first and forces the decision to be reopened explicitly. An
+    empty scan (the directive moved) is a failure, not a pass.
+    """
+    import re
+
+    repo = Path(__file__).resolve().parents[1]
+    server = repo / "server"
+    directives = [
+        match.group(0).strip().rstrip(".,")
+        for path in sorted(server.rglob("*.py"))
+        for match in re.finditer(r"img-src[^\"`;\n]*", path.read_text(encoding="utf-8"))
+    ]
+    assert directives, "img-src scan is empty"
+    assert set(directives) == {"img-src 'self' data: blob:"}, directives
