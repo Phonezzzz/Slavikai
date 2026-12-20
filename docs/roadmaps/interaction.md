@@ -1872,6 +1872,32 @@ aiohttp до маршрутизации хук не накрывает — whole
 `deployment.health_readiness` v48 остаётся partial: судьба shim
 (TD) и внешний остаток полного восстановления.
 
+**Тридцать восьмой срез.** Убран `'wasm-unsafe-eval'` из CSP —
+последний eval-подобный allowance документа. Аудит: единственный
+потребитель wasm в UI — shiki на oniguruma-движке
+(`ui/src/features/messages/shiki-cache.ts`, файл вне открытого #503);
+`WebAssembly`/`.wasm` больше нигде в `ui/src` нет, Monaco локальный и
+wasm не требует. Shiki переведён на JavaScript regex engine
+(`createJavaScriptRegexEngine({ forgiving: true })` в обоих путях
+создания highlighter-а): паттерны грамматик, невыразимые в JS-движке,
+пропускаются вместо падения всей подсветки, plain-text fallback при
+жёсткой ошибке сохранён. Все 12 разрешённых языков в обеих темах
+доказаны тестом подсветки стилизованными span-ами (не fallback),
+собранный бандл не содержит wasm-ассетов и oniguruma. Forced CSP теперь
+`script-src 'self'` без eval/wasm allowance вообще; guard сканирует
+`ui/src` на импорт wasm-движка, его factory и прямое использование
+WebAssembly API и `server/` на литерал allowance (пустой скан — fail),
+чтобы wasm не вернулся молча без переоткрытия CSP-решения. Честный
+остаток: `style-src 'unsafe-inline'` (React style attributes, shiki
+span styles, Monaco injected styles — split на
+`style-src-elem`/`style-src-attr` выигрыша не даёт, пока Monaco инжектит
+`<style>`-элементы), внешние markdown-картинки (`img-src http: https:`,
+без credentials после COEP), ошибки парсера aiohttp до маршрутизации —
+whole-ingress за reverse proxy; DOT P3 по #556 (`run.goal` приватный
+контент) — отдельный микросрез, не смешан. Claim
+`deployment.health_readiness` v49 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

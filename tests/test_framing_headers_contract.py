@@ -21,9 +21,11 @@ framing and MIME sniffing:
   ``onSubmit``/``preventDefault`` with no ``action``, so a form can
   never post this surface's data cross-origin). The resource
   directives are forced from the same audit of what the UI actually
-  loads: ``default-src 'self'``; ``script-src 'self'
-  'wasm-unsafe-eval'`` (the vite bundle has no inline script,
-  shiki's oniguruma engine compiles its embedded wasm, and Monaco
+  loads: ``default-src 'self'``; ``script-src 'self'`` (the vite
+  bundle has no inline script and no eval, shiki runs on its
+  JavaScript regex engine -- the wasm engine compiled an embedded
+  module and was the only reason for the wasm eval allowance,
+  which is gone, so no wasm compilation is permitted -- and Monaco
   is bundled locally via ``loader.config`` with vite ``?worker``
   workers, so no external origin is named); ``style-src 'self'
   'unsafe-inline'`` (React style attributes, shiki span styles and
@@ -37,8 +39,8 @@ framing and MIME sniffing:
   ``worker-src 'self' blob:`` (Monaco's bundled workers; the
   product registers no worker or service worker of its own);
   ``frame-src 'none'`` and ``manifest-src 'none'`` (no iframe, no
-  web app manifest anywhere in the product). Inline script, eval
-  (beyond wasm compilation), arbitrary-origin connect/img-less
+  web app manifest anywhere in the product). Inline script, eval and
+  wasm compilation, arbitrary-origin connect/img-less
   exfiltration channels and framing of other documents are refused
   by this set,
 - ``X-Content-Type-Options: nosniff``,
@@ -158,7 +160,7 @@ _PERMISSIONS_POLICY = (
 
 _FORCED_CSP_DIRECTIVES = [
     "default-src 'self'",
-    "script-src 'self' 'wasm-unsafe-eval'",
+    "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: http: https:",
     "font-src 'self' data:",
@@ -437,3 +439,42 @@ def test_no_handler_sets_content_security_policy_outside_the_single_hook() -> No
     ]
     assert offenders == []
     assert "content-security-policy" in (root / hook).read_text(encoding="utf-8").lower()
+
+
+def test_no_wasm_engine_creeps_back_into_ui_or_csp() -> None:
+    """script-src carries no wasm eval allowance: nothing compiles wasm.
+
+    The only wasm consumer was shiki's wasm regex engine; it now runs
+    on the JavaScript regex engine. If a future change reintroduces
+    the wasm engine or any direct WebAssembly use in ui/src,
+    highlighting would break silently under the CSP -- this guard
+    fails first and forces the CSP decision to be reopened
+    explicitly. An empty scan (ui/src moved) is a failure, not a
+    pass. Prose mentions in comments are not code: the scan looks
+    for the import specifier, the factory name and the WebAssembly
+    API namespace, none of which a comment in this tree contains.
+    """
+    repo = Path(__file__).resolve().parents[1]
+    ui_src = repo / "ui" / "src"
+    sources = [
+        path
+        for path in sorted(ui_src.rglob("*"))
+        if path.is_file() and path.suffix in {".ts", ".tsx", ".js", ".jsx"}
+    ]
+    assert sources, "ui/src scan is empty"
+    needles = ("engine/oniguruma", "createOnigurumaEngine", "WebAssembly.")
+    offenders = [
+        str(path.relative_to(repo))
+        for path in sources
+        if any(needle in path.read_text(encoding="utf-8") for needle in needles)
+    ]
+    assert offenders == []
+    wasm_assets = [str(path.relative_to(repo)) for path in sorted(ui_src.rglob("*.wasm"))]
+    assert wasm_assets == []
+    server = repo / "server"
+    csp_offenders = [
+        str(path.relative_to(repo))
+        for path in sorted(server.rglob("*.py"))
+        if "wasm-unsafe-eval" in path.read_text(encoding="utf-8")
+    ]
+    assert csp_offenders == []

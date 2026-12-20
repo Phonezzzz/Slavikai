@@ -253,10 +253,13 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     implement ``credentialless`` and ignores it, so there is no
     isolation there and no breakage either. The CSP is forced as a
     whole from an audit of what the UI actually loads:
-    ``default-src 'self'``; ``script-src 'self'
-    'wasm-unsafe-eval'`` (the vite bundle has no inline script and
-    no eval, shiki's oniguruma engine compiles its embedded wasm,
-    and Monaco is bundled locally -- ``monaco-setup.ts`` hands the
+    ``default-src 'self'``; ``script-src 'self'`` (the vite bundle
+    has no inline script and no eval, shiki runs on its JavaScript
+    regex engine -- the wasm engine compiled an embedded module and
+    was the only reason for the wasm eval allowance, so that
+    allowance is gone and no wasm compilation is permitted at all
+    -- and Monaco is bundled locally -- ``monaco-setup.ts`` hands
+    the
     pinned ``monaco-editor`` dependency to ``@monaco-editor/loader``
     via ``loader.config`` and registers its vite ``?worker``
     workers, so no script, style or font is fetched from a public
@@ -338,7 +341,7 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     # survives.
     forced_csp = (
         "default-src 'self'",
-        "script-src 'self' 'wasm-unsafe-eval'",
+        "script-src 'self'",
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob: http: https:",
         "font-src 'self' data:",

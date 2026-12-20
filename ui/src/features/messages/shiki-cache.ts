@@ -145,11 +145,20 @@ const loadAllowedThemes = async (): Promise<ThemeRegistrationAny[]> => {
   return Promise.all(AVAILABLE_THEMES.map((key) => THEME_LOADERS[key]()));
 };
 
+// The JavaScript regex engine, not the wasm one: the wasm engine
+// compiles an embedded module, which forced 'wasm-unsafe-eval' into
+// the document CSP (script-src). The JS engine needs no wasm, so the
+// CSP is script-src 'self' with no eval allowance at all. forgiving
+// skips grammar patterns the JS engine cannot express instead of
+// failing the whole highlight; the fallback below still covers a
+// hard failure. Guard: tests/test_framing_headers_contract.py scans
+// ui/src for the wasm engine so it cannot creep back in without
+// reopening the CSP decision.
 const createViaBundledApi = async (): Promise<HighlighterLike | null> => {
   try {
-    const [coreModule, onigurumaModule] = await Promise.all([
+    const [coreModule, javascriptEngineModule] = await Promise.all([
       import('shiki/core'),
-      import('shiki/engine/oniguruma'),
+      import('shiki/engine/javascript'),
     ]);
 
     if (typeof coreModule.createBundledHighlighter !== 'function') {
@@ -159,7 +168,8 @@ const createViaBundledApi = async (): Promise<HighlighterLike | null> => {
     const factory = coreModule.createBundledHighlighter({
       langs: LANGUAGE_LOADERS,
       themes: THEME_LOADERS,
-      engine: () => onigurumaModule.createOnigurumaEngine(),
+      engine: () =>
+        javascriptEngineModule.createJavaScriptRegexEngine({ forgiving: true }),
     });
 
     return await factory({
@@ -173,9 +183,9 @@ const createViaBundledApi = async (): Promise<HighlighterLike | null> => {
 
 const createViaCoreApi = async (): Promise<HighlighterLike | null> => {
   try {
-    const [coreModule, onigurumaModule, langs, themes] = await Promise.all([
+    const [coreModule, javascriptEngineModule, langs, themes] = await Promise.all([
       import('shiki/core'),
-      import('shiki/engine/oniguruma'),
+      import('shiki/engine/javascript'),
       loadAllowedLanguages(),
       loadAllowedThemes(),
     ]);
@@ -185,7 +195,7 @@ const createViaCoreApi = async (): Promise<HighlighterLike | null> => {
     return await coreModule.createHighlighterCore({
       langs,
       themes,
-      engine: onigurumaModule.createOnigurumaEngine(),
+      engine: javascriptEngineModule.createJavaScriptRegexEngine({ forgiving: true }),
     });
   } catch {
     return null;
