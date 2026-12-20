@@ -480,6 +480,10 @@ def test_malformed_and_duplicate_if_range_are_typed_400(tmp_path: Path) -> None:
                 '"has space"',
                 "",
                 "not a date at all",
+                # Unbounded year digits overflow the date parser's
+                # C long: a malformed validator, never a 500.
+                "Wed, 01 Jan 999999999999999999999999 00:00:00 GMT",
+                "Wed, 99 Jan 2025 00:00:00 GMT",
             ):
                 for headers in (
                     {"Range": "bytes=0-1", "If-Range": validator},

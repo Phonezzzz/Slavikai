@@ -225,7 +225,10 @@ def _if_range_matches(value: str, etag: str) -> bool:
         raise _InvalidIfRange("bad weak entity-tag")
     try:
         parsed = parsedate_to_datetime(declared)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a year with unbounded digits overflows the
+        # C long inside the date parser -- a malformed validator,
+        # not a server error.
         raise _InvalidIfRange("not an entity-tag or HTTP-date") from None
     if parsed is None:
         raise _InvalidIfRange("not an entity-tag or HTTP-date")
