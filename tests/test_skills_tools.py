@@ -3,6 +3,10 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+import pytest
+import yaml
+
+from core.skills.yaml_loader import load_yaml_unique
 from skills.tools.build_manifest import build_manifest
 from skills.tools.lint_skills import lint_skills
 
@@ -315,3 +319,30 @@ def test_runtime_manifest_rejects_duplicate_ids_and_empty_list_items(
     )
     with pytest.raises(SkillManifestError, match="non-empty strings"):
         load_manifest(path, dev_mode=False)
+
+
+def test_yaml_unique_loader_merge_key_semantics() -> None:
+    # Merge keys fill defaults; explicit keys override merged ones;
+    # in a merge sequence earlier sources win.
+    assert load_yaml_unique(
+        "defaults: &d {risk: low, supporting: false}\nskill: {<<: *d, risk: high}\n"
+    ) == {
+        "defaults": {"risk": "low", "supporting": False},
+        "skill": {"risk": "high", "supporting": False},
+    }
+    assert load_yaml_unique("a: &a {x: 1}\nb: &b {x: 2, y: 3}\nc: {<<: [*a, *b]}\n")["c"] == {
+        "x": 1,
+        "y": 3,
+    }
+
+
+def test_yaml_unique_loader_rejects_duplicates_and_unhashable() -> None:
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        load_yaml_unique("risk: low\nrisk: high\n")
+    # A duplicate explicit key stays a duplicate next to a merge key.
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        load_yaml_unique("d: &d {risk: low}\ns: {<<: *d, risk: high, risk: low}\n")
+    with pytest.raises(yaml.YAMLError, match="unhashable key"):
+        load_yaml_unique("? [a, b]: 1\n")
+    with pytest.raises(yaml.YAMLError, match="merge key"):
+        load_yaml_unique("s: {<<: 5}\n")

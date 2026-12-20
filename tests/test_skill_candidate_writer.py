@@ -105,3 +105,32 @@ def test_candidate_writer_archives_on_ttl_and_limit(tmp_path: Path) -> None:
     archive = list((candidates_dir / "_archive").glob("*.md"))
     assert len(remaining) == 1
     assert archive
+
+
+def test_duplicate_fingerprint_lines_do_not_claim_cooldown(tmp_path: Path) -> None:
+    # A candidate file with two fingerprint: lines is ambiguous; the
+    # last value must not silently claim the cooldown identity.
+    fixed_time = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
+    candidates_dir = tmp_path / "skills" / "_candidates"
+    writer = SkillCandidateWriter(candidates_dir=candidates_dir, now=lambda: fixed_time)
+    draft = CandidateDraft(
+        title="Sample skill",
+        reason="unknown_request",
+        requests=["request"],
+        patterns=["sample"],
+        entrypoints=["unknown"],
+        expected_behavior=["do something"],
+        risk="low",
+        notes=["note"],
+    )
+    path = writer.write_once("key", draft)
+    assert path is not None
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    fingerprint_line = next(line for line in lines if line.startswith("fingerprint:"))
+    idx = lines.index(fingerprint_line)
+    path.write_text(
+        "".join(lines[: idx + 1] + [fingerprint_line] + lines[idx + 1 :]), encoding="utf-8"
+    )
+
+    fresh_writer = SkillCandidateWriter(candidates_dir=candidates_dir, now=lambda: fixed_time)
+    assert fresh_writer.write_once("key", draft) is not None

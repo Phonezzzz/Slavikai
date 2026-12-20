@@ -472,6 +472,14 @@ Slice 99 (2026-12-20): provider refusal — текст ответа, не тиш
 message.refusal и refusal-parts в llm/content_text.py, все chat
 brains через message_to_text, stream delta refusal -> TextDelta.
 
+Slice 100 (2026-12-20): unique-key YAML loader вынесен в
+core/skills/yaml_loader.py и общий для lint/build front matter,
+schema и fingerprint кандидатов: дублирующиеся fingerprint: строки
+больше не заявляют cooldown identity последним значением, merge
+keys (<<:) сохраняют стандартную семантику YAML (explicit
+переопределяет merged, в последовательности раньше — сильнее),
+нехешируемый ключ — чистая YAMLError вместо TypeError.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

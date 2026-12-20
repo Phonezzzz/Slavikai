@@ -14,6 +14,7 @@ import yaml
 
 from config.skills_config import SkillCandidateConfig, load_skill_candidate_config
 from core.skills.models import SkillRisk
+from core.skills.yaml_loader import load_yaml_unique
 
 DEFAULT_CANDIDATES_DIR = Path(__file__).resolve().parents[2] / "skills" / "_candidates"
 ENV_CANDIDATES_DIR = "SKILLS_CANDIDATES_DIR"
@@ -257,7 +258,7 @@ def _read_fingerprint(path: Path) -> str | None:
     if front is None:
         return None
     try:
-        data = yaml.safe_load(front)
+        data = load_yaml_unique(front)
     except yaml.YAMLError:
         return None
     if not isinstance(data, dict):
