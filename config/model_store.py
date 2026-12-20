@@ -86,6 +86,11 @@ def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
         path.read_text(encoding="utf-8-sig"),
         object_pairs_hook=_object_without_duplicates,
     )
+    if not isinstance(data, dict):
+        raise ValueError("model config file must contain an object")
+    unknown = set(data) - {"main"}
+    if unknown:
+        raise ValueError(f"unknown model config file keys: {sorted(unknown)}")
     if "main" in data:
         return model_config_from_dict(data["main"])
     return None

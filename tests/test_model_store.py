@@ -40,7 +40,7 @@ def test_load_model_configs_returns_none_for_missing_path(tmp_path: Path) -> Non
 
 def test_load_model_configs_returns_none_when_main_missing(tmp_path: Path) -> None:
     path = tmp_path / "model-without-main.json"
-    path.write_text(json.dumps({"legacy": {"provider": "local", "model": "x"}}), encoding="utf-8")
+    path.write_text(json.dumps({}), encoding="utf-8")
     assert load_model_configs(path) is None
 
 
@@ -220,6 +220,34 @@ def test_load_model_configs_rejects_duplicate_keys(tmp_path: Path, text: str) ->
     path = tmp_path / "model.json"
     path.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate model config key"):
+        load_model_configs(path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[]", '["main"]', '"main"', "123", "null", "true"],
+)
+def test_load_model_configs_rejects_non_object_top_level(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "model.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="must contain an object"):
+        load_model_configs(path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Typo route key: silently None would drop the configured route
+        # to observe-only with no signal.
+        '{"mian": {"provider": "a", "model": "m"}}',
+        '{"main": {"provider": "a", "model": "m"}, "extra": {}}',
+        '{"legacy": {"provider": "local", "model": "x"}}',
+    ],
+)
+def test_load_model_configs_rejects_unknown_top_level_keys(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "model.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown model config file keys"):
         load_model_configs(path)
 
 
