@@ -1980,6 +1980,44 @@ reverse proxy — его seam. Claim `deployment.health_readiness` v51
 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+**Сорок первый срез.** Кэш-контракт документа и статики — класс,
+который срез частного API-кэша (девятый) честно оставил вне себя:
+документ (`/`, `/workspace`, `/ui/`, `/ui/workspace`) и
+`/ui/assets/*` шли без `Cache-Control` вовсе, только с
+`ETag`/`Last-Modified` файловых ответов aiohttp, то есть
+heuristic-cacheable в обе неверные стороны. Документ называет
+hashed-чанки одной сборки: heuristic-fresh документ до
+передеплоя ссылается на файлы чанков, которых в новом `ui/dist`
+уже нет, и UI ломается до истечения heuristic lifetime; теперь
+документ хранится только с ревалидацией (`no-cache`, 304 дёшев,
+stale невозможен). Hashed-ассет (vite/rollup default
+`assets/[name]-[hash].[ext]`, `ui/vite.config.ts` паттерн имён не
+переопределяет — guard-тест) content-addressed именем, новая
+сборка — новый URL: `private, max-age=31536000, immutable`
+(`private`, потому что деплой identity-bound за Cloudflare
+Access и shared cache не должен хранить ответы дольше identity,
+которая их получила; браузерный кэш получает полную выгоду).
+Не-hashed файл в `dist/assets` не content-addressed и только
+ревалидируется. Ошибки и redirect этих поверхностей —
+`no-store`: 404 — heuristic-cacheable статус, отсутствующий чанк
+(или документ до сборки UI) не должен запиниваться мимо деплоя,
+который его чинит; respelled-пути, 404-ящиеся в роутере,
+классифицируются как поверхность, которую они пишут, тем же
+правилом, что частный API-кэш. 304 несёт ту же директиву, что
+200. Одна точка `on_response_prepare` рядом с частным API-кэшем;
+guard литерала `no-cache` в `server/` уточнён до allowlist ровно
+этого hook-а по файлу и имени функции, route-inventory guard
+ломается на новой неклассифицированной browser-поверхности.
+Честный остаток: серверный image proxy не делается (SSRF,
+отдельное проектирование), стилизация placeholder —
+`messages.css` в открытом #503, `style-src 'unsafe-inline'`
+(split elem/attr выигрыша не даёт), ошибки reverse proxy — его
+seam; сжатие статики не заявляется (identity-only контракт
+Accept-Encoding для machine-поверхностей не менялся, документ и
+статика вне того класса и по-прежнему отдаются identity).
+Claim `deployment.health_readiness` v52 остаётся partial:
+судьба shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

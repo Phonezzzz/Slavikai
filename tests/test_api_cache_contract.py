@@ -11,7 +11,9 @@ handler directive does not survive: ``no-cache`` permits storage
 (with revalidation), so the SSE streams carry
 ``no-store, no-transform`` and the hook forces ``no-store`` over
 any storage-permitting directive a handler sets on a private API
-path. Non-API responses (UI index, static assets) are untouched.
+path. Non-API responses are untouched by this contract: the
+document/static surfaces carry their own cache contract
+(``tests/test_document_static_cache_contract.py``).
 """
 
 from __future__ import annotations
@@ -130,12 +132,15 @@ def test_non_api_responses_are_untouched() -> None:
         client = TestClient(TestServer(_app()), headers=TEST_AUTH_HEADERS)
         await client.start_server()
         try:
-            # The UI index is a static shell with no principal data;
-            # its caching is a deployment concern outside this
-            # contract, and healthz keeps its own explicit no-store.
+            # The UI index is a static shell with no principal data:
+            # this contract does not force no-store on it. Its own
+            # document/static contract answers no-cache on the
+            # built document and no-store on the missing-dist error
+            # (which of the two depends on whether ui/dist is built
+            # in this checkout); healthz keeps its explicit no-store.
             index = await client.get("/ui/")
             await index.read()
-            assert index.headers.get("Cache-Control") != "no-store"
+            assert index.headers.get("Cache-Control") in {"no-cache", "no-store"}
             health = await client.get("/healthz")
             await health.read()
             assert health.headers.get("Cache-Control") == "no-store"
@@ -237,7 +242,11 @@ def test_hook_preserves_vary_and_non_api_directives() -> None:
 def test_no_weak_cache_directive_in_server_sources() -> None:
     # Guard: no handler may reintroduce a storage-permitting
     # directive; the hook would override it on private paths, but
-    # the literal itself is the regression DOT flagged on SSE.
+    # the literal itself is the regression DOT flagged on SSE. The
+    # one legitimate use is the document/static cache contract
+    # (the shell and non-hashed assets revalidate instead of
+    # heuristic-fresh storage), so exactly that hook is allowlisted
+    # by file and function name.
     offenders: list[str] = []
     server_root = Path(__file__).resolve().parents[1] / "server"
     sources = sorted(server_root.rglob("*.py"))
@@ -252,12 +261,29 @@ def test_no_weak_cache_directive_in_server_sources() -> None:
             and isinstance(node.body[0], ast.Expr)
             and isinstance(node.body[0].value, ast.Constant)
         }
+        parents: dict[int, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[id(child)] = node
+
+        def enclosing_function(node: ast.AST, parents: dict[int, ast.AST] = parents) -> str | None:
+            current: ast.AST | None = node
+            while current is not None:
+                if isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef):
+                    return current.name
+                current = parents.get(id(current))
+            return None
+
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Constant)
                 and isinstance(node.value, str)
                 and id(node) not in docstrings
                 and "no-cache" in node.value.lower()
+                and not (
+                    path.name == "app.py"
+                    and enclosing_function(node) == "_document_static_cache_header"
+                )
             ):
                 offenders.append(f"{path}:{node.lineno}")
     assert offenders == []

@@ -5,6 +5,7 @@ import fcntl
 import importlib
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -511,10 +512,11 @@ async def _private_api_cache_header(request: web.Request, response: web.StreamRe
     ``no-transform``, which the SSE streams need); conflicting
     storage directives (``public``, ``max-age``, ...) and
     duplicate headers collapse into that single value, and the
-    per-view ``Vary`` pairs are untouched. Non-API responses
-    (UI index, static assets, /healthz with its own explicit
-    directive) are not modified. Parser errors never reach this
-    hook; _SecurityHeadersRequestHandler puts no-store on them
+    per-view ``Vary`` pairs are untouched. Non-API responses are
+    not modified here: the document/static surfaces carry their
+    own contract (``_document_static_cache_header``) and
+    ``/healthz`` its own explicit directive. Parser errors
+    never reach this hook; _SecurityHeadersRequestHandler puts no-store on them
     directly (no classified path exists for them).
     """
     path = classification_path(request.path)
@@ -532,6 +534,72 @@ async def _private_api_cache_header(request: web.Request, response: web.StreamRe
         return
     response.headers.popall("Cache-Control", None)
     response.headers["Cache-Control"] = normalized
+
+
+# Document routes serving the built UI shell (classification paths:
+# repeated slashes and dot segments collapse, so ``/ui/`` and its
+# respellings classify as ``/ui``).
+_DOCUMENT_PATHS = frozenset({"/", "/workspace", "/ui", "/ui/workspace"})
+_STATIC_ASSETS_PREFIX = "/ui/assets/"
+# Vite/rollup default asset naming is ``assets/[name]-[hash].[ext]``
+# with an 8-character hash; ui/vite.config.ts overrides no
+# file-name pattern (guarded by
+# tests/test_document_static_cache_contract.py). Only a name of
+# that shape is content-addressed enough to pin.
+_HASHED_ASSET_NAME = re.compile(r"-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$")
+
+
+async def _document_static_cache_header(request: web.Request, response: web.StreamResponse) -> None:
+    """Cache contract for the document and static-asset surfaces.
+
+    These responses used to go out with no ``Cache-Control`` at
+    all, only the ``ETag``/``Last-Modified`` of aiohttp's file
+    responses -- heuristic-cacheable in both wrong directions.
+    The document names one build's hashed chunks, so a
+    heuristically fresh pre-redeploy document references chunk
+    files the new ``ui/dist`` no longer has and breaks the UI
+    until the heuristic lifetime expires; it is stored only with
+    revalidation (``no-cache``, the 304 is cheap). A hashed asset
+    is content-addressed by name -- a new build is a new URL --
+    so it is pinned ``private, max-age=31536000, immutable``:
+    ``private`` because the deployment is identity-bound behind
+    Cloudflare Access and a shared cache must not store its
+    responses past the identity that fetched them, while the
+    browser cache keeps the full benefit. A non-hashed file in
+    ``dist/assets`` is not content-addressed and only
+    revalidates. Errors and redirects are ``no-store``: 404 is a
+    heuristic-cacheable status, so a missing chunk (or a document
+    requested before the UI was built) must not be pinned past
+    the deploy that fixes it; respelled paths that 404 in the
+    router classify as the surface they spell, the same rule the
+    private-API contract applies. A 304 carries the directive
+    the 200 would, so revalidation refreshes the stored policy.
+    The machine surfaces (``_private_api_cache_header``) and
+    ``/healthz`` (its own explicit directive) are not modified.
+    """
+    path = classification_path(request.path)
+    if path in _PRIVATE_API_PATHS or path.startswith(_PRIVATE_API_PREFIXES):
+        return
+    if path == "/healthz":
+        return
+    is_static = path.startswith(_STATIC_ASSETS_PREFIX)
+    is_document = path in _DOCUMENT_PATHS or (path.startswith("/ui/") and not is_static)
+    if response.status >= 400 or (300 <= response.status < 400 and response.status != 304):
+        # Errors and redirects never store, on the classified
+        # surfaces and on unknown browser-surface paths alike
+        # (an unmatched 404 is heuristic-cacheable too).
+        value = "no-store"
+    elif is_static and _HASHED_ASSET_NAME.search(path.rsplit("/", 1)[-1]):
+        value = "private, max-age=31536000, immutable"
+    elif is_static or is_document:
+        value = "no-cache"
+    else:
+        # No other success surface exists outside the machine
+        # routes and /healthz; the route-inventory guard test
+        # fails if one appears unclassified.
+        return
+    response.headers.popall("Cache-Control", None)
+    response.headers["Cache-Control"] = value
 
 
 def _load_project_dotenv() -> None:
@@ -733,6 +801,7 @@ def create_app(
         )
     app.on_response_prepare.append(_response_security_headers)
     app.on_response_prepare.append(_private_api_cache_header)
+    app.on_response_prepare.append(_document_static_cache_header)
     app.on_response_prepare.append(accept_vary_header)
     app["auth_config"] = resolved_auth_config
     # ADR-0007 seam: explicit owner grants injected by the (future)
