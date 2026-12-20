@@ -80,3 +80,21 @@ class WorkspaceFileBudget:
 
     limit: int
     touched_paths: frozenset[str]
+
+
+class ProcessProfileNotAllowlisted(WorkspaceUnavailable):
+    """Процессный профиль не входит в доверенный набор executor'а."""
+
+    reason_code: ClassVar[str] = "process_profile_not_allowlisted"
+
+
+class ProcessCommandNotAllowlisted(WorkspaceUnavailable):
+    """argv не входит в allowlist доверенного процессного профиля."""
+
+    reason_code: ClassVar[str] = "process_command_not_allowlisted"
+
+
+class ProcessCwdInvalid(WorkspaceUnavailable):
+    """cwd вне workspace или недопустимая форма cwd."""
+
+    reason_code: ClassVar[str] = "process_cwd_invalid"
