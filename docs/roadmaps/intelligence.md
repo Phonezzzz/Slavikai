@@ -454,6 +454,11 @@ Slice 95 (2026-12-20): evidence выполненного xAI web_search треб
 web_search_disabled), больше не засчитывается как доказательство
 поиска в tool call и server_side_tool_usage.
 
+Slice 96 (2026-12-20): дублирующиеся ключи front matter skill.md
+отклоняются при lint/build: PyYAML молча оставлял последнее значение,
+вторая строка risk: могла незаметно изменить метаданные skill.
+Unique-key SafeLoader в skills/tools/skill_utils.py.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

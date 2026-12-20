@@ -48,6 +48,27 @@ def test_build_manifest_and_lint(tmp_path: Path) -> None:
     assert errors == []
 
 
+def test_lint_rejects_duplicate_front_matter_keys(tmp_path: Path) -> None:
+    # PyYAML keeps the last duplicate silently; a second risk: line
+    # must fail lint instead of shipping whichever value came last.
+    repo_root = Path(__file__).resolve().parents[1]
+    skills_root = tmp_path / "skills"
+    schema_src = repo_root / "skills" / "_schema" / "skill.schema.json"
+    schema_dst = skills_root / "_schema" / "skill.schema.json"
+    schema_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(schema_src, schema_dst)
+    skill_path = skills_root / "example" / "skill.md"
+    _write_skill(skill_path)
+    skill_path.write_text(
+        skill_path.read_text(encoding="utf-8").replace("risk: low\n", "risk: low\nrisk: high\n"),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills(skills_root, schema_dst)
+
+    assert any("duplicate key" in error for error in errors)
+
+
 def test_lint_rejects_missing_runtime_contract_fields(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     skills_root = tmp_path / "skills"

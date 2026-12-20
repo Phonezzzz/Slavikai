@@ -47,6 +47,36 @@ class SkillFrontMatter:
     replaced_by: str | None
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys.
+
+    PyYAML silently keeps the last value, so a duplicated front-matter
+    key (e.g. two ``risk:`` lines) would ship whichever came last
+    instead of failing lint.
+    """
+
+
+def _construct_unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[object, object]:
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise yaml.YAMLError(f"duplicate key in mapping: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def _load_yaml_unique(text: str) -> object:
+    return yaml.load(text, Loader=_UniqueKeyLoader)
+
+
 def iter_skill_files(skills_root: Path) -> list[Path]:
     skill_paths: list[Path] = []
     for path in skills_root.rglob("skill.md"):
@@ -69,7 +99,7 @@ def load_schema(schema_path: Path) -> SchemaData:
 def parse_front_matter(path: Path) -> SkillFrontMatter:
     raw = path.read_text(encoding="utf-8")
     front_text = _extract_front_matter(raw, path)
-    front = yaml.safe_load(front_text)
+    front = _load_yaml_unique(front_text)
     if not isinstance(front, dict):
         raise ValueError(f"Front matter must be a mapping: {path}")
     normalized = _normalize_keys(front, path)
