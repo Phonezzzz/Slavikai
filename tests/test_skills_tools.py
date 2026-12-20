@@ -344,5 +344,24 @@ def test_yaml_unique_loader_rejects_duplicates_and_unhashable() -> None:
         load_yaml_unique("d: &d {risk: low}\ns: {<<: *d, risk: high, risk: low}\n")
     with pytest.raises(yaml.YAMLError, match="unhashable key"):
         load_yaml_unique("? [a, b]: 1\n")
-    with pytest.raises(yaml.YAMLError, match="merge key"):
+    with pytest.raises(yaml.YAMLError, match="for merging"):
         load_yaml_unique("s: {<<: 5}\n")
+    # A nested merge sequence is not a sequence of mappings.
+    with pytest.raises(yaml.YAMLError, match="for merging"):
+        load_yaml_unique("a: &a {x: 1}\ns: {<<: [[*a]]}\n")
+    # A second merge key is a duplicate key.
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        load_yaml_unique("a: &a {x: 1}\nb: &b {x: 2}\ns: {<<: *a, <<: *b}\n")
+    # Duplicates inside an inline merge source are rejected too.
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        load_yaml_unique("s: {<<: {x: 1, x: 2}}\n")
+
+
+def test_yaml_unique_loader_recursive_merge_from_ancestor() -> None:
+    # Merging an ancestor mapping that is still being constructed
+    # must not silently drop its pairs.
+    loaded = load_yaml_unique("a: &a\n  x: 1\n  b: {<<: *a, y: 2}\n")
+    assert loaded["a"]["x"] == 1
+    assert loaded["a"]["b"]["x"] == 1
+    assert loaded["a"]["b"]["y"] == 2
+    assert loaded["a"]["b"]["b"] is loaded["a"]["b"]

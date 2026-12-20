@@ -12,9 +12,10 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     two ``risk:`` lines in skill front matter, or two ``fingerprint:``
     lines in a candidate) would ship whichever came last instead of
     failing. YAML merge keys (``<<: *anchor``) keep their standard
-    semantics: merged pairs fill in defaults, an explicit key
-    overrides a merged one, and in a merge sequence earlier sources
-    win over later ones.
+    semantics via ``flatten_mapping``: merged pairs fill in defaults,
+    an explicit key overrides a merged one, and in a merge sequence
+    earlier sources win over later ones. A second merge key in one
+    mapping is a duplicate and is rejected.
     """
 
 
@@ -24,6 +25,13 @@ def _construct_unique_mapping(
     cached = loader.constructed_objects.get(node)
     if isinstance(cached, dict):
         return cached
+    explicit_ids = {id(key_node) for key_node, _ in node.value if key_node.tag != _MERGE_TAG}
+    merge_values = [value for key_node, value in node.value if key_node.tag == _MERGE_TAG]
+    if len(merge_values) > 1:
+        raise yaml.YAMLError("duplicate key in mapping: '<<'")
+    for merge_value in merge_values:
+        _validate_merge_source(loader, merge_value, deep=deep)
+    loader.flatten_mapping(node)
     result: dict[object, object] = {}
     # Register before filling so recursive anchors resolve to this
     # mapping instead of recursing forever.
@@ -31,31 +39,34 @@ def _construct_unique_mapping(
     merged: dict[object, object] = {}
     explicit: dict[object, object] = {}
     for key_node, value_node in node.value:
-        if key_node.tag == _MERGE_TAG:
-            for key, value in _merged_pairs(loader, value_node, deep=deep):
-                merged.setdefault(key, value)
-            continue
         key = loader.construct_object(key_node, deep=True)
         _require_hashable(key)
-        if key in explicit:
-            raise yaml.YAMLError(f"duplicate key in mapping: {key!r}")
-        explicit[key] = loader.construct_object(value_node, deep=deep)
+        if id(key_node) in explicit_ids:
+            if key in explicit:
+                raise yaml.YAMLError(f"duplicate key in mapping: {key!r}")
+            explicit[key] = loader.construct_object(value_node, deep=deep)
+        else:
+            # flatten_mapping orders merged pairs so that the last
+            # pair seen for a key is the winner (earlier merge
+            # sources override later ones).
+            merged[key] = loader.construct_object(value_node, deep=deep)
     result.update(merged)
     result.update(explicit)
     return result
 
 
-def _merged_pairs(
-    loader: yaml.SafeLoader, node: yaml.Node, *, deep: bool
-) -> list[tuple[object, object]]:
+def _validate_merge_source(loader: yaml.SafeLoader, node: yaml.Node, *, deep: bool) -> None:
+    # Construct mapping sources through the unique constructor so
+    # duplicate keys inside an inline merge source are rejected even
+    # though flatten_mapping would only copy its pairs. Anything that
+    # is not a mapping or a flat sequence of mappings is left for
+    # flatten_mapping to reject with its own ConstructorError.
     if isinstance(node, yaml.MappingNode):
-        return list(_construct_unique_mapping(loader, node, deep=deep).items())
-    if isinstance(node, yaml.SequenceNode):
-        pairs: list[tuple[object, object]] = []
+        _construct_unique_mapping(loader, node, deep=deep)
+    elif isinstance(node, yaml.SequenceNode):
         for item in node.value:
-            pairs.extend(_merged_pairs(loader, item, deep=deep))
-        return pairs
-    raise yaml.YAMLError("merge key value must be a mapping or sequence of mappings")
+            if isinstance(item, yaml.MappingNode):
+                _construct_unique_mapping(loader, item, deep=deep)
 
 
 def _require_hashable(key: object) -> None:
