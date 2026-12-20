@@ -18,6 +18,10 @@ from server.http.common.json_body import (
 )
 from server.http.common.query_params import parse_int_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from server.principal_storage import principal_storage_paths
 from shared.identity import principal_subject
 from shared.models import JSONValue
@@ -55,7 +59,11 @@ async def _handle(
     )
     payload: object = None
     if action != "list":
-        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        try:
+            fetch_site = single_header(request, "Sec-Fetch-Site")
+        except AmbiguousHeaderError:
+            fetch_site = "ambiguous"
+        if fetch_site in {"cross-site", "ambiguous"}:
             return _error("memory_cross_site_forbidden", 403)
         if not has_json_content_type(request):
             note_unsupported_media_type(request)

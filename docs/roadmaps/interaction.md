@@ -1618,6 +1618,38 @@ markdown-картинки (`img-src http: https:`),
 `deployment.health_readiness` v42 остаётся partial: судьба shim
 (TD) и внешний остаток полного восстановления.
 
+**Тридцать третий срез.** Дубли singleton-заголовков запроса классом —
+остаток класса дублей после query/Content-Type/If-Match/X-Slavik-Session.
+Остальные singleton-заголовки, которые читает сервер, читались
+`headers.get`/`cookies.get` first-wins: продублированный
+`Authorization`/`Cf-Access-Jwt-Assertion`/UI auth cookie молча оставлял
+первое значение (неоднозначный credential разрешался порядком заголовков,
+который proxy или smuggled-запрос может переставить), дубль
+`Origin`/`Sec-Fetch-Site` — первую аттест��цию, дубль `Idempotency-Key` —
+первую идентичность попытки, дубль `Last-Event-ID` — первый курсор
+replay. Теперь одна точка `server/http/common/singleton_headers.py`
+(`single_header`/`single_cookie_value`): дубль — неоднозначность, даже
+при совпадающих значениях. Credential-дубль не аутентифицирует ничего и
+не даёт CSRF-exemption (401 прежним путём), аттест��ция-дубль ничего не
+аттестует (403 `invalid_origin`; chatgpt-plan и memory-management
+отказывают так же своими кодами), дубль `Idempotency-Key` — typed 400
+`duplicate_idempotency_key` до любого side effect на ui chat, plan
+execute и `/v1` chat (чтение вынесено в начало handler-ов, сессия при
+отказе не создаётся), дубль `Last-Event-ID` не называет позицию replay
+и уходит в существующий `resync_required` на обеих SSE-поверхностях
+вместо replay с первого значения. Чтения `If-Match` CAS-сайтов и
+multipart part `Content-Type` приведены к той же одно-значной форме
+(conditional gate дубль и так отказывает до handler-а). List-заголовки
+(`Accept`, `X-Forwarded-Proto`) сохраняют list-семантику; дубль `Host` (транспорт aiohttp его не отвергает,
+`request.host` first-wins) — та же неоднозначная аттест��ция в CSRF
+guard и chatgpt-plan; дубль `Content-Length` отвергает транспорт
+aiohttp до маршрутизации — тот же reverse-proxy seam, что у ошибок
+парсера. AST guard
+`tests/test_singleton_header_contract.py` запрещает first-wins чтения
+singleton-заголовков в `server/` (пустой скан — fail). Claim
+`deployment.health_readiness` v43 остаётся partial: судьба shim (TD)
+и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

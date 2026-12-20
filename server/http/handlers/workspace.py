@@ -29,6 +29,10 @@ from server.http.common.runtime_contract import (
     _resolve_runtime_main_for_session,
     _set_model_bound_decision,
 )
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from server.http.common.workflow_runtime import derive_safe_mode_from_policy_profile
 from server.http.common.workspace_git import (
     git_commit,
@@ -1553,7 +1557,10 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="session_security_precondition_required",
         )
-    expected_etag = request.headers["If-Match"].strip()
+    try:
+        expected_etag = (single_header(request, "If-Match") or "").strip()
+    except AmbiguousHeaderError:
+        expected_etag = ""
     if (
         len(expected_etag) != 34
         or expected_etag[0] != '"'

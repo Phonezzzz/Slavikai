@@ -6,6 +6,10 @@ from collections.abc import Mapping
 from aiohttp import web
 
 from server.http.common.responses import error_response
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from server.http.common.sse import encode_sse_event
 from server.http_api import (
     UI_SESSION_HEADER,
@@ -45,7 +49,14 @@ async def _handle_ui_events_stream(
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    last_event_id_raw = request.headers.get("Last-Event-ID")
+    try:
+        last_event_id_raw = single_header(request, "Last-Event-ID")
+        ambiguous_cursor = False
+    except AmbiguousHeaderError:
+        # A duplicated cursor names no replay position: resync
+        # instead of replaying from whichever value came first.
+        last_event_id_raw = None
+        ambiguous_cursor = True
     last_event_id = (
         last_event_id_raw.strip()
         if isinstance(last_event_id_raw, str) and last_event_id_raw.strip()
@@ -100,7 +111,7 @@ async def _handle_ui_events_stream(
                 replayed_event_ids.add(replay_id)
             if _event_matches_lane(replay_event, lane):
                 await response.write(_encode_sse_event(replay_event))
-        if stale_last_event_id and last_event_id is not None:
+        if ambiguous_cursor or (stale_last_event_id and last_event_id is not None):
             resync_event = hub.build_resync_required_event(
                 session_id=session_id,
                 reason="last_event_id_stale",

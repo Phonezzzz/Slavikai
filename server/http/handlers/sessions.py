@@ -44,6 +44,10 @@ from server.http.common.runtime_contract import (
     _agent_scope,
     _resolve_runtime_main_for_session,
 )
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from server.http.common.ui_settings import _load_provider_instance, _load_provider_instances
 from server.http.handlers.chatgpt_plan import (
     chatgpt_plan_context,
@@ -919,7 +923,10 @@ async def handle_ui_session_messages_last_delete(request: web.Request) -> web.Re
     ownership_error = await _ensure_session_owned(request, hub, session_id)
     if ownership_error is not None:
         return ownership_error
-    expected_id = request.headers.get("If-Match")
+    try:
+        expected_id = single_header(request, "If-Match")
+    except AmbiguousHeaderError:
+        expected_id = None
     try:
         removed = await hub.delete_last_message_pair(
             session_id, lane="chat", expected_assistant_message_id=expected_id

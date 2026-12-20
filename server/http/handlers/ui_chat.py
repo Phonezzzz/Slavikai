@@ -40,10 +40,10 @@ from server.http.common.chat_payload import (
 )
 from server.http.common.idempotency import (
     IdempotencyStore,
+    duplicate_idempotency_key_refusal,
     fingerprint_json_payload,
     idempotency_refusal,
-    legacy_idempotency_key,
-    normalize_idempotency_key,
+    read_idempotency_key_header,
 )
 from server.http.common.json_body import (
     StrictJsonError,
@@ -68,6 +68,7 @@ from server.http.common.runtime_contract import (
     _validate_chatgpt_plan_grant,
 )
 from server.http.common.session_end import begin_session_end, pending_session_end
+from server.http.common.singleton_headers import AmbiguousHeaderError
 from server.http.common.ui_runtime import _decision_with_status
 from server.http.handlers.chatgpt_plan import chatgpt_plan_error
 from server.http_api import (
@@ -428,6 +429,19 @@ async def _handle_ui_send_impl(
     durable_request_key: str | None = None,
     root_context: tuple[str, dict[str, str], str] | None = None,
 ) -> web.Response:
+    header_key: str | None = None
+    header_legacy_key: str | None = None
+    if idempotency_enabled:
+        try:
+            header_key, header_legacy_key = read_idempotency_key_header(request)
+        except AmbiguousHeaderError:
+            status, code, message = duplicate_idempotency_key_refusal()
+            return error_response(
+                status=status,
+                message=message,
+                error_type="invalid_request_error",
+                code=code,
+            )
     session_store = request.app["session_store"]
     hub: UIHub = request.app["ui_hub"]
     idempotency_store: IdempotencyStore = request.app["idempotency_store"]
@@ -591,7 +605,7 @@ async def _handle_ui_send_impl(
             return _session_forbidden_response()
         session_id = resolved_session_id
         if idempotency_enabled:
-            idempotency_key = normalize_idempotency_key(request.headers.get("Idempotency-Key"))
+            idempotency_key = header_key
         if idempotency_key is not None:
             idempotency_fingerprint = fingerprint_json_payload(
                 {
@@ -661,7 +675,7 @@ async def _handle_ui_send_impl(
         # and needs no legacy lookup.
         legacy_durable_request_key: str | None = None
         if durable_request_key is None and idempotency_enabled:
-            legacy_key = legacy_idempotency_key(request.headers.get("Idempotency-Key"))
+            legacy_key = header_legacy_key
             if legacy_key is not None:
                 legacy_durable_request_key = hashlib.sha256(
                     json.dumps([idempotency_endpoint, session_id, legacy_key]).encode()

@@ -15,6 +15,10 @@ from server.http.common.json_body import (
     read_json_object,
 )
 from server.http.common.responses import error_response, json_response
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from shared.models import JSONValue
 
 
@@ -68,7 +72,13 @@ def _private(response: web.Response) -> web.Response:
 
 
 def check_chatgpt_plan_origin(request: web.Request) -> web.Response | None:
-    origin_raw = request.headers.get("Origin", "")
+    try:
+        origin_raw = single_header(request, "Origin") or ""
+        fetch_site = single_header(request, "Sec-Fetch-Site")
+        single_header(request, "Host")
+    except AmbiguousHeaderError:
+        origin_raw = ""
+        fetch_site = "ambiguous"
     try:
         origin = URL(origin_raw)
         valid = (
@@ -81,7 +91,7 @@ def check_chatgpt_plan_origin(request: web.Request) -> web.Response | None:
         )
     except ValueError:
         valid = False
-    if valid and request.headers.get("Sec-Fetch-Site") in {None, "same-origin"}:
+    if valid and fetch_site in {None, "same-origin"}:
         return None
     return _private(
         error_response(

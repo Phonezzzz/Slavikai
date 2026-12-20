@@ -23,9 +23,9 @@ from server.http.common.chat_payload import (
     _project_agent_response,
 )
 from server.http.common.idempotency import (
+    duplicate_idempotency_key_refusal,
     fingerprint_json_payload,
-    legacy_idempotency_key,
-    normalize_idempotency_key,
+    read_idempotency_key_header,
 )
 from server.http.common.json_body import json_object_or_error
 from server.http.common.proxy_model import PUBLIC_PROXY_MODEL_ID
@@ -36,6 +36,7 @@ from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
     _require_scoped_provider_access,
 )
+from server.http.common.singleton_headers import AmbiguousHeaderError
 from server.http_api import (
     TOOL_PIPELINE_ENABLED,
     _agent_lock_for_request,
@@ -64,6 +65,16 @@ def _last_raw_message(payload: dict[str, JSONValue]) -> JSONValue:
 
 
 async def handle_chat_completions(request: web.Request) -> web.Response:
+    try:
+        client_key, legacy_client_key = read_idempotency_key_header(request)
+    except AmbiguousHeaderError:
+        status, code, message = duplicate_idempotency_key_refusal()
+        return error_response(
+            status=status,
+            message=message,
+            error_type="invalid_request_error",
+            code=code,
+        )
     session_store = request.app["session_store"]
     hub = request.app["ui_hub"]
 
@@ -221,14 +232,12 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
 
     agent_lock = _agent_lock_for_request(request, explicit_session_id)
 
-    client_key = normalize_idempotency_key(request.headers.get("Idempotency-Key"))
     durable_key = hashlib.sha256(
         json.dumps(["/v1/chat/completions", session_id, client_key or uuid.uuid4().hex]).encode()
     ).hexdigest()
     # A run admitted before exact key identity carries the legacy
     # (truncated) identity of a long key; a retry must refuse against
     # that record instead of starting a second run under the new one.
-    legacy_client_key = legacy_idempotency_key(request.headers.get("Idempotency-Key"))
     legacy_durable_key = (
         hashlib.sha256(
             json.dumps(["/v1/chat/completions", session_id, legacy_client_key]).encode()

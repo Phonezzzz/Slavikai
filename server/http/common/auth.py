@@ -20,6 +20,11 @@ from server.http.common.request_identity import (
     RequestIdentity,
 )
 from server.http.common.responses import error_response
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_cookie_value,
+    single_header,
+)
 from server.metrics import increment_metric
 from server.observability import log_event
 from server.ui_hub import SessionCapacityError
@@ -42,10 +47,11 @@ def _single_session_header(request: web.Request) -> str:
     agree (same rule as a duplicated query parameter): aiohttp's
     ``headers.get`` would silently first-wins it.
     """
-    values = request.headers.getall("X-Slavik-Session", [])
-    if len(values) > 1:
-        raise ValueError("ambiguous session binding")
-    return values[0].strip() if values else ""
+    try:
+        value = single_header(request, "X-Slavik-Session")
+    except AmbiguousHeaderError as exc:
+        raise ValueError("ambiguous session binding") from exc
+    return value.strip() if value else ""
 
 
 def _extract_ui_session_id(request: web.Request) -> str | None:
@@ -75,7 +81,12 @@ def _extract_ui_session_id(request: web.Request) -> str | None:
 
 
 def _extract_bearer_token(request: web.Request) -> str | None:
-    auth_header = request.headers.get("Authorization", "").strip()
+    try:
+        # A duplicated credential is ambiguous, not first-wins: it
+        # authenticates nothing and grants no CSRF exemption.
+        auth_header = (single_header(request, "Authorization") or "").strip()
+    except AmbiguousHeaderError:
+        return None
     if not auth_header:
         return None
     parts = auth_header.split(" ", 1)
@@ -133,7 +144,7 @@ def _resolve_request_principal_id(
 ) -> str | None:
     if auth_config.allow_unauth_local:
         return "local_unauth"
-    presented_cookie = request.cookies.get(UI_AUTH_COOKIE, "").strip()
+    presented_cookie = single_cookie_value(request, UI_AUTH_COOKIE)
     if presented_cookie:
         return _principal_id_for_ui_cookie(presented_cookie, auth_config)
     return None
@@ -185,7 +196,10 @@ async def _resolve_ui_request_identity(
             auth_method="local",
         )
     if auth_config.browser_auth_mode == "cloudflare":
-        token = request.headers.get("Cf-Access-Jwt-Assertion", "").strip()
+        try:
+            token = (single_header(request, "Cf-Access-Jwt-Assertion") or "").strip()
+        except AmbiguousHeaderError:
+            token = ""
         if not token:
             return None
         verifier: CloudflareAccessVerifier = request.app["cloudflare_access_verifier"]
@@ -222,7 +236,7 @@ async def _resolve_ui_request_identity(
             role=role,
             auth_method="cloudflare_access",
         )
-    presented_cookie = request.cookies.get(UI_AUTH_COOKIE, "").strip()
+    presented_cookie = single_cookie_value(request, UI_AUTH_COOKIE)
     if presented_cookie:
         principal_id = _principal_id_for_ui_cookie(presented_cookie, auth_config)
         if principal_id is not None:
@@ -371,9 +385,20 @@ def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Respo
     mutating = request.method in _MUTATING_METHODS
     if not mutating and not guard_reads:
         return None
-    fetch_site = request.headers.get("Sec-Fetch-Site")
-    origin_raw = request.headers.get("Origin")
-    foreign = fetch_site in _FOREIGN_FETCH_SITES or (
+    try:
+        fetch_site = single_header(request, "Sec-Fetch-Site")
+        origin_raw = single_header(request, "Origin")
+        # request.host is first-wins over a duplicated Host, so
+        # the authority itself is ambiguous attestation too.
+        single_header(request, "Host")
+        ambiguous = False
+    except AmbiguousHeaderError:
+        # A duplicated attestation attests nothing, whichever
+        # value came first.
+        fetch_site = None
+        origin_raw = None
+        ambiguous = True
+    foreign = ambiguous or fetch_site in _FOREIGN_FETCH_SITES or (
         origin_raw is not None and not _is_same_origin(origin_raw, request.host)
     )
     if mutating and not foreign:

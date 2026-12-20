@@ -41,6 +41,10 @@ from server.http.common.runtime_contract import (
     _agent_scope,
     _resolve_agent,
 )
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from server.http.conditional_gate import conditional_refusal
 from server.http.handlers.chatgpt_plan import chatgpt_plan_context
 from server.observability import correlation_fields, log_event
@@ -354,7 +358,10 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="unauthorized",
             )
-        expected = request.headers.get("If-Match")
+        try:
+            expected = single_header(request, "If-Match")
+        except AmbiguousHeaderError:
+            expected = None
         if expected is None:
             return error_response(
                 status=428,
@@ -1203,7 +1210,10 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
         audio_filename_raw = getattr(part, "filename", None)
         if isinstance(audio_filename_raw, str) and audio_filename_raw.strip():
             audio_filename = audio_filename_raw.strip()
-        part_content_type = part.headers.get("Content-Type")
+        part_content_types = part.headers.getall("Content-Type", [])
+        part_content_type = (
+            part_content_types[0] if len(part_content_types) == 1 else None
+        )
         if isinstance(part_content_type, str) and part_content_type.strip():
             audio_content_type = part_content_type.strip()
         chunks: list[bytes] = []

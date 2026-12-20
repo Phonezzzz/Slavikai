@@ -12,9 +12,10 @@ from core.plan_compiler import PlanCompilationError
 from llm.chatgpt_plan import ChatGPTPlanError
 from server.http.common.idempotency import (
     IdempotencyStore,
+    duplicate_idempotency_key_refusal,
     fingerprint_json_payload,
     idempotency_refusal,
-    normalize_idempotency_key,
+    read_idempotency_key_header,
 )
 from server.http.common.json_body import (
     StrictJsonError,
@@ -32,6 +33,7 @@ from server.http.common.runtime_contract import (
     _set_model_bound_decision,
     _validate_chatgpt_plan_grant,
 )
+from server.http.common.singleton_headers import AmbiguousHeaderError
 from server.http.common.workflow_runtime import get_plan_loop_checkpoints
 from server.http.handlers.chatgpt_plan import chatgpt_plan_error
 from server.http_api import (
@@ -448,6 +450,16 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
 
 
 async def handle_ui_plan_execute(request: web.Request) -> web.Response:
+    try:
+        idempotency_key, _legacy_key = read_idempotency_key_header(request)
+    except AmbiguousHeaderError:
+        status, code, message = duplicate_idempotency_key_refusal()
+        return error_response(
+            status=status,
+            message=message,
+            error_type="invalid_request_error",
+            code=code,
+        )
     hub: UIHub = request.app["ui_hub"]
     idempotency_store: IdempotencyStore = request.app["idempotency_store"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
@@ -493,7 +505,6 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         expected_revision if is_json_int(expected_revision) and expected_revision > 0 else None
     )
     actual_revision = _plan_revision_value(plan)
-    idempotency_key = normalize_idempotency_key(request.headers.get("Idempotency-Key"))
     if idempotency_key is None:
         return error_response(
             status=400,

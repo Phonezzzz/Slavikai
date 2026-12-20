@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from aiohttp import web
+
+from server.http.common.singleton_headers import single_header
 from shared.models import JSONValue
 
 DEFAULT_IDEMPOTENCY_WINDOW_SECONDS = 90
@@ -193,6 +196,29 @@ def legacy_idempotency_key(value: str | None) -> str | None:
     if legacy == normalize_idempotency_key(value):
         return None
     return legacy
+
+
+def read_idempotency_key_header(
+    request: web.Request,
+) -> tuple[str | None, str | None]:
+    """(exact, legacy) attempt identity from the one header.
+
+    A duplicated ``Idempotency-Key`` is ambiguous attempt
+    identity, not first-wins: raises ``AmbiguousHeaderError``
+    so the handler refuses before any side effect instead of
+    executing under whichever key came first.
+    """
+    raw = single_header(request, "Idempotency-Key")
+    return normalize_idempotency_key(raw), legacy_idempotency_key(raw)
+
+
+def duplicate_idempotency_key_refusal() -> tuple[int, str, str]:
+    """Typed refusal for a duplicated ``Idempotency-Key`` header."""
+    return (
+        400,
+        "duplicate_idempotency_key",
+        "Idempotency-Key должен быть передан один раз.",
+    )
 
 
 def idempotency_refusal(state: str) -> tuple[int, str, str] | None:

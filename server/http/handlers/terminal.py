@@ -8,6 +8,10 @@ from aiohttp import web
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
 from server.http.common.responses import error_response, json_response
+from server.http.common.singleton_headers import (
+    AmbiguousHeaderError,
+    single_header,
+)
 from server.http.common.sse import encode_sse_event
 from server.http_api import (
     UI_SESSION_HEADER,
@@ -278,7 +282,14 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             error_type="invalid_request_error",
             code="terminal_not_started",
         )
-    last_event_id_raw = request.headers.get("Last-Event-ID")
+    try:
+        last_event_id_raw = single_header(request, "Last-Event-ID")
+        ambiguous_cursor = False
+    except AmbiguousHeaderError:
+        # A duplicated cursor names no replay position: resync
+        # instead of replaying from whichever value came first.
+        last_event_id_raw = None
+        ambiguous_cursor = True
     last_event_id = (
         last_event_id_raw.strip()
         if isinstance(last_event_id_raw, str) and last_event_id_raw.strip()
@@ -328,7 +339,7 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             if isinstance(replay_id, str) and replay_id:
                 replayed_event_ids.add(replay_id)
             await response.write(_encode_sse_event(replay_event))
-        if stale_last_event_id and last_event_id is not None:
+        if ambiguous_cursor or (stale_last_event_id and last_event_id is not None):
             # The cursor fell out of the bounded event buffer: output
             # between the cursor and now is not replayable. Say so
             # explicitly instead of silently continuing from live
