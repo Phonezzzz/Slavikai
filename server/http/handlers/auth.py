@@ -10,17 +10,13 @@ from server.http.common.auth import (
     _resolve_request_principal_id,
     _ui_auth_cookie_value,
 )
+from server.http.common.effective_https import request_is_effectively_https
 from server.http.common.json_body import json_object_or_error
 from server.http.common.responses import error_response, json_response
 from shared.identity import principal_subject
 from shared.models import JSONValue
 
 _COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30
-
-
-def _secure_cookie_required(request: web.Request) -> bool:
-    forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip()
-    return request.secure or forwarded_proto.lower() == "https"
 
 
 def _auth_status_response(request: web.Request, payload: dict[str, JSONValue]) -> web.Response:
@@ -111,7 +107,7 @@ async def handle_ui_auth_login(request: web.Request) -> web.Response:
         UI_AUTH_COOKIE,
         _ui_auth_cookie_value(token),
         httponly=True,
-        secure=_secure_cookie_required(request),
+        secure=request_is_effectively_https(request),
         samesite="Strict",
         max_age=_COOKIE_MAX_AGE_SECONDS,
         path="/",

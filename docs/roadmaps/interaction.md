@@ -1793,6 +1793,54 @@ JSON-маршрутах и TTS POST по-прежнему вне класса (�
 v46 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+
+**Тридцать шестой срез.** HSTS за TLS-прокси, решение без preload —
+честный остаток всех срезов заголовков безопасности. `Strict-Transport-Security`
+не эмитился нигде в `server/`: браузер, дошедший до origin по HTTPS
+через TLS-прокси, не получал запрета downgrade, и следующий визит
+мог уйти по plain HTTP до редиректа прокси. Теперь та же одна точка
+`on_response_prepare` (`_response_security_headers` в
+`server/http/app.py`) эмитит ровно
+`Strict-Transport-Security: max-age=31536000` и только когда запрос
+эффективно https по одному общему предикату
+`server/http/common/effective_https.py`
+(`request_is_effectively_https`: TLS терминирует сам процесс либо
+первый элемент списка `X-Forwarded-Proto` равен `https` с
+толерантностью к регистру и пробелам — та же семантика, что раньше
+решала `Secure`-флаг UI auth cookie в handler-е логина; cookie
+переведена на общий helper, поведение не изменилось, дублирующейся
+копии предиката не осталось). На plain HTTP без `XFP https`
+заголовка нет — локальный dev себя не пинит (браузеры HSTS по
+insecure transport всё равно игнорируют, поэтому и подделанный
+`XFP https` на прямом plain-HTTP соединении браузер не запинит;
+доверие к заголовку — то же, что уже было у secure cookie, процесс
+в целевом deployment достижим только через прокси). Handler-значение
+не выживает ни в одну сторону: на plain HTTP удаляется (`popall`),
+на эффективно-https заменяется единственным контрактным значением,
+дубли схлопываются. Покрытие классом тем же хуком: документ и
+статика, машинные API (`/ui/api/`, `/v1/`), `/healthz`, редирект,
+стрим и ошибки router/middleware (401/403/404/405) — проверено
+матрицей ответов и матрицей `X-Forwarded-Proto` (список
+`https, http` пинит, `http, https` нет — первый элемент решает,
+дубль заголовка — first-wins прежней семантики, мусор и пустой
+первый элемент не пинят). Сознательное решение без
+`includeSubDomains` и без `preload`: поддомены хоста deployment вне
+контроля продукта, пиннинг мог бы сломать чужие сервисы на них, а
+включение в preload-список практически необратимо и является
+решением deployment, а не дефолтом приложения; год `max-age` без
+этих директив даёт защиту повторных визитов на сам origin и
+откатывается истечением срока. AST guard-ы: литерал
+`strict-transport-security` в `server/` только в точке эмиссии,
+суждение `X-Forwarded-Proto` — только в общем helper-е (проза в
+docstring-ах app.py/singleton_headers не считается), пустой скан —
+fail. Честный остаток: ошибки парсера aiohttp до маршрутизации хук
+не накрывает — whole-ingress гарантия по-прежнему за reverse proxy;
+внешние markdown-картинки (`img-src http: https:`),
+`style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение. Claim
+`deployment.health_readiness` v47 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

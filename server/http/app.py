@@ -63,6 +63,7 @@ from server.http.common.auth import _legacy_owner_principal_aliases, _owner_prin
 from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.desktop_health import DesktopHealthReader
+from server.http.common.effective_https import request_is_effectively_https
 from server.http.common.host_diag import HostDiagReader
 from server.http.common.host_processes import HostProcessesReader
 from server.http.common.idempotency import IdempotencyStore
@@ -179,7 +180,7 @@ _PERMISSIONS_POLICY = (
 )
 
 
-async def _response_security_headers(_request: web.Request, response: web.StreamResponse) -> None:
+async def _response_security_headers(request: web.Request, response: web.StreamResponse) -> None:
     """Neutral Server header plus anti-framing / nosniff on every response.
 
     aiohttp's default Server header fingerprints the runtime stack
@@ -266,7 +267,25 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     never post this surface's data cross-origin).
     ``Cross-Origin-Embedder-Policy`` is honestly not set:
     ``require-corp`` would break external markdown images, which
-    carry no CORP, and ``credentialless`` is its own decision. A handler-set weaker value does not
+    carry no CORP, and ``credentialless`` is its own decision.
+    ``Strict-Transport-Security: max-age=31536000`` is emitted only
+    when the request is effectively HTTPS (the shared
+    ``request_is_effectively_https`` judgement: TLS terminated
+    here, or the first ``X-Forwarded-Proto`` element says the
+    client-facing hop did -- the same predicate that sets the
+    ``Secure`` flag on the UI auth cookie), so a browser that
+    reached this origin over HTTPS refuses to downgrade it for a
+    year.  On plain HTTP the header is absent: local development
+    must not pin itself, and user agents ignore the header over
+    insecure transport anyway.  Deliberately no
+    ``includeSubDomains`` (subdomains of the deployment host are
+    outside this product's control; pinning them could break
+    unrelated services) and no ``preload`` (preload-list
+    inclusion is effectively irreversible and is a deployment
+    decision, not an application default).  A handler-set value
+    does not survive in either direction: on plain HTTP it is
+    removed, on effective HTTPS it is replaced by the one value
+    above. A handler-set weaker value does not
     survive; a handler CSP keeps its other directives, only the
     forced directives are rewritten.
 
@@ -285,6 +304,12 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     response.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    # HSTS only over effective HTTPS (see docstring): a handler
+    # value never survives -- removed on plain HTTP, replaced by
+    # the single contract value on effective HTTPS.
+    response.headers.popall("Strict-Transport-Security", None)
+    if request_is_effectively_https(request):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
     # drop the rest, losing directives. Rewrite each in place:
