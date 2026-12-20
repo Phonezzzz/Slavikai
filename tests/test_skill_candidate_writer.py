@@ -162,3 +162,30 @@ def test_candidate_front_matter_parses_with_colon_title(tmp_path: Path) -> None:
         candidates_dir=candidates_dir, now=lambda: fixed_time, cooldown_seconds=3600
     )
     assert fresh_writer.write_once("key-b", draft) is None
+
+
+def test_candidate_fingerprint_survives_utf8_bom(tmp_path: Path) -> None:
+    # An editor round-trip may add a BOM; the fingerprint/cooldown
+    # identity must still be read from disk by a fresh writer.
+    fixed_time = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
+    candidates_dir = tmp_path / "skills" / "_candidates"
+    draft = CandidateDraft(
+        title="Sample skill",
+        reason="unknown_request",
+        requests=["request"],
+        patterns=["sample"],
+        entrypoints=["unknown"],
+        expected_behavior=["do something"],
+        risk="low",
+        notes=None,
+    )
+    writer = SkillCandidateWriter(
+        candidates_dir=candidates_dir, now=lambda: fixed_time, cooldown_seconds=3600
+    )
+    path = writer.write_once("key-a", draft)
+    assert path is not None
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    fresh_writer = SkillCandidateWriter(
+        candidates_dir=candidates_dir, now=lambda: fixed_time, cooldown_seconds=3600
+    )
+    assert fresh_writer.write_once("key-b", draft) is None

@@ -509,6 +509,12 @@ Slice 105 (2026-12-20): закрывающий разделитель front matt
 экстракторах: parse падал, а остаток front matter протекал в
 инструкции skill. Теперь отступной `---` — содержимое скаляра.
 
+Slice 106 (2026-12-20): front matter skill.md и fingerprint
+кандидата читаются через utf-8-sig: BOM из Windows-редактора
+больше не ломает открывающий разделитель (lint/build отклоняли
+валидный skill, cooldown кандидата терялся). Обычный utf-8
+декодируется идентично.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

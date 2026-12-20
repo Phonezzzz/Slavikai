@@ -68,7 +68,9 @@ def load_schema(schema_path: Path) -> SchemaData:
 
 
 def parse_front_matter(path: Path) -> SkillFrontMatter:
-    raw = path.read_text(encoding="utf-8")
+    # utf-8-sig: a BOM from a Windows editor is not front matter content;
+    # plain utf-8 files decode identically.
+    raw = path.read_text(encoding="utf-8-sig")
     front_text = _extract_front_matter(raw, path)
     front = load_yaml_unique(front_text)
     if not isinstance(front, dict):
@@ -78,7 +80,7 @@ def parse_front_matter(path: Path) -> SkillFrontMatter:
 
 
 def parse_instructions(path: Path) -> str:
-    raw = path.read_text(encoding="utf-8")
+    raw = path.read_text(encoding="utf-8-sig")
     lines = raw.splitlines()
     if not lines or lines[0].strip() != "---":
         raise ValueError(f"Front matter must start at top of file: {path}")

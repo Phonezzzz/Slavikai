@@ -259,7 +259,9 @@ def _archive_candidate(path: Path, archive_dir: Path) -> None:
 
 def _read_fingerprint(path: Path) -> str | None:
     try:
-        raw = path.read_text(encoding="utf-8")
+        # utf-8-sig: tolerate a BOM so the fingerprint/cooldown survives
+        # an editor round-trip; plain utf-8 decodes identically.
+        raw = path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     front = _extract_front_matter(raw)

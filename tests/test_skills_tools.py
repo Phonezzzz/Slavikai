@@ -413,3 +413,28 @@ def test_front_matter_block_scalar_indented_delimiter_is_content(tmp_path: Path)
     front = parse_front_matter(path)
     assert front.title == "first line\n---\nsecond line\n"
     assert parse_instructions(path) == "# Example skill"
+
+
+def test_front_matter_tolerates_utf8_bom(tmp_path: Path) -> None:
+    # A BOM from a Windows editor is not front matter content: with
+    # plain utf-8 decoding the opening delimiter never matched and
+    # lint/build rejected an otherwise valid skill.md.
+    path = tmp_path / "skill.md"
+    body = (
+        "---\n"
+        "id: example\n"
+        "version: 1.0.0\n"
+        "title: Example\n"
+        "entrypoints: [chat]\n"
+        "patterns: [example]\n"
+        "requires: []\n"
+        "dependencies: []\n"
+        "supporting: false\n"
+        "risk: low\n"
+        "tests: []\n"
+        "---\n\n"
+        "# Example skill\n"
+    )
+    path.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    assert parse_front_matter(path).id == "example"
+    assert parse_instructions(path) == "# Example skill"
