@@ -193,6 +193,9 @@ def test_body_readers_go_through_the_single_point() -> None:
     )
     assert readers == [
         "server/http/common/json_body.py:read",
+        # The Content-Encoding gate drains a refused declared body
+        # (bounded, unparsed) so its typed 415 is deliverable.
+        "server/http/content_encoding_gate.py:read",
         "server/http/handlers/settings.py:multipart",
     ], body_reads
     # The one place that may look at the declared type is json_body.

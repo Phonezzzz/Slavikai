@@ -1716,6 +1716,52 @@ singleton-заголовков в `server/` (пустой скан — fail). Cl
 `deployment.health_readiness` v43 остаётся partial: судьба shim (TD)
 и внешний остаток полного восстановления.
 
+**Тридцать четвёртый срез.** Контракт `Content-Encoding` тел запросов
+классом — честный остаток срезов 28–31. Заголовок не читался нигде в
+`server/`, а транспорт aiohttp распаковывает ровно одно написание —
+один заголовок со значением точно `gzip` или `deflate`
+(`client_max_size` — по распакованному телу). Всё остальное молча
+расходилось с объявленным (замерено на закреплённом aiohttp): список
+codings (`gzip, gzip`, `identity, gzip`), регистровый вариант
+(`GZIP` транспорт пытается inflate-ить и падает при чтении тела),
+хвостовой пробел, `x-gzip`, параметр (`gzip; foo=bar`,
+`identity;q=0`), неизвестный coding (`foo`, `compress`) и пустое
+значение доходили до handler-а сырыми, всё ещё закодированными
+байтами — корректно закодированное тело падало вводящим в заблуждение
+`invalid_json`, а plain-тело молча принималось под coding-ом, который
+никогда не применялся; дубль заголовка распаковывался один раз
+first-wins. Теперь одна точка `server/http/content_encoding_gate.py`
+после conditional-гейта (precedence 401/503/400/406 сохранена):
+на совпавшем машинном маршруте проходят только отсутствие заголовка
+и ровно один заголовок со значением точно `gzip`/`deflate`/`identity`
+(identity — объявленный pass-through, который транспорт и делает;
+легитимные gzip/deflate automation-клиенты не ломаются), любое другое
+объявление — typed 415 `unsupported_content_encoding` до handler-а и
+любого side effect, объявленное не эхоится, метрика
+`content_encoding_denials_total` только surface+reason; объявленное
+тело перед отказом дренируется bounded (`client_max_size`, ошибки
+decode игнорируются), иначе ответ поверх непрочитанного тела гоняется
+с RST и клиент может потерять typed отказ целиком. Тело, объявленное
+`gzip`/`deflate`, но не декодирующееся, — тот же класс при чтении:
+транспортный `RequestPayloadError` (не `HTTPException`) в единственном
+JSON-читателе становится typed 400 `content_decoding_failed`, а
+единственный multipart-читатель (STT) сохраняет свой typed отказ;
+413 по распакованному размеру пробрасывается как раньше. AST guard:
+гейт — единственный сайт суждения `Content-Encoding` в `server/`,
+читатели тела — известные три сайта, пустой скан — fail. Честный
+остаток: `br`/`zstd` до гейта не доходят — парсер aiohttp отказывает
+им на headers-complete до auth своим голым 400 с именем coding-а, а
+недекодирующееся тело в одном сегменте с заголовками может упасть
+там же до dispatch (тот же parser seam, что дубль `Content-Length`;
+whole-ingress гарантия — reverse proxy); что дошло до гейта или
+читателя тела — всегда typed. Внешние markdown-картинки
+(`img-src http: https:`), `style-src 'unsafe-inline'`,
+`'wasm-unsafe-eval'` для shiki; COEP `credentialless` — отдельное
+решение, HSTS за TLS-прокси. Claim `deployment.health_readiness`
+v45 остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления. #545 (client-intent) сел первым с claim v44, этот
+срез перебазирован поверх него с перенумерацией claim в v45.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

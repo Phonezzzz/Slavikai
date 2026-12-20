@@ -84,6 +84,7 @@ from server.http.common.runtime_model_state import (
     build_runtime_model_state_from_persisted,
 )
 from server.http.conditional_gate import conditional_request_middleware
+from server.http.content_encoding_gate import content_encoding_middleware
 from server.http.effects_gate import effects_disabled_middleware
 from server.http.query_gate import unknown_query_parameter_middleware
 from server.http.router_errors import classification_path, router_error_middleware
@@ -558,6 +559,7 @@ def create_app(
             accept_middleware,
             conditional_request_middleware,
             client_intent_middleware,
+            content_encoding_middleware,
             _static_agent_refusal_middleware,
         ],
     )

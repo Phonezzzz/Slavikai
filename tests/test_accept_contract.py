@@ -375,7 +375,9 @@ def test_registry_matches_the_actual_response_constructions() -> None:
     registry routes (2 SSE, TTS, 3 downloads, the document index).
     A new handler answering anything else -- or a new special site
     -- fails here until the registry names its representation.  An
-    empty scan fails too: a guard that scanned nothing proves
+    scan fails too.  The one known literal is the request-side
+    Content-Encoding gate judging the declared body coding; it
+    sets no response header.
     nothing.
     """
     from server.http.accept_gate import SPECIAL_RESPONSE_TYPES
@@ -642,7 +644,7 @@ def test_no_response_compression_site_exists() -> None:
 
     The Accept-Encoding refusal is honest only while no machine
     response is ever compressed.  A new ``enable_compression`` (or
-    a hand-set ``Content-Encoding``) site in ``server/`` fails here
+    a hand-set response ``Content-Encoding``) site in ``server/`` fails here
     until the gate negotiates the coding it produces.  An empty
     scan fails too.
     """
@@ -658,4 +660,4 @@ def test_no_response_compression_site_exists() -> None:
                 if node.value.lower() == "content-encoding":
                     sites.add((str(path.relative_to(ROOT)), "content-encoding"))
     assert scanned > 0
-    assert sites == set()
+    assert sites == {("server/http/content_encoding_gate.py", "content-encoding")}

@@ -7,6 +7,7 @@ from typing import Literal, cast
 
 from aiohttp import web
 from aiohttp.multipart import BodyPartReader
+from aiohttp.web_protocol import RequestPayloadError
 
 from config.memory_config import MemoryConfig
 from config.ui_embeddings_settings import UIEmbeddingsSettings
@@ -1187,50 +1188,62 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
     audio_filename = "recording.webm"
     audio_content_type = "application/octet-stream"
     language = "ru"
-    while True:
-        part = await reader.next()
-        if part is None:
-            break
-        if not isinstance(part, BodyPartReader):
-            continue
-        name = str(getattr(part, "name", "") or "").strip()
-        if not name:
-            continue
-        if name == "language":
-            try:
-                language_raw = await part.text()
-            except Exception:  # noqa: BLE001
-                language_raw = ""
-            normalized_language = language_raw.strip()
-            if normalized_language:
-                language = normalized_language
-            continue
-        if name != "audio":
-            continue
-        audio_filename_raw = getattr(part, "filename", None)
-        if isinstance(audio_filename_raw, str) and audio_filename_raw.strip():
-            audio_filename = audio_filename_raw.strip()
-        part_content_types = part.headers.getall("Content-Type", [])
-        part_content_type = part_content_types[0] if len(part_content_types) == 1 else None
-        if isinstance(part_content_type, str) and part_content_type.strip():
-            audio_content_type = part_content_type.strip()
-        chunks: list[bytes] = []
-        total_size = 0
+    try:
         while True:
-            chunk = await part.read_chunk()
-            if not chunk:
+            part = await reader.next()
+            if part is None:
                 break
-            total_size += len(chunk)
-            if total_size > api.MAX_STT_AUDIO_BYTES:
-                return error_response(
-                    status=413,
-                    message="Аудиофайл слишком большой.",
-                    error_type="invalid_request_error",
-                    code="payload_too_large",
-                )
-            chunks.append(chunk)
-        if chunks:
-            audio_bytes = b"".join(chunks)
+            if not isinstance(part, BodyPartReader):
+                continue
+            name = str(getattr(part, "name", "") or "").strip()
+            if not name:
+                continue
+            if name == "language":
+                try:
+                    language_raw = await part.text()
+                except Exception:  # noqa: BLE001
+                    language_raw = ""
+                normalized_language = language_raw.strip()
+                if normalized_language:
+                    language = normalized_language
+                continue
+            if name != "audio":
+                continue
+            audio_filename_raw = getattr(part, "filename", None)
+            if isinstance(audio_filename_raw, str) and audio_filename_raw.strip():
+                audio_filename = audio_filename_raw.strip()
+            part_content_types = part.headers.getall("Content-Type", [])
+            part_content_type = part_content_types[0] if len(part_content_types) == 1 else None
+            if isinstance(part_content_type, str) and part_content_type.strip():
+                audio_content_type = part_content_type.strip()
+            chunks: list[bytes] = []
+            total_size = 0
+            while True:
+                chunk = await part.read_chunk()
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > api.MAX_STT_AUDIO_BYTES:
+                    return error_response(
+                        status=413,
+                        message="Аудиофайл слишком большой.",
+                        error_type="invalid_request_error",
+                        code="payload_too_large",
+                    )
+                chunks.append(chunk)
+            if chunks:
+                audio_bytes = b"".join(chunks)
+
+    except (web.HTTPException, RequestPayloadError):
+        # A declared gzip/deflate body that does not decode raises
+        # the transport payload error mid-multipart; keep the
+        # refusal typed instead of leaking bare text/plain.
+        return error_response(
+            status=400,
+            message="Ожидался multipart/form-data с полем audio.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
 
     if audio_bytes is None:
         return error_response(

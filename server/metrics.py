@@ -113,6 +113,13 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
             {"unsupported_preference", "unsupported_expectation", "only_if_cached"}
         ),
     },
+    # E08 Content-Encoding contract: refused declared body codings
+    # nobody applies, by surface class and reason only -- never the
+    # declared coding, route or principal.
+    "content_encoding_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "health"}),
+        "reason": frozenset({"unsupported_content_encoding", "duplicate_content_encoding"}),
+    },
 }
 
 

@@ -5,6 +5,7 @@ import math
 from typing import Literal, cast, overload
 
 from aiohttp import web
+from aiohttp.web_protocol import RequestPayloadError
 
 from server.http.common.responses import error_response
 from server.metrics import increment_metric
@@ -277,11 +278,20 @@ async def read_json_object(
     no handler can accept a body whose declared type it never read.
     The one exemption is an absent/empty body on an ``allow_empty``
     handler -- the UI sends bodyless POSTs with no header, and there
-    is no body to misdeclare.  ``web.HTTPException`` from the
-    transport (for example the client-max-size 413) propagates
-    unchanged instead of being masked as a JSON syntax error.
+    is no body to misdeclare.  The client-max-size 413 propagates
+    unchanged instead of being masked as a JSON syntax error; a
+    body that declares ``gzip``/``deflate`` but does not decode
+    (the transport raises its bare payload error at read time)
+    is ``StrictJsonError("content_decoding_failed")``, so the
+    refusal stays typed instead of leaking a text/plain
+    transport error from inside the handler.
     """
-    raw = await request.read()
+    try:
+        raw = await request.read()
+    except web.HTTPRequestEntityTooLarge:
+        raise
+    except (web.HTTPException, RequestPayloadError) as exc:
+        raise StrictJsonError("content_decoding_failed") from exc
     if allow_empty and not raw.strip():
         return None
     if not has_json_content_type(request):
@@ -304,6 +314,13 @@ async def json_object_or_error(
     try:
         payload = await read_json_object(request, allow_empty=allow_empty, allow_null=allow_null)
     except StrictJsonError as exc:
+        if exc.reason == "content_decoding_failed":
+            return None, error_response(
+                status=400,
+                message="Тело запроса не декодируется по объявленному Content-Encoding.",
+                error_type="invalid_request_error",
+                code="content_decoding_failed",
+            )
         if exc.reason == UNSUPPORTED_MEDIA_TYPE_CODE:
             return None, error_response(
                 status=415,
