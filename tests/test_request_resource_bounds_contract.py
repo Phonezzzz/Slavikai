@@ -241,6 +241,37 @@ def test_head_deadline_covers_next_head_but_not_handler_or_pipeline(
                 writer.close()
                 await writer.wait_closed()
 
+            # A deep pipelined queue is served whole, and an
+            # over-limit head pipelined behind a valid one is
+            # refused when its turn comes, not served.
+            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            try:
+                writer.write(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" * 20)
+                writer.write(
+                    b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                raw = await _read_until_close(reader)
+                assert raw.count(b"HTTP/1.1 200") == 21, raw[:400]
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            try:
+                pads = b"".join(b"X-Pad-%d: v\r\n" % i for i in range(MAX_REQUEST_HEADERS))
+                writer.write(
+                    b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                    b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n" + pads + b"\r\n"
+                )
+                await writer.drain()
+                raw = await _read_until_close(reader)
+                assert raw.count(b"HTTP/1.1 200") == 1, raw[:400]
+                assert b"HTTP/1.1 400" in raw, raw[:400]
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
             # After a keepalive response the next head is owed
             # within the deadline: a partial second head is cut.
             reader, writer = await asyncio.open_connection("127.0.0.1", server.port)

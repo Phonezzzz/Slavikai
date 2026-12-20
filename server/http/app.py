@@ -502,17 +502,22 @@ class _SecurityHeadersRequestHandler(RequestHandler):
         self._disarm_head_deadline()
         super().connection_lost(exc)
 
-    def _refuse_over_limit_heads(self) -> None:
-        """Replace queued over-limit heads with a parser error.
+    def _refuse_over_limit_heads(self, start: int = 0) -> None:
+        """Replace newly queued over-limit heads with a parser error.
 
         The count is judged the moment a head is queued, before
         routing or auth, and answered through the same
         ``handle_error`` path as aiohttp's own parser errors
         (400, force-close, shared security headers): an over-limit
         head is not a request this surface serves, whatever route
-        it names.  The header values are never echoed.
+        it names.  The header values are never echoed.  Only the
+        slice queued since ``start`` is judged: every queueing
+        point passes its pre-call queue length, so a deep
+        pipelined queue is checked once per head, not rescanned
+        on every chunk and every response.
         """
-        for index, (message, _payload) in enumerate(self._messages):
+        for index in range(start, len(self._messages)):
+            message, _payload = self._messages[index]
             if isinstance(message, _ErrInfo):
                 continue
             if len(message.headers) > MAX_REQUEST_HEADERS:
@@ -526,8 +531,9 @@ class _SecurityHeadersRequestHandler(RequestHandler):
                 )
 
     def data_received(self, data: bytes) -> None:
+        queued_before = len(self._messages)
         super().data_received(data)
-        self._refuse_over_limit_heads()
+        self._refuse_over_limit_heads(queued_before)
         if self._messages:
             # A complete head (or a parser error standing in for
             # one) is queued: the head deadline is met.  Body bytes
@@ -538,10 +544,14 @@ class _SecurityHeadersRequestHandler(RequestHandler):
     async def finish_response(
         self, request: BaseRequest, resp: web.StreamResponse, start_time: float | None
     ) -> tuple[web.StreamResponse, bool]:
+        queued_before = len(self._messages)
         result = await super().finish_response(request, resp, start_time)
         # A pipelined head can also be queued from the message
-        # tail here; it owes the same count bound.
-        self._refuse_over_limit_heads()
+        # tail here; it owes the same count bound.  Heads queued
+        # by data_received during the await were judged there;
+        # re-judging that slice is bounded by arrivals during
+        # this response, not by the whole queue.
+        self._refuse_over_limit_heads(queued_before)
         # The next head is owed from here -- unless a complete
         # pipelined head is already queued (its handler is about
         # to run and must not be cut) or the connection is closing
