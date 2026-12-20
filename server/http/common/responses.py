@@ -132,7 +132,7 @@ def _range_bound(raw: str) -> int | None:
     if not raw.isascii() or not raw.isdigit():
         raise _InvalidRange("bad range bound")
     if len(raw) > _MAX_RANGE_DIGITS:
-        return 10**_MAX_RANGE_DIGITS
+        return 1_000_000_000_000_000_000
     return int(raw)
 
 
