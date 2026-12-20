@@ -134,6 +134,7 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
                 "head_bytes",
                 "pipeline_limit",
                 "connection_limit",
+                "subscriber_limit",
             }
         ),
     },

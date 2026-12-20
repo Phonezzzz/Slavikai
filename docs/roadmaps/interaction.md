@@ -2155,6 +2155,32 @@ runner/site на одном приложении дали бы каждый св
 `deployment.health_readiness` v55 остаётся partial: судьба
 shim (TD) и внешний остаток полного восстановления.
 
+**Сорок пятый срез.** Границы числа SSE-подписчиков классом —
+названный остаток среза 44, вне `ui/` (#503 не в main). Очередь
+каждого подписчика была ограничена (256 событий), но число
+подписчиков не ограничивалось нигде: `UIHub.subscribe`,
+`subscribe_with_initial_snapshot` и `TerminalTool.subscribe`
+принимали без лимита, поэтому одна сессия могла занять все 256
+connection-слотов среза 44 и память очередей (256 подписчиков ×
+256 событий), а остальные поверхности голодали; connection bound
+этот класс не закрывает. Теперь оба hub-а применяют бюджеты по
+образцу session/folder caps одной точкой admission под
+существующим lock: per-session 32 (один chat stream на вкладку,
+запас на reconnect overlap) и instance-wide 256 (память очередей
+ограничена суммарно, включая подписчиков без HTTP). Отказ —
+typed 503 `subscriber_capacity_exceeded` до prepare стрима на
+обеих поверхностях (chat events и terminal stream), живые
+подписчики не вытесняются и продолжают получать события,
+unsubscribe/дисконнект освобождает слот (bound на concurrency,
+не квота), missing session/terminal по-прежнему 404, а не
+capacity. Отказы считаются той же bounded метрикой
+`request_resource_denials_total` с новым reason
+`subscriber_limit`. Честный остаток: handler после полного тела
+(генерация) по-прежнему не ограничен сознательно; bound на hub
+instance (штатно один на приложение). Claim
+`deployment.health_readiness` v56 остаётся partial: судьба
+shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

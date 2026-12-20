@@ -76,6 +76,10 @@ class FolderCapacityError(RuntimeError):
     """A new folder would exceed the per-principal or global budget."""
 
 
+class SubscriberCapacityError(RuntimeError):
+    """A new SSE subscriber would exceed the per-session or total budget."""
+
+
 class FolderNameTooLongError(ValueError):
     """A new folder name exceeds MAX_FOLDER_NAME_LENGTH characters."""
 
@@ -134,6 +138,15 @@ DEFAULT_MAX_TOTAL_FOLDERS = 1000
 MAX_FOLDER_NAME_LENGTH = 200
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
+# SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
+# bounded, but the subscriber count was not: one session could hold
+# every connection slot and 256 queued events per subscriber while
+# other surfaces starved. The caps mirror the session/folder budgets
+# -- generous for real tabs (one chat stream per tab), refused at the
+# budget, never evicting a live subscriber; a disconnect frees the
+# slot. The total also bounds subscribers admitted without HTTP.
+DEFAULT_MAX_SUBSCRIBERS_PER_SESSION = 32
+DEFAULT_MAX_TOTAL_SUBSCRIBERS = 256
 SubscriberDropPolicy = Literal["drop_newest", "coalesce_deltas"]
 DEFAULT_SUBSCRIBER_DROP_POLICY: SubscriberDropPolicy = "coalesce_deltas"
 DEFAULT_EVENT_BUFFER_SIZE = 512
@@ -723,6 +736,8 @@ class UIHub:
         max_total_folders: int = DEFAULT_MAX_TOTAL_FOLDERS,
         max_messages_per_session: int = DEFAULT_MAX_MESSAGES_PER_SESSION,
         subscriber_queue_maxsize: int = DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE,
+        max_subscribers_per_session: int = DEFAULT_MAX_SUBSCRIBERS_PER_SESSION,
+        max_total_subscribers: int = DEFAULT_MAX_TOTAL_SUBSCRIBERS,
         subscriber_drop_policy: SubscriberDropPolicy = DEFAULT_SUBSCRIBER_DROP_POLICY,
         event_buffer_size: int = DEFAULT_EVENT_BUFFER_SIZE,
         event_buffer_ttl_seconds: int = DEFAULT_EVENT_BUFFER_TTL_SECONDS,
@@ -774,6 +789,14 @@ class UIHub:
             subscriber_queue_maxsize
             if subscriber_queue_maxsize > 0
             else DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE
+        )
+        self._max_subscribers_per_session = (
+            max_subscribers_per_session
+            if max_subscribers_per_session > 0
+            else DEFAULT_MAX_SUBSCRIBERS_PER_SESSION
+        )
+        self._max_total_subscribers = (
+            max_total_subscribers if max_total_subscribers > 0 else DEFAULT_MAX_TOTAL_SUBSCRIBERS
         )
         self._subscriber_drop_policy = (
             subscriber_drop_policy
@@ -3010,6 +3033,15 @@ class UIHub:
             raise asyncio.CancelledError()
         return removed
 
+    def _check_subscriber_admission_locked(self, state: _SessionState) -> None:
+        # One admission point for every subscribe path, under the hub
+        # lock so concurrent subscribes cannot race past the budget.
+        if len(state.subscribers) >= self._max_subscribers_per_session:
+            raise SubscriberCapacityError("subscriber capacity exceeded")
+        total = sum(len(item.subscribers) for item in self._sessions.values())
+        if total >= self._max_total_subscribers:
+            raise SubscriberCapacityError("subscriber capacity exceeded")
+
     async def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, JSONValue]]:
         queue: asyncio.Queue[dict[str, JSONValue]] = asyncio.Queue(
             maxsize=self._subscriber_queue_maxsize
@@ -3018,6 +3050,7 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 raise KeyError(session_id)
+            self._check_subscriber_admission_locked(state)
             subscriber = _SubscriberState(session_id=session_id, queue=queue)
             state.subscribers[queue] = subscriber
             self._flush_pending_resync(subscriber)
@@ -3060,6 +3093,7 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 raise KeyError(session_id)
+            self._check_subscriber_admission_locked(state)
             subscriber = _SubscriberState(session_id=session_id, queue=queue)
             state.subscribers[queue] = subscriber
             self._flush_pending_resync(subscriber)

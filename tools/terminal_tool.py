@@ -18,6 +18,16 @@ from shared.sandbox_execution import SandboxExecutionUnavailable, sandbox_execut
 from tools.shell_tool import _validate_args as _validate_shell_args
 
 
+class TerminalSubscriberCapacityError(RuntimeError):
+    """A new terminal SSE subscriber would exceed its budget."""
+
+
+# Same subscriber-budget class as the chat events hub (E08 slice 45):
+# the per-subscriber queue was bounded, the subscriber count was not.
+DEFAULT_MAX_TERMINAL_SUBSCRIBERS_PER_SESSION = 32
+DEFAULT_MAX_TOTAL_TERMINAL_SUBSCRIBERS = 256
+
+
 def _utc_iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()  # noqa: UP017
 
@@ -60,12 +70,24 @@ class TerminalTool:
         output_max_chars: int = 64_000,
         event_buffer_size: int = 256,
         subscriber_queue_maxsize: int = 256,
+        max_subscribers_per_session: int = DEFAULT_MAX_TERMINAL_SUBSCRIBERS_PER_SESSION,
+        max_total_subscribers: int = DEFAULT_MAX_TOTAL_TERMINAL_SUBSCRIBERS,
         default_rows: int = 24,
         default_cols: int = 80,
     ) -> None:
         self._output_max_chars = max(4_096, output_max_chars)
         self._event_buffer_size = max(16, event_buffer_size)
         self._subscriber_queue_maxsize = max(16, subscriber_queue_maxsize)
+        self._max_subscribers_per_session = (
+            max_subscribers_per_session
+            if max_subscribers_per_session > 0
+            else DEFAULT_MAX_TERMINAL_SUBSCRIBERS_PER_SESSION
+        )
+        self._max_total_subscribers = (
+            max_total_subscribers
+            if max_total_subscribers > 0
+            else DEFAULT_MAX_TOTAL_TERMINAL_SUBSCRIBERS
+        )
         self._default_rows = max(1, default_rows)
         self._default_cols = max(1, default_cols)
         self._states: dict[str, _TerminalState] = {}
@@ -223,6 +245,13 @@ class TerminalTool:
             state = self._states.get(session_id)
             if state is None:
                 raise KeyError("terminal not started")
+            # Refused at the budget, never evicting a live subscriber;
+            # unsubscribe/disconnect frees the slot.
+            if len(state.subscribers) >= self._max_subscribers_per_session:
+                raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
+            total = sum(len(item.subscribers) for item in self._states.values())
+            if total >= self._max_total_subscribers:
+                raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
             state.subscribers.add(queue)
         return queue
 

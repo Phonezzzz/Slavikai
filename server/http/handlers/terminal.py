@@ -20,10 +20,11 @@ from server.http_api import (
     _session_not_found_response,
     _workspace_root_for_session,
 )
+from server.metrics import increment_metric
 from server.ui_hub import UIHub
 from shared.models import JSONValue
 from shared.sandbox_execution import SandboxExecutionReason, SandboxExecutionUnavailable
-from tools.terminal_tool import TerminalTool
+from tools.terminal_tool import TerminalSubscriberCapacityError, TerminalTool
 
 
 def _encode_sse_event(event: dict[str, JSONValue]) -> bytes:
@@ -297,6 +298,16 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
     )
     try:
         queue = await manager.subscribe(session_id)
+    except TerminalSubscriberCapacityError:
+        # Refused before prepare, same typed shape as the chat
+        # events stream; live subscribers keep their slots.
+        increment_metric("request_resource_denials_total", reason="subscriber_limit")
+        return error_response(
+            status=503,
+            message="Subscriber capacity exceeded.",
+            error_type="configuration_error",
+            code="subscriber_capacity_exceeded",
+        )
     except KeyError:
         # Deleted between the snapshot check and subscribe: the same
         # typed refusal as a never-started terminal, not a 500.

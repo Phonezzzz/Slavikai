@@ -16,7 +16,8 @@ from server.http_api import (
     _resolve_ui_session_id_for_principal,
     _session_not_found_response,
 )
-from server.ui_hub import UIHub
+from server.metrics import increment_metric
+from server.ui_hub import SubscriberCapacityError, UIHub
 from shared.models import JSONValue
 
 EventLane = str | None
@@ -84,6 +85,16 @@ async def _handle_ui_events_stream(
             message="Session not found.",
             error_type="invalid_request_error",
             code="session_not_found",
+        )
+    except SubscriberCapacityError:
+        # Refused before prepare: no stream headers, no half-open
+        # subscription, live subscribers keep their slots.
+        increment_metric("request_resource_denials_total", reason="subscriber_limit")
+        return error_response(
+            status=503,
+            message="Subscriber capacity exceeded.",
+            error_type="configuration_error",
+            code="subscriber_capacity_exceeded",
         )
 
     response = web.StreamResponse(
