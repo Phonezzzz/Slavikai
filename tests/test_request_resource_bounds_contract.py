@@ -267,7 +267,7 @@ def test_head_deadline_covers_next_head_but_not_handler_or_pipeline(
                 await writer.drain()
                 raw = await _read_until_close(reader)
                 assert raw.count(b"HTTP/1.1 200") == 1, raw[:400]
-                assert b"HTTP/1.1 400" in raw, raw[:400]
+                assert b" 400 Bad Request" in raw, raw[:400]
             finally:
                 writer.close()
                 await writer.wait_closed()
