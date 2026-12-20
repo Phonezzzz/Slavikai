@@ -365,3 +365,21 @@ def test_yaml_unique_loader_recursive_merge_from_ancestor() -> None:
     assert loaded["a"]["b"]["x"] == 1
     assert loaded["a"]["b"]["y"] == 2
     assert loaded["a"]["b"]["b"] is loaded["a"]["b"]
+
+
+def test_yaml_unique_loader_cyclic_merge_and_aliased_key() -> None:
+    # A mapping merging itself resolves instead of recursing forever;
+    # this is the fingerprint path, where RecursionError would escape
+    # the YAMLError fail-closed handling.
+    assert load_yaml_unique("a: &a {<<: *a, fingerprint: abc123}\n") == {
+        "a": {"fingerprint": "abc123"}
+    }
+    assert load_yaml_unique("s: {<<: &m {<<: *m, x: 1}}\n") == {"s": {"x": 1}}
+    # An explicit key aliasing the merged key node still overrides.
+    assert load_yaml_unique("d: &d\n  ? &k x\n  : 1\ns:\n  <<: *d\n  ? *k\n  : 2\n") == {
+        "d": {"x": 1},
+        "s": {"x": 2},
+    }
+    # A !!set merge source keeps its set type at its anchor.
+    loaded = load_yaml_unique("s: {<<: &m !!set {x: null}, t: *m}\n")
+    assert loaded["s"]["t"] == {"x"}
