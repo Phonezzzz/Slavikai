@@ -185,6 +185,8 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
     ("POST", "/ui/api/local/ollama/start"): frozenset({}),
     ("GET", "/ui/api/folders"): frozenset({}),
     ("POST", "/ui/api/folders"): frozenset({}),
+    ("PATCH", "/ui/api/folders/{folder_id}"): frozenset({}),
+    ("DELETE", "/ui/api/folders/{folder_id}"): frozenset({}),
     ("GET", "/ui/api/sessions"): frozenset({}),
     ("POST", "/ui/api/sessions"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/runs/recovery"): frozenset(

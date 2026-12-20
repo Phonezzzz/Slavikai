@@ -80,6 +80,10 @@ class FolderNameTooLongError(ValueError):
     """A new folder name exceeds MAX_FOLDER_NAME_LENGTH characters."""
 
 
+class FolderNameConflictError(ValueError):
+    """A rename would collide with another folder of the same principal."""
+
+
 class MessageHistoryConflictError(RuntimeError):
     """Accepted lane history changed before the atomic append."""
 
@@ -117,12 +121,12 @@ DEFAULT_MAX_SESSIONS = 200
 # would let total sessions grow with the number of principals; at the
 # global budget new sessions are refused, never evicted from others.
 DEFAULT_MAX_TOTAL_SESSIONS = 1000
-# Folders are persisted per principal and have no delete/rename
-# endpoint, so the budget mirrors the session caps: generous enough
-# that a human organizing chats never hits it, bounded so folder
-# creation cannot grow storage or the folder list without limit.
-# At the budget new folders are refused, never evicted; folders
-# restored over the budget stay until an operator cleans them up.
+# Folders are persisted per principal; the budget mirrors the
+# session caps: generous enough that a human organizing chats never
+# hits it, bounded so folder creation cannot grow storage or the
+# folder list without limit. At the budget new folders are refused,
+# never evicted; folders restored over the budget stay until the
+# owner renames or deletes them through the folder endpoints.
 DEFAULT_MAX_FOLDERS = 200
 DEFAULT_MAX_TOTAL_FOLDERS = 1000
 # The UI creates folders through window.prompt with no maxlength;
@@ -1314,7 +1318,25 @@ class UIHub:
             items.sort(key=lambda item: str(item["updated_at"]), reverse=True)
             return items
 
+    def _raise_if_read_only(self) -> None:
+        if self._read_only:
+            # Second line behind the HTTP effects gate, same as the
+            # session persist funnel: a folder mutation in the
+            # verification boot fails closed instead of writing
+            # restored state.
+            raise RuntimeError("UI hub is read-only (effects disabled)")
+
+    @staticmethod
+    def _folder_payload(folder_id: str, state: _FolderState) -> dict[str, JSONValue]:
+        return {
+            "folder_id": folder_id,
+            "name": state.name,
+            "created_at": state.created_at,
+            "updated_at": state.updated_at,
+        }
+
     async def create_folder(self, name: str, principal_id: str) -> dict[str, JSONValue]:
+        self._raise_if_read_only()
         normalized = name.strip()
         if not normalized:
             raise ValueError("folder name required")
@@ -1377,6 +1399,87 @@ class UIHub:
                 "created_at": now,
                 "updated_at": now,
             }
+
+    async def rename_folder(
+        self,
+        folder_id: str,
+        name: str,
+        principal_id: str,
+    ) -> dict[str, JSONValue]:
+        self._raise_if_read_only()
+        normalized = name.strip()
+        if not normalized:
+            raise ValueError("folder name required")
+        normalized_principal = self._normalize_principal_id(principal_id)
+        normalized_folder = folder_id.strip()
+        async with self._lock:
+            state = self._folders.get(normalized_folder)
+            if state is None or state.principal_id != normalized_principal:
+                # Foreign and missing are indistinguishable: the
+                # caller maps both to the same folder_not_found.
+                raise KeyError("folder not found")
+            if state.name == normalized:
+                # Renaming to the exact current name is a no-op,
+                # including a legacy over-long name: nothing is
+                # persisted and updated_at does not move.
+                return self._folder_payload(normalized_folder, state)
+            if len(normalized) > MAX_FOLDER_NAME_LENGTH:
+                raise FolderNameTooLongError(
+                    f"folder name exceeds {MAX_FOLDER_NAME_LENGTH} characters"
+                )
+            # Create keeps one folder per case-insensitive name per
+            # principal (a duplicate returns the existing folder).
+            # Rename must not break that invariant, and returning
+            # the other folder would silently not rename this one,
+            # so a collision with a different own folder refuses.
+            # A case-only change of the folder's own name collides
+            # with nothing else and stays allowed.
+            for other_id, other in self._folders.items():
+                if (
+                    other_id != normalized_folder
+                    and other.principal_id == normalized_principal
+                    and other.name.lower() == normalized.lower()
+                ):
+                    raise FolderNameConflictError("folder name already exists")
+            now = _utc_iso_now()
+            # Persist before publishing, under the same lock, as in
+            # create: a save failure leaves the old name in storage
+            # and in memory, and a retry is a genuine rename.
+            self._storage.save_folder(
+                PersistedFolder(
+                    folder_id=normalized_folder,
+                    name=normalized,
+                    created_at=state.created_at,
+                    updated_at=now,
+                    principal_id=normalized_principal,
+                ),
+            )
+            state.name = normalized
+            state.updated_at = now
+            return self._folder_payload(normalized_folder, state)
+
+    async def delete_folder(self, folder_id: str, principal_id: str) -> dict[str, JSONValue]:
+        self._raise_if_read_only()
+        normalized_principal = self._normalize_principal_id(principal_id)
+        normalized_folder = folder_id.strip()
+        async with self._lock:
+            state = self._folders.get(normalized_folder)
+            if state is None or state.principal_id != normalized_principal:
+                # Foreign, missing and already-deleted are
+                # indistinguishable: a repeated delete answers the
+                # same folder_not_found, never an existence oracle.
+                raise KeyError("folder not found")
+            # Storage first, under the same lock: delete_folders
+            # removes the folder row and nulls folder_id on its
+            # persisted sessions in one transaction, so a failure
+            # leaves the folder and every assignment untouched.
+            # Sessions themselves are never deleted.
+            self._storage.delete_folders([normalized_folder])
+            del self._folders[normalized_folder]
+            for session_state in self._sessions.values():
+                if session_state.folder_id == normalized_folder:
+                    session_state.folder_id = None
+            return {"folder_id": normalized_folder, "deleted": True}
 
     async def set_session_title(self, session_id: str, title: str) -> dict[str, JSONValue]:
         normalized = title.strip()

@@ -202,6 +202,8 @@ _MUTATION_CASES: list[tuple[str, str, dict[str, str]]] = [
     ("POST", "/ui/api/local/ollama/start", _cookie_headers()),
     ("POST", "/ui/api/sessions", _cookie_headers()),
     ("POST", "/ui/api/folders", _cookie_headers()),
+    ("PATCH", "/ui/api/folders/seeded-folder", _cookie_headers()),
+    ("DELETE", "/ui/api/folders/seeded-folder", _cookie_headers()),
     ("DELETE", f"/ui/api/sessions/{SEEDED_SESSION_ID}", _cookie_headers()),
     ("PATCH", f"/ui/api/sessions/{SEEDED_SESSION_ID}/title", _cookie_headers()),
     ("DELETE", f"/ui/api/sessions/{SEEDED_SESSION_ID}/messages/last", _cookie_headers()),

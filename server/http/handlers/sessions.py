@@ -81,6 +81,7 @@ from server.http_api import (
 from server.ui_hub import (
     MAX_FOLDER_NAME_LENGTH,
     FolderCapacityError,
+    FolderNameConflictError,
     FolderNameTooLongError,
     SessionCapacityError,
     UIHub,
@@ -764,6 +765,90 @@ async def handle_ui_folders_create(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     return json_response({"folder": folder})
+
+
+def _folder_not_found_response() -> web.Response:
+    # One answer for a foreign, missing and already-deleted folder:
+    # the rename/delete endpoints are not an existence oracle.
+    return error_response(
+        status=404,
+        message="Folder not found.",
+        error_type="invalid_request_error",
+        code="folder_not_found",
+    )
+
+
+async def handle_ui_folder_rename(request: web.Request) -> web.Response:
+    hub: UIHub = request.app["ui_hub"]
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    folder_id = request.match_info.get("folder_id", "").strip()
+    if not folder_id:
+        return _folder_not_found_response()
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
+    name_raw = payload.get("name")
+    if not isinstance(name_raw, str) or not name_raw.strip():
+        return error_response(
+            status=400,
+            message="name должен быть непустой строкой.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    try:
+        folder = await hub.rename_folder(folder_id, name_raw, principal_id)
+    except KeyError:
+        return _folder_not_found_response()
+    except FolderNameConflictError:
+        return error_response(
+            status=409,
+            message="Папка с таким именем уже существует.",
+            error_type="invalid_request_error",
+            code="folder_name_conflict",
+        )
+    except FolderNameTooLongError:
+        return error_response(
+            status=400,
+            message=f"name должен быть не длиннее {MAX_FOLDER_NAME_LENGTH} символов.",
+            error_type="invalid_request_error",
+            code="folder_name_too_long",
+        )
+    except ValueError:
+        return error_response(
+            status=400,
+            message="name должен быть непустой строкой.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    return json_response({"folder": folder})
+
+
+async def handle_ui_folder_delete(request: web.Request) -> web.Response:
+    hub: UIHub = request.app["ui_hub"]
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    folder_id = request.match_info.get("folder_id", "").strip()
+    if not folder_id:
+        return _folder_not_found_response()
+    try:
+        result = await hub.delete_folder(folder_id, principal_id)
+    except KeyError:
+        return _folder_not_found_response()
+    return json_response(result)
 
 
 async def handle_ui_sessions_create(request: web.Request) -> web.Response:

@@ -112,6 +112,8 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/ui/api/local/ollama/start", sessions.handle_ui_local_ollama_start)
     app.router.add_get("/ui/api/folders", sessions.handle_ui_folders_list)
     app.router.add_post("/ui/api/folders", sessions.handle_ui_folders_create)
+    app.router.add_patch("/ui/api/folders/{folder_id}", sessions.handle_ui_folder_rename)
+    app.router.add_delete("/ui/api/folders/{folder_id}", sessions.handle_ui_folder_delete)
     app.router.add_get("/ui/api/sessions", sessions.handle_ui_sessions_list)
     app.router.add_post("/ui/api/sessions", sessions.handle_ui_sessions_create)
     app.router.add_get("/ui/api/sessions/{session_id}/runs/recovery", recovery.handle_recovery_runs)

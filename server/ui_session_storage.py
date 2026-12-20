@@ -454,8 +454,15 @@ class InMemoryUISessionStorage:
         self._folders[folder.folder_id] = self._clone_folder(folder)
 
     def delete_folders(self, folder_ids: Sequence[str]) -> None:
+        # Mirror the SQLite implementation: deleting a folder
+        # unassigns its persisted sessions in the same operation,
+        # so a restart never resurrects a dangling folder_id.
+        removed = set(folder_ids)
         for folder_id in folder_ids:
             self._folders.pop(folder_id, None)
+        for session_id, session in tuple(self._sessions.items()):
+            if session.folder_id in removed:
+                self._sessions[session_id] = replace(session, folder_id=None)
 
     def _clone_session(self, session: PersistedSession) -> PersistedSession:
         decision = dict(session.decision) if session.decision is not None else None

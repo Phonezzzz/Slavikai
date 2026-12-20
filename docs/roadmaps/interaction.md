@@ -592,10 +592,27 @@ Restore over-cap ничего не удаляет и не вытесняет: li
 продолжают работать, новые создания отказывают. Создание папки сначала
 сохраняет, затем публикует под тем же lock: сбой записи не оставляет
 папку, занимающую бюджет и отвечающую duplicate lookup как существующая,
-повтор — настоящее создание (DOT P2 по #489). Claim
-`identity.principal_isolation` v18 (partial — остаток ниже
+повтор — настоящее создание (DOT P2 по #489). Rename/delete папок —
+`PATCH`/`DELETE /ui/api/folders/{folder_id}`, только свой principal:
+чужая, отсутствующая и уже удалённая папка неотличимы (один typed
+`404 folder_not_found`, повторный delete — тот же отказ, не oracle).
+Rename держит инвариант create (одно имя без учёта регистра на
+principal): коллизия с другой своей папкой — typed
+`409 folder_name_conflict`, смена только регистра своего имени
+разрешена, rename в точное текущее имя — no-op (включая legacy
+over-long), пустое/слишком длинное имя — те же typed отказы, что
+create; persist-before-publish под тем же lock. Delete сессии не
+удаляет: `folder_id` сбрасывается в null атомарно с удалением папки
+(одна транзакция storage, in-memory зеркалит), после рестарта
+состояние то же, бюджет освобождается; сбой storage не публикует
+ни rename, ни delete. Новые routes внутри всех закрытых gate-классов
+(effects/query/body; accept/conditional/client-intent закрыты по
+умолчанию), folder-мутации read-only hub отказывают fail-closed.
+UI-потребление rename/delete — следующий срез. Claim
+`identity.principal_isolation` v19 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
+rename/delete — `tests/test_folder_rename_delete.py`,
 rollback резерва/публикации — `tests/test_reserve_rollback.py`,
 audio — `tests/test_principal_audio_isolation.py`,
 trace attribution — `tests/test_trace_principal_attribution.py`.
@@ -626,9 +643,10 @@ alias не создаёт отдельную строку. Честный ост
 Claim `settings.principal_preferences` v3, тесты —
 `tests/test_preferences_qualification.py`.
 
-**Остаток.** Claim остаётся partial. Delete/rename endpoint для folders
-нет, поэтому cap щедрый (200/1000), а legacy over-cap folders живут до
-ручной чистки оператором — автоматического вытеснения/удаления нет. Существующие сессии member с уже
+**Остаток.** Claim остаётся partial. Cap folders щедрый (200/1000),
+legacy over-cap folders живут до rename/delete владельцем —
+автоматического вытеснения/удаления нет; UI rename/delete ещё не
+потребляет (серверный контракт готов). Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
 существуют. Member с index-профилем
 может выбрать root вне домашней директории: аудит 2026-12-14 показал, что это

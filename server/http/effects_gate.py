@@ -148,6 +148,8 @@ _EFFECT_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/sessions/{session_id}/model/qualify"),
         ("POST", "/ui/api/local/ollama/start"),
         ("POST", "/ui/api/folders"),
+        ("PATCH", "/ui/api/folders/{folder_id}"),
+        ("DELETE", "/ui/api/folders/{folder_id}"),
         ("POST", "/ui/api/sessions"),
         ("DELETE", "/ui/api/sessions/{session_id}/messages/last"),
         ("POST", "/ui/api/decision/respond"),
