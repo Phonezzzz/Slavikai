@@ -70,10 +70,22 @@ def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
     )
 
 
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate model config key: {key}")
+        result[key] = value
+    return result
+
+
 def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(
+        path.read_text(encoding="utf-8-sig"),
+        object_pairs_hook=_object_without_duplicates,
+    )
     if "main" in data:
         return model_config_from_dict(data["main"])
     return None

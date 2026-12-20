@@ -200,3 +200,43 @@ def test_model_config_padded_identity_and_sampling_range() -> None:
         ModelConfig(provider=" deepseek ", model="m")
     with pytest.raises(ValueError):
         ModelConfig(provider="deepseek", model="m", top_p=5)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Duplicate budget: last-wins would silently widen the K-13 budget.
+        '{"main": {"provider": "deepseek", "model": "m",'
+        ' "input_budget_chars": 1000, "input_budget_chars": 999999,'
+        ' "context_limit_source": "route_configuration"}}',
+        # Duplicate route: last-wins would silently replace the whole route.
+        '{"main": {"provider": "a", "model": "m1"}, "main": {"provider": "b", "model": "m2"}}',
+        # Duplicate nested header.
+        '{"main": {"provider": "a", "model": "m",'
+        ' "extra_headers": {"X-Test": "1", "X-Test": "2"}}}',
+    ],
+)
+def test_load_model_configs_rejects_duplicate_keys(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "model.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate model config key"):
+        load_model_configs(path)
+
+
+def test_load_model_configs_tolerates_utf8_bom(tmp_path: Path) -> None:
+    path = tmp_path / "model.json"
+    path.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"main": {"provider": "a", "model": "m"}}).encode()
+    )
+    loaded = load_model_configs(path)
+    assert loaded is not None
+    assert (loaded.provider, loaded.model) == ("a", "m")
+
+
+def test_load_model_configs_rejects_double_bom(tmp_path: Path) -> None:
+    path = tmp_path / "model.json"
+    path.write_bytes(
+        b"\xef\xbb\xbf\xef\xbb\xbf" + json.dumps({"main": {"provider": "a", "model": "m"}}).encode()
+    )
+    with pytest.raises(ValueError):
+        load_model_configs(path)
