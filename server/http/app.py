@@ -152,12 +152,17 @@ async def _static_agent_refusal_middleware(
 # Browser capabilities for this origin: microphone (STT dictation),
 # clipboard-write and autoplay (TTS playback starts from
 # Audio.play() after an async fetch, so an empty allowlist would
-# break it) are the only ones the UI uses; the device/sensor/payment
+# break it) are the only ones the UI uses, plus
+# cross-origin-isolated=(self): an empty allowlist there would
+# forbid the document being treated as cross-origin isolated at
+# all, negating the COEP decision in _response_security_headers;
+# the device/sensor/payment
 # class and the unused media/credential features (fullscreen,
 # picture-in-picture, publickey-credentials) are denied outright
 # (empty allowlist).
 _PERMISSIONS_POLICY = (
     "microphone=(self), clipboard-write=(self), autoplay=(self), "
+    "cross-origin-isolated=(self), "
     "camera=(), geolocation=(), display-capture=(), payment=(), "
     "usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
     "magnetometer=(), gyroscope=(), accelerometer=(), "
@@ -173,7 +178,7 @@ _PERMISSIONS_POLICY = (
     "private-state-token-redemption=(), compute-pressure=(), "
     "captured-surface-control=(), ch-ua-high-entropy-values=(), "
     "deferred-fetch=(), deferred-fetch-minimal=(), "
-    "cross-origin-isolated=(), language-detector=(), "
+    "language-detector=(), "
     "language-model=(), translator=(), summarizer=(), "
     "on-device-speech-recognition=(), unload=(), "
     "web-app-installation=()"
@@ -201,7 +206,10 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     in this origin may even request: the product uses only the
     microphone (STT dictation, audio-only ``getUserMedia``),
     clipboard-write and autoplay (TTS playback starts from
-    ``Audio.play()`` after an async fetch), all ``(self)``;
+    ``Audio.play()`` after an async fetch) and
+    cross-origin-isolated (the COEP decision below; an empty
+    allowlist would forbid the document being treated as
+    cross-origin isolated at all), all ``(self)``;
     capabilities it never uses (camera, geolocation,
     display-capture, payment, usb, serial, bluetooth, hid, midi,
     motion/ambient sensors, battery, idle-detection, local-fonts,
@@ -214,8 +222,8 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     window-management, attribution-reporting, browsing-topics,
     private-state-token-issuance/-redemption, compute-pressure,
     captured-surface-control, ch-ua-high-entropy-values,
-    deferred-fetch/-minimal, cross-origin-isolated,
-    language-detector, language-model, translator, summarizer,
+    deferred-fetch/-minimal, language-detector, language-model,
+    translator, summarizer,
     on-device-speech-recognition, unload, web-app-installation)
     get an empty allowlist. There is no iframe consumer to delegate
     any of them to. Honestly not restricted: ``aria-notify`` (an
@@ -228,10 +236,22 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     out of a browsing-context group shared with a cross-origin
     opener (the only ``window.open`` in the UI already nulls
     ``tab.opener`` and navigates cross-origin without opener
-    communication), and ``Cross-Origin-Resource-Policy:
+    communication), ``Cross-Origin-Resource-Policy:
     same-origin`` refuses cross-origin no-cors embedding of these
     responses (the UI is served by this app; no CORS is offered
-    and no cross-origin consumer exists). The CSP is forced as a
+    and no cross-origin consumer exists), and
+    ``Cross-Origin-Embedder-Policy: credentialless`` closes the
+    embedder side: the audit below shows the only cross-origin
+    subresource class the document loads is external markdown
+    images, which ``require-corp`` would block outright (they
+    carry no CORP) while ``credentialless`` loads them without
+    credentials -- an image that needs the viewer's cookies on
+    its own origin breaks, honestly, and untrusted markdown
+    content stops receiving credentials it never needed. With
+    COOP ``same-origin`` the document is cross-origin isolated
+    where the browser supports the value; Safari does not
+    implement ``credentialless`` and ignores it, so there is no
+    isolation there and no breakage either. The CSP is forced as a
     whole from an audit of what the UI actually loads:
     ``default-src 'self'``; ``script-src 'self'
     'wasm-unsafe-eval'`` (the vite bundle has no inline script and
@@ -265,9 +285,6 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     AuthGate login and the plan panel -- submit same-origin via
     ``onSubmit``/``preventDefault`` with no ``action``; a form must
     never post this surface's data cross-origin).
-    ``Cross-Origin-Embedder-Policy`` is honestly not set:
-    ``require-corp`` would break external markdown images, which
-    carry no CORP, and ``credentialless`` is its own decision.
     ``Strict-Transport-Security: max-age=31536000`` is emitted only
     when the request is effectively HTTPS (the shared
     ``request_is_effectively_https`` judgement: TLS terminated
@@ -304,6 +321,7 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     response.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Embedder-Policy"] = "credentialless"
     # HSTS only over effective HTTPS (see docstring): a handler
     # value never survives -- removed on plain HTTP, replaced by
     # the single contract value on effective HTTPS.

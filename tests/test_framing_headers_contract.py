@@ -40,10 +40,7 @@ framing and MIME sniffing:
   web app manifest anywhere in the product). Inline script, eval
   (beyond wasm compilation), arbitrary-origin connect/img-less
   exfiltration channels and framing of other documents are refused
-  by this set. COEP is still honestly not set (see below):
-  ``require-corp`` would break external markdown images, which
-  carry no CORP, and ``credentialless`` is its own
-  decision,
+  by this set,
 - ``X-Content-Type-Options: nosniff``,
 - ``Referrer-Policy: no-referrer`` (URLs of this closed surface may
   carry session/path in the query; the browser must not leak even
@@ -52,7 +49,10 @@ framing and MIME sniffing:
   uses are the microphone (STT dictation, audio-only getUserMedia),
   clipboard-write and autoplay (TTS playback starts from
   ``Audio.play()`` after an async fetch, so ``autoplay=()`` would
-  break it), all ``(self)``; capabilities the product never uses
+  break it) and cross-origin-isolated (the COEP decision below;
+  an empty allowlist would forbid the document being treated as
+  cross-origin isolated at all), all ``(self)``; capabilities the
+  product never uses
   (camera, geolocation, display-capture, payment, usb, serial,
   bluetooth, hid, midi, magnetometer, gyroscope, accelerometer,
   ambient-light-sensor, battery, idle-detection, local-fonts,
@@ -65,8 +65,8 @@ framing and MIME sniffing:
   window-management, attribution-reporting, browsing-topics,
   private-state-token-issuance/-redemption, compute-pressure,
   captured-surface-control, ch-ua-high-entropy-values,
-  deferred-fetch/-minimal, cross-origin-isolated,
-  language-detector, language-model, translator, summarizer,
+  deferred-fetch/-minimal, language-detector, language-model,
+  translator, summarizer,
   on-device-speech-recognition, unload, web-app-installation)
   get an empty allowlist, so script running in this origin cannot
   even request them. There is no iframe consumer to delegate to.
@@ -79,12 +79,25 @@ framing and MIME sniffing:
 - ``Cross-Origin-Opener-Policy: same-origin`` (the document does
   not share a browsing-context group with a cross-origin opener;
   the only ``window.open`` in the UI already nulls ``tab.opener``
-  and navigates cross-origin without opener communication) and
+  and navigates cross-origin without opener communication),
   ``Cross-Origin-Resource-Policy: same-origin`` (no cross-origin
   no-cors consumer may embed these responses; the UI is served by
-  this app and no CORS is offered). ``Cross-Origin-Embedder-Policy``
-  is honestly not set: the UI may render external subresources
-  (markdown), so ``require-corp`` needs its own audit.
+  this app and no CORS is offered) and
+  ``Cross-Origin-Embedder-Policy: credentialless``. The audit
+  behind the value: the only cross-origin subresource class the
+  document loads is external markdown images (``img-src http:
+  https:``); script, style, font, connect, media and worker are
+  ``'self'``/blob/data (Monaco is bundled locally), and
+  ``frame-src 'none'`` means no cross-origin iframe exists to
+  refuse. ``require-corp`` would block those images outright
+  (they carry no CORP); ``credentialless`` loads them without
+  credentials instead -- an image that needs the viewer's cookies
+  on its own origin breaks, honestly, and untrusted markdown
+  content stops receiving credentials it never needed. With COOP
+  ``same-origin`` the document is cross-origin isolated where the
+  browser supports the value (Safari does not implement
+  ``credentialless`` and ignores it: no isolation there, and no
+  breakage either).
 
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
@@ -121,6 +134,7 @@ from server.ui_session_storage import InMemoryUISessionStorage
 
 _PERMISSIONS_POLICY = (
     "microphone=(self), clipboard-write=(self), autoplay=(self), "
+    "cross-origin-isolated=(self), "
     "camera=(), geolocation=(), display-capture=(), payment=(), "
     "usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
     "magnetometer=(), gyroscope=(), accelerometer=(), "
@@ -136,7 +150,7 @@ _PERMISSIONS_POLICY = (
     "private-state-token-redemption=(), compute-pressure=(), "
     "captured-surface-control=(), ch-ua-high-entropy-values=(), "
     "deferred-fetch=(), deferred-fetch-minimal=(), "
-    "cross-origin-isolated=(), language-detector=(), "
+    "language-detector=(), "
     "language-model=(), translator=(), summarizer=(), "
     "on-device-speech-recognition=(), unload=(), "
     "web-app-installation=()"
@@ -209,6 +223,7 @@ def _assert_contract(headers: object) -> None:
     assert headers.getall("Permissions-Policy", []) == [_PERMISSIONS_POLICY]
     assert headers.getall("Cross-Origin-Opener-Policy", []) == ["same-origin"]
     assert headers.getall("Cross-Origin-Resource-Policy", []) == ["same-origin"]
+    assert headers.getall("Cross-Origin-Embedder-Policy", []) == ["credentialless"]
     csp = get("Content-Security-Policy") or ""
     directives = [part.strip() for part in csp.split(";") if part.strip()]
     for forced in _FORCED_CSP_DIRECTIVES:
@@ -233,6 +248,7 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 "Permissions-Policy": "camera=*, geolocation=*",
                 "Cross-Origin-Opener-Policy": "unsafe-none",
                 "Cross-Origin-Resource-Policy": "cross-origin",
+                "Cross-Origin-Embedder-Policy": "unsafe-none",
                 "Content-Security-Policy": (
                     "default-src *; script-src * 'unsafe-inline' 'unsafe-eval'; "
                     "style-src *; img-src *; font-src *; connect-src *; "
@@ -280,6 +296,8 @@ def test_every_response_class_refuses_framing_and_sniffing(
         response.headers.add("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
         response.headers.add("Cross-Origin-Resource-Policy", "cross-origin")
         response.headers.add("Cross-Origin-Resource-Policy", "same-site")
+        response.headers.add("Cross-Origin-Embedder-Policy", "unsafe-none")
+        response.headers.add("Cross-Origin-Embedder-Policy", "require-corp")
         return response
 
     app.router.add_get("/ui/api/test-multi-referrer", _multi_referrer)
@@ -389,11 +407,15 @@ def test_no_handler_sets_permissions_policy_outside_the_single_hook() -> None:
 
 
 def test_no_handler_sets_cross_origin_policies_outside_the_single_hook() -> None:
-    """Same single-point rule for COOP/CORP."""
+    """Same single-point rule for COOP/CORP/COEP."""
     root = Path(__file__).resolve().parents[1] / "server"
     hook = Path("http") / "app.py"
     hook_text = (root / hook).read_text(encoding="utf-8").lower()
-    for header in ("cross-origin-opener-policy", "cross-origin-resource-policy"):
+    for header in (
+        "cross-origin-opener-policy",
+        "cross-origin-resource-policy",
+        "cross-origin-embedder-policy",
+    ):
         offenders = [
             str(path.relative_to(root))
             for path in sorted(root.rglob("*.py"))

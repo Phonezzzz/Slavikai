@@ -1841,6 +1841,37 @@ fail. Честный остаток: ошибки парсера aiohttp до м
 `deployment.health_readiness` v47 остаётся partial: судьба shim
 (TD) и внешний остаток полного восстановления.
 
+**Тридцать седьмой срез.** COEP `credentialless` — отдельное решение
+из остатка всех срезов заголовков безопасности, закрытое аудитом.
+`Cross-Origin-Embedder-Policy` не эмитился нигде: `require-corp`
+сломал бы внешние markdown-картинки без CORP, а `credentialless`
+ждал своего решения. Аудит по фактическому UI: единственный
+cross-origin класс подресурсов документа — внешние markdown-картинки
+(`img-src http: https:`); script/style/font/connect/media/worker —
+`'self'`/blob/data (Monaco локальный), `frame-src 'none'` — cross-origin
+iframe не существует. Теперь та же одна точка `on_response_prepare`
+эмитит ровно `Cross-Origin-Embedder-Policy: credentialless` на всех
+классах ответов (документ/статика, машинные API, `/healthz`, редирект,
+стрим, ошибки router/middleware), handler-значение и дубли
+схлопываются в контрактное: внешние картинки грузятся без credentials
+вместо блокировки, картинка, которой нужны cookie зрителя на её
+origin, честно ломается, недоверенный markdown перестаёт получать
+credentials. Классом закрыт и конфликт, который аудит нашёл рядом:
+`Permissions-Policy: cross-origin-isolated=()` запрещал документу
+вообще считаться cross-origin isolated, то есть COEP без его перевода
+в `(self)` был бы incoherent; теперь с COOP `same-origin` документ
+cross-origin isolated там, где браузер поддерживает значение
+(Safari `credentialless` не реализует и игнорирует: изоляции нет,
+поломки тоже). AST guard single-point распространён на COEP-литерал,
+пустой скан — fail. Честный остаток: внешние markdown-картинки
+(`img-src http: https:` — теперь без credentials), `style-src
+'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; ошибки парсера
+aiohttp до маршрутизации хук не накрывает — whole-ingress гарантия
+по-прежнему за reverse proxy; DOT P3 по #556 (`run.goal` приватный
+контент) — отдельный микросрез, в этот не смешан. Claim
+`deployment.health_readiness` v48 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
