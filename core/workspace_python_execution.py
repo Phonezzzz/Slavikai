@@ -20,6 +20,7 @@ from core.managed_workspace import (
 )
 from core.rootless_podman import (
     CANONICAL_CHECK_COMMAND,
+    PreparedCommandContainer,
     PreparedContainer,
     PreparedPythonContainer,
     RootlessPodmanProfile,
@@ -405,8 +406,10 @@ class _IsolatedRunner:
                 raise WorkspaceConflict("workspace changed before process admission")
             if isinstance(prepared, PreparedPythonContainer):
                 self.profile.verify_created(prepared)
-            else:
+            elif isinstance(prepared, PreparedCommandContainer):
                 self.profile.verify_created_command(prepared)
+            else:
+                raise WorkspaceUnavailable("unsupported prepared container")
             stage.begin_process()
             pool.check_stage(bounded)
             self.profile.check_current()

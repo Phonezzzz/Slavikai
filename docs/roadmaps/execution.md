@@ -19,8 +19,19 @@
 ### E04-T03 — полный qualified process backend
 
 **Факт.** Pre-launch срез влит (PR #266). Объявленный набор срезов S1–S6 закрыт не полностью:
-S1–S4 и S6 подтверждены на merge SHA `c036a09`, S5 открыт. Generic sandbox commands и все
-process consumers не квалифицированы; узкий verifier без backend выдаёт отказ.
+S1–S4 и S6 подтверждены на merge SHA `c036a09`, S5 в main был открыт. Срез S5 (qualified
+generic process backend) реализован в текущем PR ветки
+`pr-execution-e04-t03-s5-rootless-podman`: `core/workspace_process_execution.py` +
+`core/rootless_podman.py` (`QualifiedProcessProfile` с закрытым точным argv allowlist,
+rel. cwd внутри stage, timeout/output bounds, один контейнер и уникальный `process_id` на
+запуск, `ProcessHandle`/engine identity, реальный engine STOP с подтверждением, без shell и
+без расширения verifier-профиля); claim `runtime.execution.workspace_process_execution` —
+`partial`. Generic sandbox commands и все process consumers по-прежнему не квалифицированы:
+durable registry/poll/log/stop API, квоты, reconciliation и run binding — E04-T05; публикация
+staged результата и model-facing проводка — T05/T06; live E2E opt-in
+(`SLAVIK_RUN_QUALIFIED_PROCESS_E2E=1`) и без подтверждённого прогона не заявляется. Обязательство
+DOT по #413 (OS-level отказ и broker/STOP штатного host-bridge демона) — Interaction/E03-T11,
+остаётся открытым и этим срезом не закрывается.
 
 **Приёмка.** Каждый объявленный срез подтверждён на своём merge SHA; generic process path
 квалифицирован либо явно исключён с записанным ограничением; отсутствие backend — явная
