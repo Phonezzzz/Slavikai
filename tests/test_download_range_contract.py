@@ -137,6 +137,12 @@ def test_single_ranges_answer_exactly_those_bytes(tmp_path: Path) -> None:
                 ("bytes=-999", b"0123456789", "bytes 0-9/10"),
                 ("bytes=9-9", b"9", "bytes 9-9/10"),
                 ("Bytes=2-4", b"234", "bytes 2-4/10"),
+                # Leading zeros carry no magnitude, however long the
+                # padding: the declared bound is the small number.
+                ("bytes=0-0000000000000000001", b"01", "bytes 0-1/10"),
+                ("bytes=0000000000000000001-", b"123456789", "bytes 1-9/10"),
+                ("bytes=-0000000000000000003", b"789", "bytes 7-9/10"),
+                ("bytes=0000000000000000000-0000000000000000000", b"0", "bytes 0-0/10"),
             )
             for header, expected, content_range in cases:
                 resp = await client.get(url, headers={"Range": header})

@@ -131,9 +131,13 @@ def _range_bound(raw: str) -> int | None:
         return None
     if not raw.isascii() or not raw.isdigit():
         raise _InvalidRange("bad range bound")
-    if len(raw) > _MAX_RANGE_DIGITS:
+    # Leading zeros carry no magnitude: strip them before the
+    # length judgement, or a small bound padded past the digit cap
+    # would saturate into a different range than declared.
+    significant = raw.lstrip("0")
+    if len(significant) > _MAX_RANGE_DIGITS:
         return 1_000_000_000_000_000_000
-    return int(raw)
+    return int(significant) if significant else 0
 
 
 def _parse_byte_range(value: str, length: int) -> tuple[int, int]:
