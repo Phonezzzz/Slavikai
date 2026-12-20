@@ -83,7 +83,7 @@ def parse_instructions(path: Path) -> str:
     if not lines or lines[0].strip() != "---":
         raise ValueError(f"Front matter must start at top of file: {path}")
     for idx in range(1, len(lines)):
-        if lines[idx].strip() != "---":
+        if not _is_closing_delimiter(lines[idx]):
             continue
         instructions = "\n".join(lines[idx + 1 :]).strip()
         if not instructions:
@@ -117,12 +117,20 @@ def _extract_front_matter(text: str, path: Path) -> str:
         raise ValueError(f"Front matter must start at top of file: {path}")
     end_index = None
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
+        if _is_closing_delimiter(lines[idx]):
             end_index = idx
             break
     if end_index is None:
         raise ValueError(f"Front matter closing marker not found: {path}")
     return "\n".join(lines[1:end_index])
+
+
+def _is_closing_delimiter(line: str) -> bool:
+    # Only a column-0 --- closes front matter: an indented --- is
+    # YAML block-scalar content (title: |), and treating it as the
+    # delimiter truncates front matter and leaks the rest into the
+    # skill instructions.
+    return line.rstrip() == "---"
 
 
 def _normalize_keys(raw: dict[object, object], path: Path) -> dict[str, object]:

@@ -9,6 +9,7 @@ import yaml
 from core.skills.yaml_loader import load_yaml_unique
 from skills.tools.build_manifest import build_manifest
 from skills.tools.lint_skills import lint_skills
+from skills.tools.skill_utils import parse_front_matter, parse_instructions
 
 
 def _write_skill(path: Path) -> None:
@@ -383,3 +384,32 @@ def test_yaml_unique_loader_cyclic_merge_and_aliased_key() -> None:
     # A !!set merge source keeps its set type at its anchor.
     loaded = load_yaml_unique("s: {<<: &m !!set {x: null}, t: *m}\n")
     assert loaded["s"]["t"] == {"x"}
+
+
+def test_front_matter_block_scalar_indented_delimiter_is_content(tmp_path: Path) -> None:
+    # An indented --- inside a YAML block scalar is content, not the
+    # closing delimiter: treating it as the delimiter truncated front
+    # matter and leaked the rest into the skill instructions.
+    path = tmp_path / "skill.md"
+    path.write_text(
+        "---\n"
+        "id: example\n"
+        "version: 1.0.0\n"
+        "title: |\n"
+        "  first line\n"
+        "  ---\n"
+        "  second line\n"
+        "entrypoints: [chat]\n"
+        "patterns: [example]\n"
+        "requires: []\n"
+        "dependencies: []\n"
+        "supporting: false\n"
+        "risk: low\n"
+        "tests: []\n"
+        "---\n\n"
+        "# Example skill\n",
+        encoding="utf-8",
+    )
+    front = parse_front_matter(path)
+    assert front.title == "first line\n---\nsecond line\n"
+    assert parse_instructions(path) == "# Example skill"

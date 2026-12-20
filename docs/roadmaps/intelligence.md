@@ -503,6 +503,12 @@ Slice 104 (2026-12-20): front matter skill-кандидата пишется
 plain scalar с ": " не парсился, fingerprint/cooldown кандидата
 после рестарта не читался и кандидат переписывал себя.
 
+Slice 105 (2026-12-20): закрывающий разделитель front matter —
+только колонка 0. Отступной `---` внутри YAML block scalar
+(`title: |`) раньше закрывал front matter во всех трёх
+экстракторах: parse падал, а остаток front matter протекал в
+инструкции skill. Теперь отступной `---` — содержимое скаляра.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

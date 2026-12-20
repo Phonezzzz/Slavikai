@@ -282,7 +282,9 @@ def _extract_front_matter(text: str) -> str | None:
     if not lines or lines[0].strip() != _FRONT_MATTER_DELIM:
         return None
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == _FRONT_MATTER_DELIM:
+        # Column-0 only: an indented --- is block-scalar content,
+        # not the closing delimiter.
+        if lines[idx].rstrip() == _FRONT_MATTER_DELIM:
             return "\n".join(lines[1:idx])
     return None
 
