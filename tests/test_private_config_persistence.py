@@ -231,3 +231,27 @@ def test_save_api_keys_parent_mkdir_failure_is_raw_oserror(tmp_path: Path) -> No
     with pytest.raises(OSError) as excinfo:
         save_api_keys({"openrouter": "secret-value"}, path=blocker / "api_keys.json")
     assert not isinstance(excinfo.value, ApiKeyStoreError)
+
+
+def test_load_api_keys_rejects_duplicate_json_keys(tmp_path: Path) -> None:
+    keys_path = tmp_path / "api_keys.json"
+    keys_path.write_text('{"openai": "first-value", "openai": "second-value"}', encoding="utf-8")
+    with pytest.raises(ApiKeyStoreError):
+        load_api_keys(path=keys_path)
+
+
+def test_load_api_keys_rejects_normalized_provider_collision(tmp_path: Path) -> None:
+    keys_path = tmp_path / "api_keys.json"
+    keys_path.write_text('{"OpenAI": "first-value", " openai ": "second-value"}', encoding="utf-8")
+    with pytest.raises(ApiKeyStoreError) as excinfo:
+        load_api_keys(path=keys_path)
+    assert "first-value" not in str(excinfo.value)
+    assert "second-value" not in str(excinfo.value)
+
+
+def test_load_api_keys_blank_entry_does_not_collide_and_bom_tolerated(
+    tmp_path: Path,
+) -> None:
+    keys_path = tmp_path / "api_keys.json"
+    keys_path.write_text('\ufeff{"openai": "", "OpenAI": "kept-value"}', encoding="utf-8")
+    assert load_api_keys(path=keys_path) == {"openai": "kept-value"}
