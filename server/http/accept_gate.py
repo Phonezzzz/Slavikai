@@ -42,6 +42,23 @@ EventSource and download-navigation values keep working exactly as
 before, and every gated response carries ``Vary: Accept`` because
 its selection depends on the header.
 
+The mirror residual is the response coding nobody negotiates:
+``Accept-Encoding`` was read nowhere in ``server/`` and no machine
+route compresses, so a client that excluded the identity coding
+(``identity;q=0``, or ``*;q=0`` with no more specific identity
+entry) silently received identity anyway -- again after a POST
+mutation had already run.  Every successful machine response is
+the identity coding (the guard test keeps the no-compression
+premise honest), so an excluded identity is the same typed 406
+``not_acceptable`` before the handler runs, and a malformed
+``Accept-Encoding`` the same typed 400 ``invalid_accept``.  The
+browser spellings (``gzip, deflate, br``) keep working: identity
+is implicitly acceptable unless specifically excluded, an empty
+field value accepts only identity, and a specific identity entry
+rescues what the wildcard excludes.  Gated responses carry
+``Vary: Accept`` and ``Vary: Accept-Encoding`` because their
+selection depends on both headers.
+
 Document and static-asset surfaces are honestly outside the class
 (browser navigation negotiates HTML there), and unmatched paths
 keep the router's 404/405.  Auth, the effects-disabled gate, the
@@ -270,6 +287,62 @@ def _acceptable(ranges: tuple[_MediaRange, ...], representation: Representation)
     return best_specificity is not None and best_quality > 0
 
 
+def _parse_accept_encoding(value: str) -> dict[str, float]:
+    """Parse an Accept-Encoding field value into coding weights.
+
+    Grammar (RFC 9110): a list of content codings (a token, or
+    ``*``), each with at most one ``q`` weight and no other
+    parameter.  Empty list elements are ignored (the HTTP list
+    rule), so an altogether empty value yields no codings -- which
+    accepts only identity.  Anything else that does not parse --
+    a bad coding, a bad ``q``, a non-``q`` parameter, the same
+    coding declared twice with different weights -- is refused
+    rather than silently reinterpreted, the same stance as the
+    ``Accept`` parser above.
+    """
+    codings: dict[str, float] = {}
+    for element in value.split(","):
+        element = element.strip(" \t")
+        if not element:
+            continue
+        segments = element.split(";")
+        coding = segments[0].strip(" \t").lower()
+        if coding != "*" and not _TOKEN.match(coding):
+            raise _InvalidAccept("bad content coding")
+        quality = 1.0
+        seen_q = False
+        for segment in segments[1:]:
+            segment = segment.strip(" \t")
+            name, equals, raw_value = segment.partition("=")
+            name = name.strip(" \t").lower()
+            raw_value = raw_value.strip(" \t")
+            if not equals or name != "q" or seen_q or not _QVALUE.match(raw_value):
+                raise _InvalidAccept("bad coding weight")
+            quality = float(raw_value)
+            seen_q = True
+        previous = codings.get(coding)
+        if previous is not None and previous != quality:
+            raise _InvalidAccept("contradictory duplicate coding")
+        codings[coding] = quality
+    return codings
+
+
+def _identity_acceptable(codings: dict[str, float]) -> bool:
+    """Whether the identity coding is acceptable under ``codings``.
+
+    Identity is implicitly acceptable unless specifically excluded:
+    an explicit ``identity`` entry decides by its own weight, else
+    a ``*;q=0`` entry excludes it, else it is acceptable -- which
+    covers the browser spellings and the empty field value (only
+    identity acceptable).
+    """
+    if "identity" in codings:
+        return codings["identity"] > 0
+    if "*" in codings:
+        return codings["*"] > 0
+    return True
+
+
 def _surface(path: str) -> str:
     if path == "/healthz":
         return "health"
@@ -325,21 +398,46 @@ async def accept_middleware(
     if matched is None:
         return await handler(request)
     values = request.headers.getall("Accept", [])
-    if not values:
+    encoding_values = request.headers.getall("Accept-Encoding", [])
+    if not values and not encoding_values:
         return await handler(request)
     method, canonical = matched
-    try:
-        ranges = _parse_accept(",".join(values))
-    except _InvalidAccept:
-        return _refusal(
-            canonical,
-            status=400,
-            code=INVALID_ACCEPT_CODE,
-            message="The Accept header is malformed.",
-        )
+    ranges: tuple[_MediaRange, ...] | None = None
+    if values:
+        try:
+            ranges = _parse_accept(",".join(values))
+        except _InvalidAccept:
+            return _refusal(
+                canonical,
+                status=400,
+                code=INVALID_ACCEPT_CODE,
+                message="The Accept header is malformed.",
+            )
+    if encoding_values:
+        try:
+            codings = _parse_accept_encoding(",".join(encoding_values))
+        except _InvalidAccept:
+            return _refusal(
+                canonical,
+                status=400,
+                code=INVALID_ACCEPT_CODE,
+                message="The Accept-Encoding header is malformed.",
+            )
+        if not _identity_acceptable(codings):
+            return _refusal(
+                canonical,
+                status=406,
+                code=NOT_ACCEPTABLE_CODE,
+                message=(
+                    "This endpoint produces a response coding "
+                    "the Accept-Encoding header does not allow."
+                ),
+            )
     possible = SPECIAL_RESPONSE_TYPES.get((method, canonical), (_JSON,))
-    if possible is not None and not any(
-        _acceptable(ranges, representation) for representation in possible
+    if (
+        ranges is not None
+        and possible is not None
+        and not any(_acceptable(ranges, representation) for representation in possible)
     ):
         return _refusal(
             canonical,
@@ -349,7 +447,8 @@ async def accept_middleware(
         )
     response = await handler(request)
     if (
-        200 <= response.status < 300
+        ranges is not None
+        and 200 <= response.status < 300
         and response.status != 204
         and not response.prepared
         and response.content_type
@@ -370,12 +469,12 @@ async def accept_middleware(
 
 
 async def accept_vary_header(request: web.Request, response: web.StreamResponse) -> None:
-    """``Vary: Accept`` on every gated response.
+    """``Vary: Accept`` and ``Vary: Accept-Encoding`` on gated responses.
 
     Registered via ``on_response_prepare`` so middleware refusals
-    and the SSE streams (prepared inside their handlers) carry it
-    too.  An existing ``Vary`` from the handler is extended, never
-    replaced.
+    and the SSE streams (prepared inside their handlers) carry
+    them too.  An existing ``Vary`` from the handler is extended,
+    never replaced.
     """
     if _matched_machine_route(request) is None:
         return
@@ -383,6 +482,8 @@ async def accept_vary_header(request: web.Request, response: web.StreamResponse)
     named = {
         name.strip().lower() for value in existing for name in value.split(",") if name.strip()
     }
-    if "accept" in named or "*" in named:
+    if "*" in named:
         return
-    response.headers.add("Vary", "Accept")
+    missing = [header for header in ("Accept", "Accept-Encoding") if header.lower() not in named]
+    if missing:
+        response.headers.add("Vary", ", ".join(missing))

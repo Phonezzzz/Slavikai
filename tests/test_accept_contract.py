@@ -33,6 +33,16 @@ Auth, effects-disabled, unknown-query and unexpected-body refusals
 keep precedence: the gate sits after them in ``create_app``, so an
 unauthenticated caller still gets the same 401 and learns nothing
 about the contract.
+
+The mirror residual is the response coding: ``Accept-Encoding``
+was read nowhere and no machine route compresses, so a client that
+excluded the identity coding (``identity;q=0`` or ``*;q=0`` without
+a more specific identity entry) silently received identity anyway.
+The same gate now refuses an excluded identity with the typed 406
+before the handler runs and a malformed ``Accept-Encoding`` with
+the typed 400; the browser spellings keep working, gated responses
+carry ``Vary: Accept-Encoding`` beside ``Vary: Accept``, and a
+guard keeps the no-compression premise honest.
 """
 
 from __future__ import annotations
@@ -433,3 +443,223 @@ def test_registry_matches_the_actual_response_constructions() -> None:
                 machine.add((route.method, canonical))
     assert machine
     assert set(SPECIAL_RESPONSE_TYPES) <= machine
+
+
+def test_excluded_identity_coding_is_refused_before_the_handler() -> None:
+    """Accept-Encoding mirror of the Accept class (E08).
+
+    No machine route compresses: every successful response is the
+    identity coding.  A client that excludes identity -- directly
+    or through ``*;q=0`` without a more specific identity entry --
+    must not silently receive it, and a POST mutation must not run
+    for a client that cannot accept the answer's coding.
+    """
+
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            for encoding in (
+                "identity;q=0",
+                "Identity; q=0.000",
+                "*;q=0",
+                "gzip, identity;q=0",
+                "gzip;q=1, *;q=0",
+                "br;q=0.9, identity;q=0, *;q=0.5",
+            ):
+                refused = await client.get("/ui/api/folders", headers={"Accept-Encoding": encoding})
+                assert refused.status == 406, encoding
+                body = await refused.json()
+                assert body["error"]["code"] == "not_acceptable", encoding
+                assert encoding not in body["error"]["message"], encoding
+                assert "Accept-Encoding" in refused.headers.get("Vary", ""), encoding
+
+            refused_post = await client.post(
+                "/ui/api/sessions", headers={"Accept-Encoding": "identity;q=0"}
+            )
+            assert refused_post.status == 406
+            sessions = await (await client.get("/ui/api/sessions")).json()
+            assert sessions["sessions"] == []
+
+            # Automation and health surfaces are closed the same way.
+            assert (
+                await client.get("/v1/models", headers={"Accept-Encoding": "*;q=0"})
+            ).status == 406
+            assert (
+                await client.get("/healthz", headers={"Accept-Encoding": "identity;q=0"})
+            ).status == 406
+            head = await client.head("/ui/api/folders", headers={"Accept-Encoding": "identity;q=0"})
+            assert head.status == 406
+
+            # The special representations are identity-coded too:
+            # SSE and TTS refuse an excluded identity before the
+            # stream/synthesis, not after.
+            created = await client.post("/ui/api/sessions")
+            session_id = (await created.json())["session"]["session_id"]
+            stream = await client.get(
+                f"/ui/api/chat/events/{session_id}",
+                headers={"Accept-Encoding": "identity;q=0"},
+            )
+            assert stream.status == 406
+            tts = await client.post(
+                "/ui/api/tts/speak",
+                json={"text": "hello"},
+                headers={"Accept-Encoding": "*;q=0"},
+            )
+            assert tts.status == 406
+
+            # Duplicate header lines are one list value: the
+            # exclusion on the second line still refuses.
+            duplicated = await client.get(
+                "/ui/api/folders",
+                headers=[
+                    ("Accept-Encoding", "gzip"),
+                    ("Accept-Encoding", "identity;q=0"),
+                ],
+            )
+            assert duplicated.status == 406
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_identity_coding_spellings_keep_working() -> None:
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            # No Accept-Encoding at all: any coding is acceptable,
+            # identity included.
+            assert (await client.get("/ui/api/folders")).status == 200
+            for encoding in (
+                # The browser spellings: identity is implicitly
+                # acceptable when it is not excluded.
+                "gzip, deflate, br, zstd",
+                "gzip, deflate",
+                "gzip;q=0",
+                "identity",
+                "identity;q=0.5",
+                # A specific identity entry rescues what the
+                # wildcard excludes.
+                "*;q=0, identity;q=0.5",
+                "*",
+                # Empty field value: only identity is acceptable,
+                # which is exactly what the server produces.
+                "",
+                ",",
+                "gzip,,identity",
+                # The same coding repeated with the same weight.
+                "gzip, gzip;q=1",
+            ):
+                resp = await client.get("/ui/api/folders", headers={"Accept-Encoding": encoding})
+                assert resp.status == 200, encoding
+                assert "Accept-Encoding" in resp.headers.get("Vary", ""), encoding
+                # The answer really is the identity coding.
+                assert "Content-Encoding" not in resp.headers, encoding
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_malformed_accept_encoding_is_a_typed_400() -> None:
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            for encoding in (
+                "gzip;q=2",
+                "gzip;q=abc",
+                "gzip;q=0.1234",
+                "gzip;q",
+                "gzip;level=1",
+                "gzip;q=0.5;q=0.6",
+                "gzip;q=0.5;level=1",
+                # Contradictory duplicate coding.
+                "gzip, gzip;q=0.5",
+                "identity, identity;q=0",
+                "not a token",
+                "gzip/deflate",
+            ):
+                resp = await client.get("/ui/api/folders", headers={"Accept-Encoding": encoding})
+                assert resp.status == 400, encoding
+                body = await resp.json()
+                assert body["error"]["code"] == "invalid_accept", encoding
+                assert encoding not in body["error"]["message"], encoding
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_accept_encoding_precedence_and_outside_the_class() -> None:
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            # Earlier gates keep precedence over the coding refusal.
+            both = await client.get(
+                "/ui/api/folders?bogus=1", headers={"Accept-Encoding": "identity;q=0"}
+            )
+            assert both.status == 400
+            assert (await both.json())["error"]["code"] == "unknown_query_parameter"
+
+            # No handler exists: the router's refusal stands.
+            unmatched = await client.get(
+                "/ui/api/no-such-route", headers={"Accept-Encoding": "identity;q=0"}
+            )
+            assert unmatched.status == 404
+            wrong_method = await client.delete(
+                "/ui/api/folders", headers={"Accept-Encoding": "identity;q=0"}
+            )
+            assert wrong_method.status == 405
+
+            # The document surface is outside the class.
+            index = await client.get("/", headers={"Accept-Encoding": "identity;q=0"})
+            assert index.status != 406
+        finally:
+            await client.close()
+
+        # Auth precedence: unauthenticated learns nothing.
+        app = create_app(
+            agent=DummyAgent(),
+            max_request_bytes=1_000_000,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token="test-token", browser_auth_mode="token"),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            refused = await client.get(
+                "/ui/api/folders", headers={"Accept-Encoding": "identity;q=0"}
+            )
+            assert refused.status == 401
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_no_response_compression_site_exists() -> None:
+    """Guard: the identity-only premise cannot silently go stale.
+
+    The Accept-Encoding refusal is honest only while no machine
+    response is ever compressed.  A new ``enable_compression`` (or
+    a hand-set ``Content-Encoding``) site in ``server/`` fails here
+    until the gate negotiates the coding it produces.  An empty
+    scan fails too.
+    """
+    sites: set[tuple[str, str]] = set()
+    scanned = 0
+    for path in sorted((ROOT / "server").rglob("*.py")):
+        scanned += 1
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "enable_compression":
+                sites.add((str(path.relative_to(ROOT)), "enable_compression"))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value.lower() == "content-encoding":
+                    sites.add((str(path.relative_to(ROOT)), "content-encoding"))
+    assert scanned > 0
+    assert sites == set()
