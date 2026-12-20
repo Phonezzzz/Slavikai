@@ -15,12 +15,20 @@ from shared.models import JSONValue, LLMMessage
 _EXPLICIT_PREFIX = re.compile(r"^\s*(запомни|remember|/remember)\b[:\-\s]*", re.IGNORECASE)
 _PREFERENCE_RU = re.compile(r"\b(?:я\s+предпочитаю|предпочитаю)\s+(?P<value>.+)", re.IGNORECASE)
 _PREFERENCE_EN = re.compile(r"\b(?:i\s+prefer)\s+(?P<value>.+)", re.IGNORECASE)
+# The trigger must end at a word boundary: "do nothing" is not
+# "do not", "alwaysomething" is not "always", and a Russian trigger
+# stem inside a longer word ("избегайка") is not an imperative.
+# Without the boundary the extractor fabricated a policy claim with
+# a mangled rule ("hing about emoji").
 _POLICY_RU = re.compile(
-    r"\b(?P<trigger>не\s+делай(?:те)?|избегай(?:те)?|всегда\s+делай(?:те)?|правило[:\s])\s*(?P<rule>.+)",
+    r"\b(?P<trigger>не\s+делай(?:те)?(?!\w)|избегай(?:те)?(?!\w)"
+    r"|всегда\s+делай(?:те)?(?!\w)|правило[:\s])\s*(?P<rule>.+)",
     re.IGNORECASE,
 )
 _POLICY_EN = re.compile(
-    r"\b(?P<trigger>do\s+not|don['\u2019]?t|always|rule[:\s])\s*(?P<rule>.+)", re.IGNORECASE
+    r"\b(?P<trigger>do\s+not(?!\w)|don['\u2019]?t(?!\w)|always(?!\w)|rule[:\s])"
+    r"\s*(?P<rule>.+)",
+    re.IGNORECASE,
 )
 
 _NON_WORD = re.compile(r"[^a-z0-9]+")

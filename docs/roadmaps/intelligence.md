@@ -490,6 +490,13 @@ server_side_tool_usage закреплены тестами как evidence web_s
 пустая запись в dict больше не veto-ит позднюю положительную, а
 пустой usage evidence не даёт.
 
+Slice 103 (2026-12-20): policy trigger детерминированного
+экстрактора обязан заканчиваться границей слова: "do nothing"
+больше не читается как "do not", "alwaysomething" — как "always",
+а основа русского триггера внутри длинного слова ("избегайка") не
+фабрикует policy claim с искажённым rule ("hing about emoji").
+Настоящие триггеры и "правило:"/"rule:" не изменены.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

@@ -49,6 +49,28 @@ def test_claim_extractor_en_policy() -> None:
     assert claim.stable_key == "policy:avoid_emoji"
 
 
+def test_policy_trigger_must_end_at_word_boundary() -> None:
+    extractor = ClaimExtractor()
+    for text in (
+        "do nothing about emoji",
+        "alwaysomething include sources",
+        "donts use emoji",
+        "избегайка emoji",
+        "не делайка emoji",
+        "всегда делайка emoji",
+    ):
+        assert extractor.extract(_payload(text)) == [], text
+    for text, key in (
+        ("do not use emoji", "policy:avoid_emoji"),
+        ("always include sources", "policy:include_sources"),
+        ("не делай emoji", "policy:avoid_emoji"),
+        ("избегай emoji", "policy:avoid_emoji"),
+        ("правило: не делай emoji", "policy:avoid_emoji"),
+    ):
+        claims = extractor.extract(_payload(text))
+        assert [claim.stable_key for claim in claims] == [key], text
+
+
 def test_claim_extractor_ignores_noise() -> None:
     extractor = ClaimExtractor()
     claims = extractor.extract(_payload("hello there, just chatting"))
