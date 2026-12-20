@@ -72,3 +72,7 @@ Acceptance: read-only RunState projection от Execution; Interaction
 Статус 2026-12-20: projection подключена серверно
 (`GET /ui/api/sessions/{session_id}/runs/{run_id}/projection`, denial без
 oracle, unknown процессов явный); UI-рендер поверх неё ещё открыт.
+Контракт приватности для будущего рендера (DOT P3 по #556): `run.goal`
+в projection — приватный пользовательский контент владельца, не
+log-safe метка; рендерить только владельцу сессии, не логировать и не
+класть в аналитику/телеметрию.

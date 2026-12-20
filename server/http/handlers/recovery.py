@@ -119,8 +119,12 @@ _WAITING_FOR = frozenset({"approval", "user_auth", "user_input"})
 def _projection_payload(projection: InteractionProjection) -> dict[str, JSONValue]:
     """Stable wire shape of the K-7 Interaction projection.
 
-    The projection is already the safe consumer view (opaque refs, no
-    paths, secrets or producer text); this layer only refuses values
+    The projection is the consumer view for the session owner: refs
+    are opaque and it carries no paths or secrets, but ``run.goal``
+    is free-form private user content, not a log-safe label -- it is
+    returned verbatim to the verified owner only, must never be
+    logged or echoed in a refusal, and future UI/Android consumers
+    must treat it as private content. This layer only refuses values
     outside the closed enum sets instead of inventing a state, and it
     never echoes the scope (principal/session) back to the caller.
     Unknown or unreadable facts raise ``ValueError`` and the handler
@@ -258,6 +262,8 @@ async def handle_run_projection(request: web.Request) -> web.Response:
     ownership check the recovery handlers use. A foreign session, a
     foreign run and a missing run are the same typed 404 (no oracle);
     reading creates neither a session nor a run and writes nothing.
+    The payload contains the owner's private ``run.goal`` text, so
+    the response is ``no-store`` and the goal is never logged here.
     """
     session_id = request.match_info["session_id"]
     denied = await _ensure_session_owned(request, cast(UIHub, request.app["ui_hub"]), session_id)

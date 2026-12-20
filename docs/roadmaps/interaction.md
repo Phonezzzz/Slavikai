@@ -471,7 +471,12 @@ terminal, удалённый между snapshot-проверкой и subscribe
 тесты — `tests/test_sse_replay_boundary.py`. Claim `ui.result_delivery` v6
 (серверный потребитель K-7 projection, тесты
 `tests/ui_api/test_run_projection.py`), по-прежнему partial: UI-отображение
-projection и delivery-ID replay из RunState открыты. Честный остаток: переполненная bounded-очередь terminal
+projection и delivery-ID replay из RunState открыты. Контракт
+приватности projection (DOT P3 по #556): `run.goal` — свободный
+приватный пользовательский контент владельца сессии, не log-safe
+метка; ссылки непрозрачны, путей/секретов нет, goal возвращается
+дословно только проверенному владельцу, ответ `no-store`, в логи и
+отказы goal не попадает; поле не удалено и gate не добавлен. Честный остаток: переполненная bounded-очередь terminal
 подписчика молча выбрасывается менеджером без resync-сигнала, видимого handler'у
 (seam владельца `tools/terminal_tool.py` — Execution), cursorless terminal
 connect ничего не replay'ит (refetch — snapshot output).
@@ -1868,7 +1873,7 @@ cross-origin isolated там, где браузер поддерживает з�
 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; ошибки парсера
 aiohttp до маршрутизации хук не накрывает — whole-ingress гарантия
 по-прежнему за reverse proxy; DOT P3 по #556 (`run.goal` приватный
-контент) — отдельный микросрез, в этот не смешан. Claim
+контент) закрыт отдельным микросрезом контракта приватности goal. Claim
 `deployment.health_readiness` v48 остаётся partial: судьба shim
 (TD) и внешний остаток полного восстановления.
 
@@ -1894,7 +1899,7 @@ span styles, Monaco injected styles — split на
 `<style>`-элементы), внешние markdown-картинки (`img-src http: https:`,
 без credentials после COEP), ошибки парсера aiohttp до маршрутизации —
 whole-ingress за reverse proxy; DOT P3 по #556 (`run.goal` приватный
-контент) — отдельный микросрез, не смешан. Claim
+контент) закрыт отдельным микросрезом контракта приватности goal. Claim
 `deployment.health_readiness` v49 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 

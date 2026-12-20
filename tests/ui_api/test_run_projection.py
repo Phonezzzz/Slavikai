@@ -355,3 +355,45 @@ def test_projection_read_serves_in_effects_disabled_boot(tmp_path, monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_projection_goal_is_private_owner_content_not_log_safe(tmp_path, monkeypatch, caplog):
+    """DOT P3 on the first consumer: ``run.goal`` is free-form private
+    user content, not a log-safe label. It is returned verbatim only
+    to the verified session owner in a ``no-store`` response; it is
+    never echoed in a refusal and never written to the log by the
+    read path. The field stays (no removal, no extra gate)."""
+
+    async def run() -> None:
+        client, store, session, principal, scope, seeded, url = await _client_with_run(
+            tmp_path, monkeypatch
+        )
+        marker = "private-goal-marker-7f3a"
+        try:
+            store.record_continuation(
+                scope,
+                seeded.task_run_id,
+                RunContinuationState(2, None, (), (), 2, goal=marker),
+            )
+            with caplog.at_level("DEBUG"):
+                response = await client.get(url)
+                assert response.status == 200, await response.text()
+                assert response.headers["Cache-Control"] == "no-store"
+                body = await response.json()
+                # The owner sees their own goal verbatim.
+                assert body["run"]["goal"] == marker
+                # Refusals never echo it: foreign session and bad query.
+                foreign = await client.get(
+                    f"/ui/api/sessions/{uuid.uuid4()}/runs/{seeded.task_run_id}/projection"
+                )
+                assert foreign.status == 404
+                assert marker not in await foreign.text()
+                bad = await client.get(f"{url}?limit=0")
+                assert bad.status == 400
+                assert marker not in await bad.text()
+            # The read path does not log the private goal.
+            assert marker not in caplog.text
+        finally:
+            await client.close()
+
+    asyncio.run(run())

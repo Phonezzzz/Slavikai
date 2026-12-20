@@ -108,7 +108,13 @@ Interaction подключил первого серверного потреб�
 доверенного principal и проверенной сессии пути; чужое/отсутствующее — один
 typed 404 без oracle; bounded transitions курсором `after`/`limit`; opaque
 revision; waiting/last_approval/outcome; процессы — честный `unknown`;
-corrupt — typed 409 без эха). Delivery ID §3.1 в projection нет: end-to-end
+corrupt — typed 409 без эха). Контракт приватности (DOT P3 по #556):
+ссылки в projection непрозрачны, путей и секретов нет, но `run.goal` —
+свободный приватный пользовательский контент владельца сессии, а не
+безопасная для логов метка: поле возвращается дословно только
+проверенному владельцу, ответ `no-store`, goal не логируется и не
+эхоится в отказах; будущий UI/Android обязан обращаться с ним как с
+приватным контентом. Delivery ID §3.1 в projection нет: end-to-end
 replay терминала из RunState по delivery ID и UI-отображение projection
 остаются открытыми.
 
