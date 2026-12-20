@@ -5,6 +5,7 @@ import logging
 import re
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -699,8 +700,8 @@ class AgentMemoryMixin:
             header: str,
             entries: list[tuple[str, MemoryProvenanceRef | None]],
             max_chars: int,
-        ) -> list[MemoryProvenanceRef]:
-            """Pack whole entries into a slot; return refs actually placed.
+        ) -> tuple[list[MemoryProvenanceRef], list[str]]:
+            """Pack whole entries into a slot; return refs/lines placed.
 
             Provenance must name only memory whose whole entry reached
             the model input. Char-truncating a joined slot could keep
@@ -713,11 +714,11 @@ class AgentMemoryMixin:
             nonlocal remaining
             if max_chars <= 0 or not entries:
                 slot_sizes[name] = 0
-                return []
+                return [], []
             if remaining <= 0:
                 slot_sizes[name] = 0
                 self.tracer.log("context_budget_exhausted", name, {"slot": name})
-                return []
+                return [], []
             prefix = f"[[SLOT:{name}]]\n"
             suffix = "\n[[/SLOT]]"
             separator_len = 2 if filled_slots else 0
@@ -730,7 +731,7 @@ class AgentMemoryMixin:
                     name,
                     {"slot": name, "remaining": remaining},
                 )
-                return []
+                return [], []
             lines = [header]
             used = len(header)
             refs: list[MemoryProvenanceRef] = []
@@ -746,12 +747,12 @@ class AgentMemoryMixin:
                     refs.append(ref)
             if len(lines) == 1:
                 slot_sizes[name] = 0
-                return []
+                return [], []
             slot = f"{prefix}" + "\n".join(lines) + f"{suffix}"
             filled_slots.append(slot)
             slot_sizes[name] = len(slot)
             remaining -= len(slot) + separator_len
-            return refs
+            return refs, lines[1:]
 
         pinned_atoms = self._canonical_store.list_pinned(limit=20)
         if pinned_atoms:
@@ -767,7 +768,7 @@ class AgentMemoryMixin:
                         for atom in pinned_atoms
                     ],
                     budget.pinned_atoms_chars,
-                )
+                )[0]
             )
 
         session_atoms = self._canonical_store.list_atoms(
@@ -797,7 +798,7 @@ class AgentMemoryMixin:
                     "Резюме прошлых сессий:",
                     session_entries,
                     budget.session_summary_chars,
-                )
+                )[0]
             )
 
         recent_notes = self.memory.get_recent(
@@ -805,23 +806,35 @@ class AgentMemoryMixin:
             kind=MemoryKind.NOTE,
         )
         if recent_notes:
-            note_parts = ["Недавняя память:"]
-            for note in recent_notes:
-                note_parts.append(f"- {note.content[:200]}")
-            _append_slot("legacy_notes", "\n".join(note_parts), budget.legacy_notes_chars)
+            _append_slot_entries(
+                "legacy_notes",
+                "Недавняя память:",
+                [(f"- {note.content[:200]}", None) for note in recent_notes],
+                budget.legacy_notes_chars,
+            )
 
         hints_meta = self._collect_feedback_hints(
             budget.feedback_max_items,
             severity_filter=["major", "fatal"],
         )
         if hints_meta:
-            hint_parts = ["Подсказки от пользователя:"]
-            for hint_meta in hints_meta:
-                hint_parts.append(f"- ({hint_meta.get('severity')}) {hint_meta.get('hint')}")
-            _append_slot("feedback", "\n".join(hint_parts), budget.feedback_chars)
-            self.last_hints_used = [h["hint"] for h in hints_meta]
-            self.last_hints_meta = hints_meta
-            self.tracer.log("auto_hint_applied", "Использованы подсказки", {"hints": hints_meta})
+            hint_lines = [f"- ({h.get('severity')}) {h.get('hint')}" for h in hints_meta]
+            _, placed_hint_lines = _append_slot_entries(
+                "feedback",
+                "Подсказки от пользователя:",
+                [(line, None) for line in hint_lines],
+                budget.feedback_chars,
+            )
+            placed_counts = Counter(placed_hint_lines)
+            used_meta = []
+            for h, line in zip(hints_meta, hint_lines, strict=True):
+                if placed_counts[line] > 0:
+                    placed_counts[line] -= 1
+                    used_meta.append(h)
+            self.last_hints_used = [h["hint"] for h in used_meta]
+            self.last_hints_meta = used_meta
+            if used_meta:
+                self.tracer.log("auto_hint_applied", "Использованы подсказки", {"hints": used_meta})
         else:
             self.last_hints_used = []
             self.last_hints_meta = []
@@ -835,11 +848,15 @@ class AgentMemoryMixin:
                 {"total": len(prefs_all), "kept": len(prefs)},
             )
         if prefs:
-            pref_parts = ["Предпочтения пользователя:"]
-            for pref in prefs:
-                meta = pref.meta or {}
-                pref_parts.append(f"- {meta.get('key')}: {meta.get('value')}")
-            _append_slot("prefs", "\n".join(pref_parts), budget.prefs_chars)
+            _append_slot_entries(
+                "prefs",
+                "Предпочтения пользователя:",
+                [
+                    (f"- {(pref.meta or {}).get('key')}: {(pref.meta or {}).get('value')}", None)
+                    for pref in prefs
+                ],
+                budget.prefs_chars,
+            )
 
         try:
             retrieval_config = replace(
@@ -889,7 +906,7 @@ class AgentMemoryMixin:
                         "Каноническая память:",
                         canonical_entries,
                         budget.canonical_memory_chars,
-                    )
+                    )[0]
                 )
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("Canonical memory retrieval failed: %s", exc)

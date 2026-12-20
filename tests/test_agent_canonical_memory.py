@@ -419,3 +419,44 @@ def test_agent_context_includes_session_summary_slot(tmp_path, monkeypatch) -> N
     assert "[[SLOT:session_summary]]" in agent.last_context_text
     assert "session:" in agent.last_context_text
     assert "ok" in agent.last_context_text
+
+
+def test_prefs_slot_packs_whole_entries_not_truncated_values(tmp_path, monkeypatch) -> None:
+    from shared.models import MemoryKind, MemoryRecord
+
+    agent = _build_agent(tmp_path, monkeypatch)
+    agent.memory.get_recent = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+    agent.vectors.search = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+    long_value = "never deploy on friday " + "x" * 200
+    agent.memory.get_user_prefs = lambda: [  # type: ignore[attr-defined]
+        MemoryRecord(
+            id="1",
+            kind=MemoryKind.USER_PREF,
+            content="",
+            tags=[],
+            timestamp="",
+            meta={"key": "editor", "value": "neovim"},
+        ),
+        MemoryRecord(
+            id="2",
+            kind=MemoryKind.USER_PREF,
+            content="",
+            tags=[],
+            timestamp="",
+            meta={"key": "deploy_rule", "value": long_value},
+        ),
+    ]
+    object.__setattr__(
+        agent.memory_config,
+        "context_budget",
+        ContextBudgetConfig(total_chars=2000, prefs_chars=80),
+    )
+
+    agent._build_context_messages([LLMMessage(role="user", content="hi")], "hi")
+
+    assert agent.last_context_text is not None
+    assert "- editor: neovim" in agent.last_context_text
+    # The oversized pref is skipped whole, never char-truncated into a
+    # partial rule the model could misread.
+    assert "deploy_rule" not in agent.last_context_text
+    assert "never deploy" not in agent.last_context_text

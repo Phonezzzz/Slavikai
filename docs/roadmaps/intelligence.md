@@ -459,6 +459,12 @@ Slice 96 (2026-12-20): дублирующиеся ключи front matter skill.
 вторая строка risk: могла незаметно изменить метаданные skill.
 Unique-key SafeLoader в skills/tools/skill_utils.py.
 
+Slice 97 (2026-12-20): дискретные слоты legacy_notes/feedback/prefs
+в core/agent_memory.py пакуются целыми записями, как pinned/session/
+canonical: char-обрезка могла оставить частичное правило/значение.
+last_hints_used/meta называют только подсказки, реально попавшие
+в слот. Векторные и workspace выдержки остаются char-обрезаемыми.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
