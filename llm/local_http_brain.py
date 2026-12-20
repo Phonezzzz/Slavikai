@@ -18,7 +18,7 @@ from llm.cancellation import (
     iter_cancellable,
 )
 from llm.capabilities import CapabilityEvidence, NativeToolCapability, NativeToolQualification
-from llm.content_text import message_content_to_text
+from llm.content_text import message_to_text
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import (
@@ -114,7 +114,7 @@ def _parse_chat_result(data_json: object) -> LLMResult:
     message_raw = first_choice.get("message")
     if not isinstance(message_raw, dict):
         raise ChatResponseError("Некорректный формат message.")
-    content = message_content_to_text(message_raw.get("content"))
+    content = message_to_text(message_raw)
     tool_calls = _parse_tool_calls(message_raw)
     reasoning_raw = message_raw.get("reasoning")
     reasoning = (

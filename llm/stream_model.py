@@ -104,6 +104,9 @@ class OpenAIStreamEventAdapter:
                 delta_raw = choice.get("delta")
                 if isinstance(delta_raw, dict):
                     text = message_content_to_text(delta_raw.get("content"))
+                    if not text:
+                        refusal_raw = delta_raw.get("refusal")
+                        text = refusal_raw if isinstance(refusal_raw, str) else ""
                     if text:
                         events.append(TextDelta(text=text, mode=self.text_mode))
                     tool_calls_raw = delta_raw.get("tool_calls")

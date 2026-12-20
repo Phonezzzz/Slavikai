@@ -14,7 +14,7 @@ from llm.cancellation import (
     cancellation_requested,
     iter_cancellable,
 )
-from llm.content_text import message_content_to_text
+from llm.content_text import message_to_text
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import StreamEvent, iter_openai_sse_events
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
@@ -227,7 +227,7 @@ class DeepSeekBrain(Brain):
         message_raw = first_choice.get("message")
         if not isinstance(message_raw, dict):
             raise RuntimeError("Некорректный формат message.")
-        content = message_content_to_text(message_raw.get("content"))
+        content = message_to_text(message_raw)
         tool_calls = _parse_tool_calls(message_raw)
         reasoning_raw = message_raw.get("reasoning_content")
         reasoning = (

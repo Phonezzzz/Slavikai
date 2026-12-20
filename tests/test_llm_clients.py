@@ -885,3 +885,25 @@ def test_requests_have_independent_cancellation_ownership(monkeypatch, native_to
             cancel_generation(token)
         for worker in workers:
             worker.join(2)
+
+
+def test_provider_refusal_is_answer_text_not_silence() -> None:
+    from llm.content_text import message_content_to_text, message_to_text
+
+    # OpenAI-style: refusal in message.refusal, content null.
+    assert message_to_text({"content": None, "refusal": "I cannot help."}) == ("I cannot help.")
+    # Refusal parts inside list content.
+    assert message_content_to_text([{"type": "refusal", "refusal": "No."}]) == "No."
+    # Real content wins; non-str refusal is not fabricated.
+    assert message_to_text({"content": "ok", "refusal": "No."}) == "ok"
+    assert message_to_text({"content": None, "refusal": 42}) == ""
+
+
+def test_stream_delta_refusal_becomes_text() -> None:
+    from llm.stream_model import OpenAIStreamEventAdapter, TextDelta
+
+    decoder = OpenAIStreamEventAdapter(provider="test")
+    events = decoder.feed(
+        {"choices": [{"delta": {"refusal": "I cannot."}, "finish_reason": "stop"}]}
+    )
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["I cannot."]

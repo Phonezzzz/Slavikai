@@ -468,6 +468,10 @@ last_hints_used/meta называют только подсказки, реал�
 Slice 98 (2026-12-20): \bdoes\s+not\b в _policy_polarity —
 "does nothing" больше не читается как отрицание (residual Slice 94).
 
+Slice 99 (2026-12-20): provider refusal — текст ответа, не тишина:
+message.refusal и refusal-parts в llm/content_text.py, все chat
+brains через message_to_text, stream delta refusal -> TextDelta.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

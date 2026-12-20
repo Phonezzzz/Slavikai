@@ -18,7 +18,7 @@ from llm.cancellation import (
     iter_cancellable,
     outcome_unknown,
 )
-from llm.content_text import message_content_to_text
+from llm.content_text import message_to_text
 from llm.retry import ProviderRequestError, reject_redirect, request_with_retry
 from llm.stream_model import (
     StreamEvent,
@@ -377,7 +377,7 @@ class XAiBrain(Brain):
         message_raw = first_choice.get("message")
         if not isinstance(message_raw, dict):
             raise RuntimeError("Некорректный формат message.")
-        content = message_content_to_text(message_raw.get("content", ""))
+        content = message_to_text(message_raw)
         reasoning_raw = message_raw.get("reasoning")
         reasoning = (
             str(reasoning_raw).strip()
