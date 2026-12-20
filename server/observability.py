@@ -77,6 +77,7 @@ EVENT_CODES = frozenset(
         "server.cleanup_failed",
         "server.destructive_reset_enabled",
         "server.effects_disabled",
+        "server.request_head_timeout",
         "server.env_loaded",
         "server.env_missing",
         "server.starting",

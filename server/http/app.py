@@ -17,8 +17,10 @@ from typing import Any, cast
 
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
+from aiohttp.http_exceptions import BadHttpMessage
+from aiohttp.streams import EMPTY_PAYLOAD
 from aiohttp.web_log import AccessLogger
-from aiohttp.web_protocol import RequestHandler
+from aiohttp.web_protocol import RequestHandler, _ErrInfo
 from aiohttp.web_request import BaseRequest
 from aiohttp.web_server import Server
 
@@ -98,6 +100,7 @@ from server.http.content_encoding_gate import content_encoding_middleware
 from server.http.effects_gate import effects_disabled_middleware
 from server.http.query_gate import unknown_query_parameter_middleware
 from server.http.router_errors import classification_path, router_error_middleware
+from server.metrics import increment_metric
 from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
 from server.principal_storage import (
@@ -393,6 +396,35 @@ async def _response_security_headers(request: web.Request, response: web.StreamR
     _apply_security_headers(response, effectively_https=request_is_effectively_https(request))
 
 
+# E08 request resource bounds.  The body size was already bounded
+# (client_max_size from config), but the rest of the class was
+# whatever the transport defaults happened to be: aiohttp allows
+# 32768 headers per request, and nothing bounded how long a
+# connection may take to finish sending a request head -- the
+# keepalive timer starts only after a response, so partial headers
+# (or silence before the first request) held the connection
+# indefinitely.  The contract is now explicit and pinned here:
+# request line and each header field keep the long-standing 8190
+# byte bound (a Cloudflare Access cookie fits with room), the
+# header count is capped at 100 (browsers send a few dozen, the
+# proxy adds a handful; aiohttp's own ``max_headers`` argument is
+# inert -- measured on the pinned aiohttp, 500 headers pass -- so
+# the handler enforces the count itself when a head is queued),
+# and a request head must complete within
+# REQUEST_HEAD_TIMEOUT_SECONDS of the connection opening or of the
+# previous response finishing.  The deadline covers the head only:
+# once a complete head is parsed it is disarmed, so long handlers,
+# SSE streams and slow bodies (bounded separately at the body
+# readers) are not cut by it.  An idle keepalive connection is
+# therefore closed after the same window instead of the longer
+# transport keepalive; clients and the tunnel reconnect, which is
+# ordinary HTTP behaviour.
+MAX_REQUEST_LINE_BYTES = 8190
+MAX_REQUEST_FIELD_BYTES = 8190
+MAX_REQUEST_HEADERS = 100
+REQUEST_HEAD_TIMEOUT_SECONDS = 30.0
+
+
 class _SecurityHeadersRequestHandler(RequestHandler):
     """RequestHandler whose pre-routing errors carry the contract.
 
@@ -416,7 +448,108 @@ class _SecurityHeadersRequestHandler(RequestHandler):
     the TLS proxy the forwarded scheme is unknown and no pin
     is invented (direct TLS still pins via request.secure);
     500/504 requests are fully parsed and pin as usual.
+
+    The same handler enforces the request-head deadline (see the
+    resource-bound constants above): the timer is armed when the
+    connection opens and again when a keepalive response finishes
+    with no complete pipelined head already queued, and disarmed
+    the moment a complete head is parsed.  Expiry force-closes the
+    connection; there is no request to answer yet, so no response
+    is invented for a head that never arrived.
     """
+
+    _head_deadline_handle: asyncio.TimerHandle | None = None
+
+    def _arm_head_deadline(self) -> None:
+        self._disarm_head_deadline()
+        self._head_deadline_handle = self._loop.call_later(
+            REQUEST_HEAD_TIMEOUT_SECONDS, self._head_deadline_expired
+        )
+
+    def _disarm_head_deadline(self) -> None:
+        handle = self._head_deadline_handle
+        self._head_deadline_handle = None
+        if handle is not None:
+            handle.cancel()
+
+    def _head_deadline_expired(self) -> None:
+        self._head_deadline_handle = None
+        # A head that completed (or a handler that is running) is
+        # never cut: data_received disarms on a complete head, and
+        # this re-check keeps a timer armed at finish_response from
+        # firing into a pipelined request that has since started.
+        if self._messages or self._request_in_progress:
+            return
+        if self.transport is None or self._force_close:
+            return
+        increment_metric("request_resource_denials_total", reason="head_timeout")
+        log_event(
+            logger,
+            logging.WARNING,
+            "server.request_head_timeout",
+            "Closed connection whose request head did not complete in time",
+            component="server",
+            state="head_timeout",
+            reason_code="head_timeout",
+        )
+        self.force_close()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        super().connection_made(transport)
+        self._arm_head_deadline()
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        self._disarm_head_deadline()
+        super().connection_lost(exc)
+
+    def _refuse_over_limit_heads(self) -> None:
+        """Replace queued over-limit heads with a parser error.
+
+        The count is judged the moment a head is queued, before
+        routing or auth, and answered through the same
+        ``handle_error`` path as aiohttp's own parser errors
+        (400, force-close, shared security headers): an over-limit
+        head is not a request this surface serves, whatever route
+        it names.  The header values are never echoed.
+        """
+        for index, (message, _payload) in enumerate(self._messages):
+            if isinstance(message, _ErrInfo):
+                continue
+            if len(message.headers) > MAX_REQUEST_HEADERS:
+                self._messages[index] = (
+                    _ErrInfo(
+                        status=400,
+                        exc=BadHttpMessage("Too many request headers"),
+                        message="Too many request headers",
+                    ),
+                    EMPTY_PAYLOAD,
+                )
+
+    def data_received(self, data: bytes) -> None:
+        super().data_received(data)
+        self._refuse_over_limit_heads()
+        if self._messages:
+            # A complete head (or a parser error standing in for
+            # one) is queued: the head deadline is met.  Body bytes
+            # and partial pipelined heads do not queue a message,
+            # so they never disarm a deadline that is still owed.
+            self._disarm_head_deadline()
+
+    async def finish_response(
+        self, request: BaseRequest, resp: web.StreamResponse, start_time: float | None
+    ) -> tuple[web.StreamResponse, bool]:
+        result = await super().finish_response(request, resp, start_time)
+        # A pipelined head can also be queued from the message
+        # tail here; it owes the same count bound.
+        self._refuse_over_limit_heads()
+        # The next head is owed from here -- unless a complete
+        # pipelined head is already queued (its handler is about
+        # to run and must not be cut) or the connection is closing
+        # anyway (parser errors and Connection: close need no
+        # deadline to reach the same end).
+        if resp.keep_alive and not self._messages and not self._close and not self._force_close:
+            self._arm_head_deadline()
+        return result
 
     def handle_error(
         self,
@@ -465,6 +598,11 @@ class _SlavikApplication(web.Application):
     into every serving path without monkeypatching. Upstream
     still validates, freezes and assembles the handler
     arguments; only the Server class changes.
+
+    The request resource bounds are forced here, at the one point
+    every serving path (run_app, AppRunner/TCPSite, tests) goes
+    through, so no serving path can silently widen them back to
+    the transport defaults.
     """
 
     def _make_handler(
@@ -474,6 +612,9 @@ class _SlavikApplication(web.Application):
         access_log_class: type[AbstractAccessLogger] = AccessLogger,
         **kwargs: Any,
     ) -> Server:
+        kwargs["max_line_size"] = MAX_REQUEST_LINE_BYTES
+        kwargs["max_field_size"] = MAX_REQUEST_FIELD_BYTES
+        kwargs["max_headers"] = MAX_REQUEST_HEADERS
         server = super()._make_handler(loop=loop, access_log_class=access_log_class, **kwargs)
         return _SecurityHeadersServer(
             server.request_handler,

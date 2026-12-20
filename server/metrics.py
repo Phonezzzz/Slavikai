@@ -120,6 +120,12 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
         "surface": frozenset({"ui_api", "automation", "health"}),
         "reason": frozenset({"unsupported_content_encoding", "duplicate_content_encoding"}),
     },
+    # E08 request resource bounds: connections/requests refused for
+    # exceeding the head/body deadlines, by reason only -- never the
+    # remote address, route or principal (a head timeout has none).
+    "request_resource_denials_total": {
+        "reason": frozenset({"head_timeout", "body_timeout"}),
+    },
 }
 
 

@@ -25,6 +25,8 @@ from server.http.common.auth import (
     _resolve_ui_session_id_for_principal,
 )
 from server.http.common.json_body import (
+    BODY_READ_TIMEOUT_CODE,
+    BODY_READ_TIMEOUT_SECONDS,
     UNSUPPORTED_MEDIA_TYPE_CODE,
     StrictJsonError,
     has_multipart_content_type,
@@ -48,6 +50,7 @@ from server.http.common.singleton_headers import (
 )
 from server.http.conditional_gate import conditional_refusal
 from server.http.handlers.chatgpt_plan import chatgpt_plan_context
+from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PERSONAL_FIELDS, PreferencesConflictError, PreferencesStore
 from server.ui_hub import UIHub
@@ -1174,8 +1177,20 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
             code="stt_api_key_missing",
         )
 
+    body_deadline = asyncio.get_running_loop().time() + BODY_READ_TIMEOUT_SECONDS
     try:
-        reader = await request.multipart()
+        async with asyncio.timeout_at(body_deadline):
+            reader = await request.multipart()
+    except TimeoutError:
+        increment_metric("request_resource_denials_total", reason="body_timeout")
+        refusal = error_response(
+            status=408,
+            message="Тело запроса не поступило в срок.",
+            error_type="invalid_request_error",
+            code=BODY_READ_TIMEOUT_CODE,
+        )
+        refusal.force_close()
+        return refusal
     except Exception:  # noqa: BLE001
         return error_response(
             status=400,
@@ -1190,7 +1205,8 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
     language = "ru"
     try:
         while True:
-            part = await reader.next()
+            async with asyncio.timeout_at(body_deadline):
+                part = await reader.next()
             if part is None:
                 break
             if not isinstance(part, BodyPartReader):
@@ -1200,7 +1216,10 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
                 continue
             if name == "language":
                 try:
-                    language_raw = await part.text()
+                    async with asyncio.timeout_at(body_deadline):
+                        language_raw = await part.text()
+                except TimeoutError:
+                    raise
                 except Exception:  # noqa: BLE001
                     language_raw = ""
                 normalized_language = language_raw.strip()
@@ -1219,7 +1238,8 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
             chunks: list[bytes] = []
             total_size = 0
             while True:
-                chunk = await part.read_chunk()
+                async with asyncio.timeout_at(body_deadline):
+                    chunk = await part.read_chunk()
                 if not chunk:
                     break
                 total_size += len(chunk)
@@ -1234,6 +1254,16 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
             if chunks:
                 audio_bytes = b"".join(chunks)
 
+    except TimeoutError:
+        increment_metric("request_resource_denials_total", reason="body_timeout")
+        refusal = error_response(
+            status=408,
+            message="Тело запроса не поступило в срок.",
+            error_type="invalid_request_error",
+            code=BODY_READ_TIMEOUT_CODE,
+        )
+        refusal.force_close()
+        return refusal
     except (web.HTTPException, RequestPayloadError):
         # A declared gzip/deflate body that does not decode raises
         # the transport payload error mid-multipart; keep the

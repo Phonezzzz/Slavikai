@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from typing import Literal, cast, overload
@@ -13,6 +14,18 @@ from shared.models import JSONValue
 
 MAX_JSON_DEPTH = 100
 
+# E08 request resource bounds: a declared body must finish arriving
+# within this deadline once a reader starts consuming it.  The body
+# size was already bounded (client_max_size), but a slow body held
+# the handler -- and the connection -- indefinitely.  120 s for the
+# default 1 MB cap is a ~8 KB/s floor; an operator who raises
+# max_request_bytes for STT audio still gets a generous window.
+# The deadline covers reading only: handler work after the body is
+# complete (generation, SSE) is not bounded by it.
+BODY_READ_TIMEOUT_SECONDS = 120.0
+BODY_READ_TIMEOUT_CODE = "request_body_timeout"
+BODY_READ_TIMEOUT_REASON = "body_read_timeout"
+
 
 class StrictJsonError(ValueError):
     """A request body is not one strict JSON object.
@@ -25,6 +38,25 @@ class StrictJsonError(ValueError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+async def _read_declared_body(request: web.Request) -> bytes:
+    """Read the whole declared body under the body-read deadline.
+
+    Expiry is ``StrictJsonError(BODY_READ_TIMEOUT_REASON)`` so every
+    existing consumer maps it to its typed refusal (408 through
+    ``json_object_or_error``, the handler's own typed 400 for direct
+    ``read_json_object`` callers) instead of hanging or leaking a
+    bare transport error.  Cancellation from outside (client gone,
+    handler cancellation) propagates unchanged: ``asyncio.timeout``
+    converts only its own expiry.
+    """
+    try:
+        async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+            return await request.read()
+    except TimeoutError as exc:
+        increment_metric("request_resource_denials_total", reason="body_timeout")
+        raise StrictJsonError(BODY_READ_TIMEOUT_REASON) from exc
 
 
 def _object_no_duplicates(pairs: list[tuple[str, JSONValue]]) -> dict[str, JSONValue]:
@@ -184,8 +216,12 @@ async def drain_declared_body(request: web.Request) -> None:
     server/ that reads a request body.
     """
     try:
-        await request.read()
+        async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+            await request.read()
     except Exception:  # noqa: BLE001
+        # Includes the deadline: the gate refusal is still
+        # delivered, the unread remainder is the transport's
+        # bounded lingering close, not an unbounded drain.
         pass
 
 
@@ -304,7 +340,9 @@ async def read_json_object(
     transport error from inside the handler.
     """
     try:
-        raw = await request.read()
+        raw = await _read_declared_body(request)
+    except StrictJsonError:
+        raise
     except web.HTTPRequestEntityTooLarge:
         raise
     except (web.HTTPException, RequestPayloadError) as exc:
@@ -331,6 +369,19 @@ async def json_object_or_error(
     try:
         payload = await read_json_object(request, allow_empty=allow_empty, allow_null=allow_null)
     except StrictJsonError as exc:
+        if exc.reason == BODY_READ_TIMEOUT_REASON:
+            response = error_response(
+                status=408,
+                message="Тело запроса не поступило в срок.",
+                error_type="invalid_request_error",
+                code=BODY_READ_TIMEOUT_CODE,
+            )
+            # The declared body is unread and may still be
+            # arriving: the connection cannot be reused for the
+            # next request, so close it with the refusal instead
+            # of lingering over the remainder.
+            response.force_close()
+            return None, response
         if exc.reason == "content_decoding_failed":
             return None, error_response(
                 status=400,
