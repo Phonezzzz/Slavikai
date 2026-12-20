@@ -60,7 +60,7 @@ def running(root: Path) -> None:
 
 
 @contextmanager
-def slot(root: Path, limit: float, poll: float = 2) -> Iterator[None]:
+def slot(root: Path, limit: float, poll: float = 2) -> Iterator[int]:
     """Очередь общая для клонов. Блокировки ядра исчезают и при SIGKILL."""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     s = root.lstat()
@@ -98,7 +98,7 @@ def slot(root: Path, limit: float, poll: float = 2) -> Iterator[None]:
                         time.sleep(poll)
                         continue
                     break
-                yield
+                yield active.fileno()
         finally:
             mine.unlink(missing_ok=True)
 
@@ -227,7 +227,7 @@ def verdict(comments: list[Json], sha: str) -> bool:
                 )
         if review["commit_sha"] == sha:
             require(
-                review["status"] in ("queued", "in_progress", "completed"),
+                review["status"] in ("queued", "in_progress", "running", "completed"),
                 "Review прервано",
             )
             summary = (
@@ -361,6 +361,17 @@ def validate_origin() -> None:
     )
 
 
+def run_check(target: str, lock_fd: int, env: dict[str, str]) -> None:
+    # timeout держит тот же flock до конца make даже при гибели процесса автора.
+    limit = "3600s" if target == "git-check" else "900s"
+    subprocess.run(
+        ["timeout", "--kill-after=30s", limit, "make", target],
+        env=env,
+        check=True,
+        pass_fds=(lock_fd,),
+    )
+
+
 def execute(args: argparse.Namespace, root: Path) -> None:
     require(
         not any(
@@ -379,7 +390,7 @@ def execute(args: argparse.Namespace, root: Path) -> None:
         require(body.strip() and args.title, "Укажите заголовок и критерии приёмки")
     require(args.pr is None or args.pr > 0, "Некорректный номер PR")
     print("QUEUED", branch, sha, flush=True)
-    with slot(root, 7200):
+    with slot(root, 7200) as lock_fd:
         local(branch, sha)
         validate_origin()
         git("fetch", "origin", "main")
@@ -438,7 +449,7 @@ def execute(args: argparse.Namespace, root: Path) -> None:
                 ),
                 "Изменения правил или самих проверок интегрирует автор вручную",
             )
-        subprocess.run(["make", "candidate-check"], check=True, timeout=900)
+        run_check("candidate-check", lock_fd, os.environ.copy())
         local(branch, candidate)
         require(
             remote("main") == base and remote(branch) == previous,
@@ -513,6 +524,9 @@ def execute(args: argparse.Namespace, root: Path) -> None:
             env = dict(
                 os.environ, TMPDIR=temp, TEMP=temp, TMP=temp, SLAVIK_VERIFIER_E2E_STATE=temp + "/v"
             )
+            # Не добавлять pytest-of-USER/pytest-N к путям AF_UNIX брокера.
+            # pytest удаляет basetemp, поэтому только новый закрытый подкаталог.
+            env["PYTEST_ADDOPTS"] = "--basetemp=" + temp + "/p"
             runtime = Path(temp) / "x"
             runtime.mkdir(mode=0o700)
             for name in ("bus", "systemd/private"):
@@ -523,9 +537,7 @@ def execute(args: argparse.Namespace, root: Path) -> None:
                     dest.symlink_to(source)
             env["XDG_RUNTIME_DIR"] = str(runtime)
             # timeout процесса make не должен выпускать работающий pytest из слота.
-            subprocess.run(
-                ["timeout", "--kill-after=30s", "3600s", "make", "git-check"], env=env, check=True
-            )
+            run_check("git-check", lock_fd, env)
         local(branch, candidate)
         check_pr(number, branch, candidate, base)
         if args.land:

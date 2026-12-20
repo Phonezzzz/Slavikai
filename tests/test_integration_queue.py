@@ -37,6 +37,9 @@ def test_receipt_requires_complete_exact_independent_summary():
     sha = "a" * 40
     comments = evidence(sha)
     assert q.verdict(comments, sha)
+    pending = evidence(sha)
+    pending[0]["body"] = pending[0]["body"].replace("completed", "running")
+    assert not q.verdict(pending, sha)
     assert not q.verdict(comments, sha[:39] + "b")
     assert not q.verdict(comments[:1], sha)
     assert not q.verdict(comments[1:], sha)
@@ -90,7 +93,10 @@ def repo(tmp_path, monkeypatch):
     q.git("config", "user.name", "Test")
     q.git("config", "user.email", "test@example.invalid")
     q.git("remote", "add", "origin", str(origin))
-    Path("Makefile").write_text("candidate-check:\n\t@true\ngit-check:\n\t@test ! -e ../fail\n")
+    Path("Makefile").write_text(
+        "candidate-check:\n\t@true\ngit-check:\n"
+        '\t@test "$$PYTEST_ADDOPTS" = "--basetemp=$$TMPDIR/p"\n\t@test ! -e ../fail\n'
+    )
     q.git("add", "Makefile")
     q.git("commit", "-m", "base")
     q.git("push", "origin", "main")
@@ -317,3 +323,38 @@ def test_refuse_missing_pages(monkeypatch):
     monkeypatch.setattr(q, "api", lambda path: [{}] * 100)
     with pytest.raises(q.Blocked, match="истории"):
         q.page("issues/42/comments")
+
+
+def test_check_holds_lock_after_parent_death(tmp_path):
+    import sys
+    import time
+
+    root = tmp_path / "queue"
+    (tmp_path / "Makefile").write_text(
+        "git-check:\n\t@touch started; for n in $$(seq 1 200); do "
+        "if test -f release; then touch finished; exit 0; fi; sleep 0.05; done; exit 1\n"
+    )
+    command = """
+import sys, os
+from pathlib import Path
+from scripts.team.integrate import slot, run_check
+os.chdir(sys.argv[1])
+with slot(Path("queue"),5) as fd:
+    run_check("git-check",fd,os.environ.copy())
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", command, str(tmp_path)], cwd=Path(q.__file__).resolve().parents[2]
+    ) as proc:
+        try:
+            until = time.monotonic() + 8
+            while not (tmp_path / "started").exists():
+                assert proc.poll() is None and time.monotonic() < until
+                time.sleep(0.01)
+            proc.kill()
+            proc.wait(timeout=5)
+            with pytest.raises(q.Blocked, match="Истекло"), q.slot(root, 0.12, 0.01):
+                pytest.fail("Живая проверка потеряла блокировку")
+        finally:
+            (tmp_path / "release").touch()
+        with q.slot(root, 5, 0.02):
+            assert (tmp_path / "finished").exists()
