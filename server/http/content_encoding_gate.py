@@ -66,6 +66,7 @@ from collections.abc import Awaitable, Callable
 
 from aiohttp import web
 
+from server.http.common.json_body import drain_declared_body
 from server.http.common.responses import error_response
 from server.metrics import increment_metric
 
@@ -100,9 +101,10 @@ async def content_encoding_middleware(
     body, Accept and conditional gates.  Unmatched paths and
     wrong methods have no resource and keep the router's
     404/405; document and static routes are outside the class.
-    The body is never read here: the judgement is on the
-    declaration alone, so a refusal costs no decode and runs
-    before any side effect.
+    The judgement is on the declaration alone: the body is
+    never parsed here, only drained bounded on refusal so the
+    typed 415 is deliverable, and the refusal runs before any
+    side effect.
     """
     route = request.match_info.route
     resource = route.resource if route is not None else None
@@ -122,10 +124,7 @@ async def content_encoding_middleware(
     # the client can lose the typed 415 entirely.  The judgement
     # stays on the declaration alone; nothing is parsed or acted
     # on here.
-    try:
-        await request.read()
-    except Exception:  # noqa: BLE001
-        pass
+    await drain_declared_body(request)
     reason = "duplicate_content_encoding" if len(values) > 1 else "unsupported_content_encoding"
     increment_metric("content_encoding_denials_total", surface=_surface(canonical), reason=reason)
     return error_response(

@@ -172,6 +172,23 @@ def note_unsupported_media_type(request: web.Request) -> None:
     increment_metric("unsupported_media_type_denials_total", surface=surface)
 
 
+async def drain_declared_body(request: web.Request) -> None:
+    """Consume and discard the declared body, best effort.
+
+    A gate that refuses on the declaration alone (Content-Encoding)
+    still has to drain what the client declared -- bounded by
+    client_max_size, decode errors ignored -- or answering over an
+    unread body races a connection reset and the client can lose
+    the typed refusal entirely.  Nothing is parsed or acted on.
+    The read lives here so this module stays the one place in
+    server/ that reads a request body.
+    """
+    try:
+        await request.read()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @overload
 def parse_strict_json_object(
     raw: bytes,

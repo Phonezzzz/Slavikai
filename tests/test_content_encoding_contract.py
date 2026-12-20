@@ -413,8 +413,10 @@ def test_gate_is_the_only_content_encoding_read() -> None:
                     read_sites.add(relative)
     assert scanned > 0
     assert encoding_sites == {"server/http/content_encoding_gate.py"}
+    # The gate drains a refused body through json_body, so the
+    # body readers stay the two known sites: the one JSON reader
+    # and the STT multipart reader.
     assert read_sites == {
         "server/http/common/json_body.py",
-        "server/http/content_encoding_gate.py",
         "server/http/handlers/settings.py",
     }
