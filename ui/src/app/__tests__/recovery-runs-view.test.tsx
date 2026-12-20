@@ -56,6 +56,12 @@ it('reads the selected run and pages its evidence using the originating session'
   expect(screen.getByText('После публикации очистка завершилась с ошибкой.')).toBeTruthy();
   expect(screen.getByText('stdout: сохранено 10 из 20 прочитанных байтов · EOF достигнут')).toBeTruthy();
   expect(screen.getByText('stderr: сохранено 3 из 3 прочитанных байтов · EOF не достигнут')).toBeTruthy();
+  act(() => { setLanguage('en'); });
+  expect(screen.getByText('stdout: retained 10 of 20 bytes read · EOF reached')).toBeTruthy();
+  expect(screen.getByText('stderr: retained 3 of 3 bytes read · EOF not reached')).toBeTruthy();
+  expect(screen.getByText('External effects: unreconciled')).toBeTruthy();
+  act(() => { setLanguage('ru'); });
+
   fireEvent.click(screen.getByRole('button', { name: 'Следующая страница свидетельств' }));
   expect(screen.queryByText(/Сохранённых попыток нет/)).toBeNull();
   await act(async () => {});

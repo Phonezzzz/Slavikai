@@ -202,8 +202,8 @@ export function HistorySidebar({
             <div
               className={`flex items-center gap-1 flex-shrink-0 transition-opacity group-focus-within:opacity-100 ${
                 hoveredChat === chat.id || menuChatId === chat.id || folderPickerChatId === chat.id
-                  ? "opacity-100"
-                  : "opacity-0"
+                  ? "opacity-100 pointer-events-auto"
+                  : "opacity-100 md:pointer-fine:opacity-0 md:pointer-fine:pointer-events-none md:pointer-fine:group-focus-within:opacity-100 md:pointer-fine:group-focus-within:pointer-events-auto"
               }`}
             >
               <button

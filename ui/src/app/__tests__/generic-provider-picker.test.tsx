@@ -1,14 +1,16 @@
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionModelPicker } from '../components/session-model-picker';
-import { parseProviderModels } from '../session-payload';
+import { formatCompactModelLabel, parseProviderModels } from '../session-payload';
+import { setLanguage } from '../language';
 import type { ProviderModels } from '../types';
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  setLanguage('en');
 });
 
 const provider = 'custom-0123456789abcdef0123456789abcdef';
@@ -127,4 +129,44 @@ describe('chat session model picker for generic providers', () => {
     expect(screen.queryByLabelText('Manual model ID')).toBeNull();
     expect(onSelectModel).not.toHaveBeenCalled();
   });
+});
+
+it('keeps companion account ordinals stable in the composer and picker after catalog upsert', async () => {
+  const first: ProviderModels = {
+    provider: 'chatgpt-plan-0123456789abcdef0123456789abcdef',
+    displayName: 'ChatGPT · Work (first@example.com)', models: ['gpt-5'], error: null,
+  };
+  const second: ProviderModels = {
+    provider: 'chatgpt-plan-fedcba9876543210fedcba9876543210',
+    displayName: 'ChatGPT · Work (second@example.com)', models: ['gpt-5'], error: null,
+  };
+  const onSelectModel = vi.fn();
+  function Wrapper() {
+    const [providers, setProviders] = useState([first, second]);
+    const selection = { provider: first.provider, model: 'gpt-5' };
+    return <SessionModelPicker sessionId="test"
+      modelLabel={formatCompactModelLabel(selection, providers)}
+      providerModels={providers} selectedModelValue={`${first.provider}::gpt-5`}
+      onLoadProviderModels={async (provider) => {
+        const loaded = providers.find((item) => item.provider === provider)!;
+        setProviders((current) => [...current.filter((item) => item.provider !== provider), loaded]);
+        return loaded;
+      }}
+      onStartLocalOllama={async () => null} onSelectModel={onSelectModel} />;
+  }
+  render(<Wrapper />);
+  const trigger = screen.getByRole('button', { name: 'Select model' });
+  expect(trigger.getAttribute('title')).toBe('gpt-5 · Work #1');
+  fireEvent.click(trigger);
+  const account = screen.getByRole('button', { name: '#1 · ChatGPT · Work (first@example.com)' });
+  fireEvent.click(account);
+  await vi.waitFor(() => {
+    expect(trigger.getAttribute('title')).toBe('gpt-5 · Work #1');
+    expect(screen.getByRole('button', { name: '#2 · ChatGPT · Work (second@example.com)' })).toBeTruthy();
+  });
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByRole('searchbox', { name: 'Поиск модели' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Выбрать модель' }).getAttribute('title')).toBe('gpt-5 · Work #1');
+  fireEvent.click(screen.getByRole('button', { name: 'gpt-5' }));
+  expect(onSelectModel).toHaveBeenCalledWith(first.provider, 'gpt-5');
 });

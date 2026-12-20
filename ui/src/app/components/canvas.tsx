@@ -104,7 +104,6 @@ interface CanvasProps {
   onCancelSend?: () => Promise<boolean> | boolean | void;
   onSendFeedback?: (interactionId: string, rating: "good" | "bad") => Promise<boolean>;
   className?: string;
-  modelName?: string;
   modelProvider?: string | null;
   sessionTitle?: string | null;
   onOpenSessionDrawer?: () => void;
@@ -803,6 +802,8 @@ export function Canvas({
               type="button"
               onClick={onOpenMobileSidebar}
               aria-label={t("Open navigation")}
+              aria-controls="chat-navigation-panel"
+              aria-haspopup="dialog"
               title={t("Open navigation")}
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition-colors hover:bg-zinc-800 md:hidden"
             >
@@ -913,7 +914,7 @@ export function Canvas({
               </div>
               );
             })}
-            {generationActive && !streamingAssistantMessage ? (
+            {generationActive && !streamingAssistantMessage && !composerControls ? (
               <div className="flex gap-3">
                 <div className="w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center bg-zinc-800 border border-zinc-700">
                   <img

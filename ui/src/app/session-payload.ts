@@ -578,20 +578,31 @@ const stripEmailsFromLabel = (value: string): string =>
     .replace(/\s{2,}/g, ' ')
     .trim();
 
+// The provider list is reordered by catalog refreshes. Use the same
+// deterministic order as the picker, not the current array position.
+// Ordinals are display-only and can change when the account set changes.
+export const chatGptPlanOrdinal = (
+  provider: string,
+  providerModels: ProviderModels[],
+): number | null => {
+  const ids = [...new Set(providerModels
+    .filter((item) => isChatGptPlanProvider(item.provider))
+    .map((item) => item.provider))].sort((a, b) => a.localeCompare(b));
+  const index = ids.indexOf(provider);
+  return ids.length > 1 && index >= 0 ? index + 1 : null;
+};
+
 const extractChatGptAccountTag = (
   provider: ProviderModels,
-  allPlanProviders: ProviderModels[],
+  ordinal: number,
 ): string => {
   const raw = provider.displayName?.trim() ?? '';
   const withoutPrefix = raw
     .replace(/^(?:Подписка\s+ChatGPT|ChatGPT\s+subscription|ChatGPT)\s*[·•\-–—:]?\s*/i, '')
     .trim();
   const clean = stripEmailsFromLabel(withoutPrefix);
-  if (clean) {
-    return clean;
-  }
-  const index = allPlanProviders.findIndex((item) => item.provider === provider.provider);
-  return `#${index >= 0 ? index + 1 : 1}`;
+  // Even two identical cleaned labels need distinct, selectable identities.
+  return clean ? `${clean} #${ordinal}` : `#${ordinal}`;
 };
 
 export const formatCompactModelLabel = (
@@ -606,9 +617,9 @@ export const formatCompactModelLabel = (
   const rawModelLabel = selectedProvider?.modelDisplayNames?.get(selectedModel.model) ?? selectedModel.model;
 
   if (isChatGptPlanProvider(selectedModel.provider)) {
-    const planProviders = providerModels.filter((item) => isChatGptPlanProvider(item.provider));
-    if (planProviders.length > 1 && selectedProvider) {
-      const accountTag = extractChatGptAccountTag(selectedProvider, planProviders);
+    const ordinal = chatGptPlanOrdinal(selectedModel.provider, providerModels);
+    if (ordinal !== null && selectedProvider) {
+      const accountTag = extractChatGptAccountTag(selectedProvider, ordinal);
       return `${rawModelLabel} · ${accountTag}`;
     }
     return rawModelLabel;
@@ -619,17 +630,16 @@ export const formatCompactModelLabel = (
     return cleanName ? `${cleanName} · ${rawModelLabel}` : rawModelLabel;
   }
 
-  const providersWithSameModel = providerModels.filter((item) =>
-    item.models.includes(selectedModel.model),
-  );
-  if (providersWithSameModel.length > 1) {
-    const providerLabel =
-      selectedProvider?.displayName?.trim()
-      || STANDARD_PROVIDER_LABELS[selectedModel.provider]
-      || selectedModel.provider;
-    return `${providerLabel} · ${rawModelLabel}`;
-  }
-  return rawModelLabel;
+  // The initial summary deliberately has empty model catalogs. The label
+  // must identify the selected provider independently of lazy catalog loads.
+  const providerLabel = STANDARD_PROVIDER_LABELS[selectedModel.provider]
+    || selectedProvider?.displayName?.trim() || selectedModel.provider;
+  const normalizedLabel = rawModelLabel.toLowerCase();
+  const normalizedProvider = providerLabel.toLowerCase();
+  const alreadyQualified = normalizedLabel === normalizedProvider
+    || ['-', '/', ':', '.', '_', ' '].some((separator) =>
+      normalizedLabel.startsWith(normalizedProvider + separator));
+  return alreadyQualified ? rawModelLabel : `${providerLabel} · ${rawModelLabel}`;
 };
 
 export const sortSessionsByUpdated = (value: SessionSummary[]): SessionSummary[] => {

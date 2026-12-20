@@ -90,3 +90,9 @@ it('local cancel in flight shows stopping disabled', () => {
   fireEvent.click(stopping);
   expect(onCancelSend).not.toHaveBeenCalled();
 });
+
+it('does not duplicate the thinking status when the composer owns generation feedback', () => {
+  render(<Canvas sessionId="C" generationActive composerControls={<span role="status">SlavikAI is thinking…</span>} />);
+  expect(screen.getAllByText('SlavikAI is thinking…')).toHaveLength(1);
+  expect(screen.getByRole('status').textContent).toBe('SlavikAI is thinking…');
+});

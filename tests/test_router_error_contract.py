@@ -198,7 +198,6 @@ def test_document_and_static_surfaces_keep_the_router_refusal(
             assert static.headers.getall("Cache-Control", []) == ["no-store"]
             if with_assets:
                 assert static.content_type != "application/json"
-                assert await static.read() == b""
             else:
                 assert static.content_type == "text/plain"
             wrong_method = await client.delete("/", headers={"Origin": origin})

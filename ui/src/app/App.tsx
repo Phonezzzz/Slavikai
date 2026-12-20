@@ -11,6 +11,7 @@ import { GlobalSettingsShell } from './components/global-settings-shell';
 import { EmbeddingNotice } from './components/embedding-notice';
 import { HostStopWarningBanner } from './components/host-stop-warning';
 import { HistorySidebar } from './components/history-sidebar';
+import { MobileNavigationPanel } from './components/mobile-navigation-panel';
 import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
 import { ComposerModes } from './components/composer-modes';
@@ -65,20 +66,6 @@ export default function App() {
   const transportRef = useRef<SessionTransportBridge | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
-  useEffect(() => {
-    if (!mobileSidebarOpen) {
-      return undefined;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMobileSidebarOpen(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [mobileSidebarOpen]);
   const [activeView, setActiveView] = useState<AppView>(() => {
     if (typeof window === 'undefined') {
       return 'chat';
@@ -107,7 +94,7 @@ export default function App() {
     const response = await fetch('/ui/api/sessions');
     const payload: unknown = await response.json();
     if (!response.ok) {
-      throw new Error(extractErrorMessage(payload, 'Failed to load chat list.'));
+      throw new Error(extractErrorMessage(payload, t('Failed to load chat list.')));
     }
     const parsed = sortSessionsByUpdated(
       parseSessions((payload as { sessions?: unknown }).sessions),
@@ -427,7 +414,7 @@ export default function App() {
     if (typeof window === 'undefined') {
       return;
     }
-    const name = window.prompt('Folder name');
+    const name = window.prompt(t('Folder name'));
     if (!name || !name.trim()) {
       return;
     }
@@ -447,7 +434,7 @@ export default function App() {
     }
     const session = sessions.find((item) => item.session_id === sessionId);
     const currentTitle = session?.title ?? '';
-    const nextTitle = window.prompt('Rename chat', currentTitle);
+    const nextTitle = window.prompt(t('Rename chat'), currentTitle);
     if (!nextTitle || !nextTitle.trim()) {
       return;
     }
@@ -476,7 +463,7 @@ export default function App() {
   const handleSettingsSaved = async () => {
     try {
       await Promise.all([loadModels(), loadComposerSettings(), loadSessions()]);
-      setStatusMessage('Settings saved.');
+      setStatusMessage(t('Settings saved.'));
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Settings saved, but models refresh failed.';
@@ -627,20 +614,7 @@ export default function App() {
       }`}
       data-ui-theme={uiTheme}
     >
-      {mobileSidebarOpen ? (
-        <div
-          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[1px] md:hidden"
-          onClick={() => setMobileSidebarOpen(false)}
-          aria-hidden="true"
-        />
-      ) : null}
-      <div
-        className={
-          mobileSidebarOpen
-            ? 'fixed inset-y-0 left-0 z-40 block h-full w-[260px] max-w-[85vw] shrink-0 shadow-2xl md:static md:z-auto md:w-[260px] md:shadow-none'
-            : 'hidden h-full shrink-0 md:block'
-        }
-      >
+      <MobileNavigationPanel open={mobileSidebarOpen} onClose={() => setMobileSidebarOpen(false)}>
       <HistorySidebar
         chats={historyChats}
         folders={folders.map((folder) => ({ id: folder.folder_id, name: folder.name }))}
@@ -686,7 +660,7 @@ export default function App() {
         workspaceActive={activeView === 'workspace'}
         className="border-r border-white/5"
       />
-      </div>
+      </MobileNavigationPanel>
 
       <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -762,7 +736,6 @@ export default function App() {
             generationActive={transport.generationActive}
             generationCancelling={transport.generationCancelling}
             canCancelGeneration={transport.canCancelGeneration}
-            modelLabel={modelLabel}
             modelProvider={runtime.selectedModel?.provider ?? null}
             sessionTitle={sessionTitle}
             statusMessage={statusMessage ?? streamWarning}

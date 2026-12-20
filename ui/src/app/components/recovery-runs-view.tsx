@@ -48,7 +48,9 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
   sessionId: string;
   sessionHeader: string;
 }) {
-  const { language, t } = useLanguage();
+  const { t } = useLanguage();
+  const captureText = (retained: number, seen: number, eof: boolean) =>
+    `${t('retained {retained} of {seen} bytes read').replace('{retained}', String(retained)).replace('{seen}', String(seen))} · ${t(eof ? 'EOF reached' : 'EOF not reached')}`;
   const [runs, setRuns] = useState<Runs | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<Evidence | null>(null);
@@ -180,12 +182,8 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
                 {operation.observation && (
                   <>
                     {operation.observation.timed_out && <p>{t('Execution timed out.')}</p>}
-                    <p>{language === 'ru'
-                      ? `stdout: сохранено ${operation.observation.stdout_bytes_retained} из ${operation.observation.stdout_bytes_seen} прочитанных байтов · ${operation.observation.stdout_eof ? 'EOF достигнут' : 'EOF не достигнут'}`
-                      : `stdout: retained ${operation.observation.stdout_bytes_retained} of ${operation.observation.stdout_bytes_seen} bytes read · ${operation.observation.stdout_eof ? 'EOF reached' : 'EOF not reached'}`}</p>
-                    <p>{language === 'ru'
-                      ? `stderr: сохранено ${operation.observation.stderr_bytes_retained} из ${operation.observation.stderr_bytes_seen} прочитанных байтов · ${operation.observation.stderr_eof ? 'EOF достигнут' : 'EOF не достигнут'}`
-                      : `stderr: retained ${operation.observation.stderr_bytes_retained} of ${operation.observation.stderr_bytes_seen} bytes read · ${operation.observation.stderr_eof ? 'EOF reached' : 'EOF not reached'}`}</p>
+                    <p>stdout: {captureText(operation.observation.stdout_bytes_retained, operation.observation.stdout_bytes_seen, operation.observation.stdout_eof)}</p>
+                    <p>stderr: {captureText(operation.observation.stderr_bytes_retained, operation.observation.stderr_bytes_seen, operation.observation.stderr_eof)}</p>
                   </>
                 )}
               </li>

@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronRight, LoaderCircle, Play, Server } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useLanguage } from '../language';
-import { isChatGptPlanProvider } from '../session-payload';
+import { chatGptPlanOrdinal, isChatGptPlanProvider } from '../session-payload';
 import type { ProviderModels } from '../types';
 
 type SessionModelPickerProps = {
@@ -163,7 +163,9 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
             <div className="space-y-1">
               {sortedProviders.map((provider) => {
                 const isActive = provider.provider === currentProviderName;
-                const label = provider.displayName ?? PROVIDER_LABELS[provider.provider] ?? provider.provider;
+                const ordinal = chatGptPlanOrdinal(provider.provider, providerModels);
+                const providerLabel = provider.displayName ?? PROVIDER_LABELS[provider.provider] ?? provider.provider;
+                const label = ordinal === null ? providerLabel : `#${ordinal} · ${providerLabel}`;
                 return (
                   <button
                     key={provider.provider}

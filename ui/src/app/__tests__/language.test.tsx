@@ -199,18 +199,37 @@ it('formats compact composer model labels without emails or technical IDs while 
 
   const workLabel = formatCompactModelLabel({ provider: planWork, model: 'gpt-5' }, providers);
   const personalLabel = formatCompactModelLabel({ provider: planPersonal, model: 'gpt-5' }, providers);
-  expect(workLabel).toBe('GPT-5 · Work');
+  expect(formatCompactModelLabel({ provider: planPersonal, model: 'gpt-5' }, [...providers].reverse())).toBe(personalLabel);
+  expect(workLabel).toBe('GPT-5 · Work #1');
   expect(personalLabel).toBe('GPT-5 · #2');
   expect(workLabel).not.toContain('@');
   expect(personalLabel).not.toContain('@');
   expect(workLabel).not.toContain('chatgpt-plan-');
   expect(workLabel).not.toBe(personalLabel);
+  const reordered = [providers[1], providers[2], providers[0], providers[3]];
+  expect(formatCompactModelLabel({ provider: planWork, model: 'gpt-5' }, reordered)).toBe(workLabel);
+  expect(formatCompactModelLabel({ provider: planPersonal, model: 'gpt-5' }, reordered)).toBe(personalLabel);
+
+  const sameNamedAccounts = [
+    { ...providers[0], displayName: 'ChatGPT · Work (first@example.com)' },
+    { ...providers[1], displayName: 'ChatGPT · Work (second@example.com)' },
+  ];
+  expect(formatCompactModelLabel({ provider: planWork, model: 'gpt-5' }, sameNamedAccounts)).toBe('GPT-5 · Work #1');
+  expect(formatCompactModelLabel({ provider: planPersonal, model: 'gpt-5' }, sameNamedAccounts)).toBe('GPT-5 · Work #2');
+  expect(formatCompactModelLabel({ provider: planPersonal, model: 'gpt-5' }, [...sameNamedAccounts].reverse())).toBe('GPT-5 · Work #2');
+
 
   const customLabel = formatCompactModelLabel({ provider: customId, model: 'qwen-32b' }, providers);
   expect(customLabel).toBe('My Gateway · qwen-32b');
   expect(customLabel).not.toContain('custom-');
 
   expect(formatCompactModelLabel({ provider: 'deepseek', model: 'deepseek-chat' }, providers)).toBe('deepseek-chat');
+  const openRouter = { provider: 'openrouter', displayName: 'openrouter', models: [], error: null };
+  const lazyCatalog = [...providers, openRouter];
+  const selection = { provider: 'openrouter', model: 'deepseek-chat' };
+  expect(formatCompactModelLabel(selection, lazyCatalog)).toBe('OpenRouter · deepseek-chat');
+  expect(formatCompactModelLabel(selection, [...providers, { ...openRouter, models: ['deepseek-chat'] }])).toBe('OpenRouter · deepseek-chat');
+
   expect(formatCompactModelLabel(null, providers, 'Модель не выбрана')).toBe('Модель не выбрана');
 });
 
