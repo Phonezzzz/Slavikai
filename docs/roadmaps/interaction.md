@@ -512,11 +512,33 @@ output и resync-loop; ambiguous (дублированный) курсор ос�
 resync-only. Chat-поверхность проверена тем же аудитом: атомарные
 subscribe+replay+initial snapshot, этого дефекта там нет. Тесты —
 `tests/test_terminal_cursorless_replay.py`, claim
-`ui.result_delivery` v10, по-прежнему partial. Честный остаток:
-UI-потребителя terminal stream/`terminal.resync_required` ещё нет
-(только серверный контракт, UI после интеграции #503); replay
-bounded буфером (256 событий), префикс за его пределами
-восстанавливается только из snapshot output (64K trim).
+`ui.result_delivery` v10, по-прежнему partial. Successor-incarnation
+семантика закрыта следующим срезом аудитом класса (delete+recreate,
+TTL/capacity prune, import replace/merge-overwrite с тем же id):
+terminal subscribe и replay-срез — одна lock-секция
+(`subscribe_with_replay`, как chat `subscribe_with_initial_snapshot`),
+очередь и replay принадлежат одной инкарнации терминала по
+построению; раньше delete+successor между subscribe и срезом давал
+replay буфера successor при live-очереди уроненной инкарнации
+(output successor, затем финальный `session_deleted` и EOF, live
+successor не доставлялся). Terminal unsubscribe/flush
+identity-bound по очереди (successor с тем же id не поглощает чужие
+операции), курсор предыдущей инкарнации на обеих поверхностях —
+stale resync, а не валидная позиция successor (negative controls),
+snapshot `last_event_id` инкарнационно привязан uuid. Chat import
+merge-overwrite больше не переносит live-подписчиков в successor
+молча: содержимое заменено целиком и replay-буфер сброшен, поэтому
+carried-подписчикам force-доставляется `session.resync_required`
+reason `session_replaced` (без id, не позиция replay, стрим не
+завершает — EOF только `session_deleted`), включая полную очередь;
+merge-import новой сессии никого не уведомляет. Тесты —
+`tests/test_incarnation_cursor_semantics.py`, claim
+`ui.result_delivery` v11, по-прежнему partial. Честный остаток:
+UI-потребителя terminal stream/`terminal.resync_required` и reason
+`session_replaced` ещё нет (только серверный контракт, UI после
+интеграции #503); replay bounded буфером (256 событий), префикс за
+его пределами восстанавливается только из snapshot output
+(64K trim).
 
 ### Identity и principal isolation
 

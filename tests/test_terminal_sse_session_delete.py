@@ -205,24 +205,19 @@ class _FakeTerminalManager:
         self,
         *,
         live: list[dict[str, Any]],
-        replay_error: bool = False,
+        replay: list[dict[str, Any]] | None = None,
     ) -> None:
         self._queue = _FakeQueue(live)
-        self._replay_error = replay_error
+        self._replay = replay or []
         self.unsubscribed: list[Any] = []
 
     async def get_snapshot(self, session_id: str) -> dict[str, Any]:
         return {"session_id": session_id, "status": "running"}
 
-    async def subscribe(self, session_id: str) -> _FakeQueue:
-        return self._queue
-
-    async def get_events_since(
+    async def subscribe_with_replay(
         self, session_id: str, *, last_event_id: str | None, from_start: bool = False
-    ) -> tuple[list[dict[str, Any]], bool]:
-        if self._replay_error:
-            raise KeyError("terminal not started")
-        return [], False
+    ) -> tuple[_FakeQueue, list[dict[str, Any]], bool]:
+        return self._queue, list(self._replay), False
 
     async def unsubscribe(self, session_id: str, queue: Any) -> None:
         self.unsubscribed.append(queue)
@@ -304,12 +299,18 @@ def test_ordinary_terminal_close_does_not_end_stream(
     assert [event["id"] for event in written] == ["ev-closed", "ev-after"]
 
 
-def test_delete_during_replay_window_drains_final_event_then_eof(
+def test_delete_after_atomic_subscribe_replay_then_final_event_eof(
     monkeypatch: pytest.MonkeyPatch, fake_stream: type[_FakeStreamResponse]
 ) -> None:
+    # Subscribe+replay are one locked section: the replay slice
+    # (ev-1) and the live queue belong to the same incarnation.
+    # A delete after that point force-queues the final fact behind
+    # the undelivered live copy of ev-1; the handler writes the
+    # replay once, then the final fact, then EOF -- no drain
+    # special case, nothing after the final fact.
     manager = _FakeTerminalManager(
         live=[_output("ev-1"), _closed(session_deleted=True), _output("ev-after")],
-        replay_error=True,
+        replay=[_output("ev-1")],
     )
     asyncio.run(terminal_handler.handle_ui_terminal_stream(_request(monkeypatch, manager)))
     written = _written(fake_stream.instances[0])

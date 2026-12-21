@@ -122,6 +122,11 @@ class TerminalTool:
         self._default_rows = max(1, default_rows)
         self._default_cols = max(1, default_cols)
         self._states: dict[str, _TerminalState] = {}
+        # Queue -> owning incarnation, so unsubscribe/flush stay
+        # identity-bound after a successor replaces the state
+        # under the same session id. Entries live exactly as long
+        # as the subscription (handler finally unsubscribes).
+        self._subscriber_states: dict[asyncio.Queue[dict[str, JSONValue]], _TerminalState] = {}
         self._lock = asyncio.Lock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
@@ -367,23 +372,75 @@ class TerminalTool:
             with contextlib.suppress(KeyError, RuntimeError):
                 await self.close(session_id)
 
-    async def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, JSONValue]]:
+    def _subscribe_locked(self, state: _TerminalState) -> asyncio.Queue[dict[str, JSONValue]]:
         queue: asyncio.Queue[dict[str, JSONValue]] = asyncio.Queue(
             maxsize=self._subscriber_queue_maxsize
         )
+        # Refused at the budget, never evicting a live subscriber;
+        # unsubscribe/disconnect frees the slot.
+        if len(state.subscribers) >= self._max_subscribers_per_session:
+            raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
+        total = sum(len(item.subscribers) for item in self._states.values())
+        if total >= self._max_total_subscribers:
+            raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
+        state.subscribers[queue] = _SubscriberState(queue=queue)
+        self._subscriber_states[queue] = state
+        return queue
+
+    async def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, JSONValue]]:
         async with self._lock:
             state = self._states.get(session_id)
             if state is None:
                 raise KeyError("terminal not started")
-            # Refused at the budget, never evicting a live subscriber;
-            # unsubscribe/disconnect frees the slot.
-            if len(state.subscribers) >= self._max_subscribers_per_session:
-                raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
-            total = sum(len(item.subscribers) for item in self._states.values())
-            if total >= self._max_total_subscribers:
-                raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
-            state.subscribers[queue] = _SubscriberState(queue=queue)
-        return queue
+            return self._subscribe_locked(state)
+
+    async def subscribe_with_replay(
+        self,
+        session_id: str,
+        *,
+        last_event_id: str | None,
+        from_start: bool = False,
+    ) -> tuple[asyncio.Queue[dict[str, JSONValue]], list[dict[str, JSONValue]], bool]:
+        """Subscribe and slice the replay buffer in one lock section.
+
+        Returns (queue, replay_events, stale_last_event_id). The
+        queue and the replay slice belong to the same terminal
+        incarnation by construction: registering the subscriber and
+        reading the buffer under separate lock acquisitions let a
+        session delete + successor install land between them, so
+        the stream replayed the successor's buffer while its live
+        queue was the dropped incarnation's (final
+        ``session_deleted`` fact, then EOF, successor live events
+        never delivered). The chat events stream has the same
+        atomic shape (``subscribe_with_initial_snapshot``).
+        """
+        async with self._lock:
+            state = self._states.get(session_id)
+            if state is None:
+                raise KeyError("terminal not started")
+            queue = self._subscribe_locked(state)
+            replay, stale = self._events_since_locked(
+                state, last_event_id=last_event_id, from_start=from_start
+            )
+            return queue, replay, stale
+
+    def _owning_state_locked(
+        self,
+        session_id: str,
+        queue: asyncio.Queue[dict[str, JSONValue]],
+    ) -> _TerminalState | None:
+        # Identity-bound: the queue names its incarnation. A
+        # successor installed under the same session id must not
+        # absorb the old subscriber's unsubscribe/flush, and the
+        # old state (if still registered under another id) still
+        # releases its slot.
+        owner = self._subscriber_states.get(queue)
+        if owner is not None and queue in owner.subscribers:
+            return owner
+        state = self._states.get(session_id)
+        if state is not None and queue in state.subscribers:
+            return state
+        return None
 
     async def unsubscribe(
         self,
@@ -391,10 +448,47 @@ class TerminalTool:
         queue: asyncio.Queue[dict[str, JSONValue]],
     ) -> None:
         async with self._lock:
-            state = self._states.get(session_id)
+            state = self._owning_state_locked(session_id, queue)
+            self._subscriber_states.pop(queue, None)
             if state is None:
                 return
             state.subscribers.pop(queue, None)
+
+    @staticmethod
+    def _events_since_locked(
+        state: _TerminalState,
+        *,
+        last_event_id: str | None,
+        from_start: bool,
+    ) -> tuple[list[dict[str, JSONValue]], bool]:
+        if last_event_id is None:
+            if not from_start:
+                # No replay position was named (ambiguous
+                # cursor): the caller signals resync instead.
+                return [], False
+            # Cursorless connect replays the whole bounded
+            # buffer: output and terminal facts published
+            # before the connect (or between a snapshot fetch
+            # and subscribe) are delivered, not silently lost
+            # behind keep-alives. The flag reports a truncated
+            # prefix when the buffer already evicted events.
+            return (
+                [dict(record.event) for record in state.event_buffer],
+                state.events_evicted,
+            )
+        events = list(state.event_buffer)
+        replay_start = -1
+        for idx, record in enumerate(events):
+            if record.event_id == last_event_id:
+                replay_start = idx + 1
+                break
+        if replay_start < 0:
+            # Unknown cursor: evicted, fabricated, or minted by a
+            # previous incarnation of this session/terminal. All
+            # three are stale -- resync, never replay a successor
+            # suffix as if the position were valid.
+            return [], True
+        return [dict(record.event) for record in events[replay_start:]], False
 
     async def get_events_since(
         self,
@@ -407,30 +501,9 @@ class TerminalTool:
             state = self._states.get(session_id)
             if state is None:
                 raise KeyError("terminal not started")
-            if last_event_id is None:
-                if not from_start:
-                    # No replay position was named (ambiguous
-                    # cursor): the caller signals resync instead.
-                    return [], False
-                # Cursorless connect replays the whole bounded
-                # buffer: output and terminal facts published
-                # before the connect (or between a snapshot fetch
-                # and subscribe) are delivered, not silently lost
-                # behind keep-alives. The flag reports a truncated
-                # prefix when the buffer already evicted events.
-                return (
-                    [dict(record.event) for record in state.event_buffer],
-                    state.events_evicted,
-                )
-            events = list(state.event_buffer)
-            replay_start = -1
-            for idx, record in enumerate(events):
-                if record.event_id == last_event_id:
-                    replay_start = idx + 1
-                    break
-            if replay_start < 0:
-                return [], True
-            return [dict(record.event) for record in events[replay_start:]], False
+            return self._events_since_locked(
+                state, last_event_id=last_event_id, from_start=from_start
+            )
 
     async def require_snapshot(self, session_id: str) -> dict[str, JSONValue]:
         snapshot = await self.get_snapshot(session_id)
@@ -532,7 +605,7 @@ class TerminalTool:
         no later publish is guaranteed to flush it.
         """
         async with self._lock:
-            state = self._states.get(session_id)
+            state = self._owning_state_locked(session_id, queue)
             if state is None:
                 return
             subscriber = state.subscribers.get(queue)

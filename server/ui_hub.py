@@ -1709,12 +1709,22 @@ class UIHub:
                     # terminal, agent and plan checkpoints must not
                     # carry into it (replace-import gets the same
                     # cleanup through _drop_sessions_locked).
-                    # Subscribers are carried over deliberately and
-                    # are not notified.
+                    # Subscribers are carried over deliberately --
+                    # the stream stays open on the successor -- but
+                    # not silently: the content they hold was
+                    # replaced wholesale and the replay buffer
+                    # reset, so a resync fact (below, after the
+                    # successor is installed) tells every tab to
+                    # refetch instead of applying successor events
+                    # on top of the previous incarnation.
                     self._generation_snapshot_by_session.pop(item.session_id, None)
                     if self._on_session_pruned is not None:
                         self._on_session_pruned(normalized_principal, item.session_id)
                 self._sessions[item.session_id] = next_state
+                if existing is not None:
+                    self._notify_session_replaced(
+                        item.session_id, list(next_state.subscribers.values())
+                    )
                 self._schedule_decision_expiry(item.session_id, decision)
                 if cancelled:
                     raise asyncio.CancelledError()
@@ -4456,7 +4466,34 @@ class UIHub:
         for session_id, subscribers in removed_subscribers:
             self._notify_session_dropped(session_id, subscribers)
 
-    def _notify_session_dropped(self, session_id: str, subscribers: list[_SubscriberState]) -> None:
+    def _notify_session_replaced(
+        self, session_id: str, subscribers: list[_SubscriberState]
+    ) -> None:
+        """Resync signal for subscribers carried into a successor.
+
+        Merge-import overwrites the live incarnation and carries
+        its subscribers over: the stream stays open, but the
+        session content was replaced wholesale and the replay
+        buffer reset. Without this fact a second tab keeps the
+        previous incarnation's messages/workflow and applies
+        successor events on top of them until it happens to
+        reconnect (where the old cursor correctly reads stale).
+        Same wire contract as the drop signal -- no id, not a
+        replay position, resync_only: refetch the snapshot (the
+        successor is already installed, so it does not 404) and
+        reopen; the handler ends the stream only on
+        ``session_deleted``, so this signal alone does not EOF a
+        stream the client chooses to keep.
+        """
+        self._notify_session_dropped(session_id, subscribers, reason="session_replaced")
+
+    def _notify_session_dropped(
+        self,
+        session_id: str,
+        subscribers: list[_SubscriberState],
+        *,
+        reason: str = "session_deleted",
+    ) -> None:
         """Terminal signal for subscribers of a dropped session.
 
         Without it the SSE handler holds an orphan stream on
@@ -4476,7 +4513,7 @@ class UIHub:
             "type": "session.resync_required",
             "payload": {
                 "session_id": session_id,
-                "reason": "session_deleted",
+                "reason": reason,
                 "resync_only": True,
             },
         }

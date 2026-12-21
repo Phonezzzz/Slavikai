@@ -87,13 +87,10 @@ class _FakeTerminalManager:
     async def get_snapshot(self, session_id: str) -> dict[str, Any]:
         return {"session_id": session_id, "status": "running"}
 
-    async def subscribe(self, session_id: str) -> _FakeQueue:
-        return self._queue
-
-    async def get_events_since(
+    async def subscribe_with_replay(
         self, session_id: str, *, last_event_id: str | None, from_start: bool = False
-    ) -> tuple[list[dict[str, Any]], bool]:
-        return list(self._replay), self._stale
+    ) -> tuple[_FakeQueue, list[dict[str, Any]], bool]:
+        return self._queue, list(self._replay), self._stale
 
     async def unsubscribe(self, session_id: str, queue: Any) -> None:
         self.unsubscribed.append(queue)
@@ -273,7 +270,9 @@ def test_terminal_deleted_before_subscribe_is_typed_404(
     monkeypatch: pytest.MonkeyPatch, fake_stream: type[_FakeStreamResponse]
 ) -> None:
     class _GoneManager(_FakeTerminalManager):
-        async def subscribe(self, session_id: str) -> _FakeQueue:
+        async def subscribe_with_replay(
+            self, session_id: str, *, last_event_id: str | None, from_start: bool = False
+        ) -> tuple[_FakeQueue, list[dict[str, Any]], bool]:
             raise KeyError("terminal not started")
 
     manager = _GoneManager(replay=[], stale=False, live=[])

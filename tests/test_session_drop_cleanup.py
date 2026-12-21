@@ -132,8 +132,16 @@ def test_import_merge_overwrite_cleans_previous_incarnation() -> None:
         assert imported == 1
         # The previous incarnation is cleaned exactly like a drop...
         assert dropped == [("owner", "s1")]
-        # ...but subscribers are carried over, not notified.
-        assert _drain(queue) == []
+        # ...and subscribers are carried over onto the successor,
+        # with an explicit resync fact: the content they hold was
+        # replaced wholesale, so silence would leave other tabs
+        # applying successor events on the old incarnation.
+        events = _drain(queue)
+        assert len(events) == 1
+        assert events[0]["type"] == "session.resync_required"
+        assert events[0]["payload"]["reason"] == "session_replaced"
+        assert events[0]["payload"]["resync_only"] is True
+        assert "id" not in events[0]  # not a replay position
         # A merge import of a brand-new session cleans nothing.
         await hub.import_sessions([_persisted("s2")], principal_id="owner", mode="merge")
         assert dropped == [("owner", "s1")]

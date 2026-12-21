@@ -306,7 +306,22 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
         else None
     )
     try:
-        queue = await manager.subscribe(session_id)
+        # Subscribe and the replay slice are one locked section in
+        # the manager, exactly like the chat events stream: the
+        # queue and the replay belong to the same terminal
+        # incarnation. Slicing the replay after subscribing let a
+        # session delete + successor install land in between, so
+        # the stream replayed the successor's buffer while its
+        # live queue was the dropped incarnation's (final
+        # session_deleted fact, then EOF; successor live events
+        # never delivered). A genuine cursorless connect replays
+        # the bounded buffer; an ambiguous (duplicated) cursor
+        # names no position and stays resync-only below.
+        queue, replay_events, stale_last_event_id = await manager.subscribe_with_replay(
+            session_id,
+            last_event_id=last_event_id,
+            from_start=last_event_id is None and not ambiguous_cursor,
+        )
     except TerminalSubscriberCapacityError:
         # Refused before prepare, same typed shape as the chat
         # events stream; live subscribers keep their slots.
@@ -336,41 +351,16 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             UI_SESSION_HEADER: session_id,
         },
     )
-    # Subscribe happens before the replay slice is read, so an event
-    # published inside that window is in the live queue AND in the
-    # replay: replayed ids are suppressed on the live side, exactly
-    # like the chat events stream, so output is delivered once. The
-    # subscription is released on every exit path, including a
-    # disconnect during prepare/replay.
+    # The subscription is released on every exit path, including a
+    # disconnect during prepare/replay. Deletion after the atomic
+    # subscribe+replay needs no special drain: delete_session
+    # force-queues the final terminal.closed
+    # (reason=session_deleted) behind any undelivered events of
+    # this incarnation, the live loop writes it and ends the
+    # stream -- even when a successor is already installed under
+    # the same session id, whose events never enter this queue.
     try:
         await response.prepare(request)
-        try:
-            replay_events, stale_last_event_id = await manager.get_events_since(
-                session_id,
-                last_event_id=last_event_id,
-                # A genuine cursorless connect replays the bounded
-                # buffer; an ambiguous (duplicated) cursor names no
-                # position and stays resync-only below.
-                from_start=last_event_id is None and not ambiguous_cursor,
-            )
-        except KeyError:
-            # Session deleted after subscribe: the state is gone and
-            # delete_session force-queued the final
-            # terminal.closed (reason=session_deleted) behind any
-            # undelivered events. Drain what is already queued up
-            # to that final fact, then end the stream -- returning
-            # here without draining would drop the final fact, and
-            # entering the live loop would hold an orphan stream
-            # on keep-alives forever.
-            while True:
-                try:
-                    queued = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                await response.write(_encode_sse_event(queued))
-                if _is_session_deleted_event(queued):
-                    break
-            return response
         replayed_event_ids: set[str] = set()
         for replay_event in replay_events:
             replay_id = replay_event.get("id")
