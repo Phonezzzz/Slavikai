@@ -727,6 +727,15 @@ cursor) переведены на `loads_strict`: surrogate-тег и surrogate-
 как `\uXXXX`, поэтому текст ошибки сам печатаем и UTF-8-кодируем, а
 ключ с newline не инжектит строки в лог; обычные ключи называются
 дословно. AC-15 открыт за Owner.
+Slice 123 (2026-12-22): write-сторона того же класса —
+`llm.strict_json.dumps_strict` на persistence-границах, которые читает
+`loads_strict` (private config JSON, ChatGPT plan record, vector/memory
+meta, categorized/companion/canonical value): plain `json.dumps` писал
+`NaN`/`Infinity` и lone surrogates, поэтому запись проходила, а
+собственный strict loader её потом отклонял (surrogate падал уже при
+UTF-8 записи). Теперь нечитаемое значение отклоняется `ValueError` до
+пересечения границы, предыдущий файл/строка не трогаются; claims не
+повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

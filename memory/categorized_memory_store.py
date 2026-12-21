@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import sqlite3
 import unicodedata
@@ -11,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
-from llm.strict_json import loads_strict
+from llm.strict_json import dumps_strict, loads_strict
 from shared.memory_category_models import MemoryCategory, MemoryItem, MemorySource
 from shared.models import JSONValue
 from shared.sqlite import ThreadLocalSQLiteConnection
@@ -429,7 +428,7 @@ def _parse_dt_required(value: object) -> datetime:
 
 
 def _dumps(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return dumps_strict(value, ensure_ascii=False, sort_keys=True)
 
 
 def _loads_str_list(text: str) -> list[str]:

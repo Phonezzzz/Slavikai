@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
 from pathlib import Path
 
-from llm.strict_json import loads_strict
+from llm.strict_json import dumps_strict, loads_strict
 from shared.models import MemoryItem, MemoryKind, MemoryRecord, ProjectFact, UserPreference
 from shared.sqlite import ThreadLocalSQLiteConnection
 
@@ -48,7 +47,7 @@ class MemoryManager:
                     record.kind.value,
                     record.content,
                     ",".join(record.tags),
-                    json.dumps(record.meta or {}, ensure_ascii=False),
+                    dumps_strict(record.meta or {}, ensure_ascii=False),
                     record.timestamp,
                 ),
             )

@@ -27,11 +27,12 @@ across power loss is not claimed.
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
+
+from llm.strict_json import dumps_strict
 
 
 def write_private_json(
@@ -41,7 +42,7 @@ def write_private_json(
     sort_keys: bool = False,
 ) -> None:
     """Atomically write ``payload`` as private (``0600``) JSON at ``path``."""
-    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n"
+    text = dumps_strict(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
     replaced = False

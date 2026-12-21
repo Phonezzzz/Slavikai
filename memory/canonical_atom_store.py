@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from llm.strict_json import loads_strict
+from llm.strict_json import dumps_strict, loads_strict
 from shared.canonical_atom_models import (
     AtomStatus,
     CanonicalAtom,
@@ -35,7 +35,7 @@ def claim_value_fingerprint(value_json: JSONValue) -> str:
     двойной confirm того же preview) не несёт новых сведений и не
     должен расти support/confidence/revision/claim_count.
     """
-    canonical = json.dumps(value_json, ensure_ascii=False, sort_keys=True)
+    canonical = dumps_strict(value_json, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -473,7 +473,7 @@ class CanonicalAtomStore:
             atom.atom_id,
             atom.stable_key,
             atom.claim_type.value,
-            json.dumps(atom.value_json, ensure_ascii=False, sort_keys=True),
+            dumps_strict(atom.value_json, ensure_ascii=False, sort_keys=True),
             atom.confidence,
             atom.support_count,
             atom.contradict_count,
@@ -789,7 +789,7 @@ class CanonicalAtomStore:
                     atom.stable_key,
                     content[:5000],
                     embedding,
-                    json.dumps(
+                    dumps_strict(
                         {
                             "stable_key": atom.stable_key,
                             "atom_id": current.atom_id,

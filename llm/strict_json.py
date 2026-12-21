@@ -73,7 +73,7 @@ def _validate_strings_and_depth(value: Any) -> None:
             for key, child in current.items():
                 stack.append((key, depth + 1))
                 stack.append((child, depth + 1))
-        elif isinstance(current, list):
+        elif isinstance(current, (list, tuple)):
             if depth >= MAX_JSON_DEPTH:
                 raise _TooDeepError
             stack.extend((child, depth + 1) for child in current)
@@ -151,3 +151,28 @@ def response_json_strict(response: Any) -> Any:
     if isinstance(content, str) and content.strip():
         return loads_strict(content)
     return response.json()
+
+
+def dumps_strict(value: Any, **kwargs: Any) -> str:
+    """Serialize JSON that ``loads_strict`` will read back.
+
+    Plain ``json.dumps`` writes ``NaN``/``Infinity`` (not JSON) and
+    lone surrogates, so a persisted config or memory row could be
+    written successfully and then rejected by its own strict loader
+    -- or crash UTF-8 encoding mid-write, after the target was
+    touched. Fail here instead, before any persistence boundary is
+    crossed, with a ``ValueError`` naming neither keys nor values.
+    ``default`` conversions are validated by re-parsing the output,
+    so the returned text is exactly what the strict loader accepts.
+    """
+    kwargs.pop("allow_nan", None)
+    try:
+        _validate_strings_and_depth(value)
+    except _LoneSurrogateError as exc:
+        # Preserve the encode-failure type existing write paths raise.
+        raise UnicodeEncodeError("utf-8", "", 0, 1, "surrogates not allowed") from exc
+    except _TooDeepError as exc:
+        raise ValueError("value is not strict JSON") from exc
+    text = json.dumps(value, allow_nan=False, **kwargs)
+    loads_strict(text)
+    return text

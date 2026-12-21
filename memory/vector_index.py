@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 import numpy as np
 import requests
 
-from llm.strict_json import loads_strict, response_json_strict
+from llm.strict_json import dumps_strict, loads_strict, response_json_strict
 from shared.models import JSONValue, VectorSearchResult
 from shared.sqlite import ThreadLocalSQLiteConnection
 
@@ -186,7 +186,7 @@ class VectorIndex:
                     path,
                     content[:5000],
                     embedding,
-                    json.dumps(meta or {}, ensure_ascii=False),
+                    dumps_strict(meta or {}, ensure_ascii=False),
                 ),
             )
             self._prune_namespace(namespace)
@@ -227,7 +227,7 @@ class VectorIndex:
                             path,
                             content[:5000],
                             embedding.astype(np.float32).tobytes(),
-                            json.dumps(meta or {}, ensure_ascii=False),
+                            dumps_strict(meta or {}, ensure_ascii=False),
                         ),
                     )
                 self._prune_namespace(namespace)

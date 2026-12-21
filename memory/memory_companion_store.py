@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 from typing import Final
 
-from llm.strict_json import loads_strict
+from llm.strict_json import dumps_strict, loads_strict
 from shared.batch_review_models import (
     BatchReviewRun,
     CandidateStatus,
@@ -86,7 +85,7 @@ def _json_default(value: object) -> str:
 
 
 def _dumps(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=_json_default)
+    return dumps_strict(value, ensure_ascii=False, sort_keys=True, default=_json_default)
 
 
 def _coerce_json_value(value: object) -> JSONValue:

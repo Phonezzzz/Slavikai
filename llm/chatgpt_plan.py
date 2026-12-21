@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -26,7 +25,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from llm.strict_json import loads_strict
+from llm.strict_json import dumps_strict, loads_strict
 from shared.models import JSONValue
 
 ISSUER = "https://auth.openai.com"
@@ -336,7 +335,7 @@ class _Storage:
         return _loads_object(raw)
 
     def save(self, record: dict[str, object]) -> None:
-        raw = json.dumps(record, separators=(",", ":"))
+        raw = dumps_strict(record, separators=(",", ":"))
         if len(raw) > MAX_RECORD:
             raise ValueError("credentials record too large")
         temporary = "." + uuid4().hex
