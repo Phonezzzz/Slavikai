@@ -137,40 +137,65 @@ class ChatCancellationRegistry:
         whatever runs is the intent).
         """
         async with self._lock:
-            generation = self._active.get(session_id)
-            if generation is None or generation.finished.is_set():
-                # Idempotent repeat (slice S): a generation whose
-                # cancel was already requested answers the same
-                # result (the handler still waits for ``finished``
-                # settlement) instead of 409. No generation was ever
-                # cancelled for this session -> None, as before.
-                # A named generation that is neither live nor the
-                # retained cancelled one is a mismatch, not a
-                # replay of somebody else's stop.
-                retained = self._cancelled.get(session_id)
-                if expected_stream_id is not None and (
-                    retained is None or retained.stream_id != expected_stream_id
-                ):
-                    return ChatCancellationMismatch(active_generation=None)
-                if retained is None:
-                    return None
-                return ChatCancellationResult(generation=retained, close_errors=())
-            if expected_stream_id is not None and generation.stream_id != expected_stream_id:
-                return ChatCancellationMismatch(
-                    active_generation={
-                        "stream_id": generation.stream_id,
-                        "cancelling": generation.token.is_set(),
-                    },
-                )
-            generation.token.set()
-            self._cancelled[session_id] = generation
-            while len(self._cancelled) > _MAX_RETAINED_CANCELLED:
-                self._cancelled.pop(next(iter(self._cancelled)))
+            outcome = self.request_cancel_now(session_id, expected_stream_id)
+            if not isinstance(outcome, ActiveChatGeneration):
+                return outcome
+            generation = outcome
         close_errors = await asyncio.to_thread(cancel_generation, generation.token)
         return ChatCancellationResult(
             generation=generation,
             close_errors=tuple(close_errors),
         )
+
+    def request_cancel_now(
+        self,
+        session_id: str,
+        expected_stream_id: str | None = None,
+    ) -> ActiveChatGeneration | ChatCancellationResult | ChatCancellationMismatch | None:
+        """Synchronous cancel-token commit; caller holds the lock.
+
+        Same admission semantics as :meth:`request_cancel` (named
+        CAS, retained replay, legacy unnamed), but the token set
+        happens in the caller's lock section: UIHub runs this via
+        ``run_if_incarnation_current`` under the shared hub/registry
+        lock, so the incarnation check and the token set are one
+        section and a stale cancel never stops a successor's
+        generation. Returns the generation whose token was newly
+        set (the caller then closes it via ``request_cancel`` with
+        its stream id, idempotent through the retained entry), a
+        retained result, a mismatch, or None. The caller must hold
+        the registry lock; this method takes none.
+        """
+        generation = self._active.get(session_id)
+        if generation is None or generation.finished.is_set():
+            # Idempotent repeat (slice S): a generation whose
+            # cancel was already requested answers the same
+            # result (the handler still waits for ``finished``
+            # settlement) instead of 409. No generation was ever
+            # cancelled for this session -> None, as before.
+            # A named generation that is neither live nor the
+            # retained cancelled one is a mismatch, not a
+            # replay of somebody else's stop.
+            retained = self._cancelled.get(session_id)
+            if expected_stream_id is not None and (
+                retained is None or retained.stream_id != expected_stream_id
+            ):
+                return ChatCancellationMismatch(active_generation=None)
+            if retained is None:
+                return None
+            return ChatCancellationResult(generation=retained, close_errors=())
+        if expected_stream_id is not None and generation.stream_id != expected_stream_id:
+            return ChatCancellationMismatch(
+                active_generation={
+                    "stream_id": generation.stream_id,
+                    "cancelling": generation.token.is_set(),
+                },
+            )
+        generation.token.set()
+        self._cancelled[session_id] = generation
+        while len(self._cancelled) > _MAX_RETAINED_CANCELLED:
+            self._cancelled.pop(next(iter(self._cancelled)))
+        return generation
 
     def cancel_now(self, session_id: str) -> ActiveChatGeneration | None:
         """Set the cancel token synchronously; caller holds the lock.

@@ -1146,12 +1146,34 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    # Bind to the incarnation resolve verified, before the body
+    # await and the workflow snapshot: a successor installed
+    # meanwhile (import takes no agent lock) must not have its
+    # plan cancelled by this stale request -- the snapshot/CAS
+    # identity below cannot tell an imported copy apart, and a
+    # foreign successor's workflow must not leak in the answer.
+    # The signal and every settlement write below are likewise
+    # incarnation-bound at their commit points.
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     expected_plan_id, expected_task_id, body_error = await _read_expected_plan_cancel_ids(request)
     if body_error is not None:
         return body_error
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     registry: PlanCancellationRegistry = request.app["plan_cancellation_registry"]
     scope = _agent_scope(request, session_id)
     snapshot = await hub.get_session_workflow(session_id)
+    # Successor installed during the snapshot read itself: the
+    # snapshot may already be the successor's workflow, so refuse
+    # before comparing/answering with it.
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     requested_plan = _normalize_plan_payload(snapshot.get("active_plan"))
     requested_plan_id = requested_plan.get("plan_id") if requested_plan is not None else None
     requested_task = _normalize_task_payload(snapshot.get("active_task"))
@@ -1197,8 +1219,26 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
             task_id=fact_task_id,
             reason_code=reason_code,
         )
-        recorded = await hub.record_plan_cancel(session_id, plan_cancel=fact)
+        try:
+            recorded = await hub.record_plan_cancel(
+                session_id,
+                plan_cancel=fact,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+            )
+        except SessionReplacedError:
+            return _session_replaced_response()
+        except KeyError:
+            return _session_not_found_response()
+        if (
+            refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+        ) is not None:
+            return refusal
         updated = await hub.get_session_workflow(session_id)
+        if (
+            refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+        ) is not None:
+            return refusal
         if not recorded:
             # The workflow moved on to another plan/task: this
             # unconfirmed fact must not become that execution's
@@ -1225,7 +1265,15 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
             # execution that started after the snapshot gets an
             # unconfirmed fact for itself, not a fact the hub guard
             # refuses because it names no task.
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
             current = await hub.get_session_workflow(session_id)
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
             current_plan = _normalize_plan_payload(current.get("active_plan"))
             current_task = _normalize_task_payload(current.get("active_task"))
             if current_plan is None or current_plan.get("plan_id") != requested_plan_id:
@@ -1246,7 +1294,15 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
                 current_task_id if isinstance(current_task_id, str) else task_id,
             )
         try:
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
             workflow = await hub.get_session_workflow(session_id)
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
             plan = _normalize_plan_payload(workflow.get("active_plan"))
             task = _normalize_task_payload(workflow.get("active_task"))
             if plan is None or plan.get("plan_id") != requested_plan_id:
@@ -1297,8 +1353,30 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
                         task_id=actual_task_id,
                         reason_code=None,
                     )
-                    recorded = await hub.record_plan_cancel(session_id, plan_cancel=fact)
+                    try:
+                        recorded = await hub.record_plan_cancel(
+                            session_id,
+                            plan_cancel=fact,
+                            principal_id=principal_id,
+                            expected_incarnation=incarnation,
+                        )
+                    except SessionReplacedError:
+                        return _session_replaced_response()
+                    except KeyError:
+                        return _session_not_found_response()
+                    if (
+                        refusal := await _incarnation_refusal(
+                            hub, session_id, principal_id, incarnation
+                        )
+                    ) is not None:
+                        return refusal
                     workflow = await hub.get_session_workflow(session_id)
+                    if (
+                        refusal := await _incarnation_refusal(
+                            hub, session_id, principal_id, incarnation
+                        )
+                    ) is not None:
+                        return refusal
                     if not recorded:
                         # A new plan/task superseded this cancel
                         # between the terminal re-read and the fact
@@ -1374,31 +1452,50 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
             )
             expected_id = decision.get("id") if decision is not None else None
             expected_status = decision.get("status") if decision is not None else None
-            committed = await hub.set_session_workflow_and_decision(
-                session_id,
-                mode=_normalize_mode_value(workflow.get("mode"), default="ask"),
-                active_plan=cancelled_plan,
-                active_task=cancelled_task,
-                decision=next_decision,
-                expected_decision_id=expected_id if isinstance(expected_id, str) else None,
-                expected_decision_status=(
-                    expected_status if isinstance(expected_status, str) else None
-                ),
-                plan_cancel=_plan_cancel_fact(
-                    settled=True,
-                    plan_id=requested_plan_id,
-                    task_id=actual_task_id,
-                    reason_code="execution_paused" if running else "not_running",
-                ),
-                # CAS under the hub lock on the identity this
-                # settlement was decided against: an execute (or
-                # edit/approve/mode change) committing between the
-                # re-read above and this write refuses the cancelled
-                # transition instead of being overwritten by it.
-                expected_workflow=identity,
-            )
+            try:
+                committed = await hub.set_session_workflow_and_decision(
+                    session_id,
+                    mode=_normalize_mode_value(workflow.get("mode"), default="ask"),
+                    active_plan=cancelled_plan,
+                    active_task=cancelled_task,
+                    decision=next_decision,
+                    expected_decision_id=expected_id if isinstance(expected_id, str) else None,
+                    expected_decision_status=(
+                        expected_status if isinstance(expected_status, str) else None
+                    ),
+                    plan_cancel=_plan_cancel_fact(
+                        settled=True,
+                        plan_id=requested_plan_id,
+                        task_id=actual_task_id,
+                        reason_code="execution_paused" if running else "not_running",
+                    ),
+                    # CAS under the hub lock on the identity this
+                    # settlement was decided against: an execute (or
+                    # edit/approve/mode change) committing between the
+                    # re-read above and this write refuses the cancelled
+                    # transition instead of being overwritten by it.
+                    expected_workflow=identity,
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
+            except SessionReplacedError:
+                return _session_replaced_response()
+            except ValueError:
+                return _session_not_found_response()
             if not committed:
+                if (
+                    refusal := await _incarnation_refusal(
+                        hub, session_id, principal_id, incarnation
+                    )
+                ) is not None:
+                    return refusal
                 fresh = await hub.get_session_workflow(session_id)
+                if (
+                    refusal := await _incarnation_refusal(
+                        hub, session_id, principal_id, incarnation
+                    )
+                ) is not None:
+                    return refusal
                 fresh_plan = _normalize_plan_payload(fresh.get("active_plan"))
                 fresh_task = _normalize_task_payload(fresh.get("active_task"))
                 fresh_running = fresh_plan is not None and (
@@ -1426,7 +1523,15 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
             if isinstance(checkpoint_id, str):
                 # Пауза canonical loop (E01-T06) хранится отдельно от MWV.
                 get_plan_loop_checkpoints(request.app).take(checkpoint_id)
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
             updated = await hub.get_session_workflow(session_id)
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
             return _plan_cancel_response(session_id=session_id, workflow=updated, cancelled=True)
         finally:
             lock.release()
@@ -1439,8 +1544,25 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
         # Plan claims running but no task exists to signal or settle.
         return await record_unconfirmed("execution_not_active")
     for _attempt in range(3):
-        execution = registry.execution_for(scope, task_id)
-        delivered = registry.request_cancel(scope, task_id)
+        # Signal atomically with the incarnation check under the
+        # hub lock (import takes the same lock; the registry signal
+        # is synchronous): a successor's execution registered under
+        # the same scope/task id is never signalled by this stale
+        # cancel.
+        try:
+            execution, delivered = await hub.run_if_incarnation_current(
+                session_id,
+                principal_id,
+                incarnation,
+                lambda: (
+                    registry.execution_for(scope, task_id),
+                    registry.request_cancel(scope, task_id),
+                ),
+            )
+        except SessionReplacedError:
+            return _session_replaced_response()
+        except KeyError:
+            return _session_not_found_response()
         if delivered and execution is not None:
             try:
                 await asyncio.wait_for(

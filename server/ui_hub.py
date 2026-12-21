@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Literal, TypedDict, cast
+from typing import Literal, TypedDict, TypeVar, cast
 
 from core.computer_activity_log import build_computer_activity_summary
 from core.decision.session_end import is_session_end_decision
@@ -64,6 +64,7 @@ MessageLane = Literal["chat", "workspace"]
 PolicyProfile = Literal["sandbox", "index", "yolo"]
 SessionMode = Literal["ask", "plan", "act", "auto", "desktop"]
 SessionAccess = Literal["owned", "forbidden", "missing"]
+_ActionResult = TypeVar("_ActionResult")
 _UNSET: object = object()
 DEFAULT_LEGACY_PRINCIPAL_ID = "legacy"
 
@@ -1043,6 +1044,35 @@ class UIHub:
             if state is None or state.principal_id != normalized_principal:
                 return None
             return state.incarnation_id
+
+    async def run_if_incarnation_current(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        action: Callable[[], _ActionResult],
+    ) -> _ActionResult:
+        """Run a synchronous action iff the incarnation is current.
+
+        The check and the action share the hub lock section, so a
+        successor installed by import (which takes the same lock)
+        either lands first -- and the action never runs -- or after
+        the action committed. This binds id-addressed synchronous
+        effects that live outside the hub (a generation/plan cancel
+        token in a registry sharing this lock, or a sync registry
+        signal) to the incarnation whose ownership was verified.
+        A same-principal successor raises
+        :class:`SessionReplacedError`; a foreign or absent one
+        raises ``KeyError`` (missing, no existence oracle). The
+        action must not await or take the hub lock.
+        """
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                raise KeyError(session_id)
+            return action()
 
     async def delete_owned_session_incarnation(
         self,
@@ -2787,6 +2817,8 @@ class UIHub:
         *,
         generation_id: str,
         run_stop: dict[str, JSONValue],
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> bool:
         """Record a STOP settlement iff its generation still owns the slot.
 
@@ -2801,6 +2833,8 @@ class UIHub:
             session_id,
             run_stop=run_stop,
             run_stop_generation_id=generation_id,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         return recorded
 
@@ -2809,6 +2843,8 @@ class UIHub:
         session_id: str,
         *,
         plan_cancel: dict[str, JSONValue],
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> bool:
         """Record a plan-cancel settlement iff it is still current.
 
@@ -2827,6 +2863,8 @@ class UIHub:
                 plan_id if isinstance(plan_id, str) and plan_id else None,
                 task_id if isinstance(task_id, str) and task_id else None,
             ),
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         return recorded
 
@@ -3590,9 +3628,19 @@ class UIHub:
         expected_decision_status: str | None = None,
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
         expected_workflow: Mapping[str, JSONValue] | None = None,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> bool:
         async with self._lock:
-            previous = self._sessions.get(session_id)
+            # With an expected incarnation the workflow/decision
+            # identity CAS below is not enough: an imported copy
+            # carries the same plan/task/decision identity, so the
+            # write also binds to the incarnation verified at
+            # admission (same-principal successor raises
+            # SessionReplacedError, foreign/absent reads missing).
+            previous = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if previous is None:
                 raise ValueError("session_not_found")
             if expected_workflow is not None and not workflow_identity_matches(
@@ -3856,12 +3904,22 @@ class UIHub:
         expected_status: str | None,
         next_decision: dict[str, JSONValue],
         cancellation_tokens: tuple[asyncio.Event, ...] = (),
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[bool, dict[str, JSONValue] | None]:
         event: dict[str, JSONValue] | None = None
         cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # An imported copy carries the same decision id/status,
+            # so the identity CAS alone would transition a
+            # successor's decision; with an expected incarnation
+            # the transition binds to the verified incarnation
+            # (same-principal successor raises SessionReplacedError,
+            # foreign/absent reads missing with no decision leak).
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 return False, None
             current = dict(state.decision_packet) if state.decision_packet is not None else {}

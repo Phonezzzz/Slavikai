@@ -815,11 +815,26 @@ snapshot, смешанный через successor (foreign decision/model
 своему successor, `404 session_not_found` чужому/отсутствующему
 без oracle и без workflow successor в details, отказ ничего у
 successor не мутирует. Тесты —
-`tests/test_incarnation_workflow.py`. Честный остаток класса:
-прочие id-адресованные мутации вне перечисленных
-(title/folder/delete-last/delete/model/policy/workflow/
-status-state), plan execute/cancel и stale chat/project run
-admission к successor отдельным аудитом.
+`tests/test_incarnation_workflow.py`. Тот же класс закрыт для
+отмены run: chat cancel и plan cancel захватывают
+owned-инкарнацию после resolve до await тела и snapshot-чтений,
+сигнал отмены коммитится атомарно с проверкой
+principal+incarnation под hub lock (chat registry делит этот
+lock, plan registry signal синхронный), а каждая settlement-
+запись (plan_cancel fact, workflow+decision CAS, transition
+tool-approval decision, run_stop fact) привязана к инкарнации:
+successor в этом окне получает typed отказ (409
+session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без workflow successor в ответе) и
+сохраняет генерацию, план, decision и workflow facts — раньше
+stale plan cancel отменял approved план foreign successor, а
+stale unnamed chat cancel останавливал генерацию под id.
+Тесты — `tests/test_incarnation_run_cancel.py`. Честный
+остаток класса: прочие id-адресованные мутации вне
+перечисленных (title/folder/delete-last/delete/model/policy/
+workflow/status-state/run-cancel), plan execute, decision-
+answer admission и stale chat send/project run admission к
+successor отдельным аудитом.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

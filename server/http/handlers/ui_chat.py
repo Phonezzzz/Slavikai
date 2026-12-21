@@ -118,7 +118,7 @@ from server.http_api import (
 )
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PreferencesStore
-from server.ui_hub import MessageHistoryConflictError, UIHub
+from server.ui_hub import MessageHistoryConflictError, SessionReplacedError, UIHub
 from shared.models import JSONValue, LLMMessage
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -2329,6 +2329,8 @@ async def _complete_decision_cancel_cleanup(
     hub: UIHub,
     session_id: str,
     decision: dict[str, JSONValue],
+    principal_id: str,
+    incarnation: str,
 ) -> bool:
     """Run (or finish) the tool-approval cancel cleanup; mark it done.
 
@@ -2349,6 +2351,14 @@ async def _complete_decision_cancel_cleanup(
     decision_id, identity, payload = tool_decision
     if _decision_cancel_cleanup_done(decision):
         return True
+    # A successor installed after admission must not lend its
+    # agent/approval to this cleanup: an imported copy carries the
+    # same decision/continuation identity, so identity alone does
+    # not tell them apart. Refuse before touching the agent; the
+    # bound writes below stay the atomic gate for a successor
+    # installed during the cleanup itself.
+    if await _incarnation_refusal(hub, session_id, principal_id, incarnation) is not None:
+        return False
     provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
     agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
     if agent is not None:
@@ -2356,18 +2366,29 @@ async def _complete_decision_cancel_cleanup(
         if payload.get("execution_mode") == "auto":
             auto_state = _normalize_auto_state(getattr(agent, "last_auto_state", None))
             if auto_state is not None:
-                await hub.set_session_workflow(session_id, auto_state=auto_state)
-            await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+                await hub.set_session_workflow(
+                    session_id,
+                    auto_state=auto_state,
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
+            if await _incarnation_refusal(hub, session_id, principal_id, incarnation) is None:
+                await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
     context = decision.get("context")
     marked_context = dict(context) if isinstance(context, dict) else {}
     marked_context["cancel_cleanup_completed"] = True
     marked = {**decision, "context": marked_context}
-    updated, _ = await hub.transition_session_decision(
-        session_id,
-        expected_id=decision_id,
-        expected_status="rejected",
-        next_decision=marked,
-    )
+    try:
+        updated, _ = await hub.transition_session_decision(
+            session_id,
+            expected_id=decision_id,
+            expected_status="rejected",
+            next_decision=marked,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return False
     if updated:
         return True
     current = await hub.get_session_decision(session_id)
@@ -2381,6 +2402,26 @@ async def _complete_decision_cancel_cleanup(
     )
 
 
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+async def _incarnation_refusal(
+    hub: UIHub, session_id: str, principal_id: str, incarnation: str
+) -> web.Response | None:
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_forbidden_response()
+    if current != incarnation:
+        return _session_replaced_response()
+    return None
+
+
 async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
@@ -2391,15 +2432,46 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         return session_error
     if resolved_session_id is None:
         return _session_forbidden_response()
+    # Bind to the incarnation resolve verified, before the body
+    # await: a successor installed meanwhile (import takes no
+    # agent lock) must not have its generation -- or its pending
+    # decision below -- cancelled by this stale request, including
+    # a foreign principal's successor. The token commit runs
+    # inside the shared hub/registry lock section with the
+    # incarnation check, so the signal itself is atomic too.
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(resolved_session_id, principal_id)
+    if incarnation is None:
+        return _session_forbidden_response()
     expected_stream_id, body_error = await _read_expected_stream_id(request)
     if body_error is not None:
         return body_error
 
     registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
-    result = await registry.request_cancel(
-        resolved_session_id,
-        expected_stream_id=expected_stream_id,
-    )
+    try:
+        outcome = await hub.run_if_incarnation_current(
+            resolved_session_id,
+            principal_id,
+            incarnation,
+            lambda: registry.request_cancel_now(
+                resolved_session_id,
+                expected_stream_id=expected_stream_id,
+            ),
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    except KeyError:
+        return _session_forbidden_response()
+    if isinstance(outcome, ActiveChatGeneration):
+        # Token already committed under the lock; this closes the
+        # generation's resources (idempotent via the retained
+        # entry, named by the stream this request just cancelled).
+        result = await registry.request_cancel(
+            resolved_session_id,
+            expected_stream_id=outcome.stream_id,
+        )
+    else:
+        result = outcome
     if isinstance(result, ChatCancellationMismatch):
         # The generation on screen is not the one the server
         # holds: nothing was cancelled -- not the live generation,
@@ -2449,7 +2521,22 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         # answer never claims a newer generation was cancelled.
         # Resolved/expired decisions were not cancelled here and
         # keep the 409 below.
+        if (
+            refusal := await _incarnation_refusal(
+                hub, resolved_session_id, principal_id, incarnation
+            )
+        ) is not None:
+            return refusal
         decision = await hub.get_session_decision(resolved_session_id)
+        # Successor installed during the decision read itself: the
+        # decision may already be the successor's (or gone), so
+        # refuse before acting on it.
+        if (
+            refusal := await _incarnation_refusal(
+                hub, resolved_session_id, principal_id, incarnation
+            )
+        ) is not None:
+            return refusal
         tool_decision = _tool_continue_decision(decision)
         if tool_decision is not None and decision is not None:
             decision_id = tool_decision[0]
@@ -2459,6 +2546,12 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                 provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
                 scope = _agent_scope(request, resolved_session_id)
                 async with provider.lock_for(scope):
+                    if (
+                        refusal := await _incarnation_refusal(
+                            hub, resolved_session_id, principal_id, incarnation
+                        )
+                    ) is not None:
+                        return refusal
                     current = await hub.get_session_decision(resolved_session_id)
                     current_tool = _tool_continue_decision(current)
                     if (
@@ -2470,12 +2563,17 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                             rejected = _decision_with_status(
                                 current, status="rejected", resolved=True
                             )
-                            updated, _ = await hub.transition_session_decision(
-                                resolved_session_id,
-                                expected_id=decision_id,
-                                expected_status="pending",
-                                next_decision=rejected,
-                            )
+                            try:
+                                updated, _ = await hub.transition_session_decision(
+                                    resolved_session_id,
+                                    expected_id=decision_id,
+                                    expected_status="pending",
+                                    next_decision=rejected,
+                                    principal_id=principal_id,
+                                    expected_incarnation=incarnation,
+                                )
+                            except SessionReplacedError:
+                                return _session_replaced_response()
                             if updated:
                                 current = rejected
                             else:
@@ -2495,6 +2593,8 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                                 hub=hub,
                                 session_id=resolved_session_id,
                                 decision=current,
+                                principal_id=principal_id,
+                                incarnation=incarnation,
                             )
                         ):
                             return _decision_cancel_response(resolved_session_id)
@@ -2547,11 +2647,20 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         # (this generation settled and freed the session first): then
         # the settlement is this cancel's answer only and must not
         # become the newer generation's workflow fact.
-        recorded = await hub.record_run_stop(
-            resolved_session_id,
-            generation_id=result.generation.stream_id,
-            run_stop=run_stop_payload,
-        )
+        try:
+            recorded = await hub.record_run_stop(
+                resolved_session_id,
+                generation_id=result.generation.stream_id,
+                run_stop=run_stop_payload,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+            )
+        except (SessionReplacedError, KeyError):
+            # A successor owns the id now: this generation's
+            # settlement is the answer only, never the successor's
+            # workflow fact (an imported copy could carry the same
+            # run_stop generation claim).
+            recorded = False
         if not recorded:
             log_event(
                 logger,
