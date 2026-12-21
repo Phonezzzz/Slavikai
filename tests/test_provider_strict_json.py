@@ -74,3 +74,38 @@ def test_stream_event_rejects_duplicate_keys() -> None:
     assert events[0].code == "invalid_stream_json"
     assert isinstance(events[-1], Done)
     assert events[-1].finish_reason == "error"
+
+
+def test_loads_strict_rejects_non_finite_numbers() -> None:
+    for raw in (
+        '{"amount": NaN}',
+        '{"amount": Infinity}',
+        '{"amount": -Infinity}',
+        '{"amount": 1e999}',
+        '{"amount": -1e999}',
+        '{"nested": [{"usage": NaN}]}',
+    ):
+        with pytest.raises(json.JSONDecodeError):
+            loads_strict(raw)
+
+
+def test_loads_strict_non_finite_error_carries_no_document() -> None:
+    with pytest.raises(json.JSONDecodeError) as exc_info:
+        loads_strict('{"secret_field": NaN}')
+    assert "secret_field" not in str(exc_info.value)
+
+
+def test_loads_strict_accepts_finite_floats() -> None:
+    assert loads_strict('{"a": 1.5, "b": -2.5e10, "c": 0.0, "d": 1e308}') == {
+        "a": 1.5,
+        "b": -2.5e10,
+        "c": 0.0,
+        "d": 1e308,
+    }
+
+
+def test_deepseek_tool_arguments_reject_nan() -> None:
+    from llm.deepseek_brain import _parse_tool_arguments
+
+    with pytest.raises(RuntimeError, match="invalid tool arguments"):
+        _parse_tool_arguments('{"amount": NaN}')

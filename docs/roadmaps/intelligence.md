@@ -662,6 +662,18 @@ payload и policy trigger/action, categorized metadata, vector meta
 используемое значение) через llm/strict_json.loads_strict; search
 по-прежнему пропускает повреждённую vector-строку, list_namespace
 называет её проблемой rebuild/verify.
+Slice 117 (2026-12-21): тот же класс строгости для чисел —
+`llm/strict_json.loads_strict` отклоняет не-JSON константы
+`NaN`/`Infinity`/`-Infinity` и переполнение float-литерала
+(`1e999` молча становился `inf`) на всех границах, которые уже
+проходят через него: ответы провайдеров, SSE-события, строки tool
+arguments, embeddings и persistence memory/*. Раньше NaN в tool
+arguments принимался в ToolCall и ре-сериализовался как невалидный
+JSON; ошибка по-прежнему JSONDecodeError без ключа и документа.
+Остальные strict-парсеры Intelligence (model config, api_keys,
+memory config, ChatGPT plan, skills manifest, claim extraction)
+проверены: их float-поля уже finite/int-only, дублирующего
+механизма не вводилось. AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

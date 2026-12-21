@@ -1,11 +1,27 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 
 class _DuplicateKeyError(ValueError):
     pass
+
+
+class _NonFiniteNumberError(ValueError):
+    pass
+
+
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise _NonFiniteNumberError
+    return value
+
+
+def _reject_constant(raw: str) -> Any:
+    raise _NonFiniteNumberError
 
 
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -22,14 +38,25 @@ def loads_strict(raw: str | bytes | bytearray) -> Any:
 
     Duplicate keys are ambiguous: plain ``json.loads`` silently keeps the
     last value, so a duplicated ``content``/``usage``/tool-argument field
-    would be accepted as whichever copy came last. The error is a
-    ``JSONDecodeError`` (existing typed error paths keep working) and
-    carries neither the key name nor the document.
+    would be accepted as whichever copy came last. Non-finite numbers are
+    rejected too: ``NaN``/``Infinity`` are not JSON, and an overflowing
+    literal such as ``1e999`` would silently become ``inf``; either would
+    poison tool arguments, usage accounting or persisted memory values
+    and re-serialize as invalid JSON. The error is a ``JSONDecodeError``
+    (existing typed error paths keep working) and carries neither the key
+    name nor the document.
     """
     try:
-        return json.loads(raw, object_pairs_hook=_object_without_duplicates)
+        return json.loads(
+            raw,
+            object_pairs_hook=_object_without_duplicates,
+            parse_float=_finite_float,
+            parse_constant=_reject_constant,
+        )
     except _DuplicateKeyError:
         raise json.JSONDecodeError("duplicate JSON key", "", 0) from None
+    except _NonFiniteNumberError:
+        raise json.JSONDecodeError("non-finite JSON number", "", 0) from None
 
 
 def response_json_strict(response: Any) -> Any:
