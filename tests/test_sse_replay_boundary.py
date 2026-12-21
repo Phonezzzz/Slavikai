@@ -105,10 +105,18 @@ def _terminal_request(
     *,
     last_event_id: str | None = "cursor-1",
 ) -> web.Request:
-    async def _resolve(request: web.Request) -> tuple[str, None]:
-        return "session-1", None
+    class _Binding:
+        # Stream-mechanics double for the incarnation binding:
+        # always current, like the resolve double it replaces.
+        session_id = "session-1"
 
-    monkeypatch.setattr(terminal_handler, "_resolve_terminal_session_id", _resolve)
+        async def recheck(self) -> None:
+            return None
+
+    async def _resolve(request: web.Request) -> tuple[Any, None]:
+        return _Binding(), None
+
+    monkeypatch.setattr(terminal_handler, "_resolve_terminal_binding", _resolve)
     headers = {"Last-Event-ID": last_event_id} if last_event_id else {}
     request = make_mocked_request(
         "GET", "/ui/api/terminal/stream", headers=headers, app=web.Application()

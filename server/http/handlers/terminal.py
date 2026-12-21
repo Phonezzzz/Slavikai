@@ -5,6 +5,7 @@ from typing import cast
 
 from aiohttp import web
 
+from server.http.common.auth import _request_principal_id
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
 from server.http.common.responses import error_response, json_response
@@ -40,25 +41,135 @@ def _is_session_deleted_event(event: dict[str, JSONValue]) -> bool:
     )
 
 
-async def _resolve_terminal_session_id(
+class _IncarnationRefusal(Exception):
+    """Typed refusal: the terminal session was replaced meanwhile.
+
+    Raised at incarnation rechecks inside the terminal handlers,
+    caught at their edge: a same-principal successor answers
+    409 session_replaced, a foreign or absent one
+    404 session_not_found (no existence oracle, no successor
+    terminal state, output, workspace root or security profile in
+    the answer), and nothing of the successor was closed,
+    subscribed or served by the stale request.
+    """
+
+    def __init__(self, response: web.Response) -> None:
+        super().__init__("session incarnation replaced")
+        self.response = response
+
+
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+class _TerminalBinding:
+    """The session incarnation whose ownership resolve verified.
+
+    A session id alone does not name an incarnation: import
+    replace/merge-overwrite and delete+recreate install a
+    successor under the same id without taking any handler lock,
+    so every await after resolve (security load, request body,
+    workspace-root read, snapshot, subscribe) is a window in
+    which the successor -- including a foreign principal's --
+    would otherwise receive the stale terminal operation.
+    """
+
+    def __init__(
+        self,
+        *,
+        hub: UIHub,
+        session_id: str,
+        principal_id: str,
+        incarnation: str,
+    ) -> None:
+        self._hub = hub
+        self.session_id = session_id
+        self._principal_id = principal_id
+        self._incarnation = incarnation
+
+    async def state(self) -> str:
+        """``current``, ``own`` successor, or ``foreign``/absent."""
+        current = await self._hub.capture_owned_session_incarnation(
+            self.session_id,
+            self._principal_id,
+        )
+        if current is None:
+            return "foreign"
+        if current != self._incarnation:
+            return "own"
+        return "current"
+
+    async def recheck(self) -> None:
+        """Refuse typed if the captured incarnation was replaced."""
+        state = await self.state()
+        if state == "own":
+            raise _IncarnationRefusal(_session_replaced_response())
+        if state == "foreign":
+            raise _IncarnationRefusal(_session_not_found_response())
+
+    async def recheck_committed(self) -> bool:
+        """Final check after an effect committed on the captured
+        incarnation. Returns True while current; an own successor
+        is reported the committed result without successor state
+        and without inviting a duplicate (False), a foreign or
+        absent one answers 404 at the end."""
+        state = await self.state()
+        if state == "current":
+            return True
+        if state == "own":
+            return False
+        raise _IncarnationRefusal(_session_not_found_response())
+
+
+async def _resolve_terminal_binding(
     request: web.Request,
-) -> tuple[str | None, web.Response | None]:
+) -> tuple[_TerminalBinding | None, web.Response | None]:
     hub: UIHub = request.app["ui_hub"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
     if session_error is not None:
         return None, session_error
     if session_id is None:
         return None, _session_not_found_response()
-    return session_id, None
+    # Bind to the incarnation resolve just verified, before any
+    # further await. A session created by resolve for a
+    # client-supplied id binds the incarnation creation
+    # established; a foreign successor in this window captures
+    # None and reads as absent.
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return None, _session_not_found_response()
+    binding = _TerminalBinding(
+        hub=hub,
+        session_id=session_id,
+        principal_id=principal_id,
+        incarnation=incarnation,
+    )
+    return binding, None
 
 
 def _terminal_manager(request: web.Request) -> TerminalTool:
     return cast(TerminalTool, request.app["terminal_manager"])
 
 
-async def _require_terminal_yolo(request: web.Request, session_id: str) -> web.Response | None:
+async def _require_terminal_yolo(
+    request: web.Request,
+    binding: _TerminalBinding,
+) -> web.Response | None:
     hub: UIHub = request.app["ui_hub"]
-    _, effective_policy = await _load_effective_session_security(hub=hub, session_id=session_id)
+    _, effective_policy = await _load_effective_session_security(
+        hub=hub,
+        session_id=binding.session_id,
+    )
+    # The loaded profile may already be a successor's: refuse
+    # typed before it can answer the stale request (a yolo oracle
+    # in either direction).
+    await binding.recheck()
     profile_raw = effective_policy.get("profile")
     profile = profile_raw.strip().lower() if isinstance(profile_raw, str) else "sandbox"
     if profile == "yolo":
@@ -101,51 +212,71 @@ def _normalize_dimension(value: object, *, default: int) -> int:
 
 
 async def handle_ui_terminal_create(request: web.Request) -> web.Response:
-    session_id, session_error = await _resolve_terminal_session_id(request)
+    binding, session_error = await _resolve_terminal_binding(request)
     if session_error is not None:
         return session_error
-    if session_id is None:
-        return _session_not_found_response()
-    yolo_error = await _require_terminal_yolo(request, session_id)
-    if yolo_error is not None:
-        return yolo_error
-    # Absent/empty/null body keeps the legacy default dimensions;
-    # a present unreadable body (duplicate keys, NaN, malformed)
-    # is a typed refusal, not a silent default.
-    payload, payload_error = await json_object_or_error(request, allow_empty=True, allow_null=True)
-    if payload_error is not None:
-        return payload_error
-    assert payload is not None
-    workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
-    rows = _normalize_dimension(payload.get("rows"), default=24)
-    cols = _normalize_dimension(payload.get("cols"), default=80)
+    assert binding is not None
+    session_id = binding.session_id
     try:
-        snapshot = await _terminal_manager(request).create_or_get(
-            session_id,
-            workspace_root=workspace_root,
-            rows=rows,
-            cols=cols,
+        yolo_error = await _require_terminal_yolo(request, binding)
+        if yolo_error is not None:
+            return yolo_error
+        # Absent/empty/null body keeps the legacy default dimensions;
+        # a present unreadable body (duplicate keys, NaN, malformed)
+        # is a typed refusal, not a silent default.
+        payload, payload_error = await json_object_or_error(
+            request,
+            allow_empty=True,
+            allow_null=True,
         )
-    except SandboxExecutionUnavailable as exc:
-        return error_response(
-            status=503,
-            message=str(exc),
-            error_type="execution_unavailable",
-            code=SandboxExecutionReason.UNAVAILABLE.value,
-        )
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+        await binding.recheck()
+        workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
+        await binding.recheck()
+        rows = _normalize_dimension(payload.get("rows"), default=24)
+        cols = _normalize_dimension(payload.get("cols"), default=80)
+        try:
+            snapshot = await _terminal_manager(request).create_or_get(
+                session_id,
+                workspace_root=workspace_root,
+                rows=rows,
+                cols=cols,
+            )
+        except SandboxExecutionUnavailable as exc:
+            # No effect committed: a successor in the manager
+            # window refuses typed instead of the fence answer.
+            await binding.recheck()
+            return error_response(
+                status=503,
+                message=str(exc),
+                error_type="execution_unavailable",
+                code=SandboxExecutionReason.UNAVAILABLE.value,
+            )
+        await binding.recheck_committed()
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     response = json_response({"session_id": session_id, "terminal": snapshot})
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
 
 async def handle_ui_terminal_get(request: web.Request) -> web.Response:
-    session_id, session_error = await _resolve_terminal_session_id(request)
+    binding, session_error = await _resolve_terminal_binding(request)
     if session_error is not None:
         return session_error
-    if session_id is None:
-        return _session_not_found_response()
-    workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
-    snapshot = await _terminal_manager(request).get_snapshot(session_id)
+    assert binding is not None
+    session_id = binding.session_id
+    try:
+        workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
+        await binding.recheck()
+        snapshot = await _terminal_manager(request).get_snapshot(session_id)
+        # A snapshot read across a replacement is discarded, not
+        # served: it may already be the successor's output.
+        await binding.recheck()
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     payload: dict[str, JSONValue]
     if snapshot is not None:
         payload = {"session_id": session_id, "terminal": snapshot}
@@ -157,134 +288,181 @@ async def handle_ui_terminal_get(request: web.Request) -> web.Response:
 
 
 async def handle_ui_terminal_input(request: web.Request) -> web.Response:
-    session_id, session_error = await _resolve_terminal_session_id(request)
+    binding, session_error = await _resolve_terminal_binding(request)
     if session_error is not None:
         return session_error
-    if session_id is None:
-        return _session_not_found_response()
-    yolo_error = await _require_terminal_yolo(request, session_id)
-    if yolo_error is not None:
-        return yolo_error
-    payload, payload_error = await json_object_or_error(request)
-    if payload_error is not None:
-        return payload_error
-    assert payload is not None
-    input_raw = payload.get("input")
-    if not isinstance(input_raw, str):
-        return error_response(
-            status=400,
-            message="input должен быть строкой.",
-            error_type="invalid_request_error",
-            code="invalid_request_error",
-        )
+    assert binding is not None
+    session_id = binding.session_id
     try:
-        snapshot = await _terminal_manager(request).write_input(session_id, input_raw)
-    except SandboxExecutionUnavailable as exc:
-        return error_response(
-            status=503,
-            message=str(exc),
-            error_type="execution_unavailable",
-            code=SandboxExecutionReason.UNAVAILABLE.value,
-        )
-    except KeyError:
-        return error_response(
-            status=404,
-            message="Terminal not started.",
-            error_type="invalid_request_error",
-            code="terminal_not_started",
-        )
-    except RuntimeError as exc:
-        return error_response(
-            status=409,
-            message=str(exc),
-            error_type="invalid_request_error",
-            code="terminal_not_running",
-        )
+        yolo_error = await _require_terminal_yolo(request, binding)
+        if yolo_error is not None:
+            return yolo_error
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+        await binding.recheck()
+        input_raw = payload.get("input")
+        if not isinstance(input_raw, str):
+            return error_response(
+                status=400,
+                message="input должен быть строкой.",
+                error_type="invalid_request_error",
+                code="invalid_request_error",
+            )
+        try:
+            snapshot = await _terminal_manager(request).write_input(session_id, input_raw)
+        except SandboxExecutionUnavailable as exc:
+            await binding.recheck()
+            return error_response(
+                status=503,
+                message=str(exc),
+                error_type="execution_unavailable",
+                code=SandboxExecutionReason.UNAVAILABLE.value,
+            )
+        except KeyError:
+            await binding.recheck()
+            return error_response(
+                status=404,
+                message="Terminal not started.",
+                error_type="invalid_request_error",
+                code="terminal_not_started",
+            )
+        except RuntimeError as exc:
+            await binding.recheck()
+            return error_response(
+                status=409,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code="terminal_not_running",
+            )
+        await binding.recheck_committed()
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     response = json_response({"session_id": session_id, "terminal": snapshot})
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
 
 async def handle_ui_terminal_resize(request: web.Request) -> web.Response:
-    session_id, session_error = await _resolve_terminal_session_id(request)
+    binding, session_error = await _resolve_terminal_binding(request)
     if session_error is not None:
         return session_error
-    if session_id is None:
-        return _session_not_found_response()
-    yolo_error = await _require_terminal_yolo(request, session_id)
-    if yolo_error is not None:
-        return yolo_error
-    payload, payload_error = await json_object_or_error(request)
-    if payload_error is not None:
-        return payload_error
-    assert payload is not None
-    rows_raw = payload.get("rows")
-    cols_raw = payload.get("cols")
-    if not is_json_int(rows_raw) or not is_json_int(cols_raw):
-        return error_response(
-            status=400,
-            message="rows и cols должны быть int.",
-            error_type="invalid_request_error",
-            code="invalid_request_error",
-        )
-    rows = _normalize_dimension(rows_raw, default=24)
-    cols = _normalize_dimension(cols_raw, default=80)
+    assert binding is not None
+    session_id = binding.session_id
     try:
-        snapshot = await _terminal_manager(request).resize(session_id, rows=rows, cols=cols)
-    except SandboxExecutionUnavailable as exc:
-        return error_response(
-            status=503,
-            message=str(exc),
-            error_type="execution_unavailable",
-            code=SandboxExecutionReason.UNAVAILABLE.value,
-        )
-    except KeyError:
-        return error_response(
-            status=404,
-            message="Terminal not started.",
-            error_type="invalid_request_error",
-            code="terminal_not_started",
-        )
-    except RuntimeError as exc:
-        return error_response(
-            status=409,
-            message=str(exc),
-            error_type="invalid_request_error",
-            code="terminal_not_running",
-        )
+        yolo_error = await _require_terminal_yolo(request, binding)
+        if yolo_error is not None:
+            return yolo_error
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+        await binding.recheck()
+        rows_raw = payload.get("rows")
+        cols_raw = payload.get("cols")
+        if not is_json_int(rows_raw) or not is_json_int(cols_raw):
+            return error_response(
+                status=400,
+                message="rows и cols должны быть int.",
+                error_type="invalid_request_error",
+                code="invalid_request_error",
+            )
+        rows = _normalize_dimension(rows_raw, default=24)
+        cols = _normalize_dimension(cols_raw, default=80)
+        try:
+            snapshot = await _terminal_manager(request).resize(
+                session_id,
+                rows=rows,
+                cols=cols,
+            )
+        except SandboxExecutionUnavailable as exc:
+            await binding.recheck()
+            return error_response(
+                status=503,
+                message=str(exc),
+                error_type="execution_unavailable",
+                code=SandboxExecutionReason.UNAVAILABLE.value,
+            )
+        except KeyError:
+            await binding.recheck()
+            return error_response(
+                status=404,
+                message="Terminal not started.",
+                error_type="invalid_request_error",
+                code="terminal_not_started",
+            )
+        except RuntimeError as exc:
+            await binding.recheck()
+            return error_response(
+                status=409,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code="terminal_not_running",
+            )
+        await binding.recheck_committed()
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     response = json_response({"session_id": session_id, "terminal": snapshot})
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
 
 async def handle_ui_terminal_close(request: web.Request) -> web.Response:
-    session_id, session_error = await _resolve_terminal_session_id(request)
+    binding, session_error = await _resolve_terminal_binding(request)
     if session_error is not None:
         return session_error
-    if session_id is None:
-        return _session_not_found_response()
-    workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
+    assert binding is not None
+    session_id = binding.session_id
+    manager = _terminal_manager(request)
     try:
-        snapshot = await _terminal_manager(request).close(session_id)
-    except KeyError:
-        response = json_response(
-            _terminal_absent_payload(session_id=session_id, workspace_root=workspace_root)
-        )
-        response.headers[UI_SESSION_HEADER] = session_id
-        return response
+        workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
+        await binding.recheck()
+        predecessor = await manager.get_snapshot(session_id)
+        await binding.recheck()
+        try:
+            snapshot = await manager.close(session_id)
+        except KeyError:
+            # Nothing was closed: a successor in the close window
+            # refuses typed instead of the absent payload (which
+            # would carry a root read for the predecessor).
+            await binding.recheck()
+            response = json_response(
+                _terminal_absent_payload(
+                    session_id=session_id,
+                    workspace_root=workspace_root,
+                )
+            )
+            response.headers[UI_SESSION_HEADER] = session_id
+            return response
+        state = await binding.state()
+        if state == "foreign":
+            raise _IncarnationRefusal(_session_not_found_response())
+        if state == "own" and (
+            predecessor is None or snapshot.get("terminal_id") != predecessor.get("terminal_id")
+        ):
+            # The returned snapshot is not provably the captured
+            # incarnation's terminal: never serve a successor's.
+            raise _IncarnationRefusal(_session_replaced_response())
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     response = json_response({"session_id": session_id, "terminal": snapshot})
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
 
 async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
-    session_id, session_error = await _resolve_terminal_session_id(request)
+    binding, session_error = await _resolve_terminal_binding(request)
     if session_error is not None:
         return session_error
-    if session_id is None:
-        return _session_not_found_response()
+    assert binding is not None
+    session_id = binding.session_id
     manager = _terminal_manager(request)
-    snapshot = await manager.get_snapshot(session_id)
+    try:
+        snapshot = await manager.get_snapshot(session_id)
+        await binding.recheck()
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     if snapshot is None:
         return error_response(
             status=404,
@@ -323,6 +501,10 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             from_start=last_event_id is None and not ambiguous_cursor,
         )
     except TerminalSubscriberCapacityError:
+        try:
+            await binding.recheck()
+        except _IncarnationRefusal as refusal:
+            return refusal.response
         # Refused before prepare, same typed shape as the chat
         # events stream; live subscribers keep their slots.
         increment_metric("request_resource_denials_total", reason="subscriber_limit")
@@ -333,6 +515,10 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             code="subscriber_capacity_exceeded",
         )
     except KeyError:
+        try:
+            await binding.recheck()
+        except _IncarnationRefusal as refusal:
+            return refusal.response
         # Deleted between the snapshot check and subscribe: the same
         # typed refusal as a never-started terminal, not a 500.
         return error_response(
@@ -341,6 +527,21 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             error_type="invalid_request_error",
             code="terminal_not_started",
         )
+    try:
+        # A successor installed across the subscribe must not be
+        # streamed to the predecessor's caller, and the replay
+        # slice is discarded with the subscription. Cleanup
+        # covers every exit from this check, including task
+        # cancellation while it waits on the hub lock: the
+        # subscription is already registered, and a leaked queue
+        # would spend subscriber capacity until the state drops.
+        await binding.recheck()
+    except _IncarnationRefusal as refusal:
+        await manager.unsubscribe(session_id, queue)
+        return refusal.response
+    except BaseException:
+        await manager.unsubscribe(session_id, queue)
+        raise
     response = web.StreamResponse(
         status=200,
         headers={

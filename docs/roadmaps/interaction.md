@@ -965,13 +965,37 @@ dispatch, завершается aborted, а не остаётся RUNNING; от
 закоммиченный на захваченной инкарнации, докладывается own
 successor без приглашения дубля запроса, foreign/absent на
 финальной записи — 404 после settlement lifecycle admitted
-run. Тесты — `tests/test_incarnation_v1_chat.py`. Честный
+run. Тесты — `tests/test_incarnation_v1_chat.py`. Тот же класс
+закрыт для terminal handler-ов (create/get/input/resize/
+close/stream): каждый захватывает owned-инкарнацию сразу
+после resolve (сессия, созданная по client-supplied id,
+привязывает инкарнацию, которую установило создание) и
+sandwich-перепроверяет principal+incarnation после загрузки
+security profile (до yolo-ответа), тела запроса, чтения
+workspace root, terminal snapshot и подписки stream, а также
+перед manager-эффектом: successor в окне получает typed
+отказ (409 session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без successor terminal state, output,
+root и profile в ответе), ничего successor не закрывает, не
+подписывает и не отдаёт, stale-подписка освобождается,
+absent id не пересоздаётся — раньше handler-ы действовали
+только по session_id после resolve, и stale close закрывал
+successor terminal, stale get/stream отдавали его output, а
+yolo gate отвечал по профилю successor. Close,
+закоммиченный на захваченной инкарнации, докладывается own
+successor из predecessor snapshot без приглашения дубля,
+foreign/absent на финальной записи — 404, successor snapshot
+никогда не возвращается. Атомарность close/subscribe внутри
+самого manager-вызова против successor terminal,
+установленного в этом окне, не заявляется: создание terminal
+остаётся за sandbox-fence, seam — владелец manager
+(Execution). Тесты — `tests/test_incarnation_terminal.py`.
+Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
-approval-continue/v1-chat) отдельным аудитом — terminal
-(create/input/resize за sandbox-fence, close/get/stream),
+approval-continue/v1-chat/terminal) отдельным аудитом —
 model qualification, workspace file/git/run и root-select,
 approve-session, desktop approval rules, memory мутации;
 UI-срезы — после merge #503.
