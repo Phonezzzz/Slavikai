@@ -276,6 +276,24 @@ def test_caller_scope_isolates_principals_and_runs(tmp_path: Path) -> None:
         )
 
 
+def test_reconcile_is_caller_scoped_and_rejects_non_caller(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    backend.probe_error = RuntimeError("probe transport failed")
+    assert registry.poll(ALICE, record.process_id).record.state == "unknown"
+    backend.probe_error = None
+    other_principal = ProcessCaller("bob", "run-1")
+    other_run = ProcessCaller("alice", "run-2")
+    assert registry.reconcile(other_principal) == ()
+    assert registry.reconcile(other_run) == ()
+    assert registry.poll(ALICE, record.process_id).record.state == "unknown"
+    resolved = registry.reconcile(ALICE)
+    assert len(resolved) == 1
+    assert resolved[0].state == "killed"
+    with pytest.raises(ProcessInvalidRequest):
+        registry.reconcile("alice")  # type: ignore[arg-type]
+
+
 def test_restart_missing_pid_is_lost_never_running(tmp_path: Path) -> None:
     registry, backend = _registry(tmp_path)
     record = _launch(registry)
@@ -310,47 +328,82 @@ def test_restart_identity_mismatch_is_lost_never_running(tmp_path: Path) -> None
     assert restarted.poll(ALICE, record.process_id).record.state == "lost"
 
 
-@pytest.mark.parametrize("spawn_error", [RuntimeError("connection lost"), KeyboardInterrupt()])
-def test_interrupted_spawn_is_unconfirmed_or_lost_never_running(
+@pytest.mark.parametrize("spawn_error", [KeyboardInterrupt(), SystemExit(2)])
+def test_interrupted_spawn_is_unknown_with_slot_and_marker_never_running(
     tmp_path: Path, spawn_error: BaseException
 ) -> None:
     limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
     registry, backend = _registry(tmp_path, limits=limits)
     backend.spawn_error = spawn_error
-    if isinstance(spawn_error, Exception):
-        with pytest.raises(ProcessSpawnUnconfirmed) as launch_error:
-            _launch(registry)
-        process_id = launch_error.value.process_id
-        assert process_id is not None
-        expected = "unknown"
-    else:
-        with pytest.raises(KeyboardInterrupt):
-            _launch(registry)
-        rows = registry.list_for_run(ALICE)
-        assert len(rows) == 1
-        process_id = rows[0].process_id
-        expected = "lost"
+    with pytest.raises(type(spawn_error)):
+        _launch(registry)
+    rows = registry.list_for_run(ALICE)
+    assert len(rows) == 1
+    process_id = rows[0].process_id
+    assert rows[0].state == "unknown"
+    assert rows[0].live is False
+    assert rows[0].reason_code == "process_spawn_interrupted"
+    assert rows[0].ended_at is not None
+
+    db_path = tmp_path / "processes.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        attempts = conn.execute(
+            "SELECT owner_token FROM process_spawn_attempts WHERE process_id = ?",
+            (process_id,),
+        ).fetchall()
+    assert len(attempts) == 1
+    assert attempts[0][0]
 
     restarted, _ = _registry(tmp_path, backend, limits=limits)
-    poll = restarted.poll(ALICE, process_id)
-    assert poll.record.state == expected
-    assert poll.record.live is False
-    if expected == "lost":
-        assert poll.record.reason_code == "process_identity_unproven"
-    # Unknown/unconfirmed keeps the slot; lost is terminal and releases it.
     backend.spawn_error = None
-    if expected == "unknown":
-        with pytest.raises(ProcessQuotaExceeded) as quota:
-            _launch(restarted)
-        assert quota.value.code == "too_many_processes"
-        with pytest.raises(ProcessKillUnconfirmed):
-            restarted.kill(ALICE, process_id)
-        resolved = restarted.reconcile()
-        assert len(resolved) == 1
-        assert resolved[0].state == "lost"
-        assert _launch(restarted).state == "running"
-    else:
-        assert _launch(restarted).state == "running"
+    poll = restarted.poll(ALICE, process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_spawn_interrupted"
+    with pytest.raises(ProcessQuotaExceeded) as quota:
+        _launch(restarted)
+    assert quota.value.code == "too_many_processes"
+    with pytest.raises(ProcessKillUnconfirmed):
+        restarted.kill(ALICE, process_id)
+    resolved = restarted.reconcile(ALICE)
+    assert len(resolved) == 1
+    assert resolved[0].state == "unknown"
+    assert resolved[0].reason_code == "process_spawn_interrupted"
+    with sqlite3.connect(db_path) as conn:
+        attempts_after = conn.execute(
+            "SELECT COUNT(*) FROM process_spawn_attempts WHERE process_id = ?",
+            (process_id,),
+        ).fetchone()[0]
+    assert attempts_after == 1
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(restarted)
+
+
+def test_unconfirmed_spawn_exception_is_unknown_and_reconciles_lost(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    backend.spawn_error = RuntimeError("connection lost")
+    with pytest.raises(ProcessSpawnUnconfirmed) as launch_error:
+        _launch(registry)
+    process_id = launch_error.value.process_id
+    assert process_id is not None
+    restarted, _ = _registry(tmp_path, backend, limits=limits)
+    poll = restarted.poll(ALICE, process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_spawn_unconfirmed"
+    backend.spawn_error = None
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(restarted)
+    with pytest.raises(ProcessKillUnconfirmed):
+        restarted.kill(ALICE, process_id)
+    resolved = restarted.reconcile(ALICE)
+    assert len(resolved) == 1
+    assert resolved[0].state == "lost"
+    with sqlite3.connect(tmp_path / "processes.sqlite3") as conn:
+        attempts = conn.execute("SELECT COUNT(*) FROM process_spawn_attempts").fetchone()[0]
+    assert attempts == 0
+    assert _launch(restarted).state == "running"
 
 
 def test_spawn_rejected_is_lost_and_does_not_hold_quota(tmp_path: Path) -> None:
@@ -508,7 +561,7 @@ def test_backend_unavailable_is_typed_refusal_and_restart_mismatch_is_lost(
         lambda: registry.log(ALICE, record.process_id, stream="stdout"),
         lambda: registry.kill(ALICE, record.process_id),
         lambda: registry.list_for_run(ALICE),
-        lambda: registry.reconcile(),
+        lambda: registry.reconcile(ALICE),
     ):
         with pytest.raises(ProcessBackendUnavailable) as unavailable:
             call()
@@ -527,6 +580,42 @@ def test_backend_unavailable_is_typed_refusal_and_restart_mismatch_is_lost(
     assert poll.stdout.eof is True
     assert mismatched.log(ALICE, record.process_id, stream="stdout").data == b""
     assert other.log_calls == []
+
+
+def test_backend_mismatch_unknown_is_lost_with_slot_released(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    first = _launch(registry)
+    backend.probe_error = RuntimeError("probe transport failed")
+    assert registry.poll(ALICE, first.process_id).record.state == "unknown"
+
+    other = FakeProcessBackend("different-backend")
+    mismatched = WorkspaceProcessRegistry(
+        tmp_path / "processes.sqlite3", backend=other, limits=limits
+    )
+    reconciled = mismatched.reconcile(ALICE)
+    assert len(reconciled) == 1
+    assert reconciled[0].process_id == first.process_id
+    assert reconciled[0].state == "lost"
+    assert reconciled[0].live is False
+    assert reconciled[0].reason_code == "process_backend_mismatch"
+    assert other.kill_calls == []
+    assert other.probe_error is None
+
+    backend.probe_error = None
+    second = _launch(registry)
+    assert second.state == "running"
+    backend.probe_error = RuntimeError("probe transport failed")
+    assert registry.poll(ALICE, second.process_id).record.state == "unknown"
+    with pytest.raises(ProcessKillUnconfirmed):
+        mismatched.kill(ALICE, second.process_id)
+    assert other.kill_calls == []
+    lost = mismatched.poll(ALICE, second.process_id).record
+    assert lost.state == "lost"
+    assert lost.live is False
+    assert lost.reason_code == "process_backend_mismatch"
+    backend.probe_error = None
+    assert _launch(registry).state == "running"
 
 
 def test_corrupt_running_row_fails_typed_never_live(tmp_path: Path) -> None:
@@ -586,11 +675,35 @@ def test_probe_error_marks_unknown_not_running_and_holds_slot(tmp_path: Path) ->
         _launch(registry)
     backend.probe_error = None
     assert registry.poll(ALICE, record.process_id).record.state == "unknown"
-    resolved = registry.reconcile()
+    resolved = registry.reconcile(ALICE)
     assert len(resolved) == 1
     assert resolved[0].state == "killed"
     assert resolved[0].live is False
     assert len(backend.kill_calls) == 1
+    assert _launch(registry).state == "running"
+
+
+def test_kill_backend_unavailable_marks_unknown_and_keeps_slot(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    record = _launch(registry)
+    backend.kill_error = ProcessBackendUnavailable("kill backend gone")
+    with pytest.raises(ProcessBackendUnavailable) as error:
+        registry.kill(ALICE, record.process_id)
+    assert error.value.code == "process_unavailable"
+    poll = registry.poll(ALICE, record.process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.kill_requested is True
+    assert poll.record.kill_reason == "stop"
+    assert poll.record.reason_code == "process_kill_backend_unavailable"
+    assert poll.record.ended_at is not None
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    backend.kill_error = None
+    confirmed = registry.kill(ALICE, record.process_id)
+    assert confirmed.state == "killed"
+    assert confirmed.live is False
     assert _launch(registry).state == "running"
 
 
@@ -625,6 +738,23 @@ def test_registry_rejects_symlink_and_dangling_symlink(tmp_path: Path) -> None:
     with pytest.raises(ProcessRegistryError):
         WorkspaceProcessRegistry(dangling, backend=FakeProcessBackend())
     assert not missing.exists()
+
+
+def test_reopen_existing_registry_rejects_replaced_symlink(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    db_path = tmp_path / "processes.sqlite3"
+    moved = tmp_path / "moved.sqlite3"
+    os.replace(db_path, moved)
+    db_path.symlink_to(moved)
+    with pytest.raises(ProcessRegistryError):
+        registry.list_for_run(ALICE)
+    with pytest.raises(ProcessRegistryError):
+        registry.poll(ALICE, record.process_id)
+    with pytest.raises(ProcessRegistryError):
+        WorkspaceProcessRegistry(db_path, backend=backend)
+    assert db_path.is_symlink()
+    assert moved.is_file()
 
 
 def test_registry_file_is_0600_and_existing_wide_mode_is_rejected(tmp_path: Path) -> None:
@@ -666,7 +796,7 @@ def test_reconcile_during_inflight_spawn_keeps_starting_record_and_slot(tmp_path
         assert len(rows) == 1
         process_id = rows[0].process_id
         assert rows[0].state == "starting"
-        reconciled = registry.reconcile()
+        reconciled = registry.reconcile(ALICE)
         assert len(reconciled) == 1
         assert reconciled[0].state == "starting"
         assert reconciled[0].live is False
@@ -716,7 +846,7 @@ def test_spawn_identity_preserved_in_unknown_on_state_conflict(tmp_path: Path) -
         _launch(registry)
 
     backend.after_spawn = None
-    reconciled = registry.reconcile()
+    reconciled = registry.reconcile(ALICE)
     assert len(reconciled) == 1
     assert reconciled[0].state == "killed"
     assert reconciled[0].live is False
@@ -750,7 +880,7 @@ def test_second_registry_instance_sees_inflight_spawn_marker(tmp_path: Path) -> 
         process_id = rows[0].process_id
         assert rows[0].state == "starting"
 
-        reconciled = second_registry.reconcile()
+        reconciled = second_registry.reconcile(ALICE)
         assert len(reconciled) == 1
         assert reconciled[0].process_id == process_id
         assert reconciled[0].state == "starting"
@@ -772,7 +902,7 @@ def test_second_registry_instance_sees_inflight_spawn_marker(tmp_path: Path) -> 
     record = outcome["record"]
     assert record.state == "running"
     assert second_registry.poll(ALICE, record.process_id).record.state == "running"
-    assert second_registry.reconcile()[0].state == "running"
+    assert second_registry.reconcile(ALICE)[0].state == "running"
     with sqlite3.connect(db_path) as conn:
         attempts = conn.execute("SELECT COUNT(*) FROM process_spawn_attempts").fetchone()[0]
     assert attempts == 0
@@ -801,7 +931,7 @@ def test_confirm_spawn_restores_evicted_record_as_unknown(tmp_path: Path) -> Non
         _launch(registry)
 
     backend.after_spawn = None
-    reconciled = registry.reconcile()
+    reconciled = registry.reconcile(ALICE)
     assert len(reconciled) == 1
     assert reconciled[0].process_id == process_id
     assert reconciled[0].state == "killed"
@@ -843,7 +973,7 @@ def test_expired_attempt_lease_fails_closed_and_preserves_identity(
                 "UPDATE process_spawn_attempts SET lease_expires_at = 0 WHERE process_id = ?",
                 (process_id,),
             )
-        reconciled = second_registry.reconcile()
+        reconciled = second_registry.reconcile(ALICE)
         assert len(reconciled) == 1
         assert reconciled[0].state == "unknown"
         assert reconciled[0].reason_code == "process_spawn_attempt_expired"
@@ -851,7 +981,7 @@ def test_expired_attempt_lease_fails_closed_and_preserves_identity(
         assert reconciled[0].identity is None
         # Lease expiry is not backend proof of stop: repeated reconcile must
         # keep unknown and the quota slot while identity is unavailable.
-        again = second_registry.reconcile()
+        again = second_registry.reconcile(ALICE)
         assert len(again) == 1
         assert again[0].state == "unknown"
         assert again[0].live is False
@@ -873,7 +1003,7 @@ def test_expired_attempt_lease_fails_closed_and_preserves_identity(
     assert poll.record.reason_code == "process_spawn_state_conflict"
     with pytest.raises(ProcessQuotaExceeded):
         _launch(registry)
-    reconciled = registry.reconcile()
+    reconciled = registry.reconcile(ALICE)
     assert len(reconciled) == 1
     assert reconciled[0].state == "killed"
     assert reconciled[0].live is False
@@ -920,7 +1050,7 @@ def test_kill_expired_spawn_attempt_keeps_unknown_and_slot(
         assert poll.record.identity is None
         with pytest.raises(ProcessQuotaExceeded):
             _launch(registry)
-        assert registry.reconcile()[0].state == "unknown"
+        assert registry.reconcile(ALICE)[0].state == "unknown"
     finally:
         release.set()
         thread.join(timeout=5)
@@ -933,7 +1063,7 @@ def test_kill_expired_spawn_attempt_keeps_unknown_and_slot(
     assert poll.record.reason_code == "process_spawn_state_conflict"
     with pytest.raises(ProcessQuotaExceeded):
         _launch(registry)
-    reconciled = registry.reconcile()
+    reconciled = registry.reconcile(ALICE)
     assert len(reconciled) == 1
     assert reconciled[0].state == "killed"
     assert reconciled[0].live is False
