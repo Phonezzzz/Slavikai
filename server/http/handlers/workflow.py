@@ -5,8 +5,11 @@ from pathlib import Path
 from aiohttp import web
 
 from core.mwv.verifier_runtime import has_canonical_repo_verifier
-from server.http.common.auth import _require_owner
-from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.auth import _request_principal_id, _require_owner
+from server.http.common.chat_cancellation import (
+    ActiveChatGeneration,
+    ChatCancellationRegistry,
+)
 from server.http.common.json_body import json_object_or_error
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
@@ -29,7 +32,7 @@ from server.http_api import (
     _session_not_found_response,
     _workspace_root_for_session,
 )
-from server.ui_hub import UIHub, workflow_identity_fields
+from server.ui_hub import SessionReplacedError, UIHub, workflow_identity_fields
 from shared.models import JSONValue
 
 
@@ -57,6 +60,46 @@ async def _active_generation_payload(
     }
 
 
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+async def _capture_incarnation(
+    request: web.Request, hub: UIHub, session_id: str
+) -> tuple[str, str, web.Response | None]:
+    """Bind this request to the incarnation it verified.
+
+    Resolve verified (or created) the session for the principal;
+    capturing right after it, before any snapshot read, means a
+    successor installed in a later await window is refused typed
+    at the mutation point instead of receiving the stale write
+    (import replace/merge-overwrite takes no agent lock). A
+    foreign/absent successor already in place captures ``None``
+    and reads 404, no existence oracle.
+    """
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return principal_id, "", _session_not_found_response()
+    return principal_id, incarnation, None
+
+
+async def _incarnation_refusal(
+    hub: UIHub, session_id: str, principal_id: str, incarnation: str
+) -> web.Response | None:
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_not_found_response()
+    if current != incarnation:
+        return _session_replaced_response()
+    return None
+
+
 async def handle_ui_status(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
@@ -64,6 +107,9 @@ async def handle_ui_status(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     workspace_root = await _workspace_root_for_session(hub, session_id)
     effective_tools, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     workflow = await hub.get_session_workflow(session_id)
@@ -72,6 +118,16 @@ async def handle_ui_status(request: web.Request) -> web.Response:
         session_id=session_id,
     )
     selected_model = await hub.get_session_model(session_id)
+    # The reads above are by id over several awaits: a successor
+    # installed between them would lend its decision/model/root
+    # to this response (foreign principal included). The final
+    # recheck withholds the mixed snapshot; the original
+    # incarnation cannot return, so a matching capture proves
+    # every read named it.
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     active_plan = _normalize_plan_payload(workflow.get("active_plan"))
     active_task = _normalize_task_payload(workflow.get("active_task"))
@@ -116,11 +172,20 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     workflow = await hub.get_session_workflow(session_id)
     decision = _normalize_ui_decision(
         await hub.get_session_decision(session_id),
         session_id=session_id,
     )
+    # Same mixed-snapshot guard as status: withhold the response
+    # if a successor landed between the by-id reads.
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     active_plan = _normalize_plan_payload(workflow.get("active_plan"))
     active_task = _normalize_task_payload(workflow.get("active_task"))
@@ -167,6 +232,9 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     mode_raw = payload.get("mode")
     if not isinstance(mode_raw, str) or mode_raw.strip().lower() not in SESSION_MODES:
         return error_response(
@@ -236,42 +304,75 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
         if key != "plan_revision"
     }
     decision_snapshot = await hub.get_session_decision(session_id)
+    leaving_desktop = current_mode == "desktop" and next_mode != "desktop"
     mode_agent = None
-    if current_mode == "desktop" and next_mode != "desktop":
-        cancellation_registry = request.app["chat_cancellation_registry"]
-        await cancellation_registry.request_cancel(session_id)
+    if leaving_desktop:
+        # Refuse before resolving the agent by id: a successor
+        # installed after the snapshot must not lend its model to
+        # this request. The generation cancel itself no longer
+        # happens here -- addressed by id before the CAS it could
+        # cancel a successor's generation; it commits atomically
+        # with the workflow write below (on_commit).
+        if (
+            refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+        ) is not None:
+            return refusal
         mode_agent = await _resolve_agent(request, session_id)
+    cancelled_generation: list[ActiveChatGeneration] = []
+
+    def _cancel_generation_now() -> None:
+        registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
+        generation = registry.cancel_now(session_id)
+        if generation is not None:
+            cancelled_generation.append(generation)
+
     async with _agent_lock_for_request(request, session_id):
         session_store: SessionApprovalStore = request.app["session_store"]
+        # Security/root snapshots for the post-commit agent
+        # re-apply, read before the CAS for the captured
+        # incarnation: refetching by id after the commit could
+        # lend a successor's root/policy to this agent.
+        security_snapshot = None
+        workspace_root_snapshot = None
+        if leaving_desktop and mode_agent is not None:
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
+            security_snapshot = await _load_effective_session_security(
+                hub=hub, session_id=session_id
+            )
+            workspace_root_snapshot = await _workspace_root_for_session(hub, session_id)
+        workflow_kwargs: dict[str, object] = {}
         if next_mode == "ask":
-            applied, updated = await hub.set_session_workflow_if_current(
-                session_id,
-                expected_workflow=mode_identity,
-                mode="ask",
-                active_task=None,
-            )
+            workflow_kwargs = {"mode": "ask", "active_task": None}
         elif next_mode == "auto":
-            applied, updated = await hub.set_session_workflow_if_current(
-                session_id,
-                expected_workflow=mode_identity,
-                mode="auto",
-                active_plan=None,
-                active_task=None,
-            )
+            workflow_kwargs = {"mode": "auto", "active_plan": None, "active_task": None}
         elif next_mode == "desktop":
+            workflow_kwargs = {
+                "mode": "desktop",
+                "active_plan": None,
+                "active_task": None,
+                "auto_state": None,
+            }
+        else:
+            workflow_kwargs = {"mode": next_mode}
+        try:
             applied, updated = await hub.set_session_workflow_if_current(
                 session_id,
                 expected_workflow=mode_identity,
-                mode="desktop",
-                active_plan=None,
-                active_task=None,
-                auto_state=None,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+                on_commit=_cancel_generation_now if leaving_desktop else None,
+                **workflow_kwargs,  # type: ignore[arg-type]
             )
-        else:
-            applied, updated = await hub.set_session_workflow_if_current(
-                session_id, expected_workflow=mode_identity, mode=next_mode
-            )
+        except SessionReplacedError:
+            return _session_replaced_response()
+        except KeyError:
+            return _session_not_found_response()
         if not applied:
+            # Same incarnation (the binding above passed), so the
+            # current workflow in details is the caller's own.
             return error_response(
                 status=409,
                 message=(
@@ -281,7 +382,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                 code="plan_state_conflict",
                 details={"workflow": updated},
             )
-        if current_mode == "desktop" and next_mode != "desktop":
+        if leaving_desktop:
             await session_store.clear_desktop_rules(_agent_scope(request, session_id))
             snapshot_decision_id = (
                 decision_snapshot.get("id") if decision_snapshot is not None else None
@@ -289,15 +390,24 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             snapshot_decision_status = (
                 decision_snapshot.get("status") if decision_snapshot is not None else None
             )
-            cleared = await hub.clear_session_decision_if_current(
-                session_id,
-                expected_id=(
-                    snapshot_decision_id if isinstance(snapshot_decision_id, str) else None
-                ),
-                expected_status=(
-                    snapshot_decision_status if isinstance(snapshot_decision_status, str) else None
-                ),
-            )
+            try:
+                cleared = await hub.clear_session_decision_if_current(
+                    session_id,
+                    expected_id=(
+                        snapshot_decision_id if isinstance(snapshot_decision_id, str) else None
+                    ),
+                    expected_status=(
+                        snapshot_decision_status
+                        if isinstance(snapshot_decision_status, str)
+                        else None
+                    ),
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
+            except SessionReplacedError:
+                return _session_replaced_response()
+            except KeyError:
+                return _session_not_found_response()
             if not cleared:
                 # A decision appeared/changed after the snapshot:
                 # preserving it is what the CAS is for. The mode
@@ -306,9 +416,23 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                 pass
         elif current_mode != "desktop" and next_mode == "desktop":
             await session_store.clear_desktop_rules(_agent_scope(request, session_id))
-        if current_mode == "desktop" and next_mode != "desktop":
-            if mode_agent is not None:
-                await _apply_agent_runtime_state(agent=mode_agent, hub=hub, session_id=session_id)
+    if leaving_desktop:
+        if cancelled_generation:
+            # Token already set atomically with the commit; this
+            # closes the generation (idempotent retained replay).
+            registry = request.app["chat_cancellation_registry"]
+            await registry.request_cancel(
+                session_id, expected_stream_id=cancelled_generation[0].stream_id
+            )
+        if mode_agent is not None:
+            await _apply_agent_runtime_state(
+                agent=mode_agent,
+                hub=hub,
+                session_id=session_id,
+                security_snapshot=security_snapshot,
+                workspace_root_snapshot=workspace_root_snapshot,
+                workflow_snapshot=updated,
+            )
     response = json_response(
         {
             "ok": True,
@@ -394,6 +518,9 @@ async def handle_ui_runtime_init(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
 
     # Проверяем занятость ДО взятия agent lock: _resolve_agent держит scope-lock
     # на всё время выполнения активной задачи, поэтому если проверять после,
@@ -420,26 +547,60 @@ async def handle_ui_runtime_init(request: web.Request) -> web.Response:
             },
         )
 
+    # Refuse before resolving the agent / reading the root by
+    # id: a successor installed after the busy snapshot must not
+    # lend its model/root to this reset. Each reset step below
+    # is incarnation-bound atomically, so a successor landing
+    # between steps refuses typed and keeps its own
+    # workflow/decision/status; an absent id is not recreated.
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     agent = await _resolve_agent(request, session_id)
 
     workspace_root = await _workspace_root_for_session(hub, session_id)
+    security_snapshot = await _load_effective_session_security(hub=hub, session_id=session_id)
     # The response reports the reset's own result: set_session_workflow
     # returns the workflow it just established. Re-reading it afterwards
     # is a TOCTOU — a concurrent plan runner can rewrite the mode back
     # to "act" between the reset and the read, so the response would
     # report a state the reset never established.
-    workflow = await hub.set_session_workflow(
-        session_id,
-        mode="ask",
-        active_plan=None,
-        active_task=None,
-        auto_state=None,
-    )
-    await hub.set_session_decision(session_id, None)
-    # Паузы canonical loop сессии сбрасываются вместе с workflow (паритет
-    # reset_runtime_transient_state у MWV-чекпоинтов).
-    get_plan_loop_checkpoints(request.app).clear_session(session_id)
-    await hub.set_session_status(session_id, "ok")
+    try:
+        workflow = await hub.set_session_workflow(
+            session_id,
+            mode="ask",
+            active_plan=None,
+            active_task=None,
+            auto_state=None,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+        await hub.set_session_decision(
+            session_id,
+            None,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+        # Паузы canonical loop сессии сбрасываются вместе с workflow (паритет
+        # reset_runtime_transient_state у MWV-чекпоинтов). The
+        # recheck and the synchronous clear have no await between
+        # them, so no successor can install in between.
+        if (
+            refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+        ) is not None:
+            return refusal
+        get_plan_loop_checkpoints(request.app).clear_session(session_id)
+        await hub.set_session_status(
+            session_id,
+            "ok",
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    except KeyError:
+        return _session_not_found_response()
 
     reset_report: dict[str, JSONValue] = {
         "agent_transient_reset": False,
@@ -456,14 +617,23 @@ async def handle_ui_runtime_init(request: web.Request) -> web.Response:
             reset_report["agent_transient_reset"] = True
         approved_categories = await session_store.get_categories(_agent_scope(request, session_id))
         try:
-            await _apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
+            await _apply_agent_runtime_state(
+                agent=agent,
+                hub=hub,
+                session_id=session_id,
+                security_snapshot=security_snapshot,
+                workspace_root_snapshot=workspace_root,
+                workflow_snapshot=workflow,
+            )
             agent.set_session_context(session_id, approved_categories)
             reset_report["runtime_reapplied"] = True
         except Exception as exc:  # noqa: BLE001
             reset_report["runtime_reapplied"] = False
             reset_report["runtime_error"] = str(exc)
 
-    tools_state, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
+    # Security snapshot from before the bound reset, not a by-id
+    # refetch a successor could lend its policy to.
+    tools_state, policy = security_snapshot
     response = json_response(
         {
             "ok": True,

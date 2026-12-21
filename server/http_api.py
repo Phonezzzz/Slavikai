@@ -393,6 +393,8 @@ async def _apply_agent_runtime_state(
     hub: UIHub,
     session_id: str,
     security_snapshot: tuple[dict[str, bool], dict[str, JSONValue]] | None = None,
+    workspace_root_snapshot: Path | None = None,
+    workflow_snapshot: dict[str, JSONValue] | None = None,
 ) -> tuple[
     str,
     dict[str, JSONValue] | None,
@@ -414,14 +416,32 @@ async def _apply_agent_runtime_state(
         loader_hub: _workflow_runtime.WorkflowHubProtocol,
         loader_session_id: str,
     ) -> Path:
+        # A snapshot root was read for the incarnation the caller
+        # committed against; refetching by id after the commit
+        # could lend a successor's root to this agent.
+        if workspace_root_snapshot is not None:
+            return workspace_root_snapshot
         return await _workspace_root_for_session(
             cast(UIHub, loader_hub),
             loader_session_id,
         )
 
+    # Same for the workflow: apply_agent_runtime_state reads it
+    # through the hub, so a committed snapshot travels through a
+    # thin view instead of a by-id refetch.
+    effective_hub: UIHub = hub
+    if workflow_snapshot is not None:
+        snapshot_workflow = workflow_snapshot
+
+        class _WorkflowSnapshotHub:
+            async def get_session_workflow(self, _session_id: str) -> dict[str, JSONValue]:
+                return snapshot_workflow
+
+        effective_hub = cast(UIHub, _WorkflowSnapshotHub())
+
     return await _workflow_runtime.apply_agent_runtime_state(
         agent=agent,
-        hub=hub,
+        hub=effective_hub,
         session_id=session_id,
         load_effective_session_security_fn=_security_loader,
         resolve_workspace_root_fn=_workspace_root_loader,

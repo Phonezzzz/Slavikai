@@ -10,6 +10,7 @@ from aiohttp import web
 from core.mwv.verifier_runtime import canonical_check_command, has_canonical_repo_verifier
 from core.plan_compiler import PlanCompilationError
 from llm.chatgpt_plan import ChatGPTPlanError
+from server.http.common.auth import _request_principal_id
 from server.http.common.idempotency import (
     IdempotencyStore,
     duplicate_idempotency_key_refusal,
@@ -44,6 +45,7 @@ from server.http_api import (
     _build_plan_draft,
     _build_plan_execute_decision,
     _compile_plan_to_task_packet,
+    _load_effective_session_security,
     _model_not_selected_response,
     _normalize_json_value,
     _normalize_mode_value,
@@ -63,7 +65,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
-from server.ui_hub import UIHub, workflow_identity_fields
+from server.ui_hub import SessionReplacedError, UIHub, workflow_identity_fields
 from shared.models import JSONValue
 
 
@@ -125,6 +127,43 @@ def _mode_transitions_payload(workflow: dict[str, JSONValue]) -> dict[str, JSONV
     )
 
 
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+async def _capture_incarnation(
+    request: web.Request, hub: UIHub, session_id: str
+) -> tuple[str, str, web.Response | None]:
+    """Bind to the incarnation resolve verified, before snapshots.
+
+    A successor installed in a later await window (body,
+    compilation) is refused typed at the plan CAS instead of
+    receiving the stale draft/approval/edit; a foreign/absent
+    successor already in place captures ``None`` and reads 404.
+    """
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return principal_id, "", _session_not_found_response()
+    return principal_id, incarnation, None
+
+
+async def _incarnation_refusal(
+    hub: UIHub, session_id: str, principal_id: str, incarnation: str
+) -> web.Response | None:
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_not_found_response()
+    if current != incarnation:
+        return _session_replaced_response()
+    return None
+
+
 async def handle_ui_plan_draft(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
@@ -132,6 +171,9 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     # Identity this draft replaces: compilation is long and execute
@@ -179,7 +221,26 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
                 or await _resolve_runtime_main_for_session(request, session_id) != expected_model
             ):
                 raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
-            await _apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
+            # Refuse before the audit/apply read session state by
+            # id: a successor installed during body/model awaits
+            # must not lend its root/policy/workflow to the audit.
+            # The bound CAS below stays the atomic gate for a
+            # successor installed during compilation.
+            if (
+                refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+            ) is not None:
+                return refusal
+            security_snapshot = await _load_effective_session_security(
+                hub=hub, session_id=session_id
+            )
+            await _apply_agent_runtime_state(
+                agent=agent,
+                hub=hub,
+                session_id=session_id,
+                security_snapshot=security_snapshot,
+                workspace_root_snapshot=root,
+                workflow_snapshot=workflow,
+            )
             audit_log, usage = _run_plan_readonly_audit(
                 root=root,
                 call_tool=lambda tool_request: agent.call_tool(
@@ -198,12 +259,19 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
                 steps=steps,
                 verifier=verifier,
             )
-            applied, updated = await hub.set_session_workflow_if_current(
-                session_id,
-                expected_workflow=draft_identity,
-                active_plan=draft,
-                active_task=None,
-            )
+            try:
+                applied, updated = await hub.set_session_workflow_if_current(
+                    session_id,
+                    expected_workflow=draft_identity,
+                    active_plan=draft,
+                    active_task=None,
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
+            except SessionReplacedError:
+                return _session_replaced_response()
+            except KeyError:
+                return _session_not_found_response()
             if not applied:
                 return error_response(
                     status=409,
@@ -262,6 +330,9 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     if mode != "plan":
@@ -305,9 +376,18 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
     raw_plan = workflow.get("active_plan")
     assert isinstance(raw_plan, dict)
     approved = _plan_with_status(plan, status="approved")
-    updated = await hub.approve_plan_if_current(
-        session_id, expected_plan=deepcopy(raw_plan), approved_plan=approved
-    )
+    try:
+        updated = await hub.approve_plan_if_current(
+            session_id,
+            expected_plan=deepcopy(raw_plan),
+            approved_plan=approved,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    except KeyError:
+        return _session_not_found_response()
     if updated is None:
         return error_response(
             status=409,
@@ -341,6 +421,9 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     if mode != "plan":
@@ -385,9 +468,18 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     assert isinstance(raw_plan, dict)
-    committed, reason = await hub.edit_plan_if_current(
-        session_id, expected_plan=deepcopy(raw_plan), updated_plan=updated_plan
-    )
+    try:
+        committed, reason = await hub.edit_plan_if_current(
+            session_id,
+            expected_plan=deepcopy(raw_plan),
+            updated_plan=updated_plan,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    except KeyError:
+        return _session_not_found_response()
     if committed is None:
         if reason == "not_draft":
             return error_response(

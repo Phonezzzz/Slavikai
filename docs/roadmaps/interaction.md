@@ -796,11 +796,30 @@ atomic commit у runtime-override потребителя
 /v1 chat. Incarnation identity стабильна через security/workflow
 commit той же инкарнации (replace-копия состояния её сохраняет),
 новый id — только successor. Тесты —
-`tests/test_incarnation_model_policy.py`. Честный остаток
-класса: прочие id-адресованные мутации вне перечисленных
-(title/folder/delete-last/delete/model/policy) отдельным
-аудитом; stale chat/project run admission к successor этим
-срезом не закрывается.
+`tests/test_incarnation_model_policy.py`.
+Тот же класс закрыт для workflow-мутаций и status/state:
+mode switch и plan draft захватывают owned-инкарнацию до
+snapshot-чтений, hub проверяет principal+incarnation атомарно
+с workflow-identity CAS под своим lock (свежий successor с
+дефолтным ask раньше проходил identity-CAS и получал stale
+режим, foreign-сессия тоже, отсутствующий id пересоздавался
+legacy-сессией); desktop-exit cancel токена генерации
+коммитится синхронно внутри той же hub-lock секции (shared
+lock hub/registry), а не адресуется id до CAS; runtime init
+привязывает каждый шаг сброса workflow/decision/status;
+plan approve/edit привязывают exact-plan CAS к инкарнации
+(импортированная идентичная копия плана stale-запросом не
+утверждается и не редактируется); status/state не отдают
+snapshot, смешанный через successor (foreign decision/model
+раньше утекали в ответ). Отказы typed: `409 session_replaced`
+своему successor, `404 session_not_found` чужому/отсутствующему
+без oracle и без workflow successor в details, отказ ничего у
+successor не мутирует. Тесты —
+`tests/test_incarnation_workflow.py`. Честный остаток класса:
+прочие id-адресованные мутации вне перечисленных
+(title/folder/delete-last/delete/model/policy/workflow/
+status-state), plan execute/cancel и stale chat/project run
+admission к successor отдельным аудитом.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

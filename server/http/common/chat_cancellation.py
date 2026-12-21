@@ -172,6 +172,27 @@ class ChatCancellationRegistry:
             close_errors=tuple(close_errors),
         )
 
+    def cancel_now(self, session_id: str) -> ActiveChatGeneration | None:
+        """Set the cancel token synchronously; caller holds the lock.
+
+        UIHub calls this from its workflow-commit hook while
+        holding the shared hub/registry lock, so the incarnation
+        check, the workflow write and the token set are one
+        section: a successor generation cannot start in between
+        (``start`` takes the same lock) and a stale mode switch
+        never cancels it. The caller closes the generation
+        afterwards via ``request_cancel`` with the returned
+        stream id (the retained entry makes that idempotent).
+        """
+        generation = self._active.get(session_id)
+        if generation is None or generation.finished.is_set():
+            return None
+        generation.token.set()
+        self._cancelled[session_id] = generation
+        while len(self._cancelled) > _MAX_RETAINED_CANCELLED:
+            self._cancelled.pop(next(iter(self._cancelled)))
+        return generation
+
     def snapshot_now(self, session_id: str) -> ActiveGenerationSnapshot | None:
         """Synchronous active-generation fact; caller holds the lock.
 

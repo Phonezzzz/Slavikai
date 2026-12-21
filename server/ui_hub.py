@@ -2232,14 +2232,27 @@ class UIHub:
                 return None
             return {"provider": provider, "model": model_id}
 
-    async def set_session_status(self, session_id: str, status_state: str) -> None:
+    async def set_session_status(
+        self,
+        session_id: str,
+        status_state: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         normalized = self._normalize_status(status_state)
         event: dict[str, JSONValue] | None = None
         subscribers: list[_SubscriberState] = []
         cancelled = False
         async with self._lock:
-            state = self._sessions.get(session_id)
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    # Bound write to a foreign/absent successor:
+                    # refuse as missing, never recreate the id.
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             if state.status_state == normalized:
@@ -2545,10 +2558,20 @@ class UIHub:
         *,
         expected_plan: dict[str, JSONValue],
         approved_plan: dict[str, JSONValue],
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue] | None:
         cancelled = False
         async with self._lock:
-            previous = self._sessions.get(session_id)
+            # The exact-plan CAS alone would approve an imported
+            # successor carrying an identical plan copy; the
+            # incarnation binding refuses it typed (same principal)
+            # or as missing (foreign/absent, no oracle).
+            previous = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if expected_incarnation is not None and previous is None:
+                raise KeyError("session not found")
             if (
                 previous is None
                 or previous.mode != "plan"
@@ -2629,6 +2652,8 @@ class UIHub:
         updated_plan: dict[str, JSONValue],
         allow_approved: bool = False,
         clear_decision: bool = True,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[dict[str, JSONValue] | None, str | None]:
         # Atomic plan edit (PLAN-01/02): check+write under ONE lock
         # acquisition. Returns (committed_workflow_payload, None) on success
@@ -2647,8 +2672,12 @@ class UIHub:
         # transitions pending -> executing -> resolved/pending itself).
         cancelled = False
         async with self._lock:
-            previous = self._sessions.get(session_id)
+            previous = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if previous is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 return None, "plan_changed"
             if previous.mode != "plan":
                 return None, "mode_mismatch"
@@ -2811,6 +2840,8 @@ class UIHub:
         auto_state: dict[str, JSONValue] | None | object = _UNSET,
         run_stop: dict[str, JSONValue] | None | object = _UNSET,
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
         payload, _, _, _ = await self._set_session_workflow(
             session_id,
@@ -2820,6 +2851,8 @@ class UIHub:
             auto_state=auto_state,
             run_stop=run_stop,
             plan_cancel=plan_cancel,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         return payload
 
@@ -2832,6 +2865,9 @@ class UIHub:
         active_plan: dict[str, JSONValue] | None | object = _UNSET,
         active_task: dict[str, JSONValue] | None | object = _UNSET,
         auto_state: dict[str, JSONValue] | None | object = _UNSET,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+        on_commit: Callable[[], None] | None = None,
     ) -> tuple[bool, dict[str, JSONValue]]:
         """Workflow transition conditional on plan-workflow identity.
 
@@ -2843,6 +2879,18 @@ class UIHub:
         execute that started a running task, which does not hold the
         agent lock). Returns ``(applied, current_workflow)``; on
         refusal nothing is written or published.
+
+        The identity alone does not name an incarnation: a fresh
+        successor with the default mode and no plan/task matches a
+        snapshot taken from its predecessor. With
+        ``expected_incarnation`` the principal+incarnation check
+        shares the lock section (same-principal successor raises
+        :class:`SessionReplacedError`, foreign/absent raises
+        ``KeyError``), and ``on_commit`` runs synchronously inside
+        that section after the write lands -- the mode switch uses
+        it to cancel the generation token under the shared
+        hub/registry lock, so a successor generation can neither
+        start nor be cancelled in between.
         """
         payload, _, _, applied = await self._set_session_workflow(
             session_id,
@@ -2851,6 +2899,9 @@ class UIHub:
             active_task=active_task,
             auto_state=auto_state,
             expected_workflow=expected_workflow,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+            on_commit=on_commit,
         )
         return applied, payload
 
@@ -2868,13 +2919,20 @@ class UIHub:
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
         plan_cancel_guard: tuple[str | None, str | None] | None = None,
         expected_workflow: Mapping[str, JSONValue] | None = None,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+        on_commit: Callable[[], None] | None = None,
     ) -> tuple[dict[str, JSONValue], bool, bool, bool]:
         cancelled = False
         subscribers: list[_SubscriberState] = []
         event: dict[str, JSONValue] | None = None
         async with self._lock:
-            state = self._sessions.get(session_id)
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             if expected_workflow is not None and not workflow_identity_matches(
@@ -2995,17 +3053,6 @@ class UIHub:
             if reconciled_plan_cancel != state.plan_cancel:
                 state.plan_cancel = reconciled_plan_cancel
                 changed = True
-            payload: dict[str, JSONValue] = _workflow_payload(
-                session_id,
-                mode=state.mode,
-                active_plan=state.active_plan,
-                active_task=state.active_task,
-                auto_state=state.auto_state,
-                auto_state_revision=state.auto_state_revision,
-                run_stop=state.run_stop,
-                plan_cancel=state.plan_cancel,
-                generation_snapshot=self._generation_snapshot(session_id, state.run_stop),
-            )
             if changed:
                 state.updated_at = _utc_iso_now()
                 try:
@@ -3036,6 +3083,28 @@ class UIHub:
                 # already serves the new one. Only then does the
                 # cancellation propagate.
                 self._prune_sessions_locked(keep_session_id=session_id)
+            if on_commit is not None:
+                # Synchronous commit hook inside the hub-lock
+                # section, after the write landed: the caller binds
+                # a side effect that must not split from the
+                # incarnation/workflow checks above (desktop-exit
+                # generation cancel under the shared lock). It must
+                # not raise or await.
+                on_commit()
+            # Built after on_commit so the generation fact in the
+            # payload/event already reflects a token it cancelled.
+            payload: dict[str, JSONValue] = _workflow_payload(
+                session_id,
+                mode=state.mode,
+                active_plan=state.active_plan,
+                active_task=state.active_task,
+                auto_state=state.auto_state,
+                auto_state_revision=state.auto_state_revision,
+                run_stop=state.run_stop,
+                plan_cancel=state.plan_cancel,
+                generation_snapshot=self._generation_snapshot(session_id, state.run_stop),
+            )
+            if changed:
                 subscribers = list(state.subscribers.values())
                 event = self._build_event("session.workflow", payload)
                 self._append_event_record_locked(state, event)
@@ -3636,8 +3705,16 @@ class UIHub:
         self,
         session_id: str,
         decision: dict[str, JSONValue] | None,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> None:
-        await self._set_session_decision(session_id, decision)
+        await self._set_session_decision(
+            session_id,
+            decision,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
 
     async def clear_session_decision_if_current(
         self,
@@ -3645,6 +3722,8 @@ class UIHub:
         *,
         expected_id: str | None,
         expected_status: str | None,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> bool:
         """Clear the decision iff it is still the expected one.
 
@@ -3658,6 +3737,8 @@ class UIHub:
             session_id,
             None,
             expected_decision=(expected_id, expected_status),
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
 
     async def set_session_decision_if_workflow_current(
@@ -3686,14 +3767,20 @@ class UIHub:
         *,
         expected_decision: tuple[str | None, str | None] | None = None,
         expected_workflow: Mapping[str, JSONValue] | None = None,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> bool:
         event: dict[str, JSONValue] | None = None
         decision_payload: dict[str, JSONValue] | None = None
         cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
-            state = self._sessions.get(session_id)
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             previous_decision = (

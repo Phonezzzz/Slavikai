@@ -140,7 +140,16 @@ def test_approve_rechecks_snapshot_atomically(monkeypatch, change):
                 response = await client.post("/ui/api/mode", headers=headers, json={"mode": "ask"})
                 assert response.status == 200
             release.set()
-            assert (await pending).status == 409
+            pending_response = await pending
+            if change == "delete":
+                # Incarnation-bound approve: the session is gone,
+                # so the stale request reads typed 404
+                # session_not_found (no oracle), not a plan CAS
+                # conflict against a session that no longer exists.
+                assert pending_response.status == 404
+                assert (await pending_response.json())["error"]["code"] == "session_not_found"
+            else:
+                assert pending_response.status == 409
             if change == "delete":
                 response = await client.get(f"/ui/api/sessions/{session_id}", headers=headers)
                 assert response.status == 404
@@ -569,7 +578,15 @@ def test_decision_edit_plan_cas_rejection_returns_decision_to_pending(
     and the decision goes back to pending (retryable)."""
 
     async def fake_edit_plan_if_current(
-        self, session_id, *, expected_plan, updated_plan, allow_approved=False, clear_decision=True
+        self,
+        session_id,
+        *,
+        expected_plan,
+        updated_plan,
+        allow_approved=False,
+        clear_decision=True,
+        principal_id=None,
+        expected_incarnation=None,
     ):
         return None, cas_reason
 
@@ -675,7 +692,15 @@ def test_edit_cas_fallback_details_empty_when_revisions_match(monkeypatch):
     is no real difference to report."""
 
     async def fake_edit_plan_if_current(
-        self, session_id, *, expected_plan, updated_plan, allow_approved=False, clear_decision=True
+        self,
+        session_id,
+        *,
+        expected_plan,
+        updated_plan,
+        allow_approved=False,
+        clear_decision=True,
+        principal_id=None,
+        expected_incarnation=None,
     ):
         return None, "plan_changed"
 
