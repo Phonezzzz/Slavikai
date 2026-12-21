@@ -170,11 +170,17 @@ class ScopedAgentProvider[T]:
             return entry.agent
 
     def lock_for(self, scope: AgentScope) -> asyncio.Lock:
+        # Run locks are handed to callers that may await before
+        # acquiring, so evicting an idle one races a holder of the
+        # reference: two tasks could hold different locks for one
+        # scope. They stay registered for the process lifetime
+        # (one small lock per distinct scope ever seen); only the
+        # internal creation locks below are bounded, because their
+        # handout and acquire attempt never suspend in between.
         if self._shared_lock is not None:
             return self._shared_lock
         lock = self._locks.get(scope)
         if lock is None:
-            self._evict_idle_locks(self._locks)
             lock = asyncio.Lock()
             self._locks[scope] = lock
         return lock
@@ -188,6 +194,9 @@ class ScopedAgentProvider[T]:
         return lock
 
     def _evict_idle_locks(self, locks: dict[AgentScope, asyncio.Lock]) -> None:
+        # Creation locks only: every caller acquires immediately
+        # after handout without suspending, so an unlocked lock
+        # with no waiters has no reference holder about to acquire.
         if len(locks) < MAX_AGENT_SCOPE_LOCKS:
             return
         for scope, lock in list(locks.items()):

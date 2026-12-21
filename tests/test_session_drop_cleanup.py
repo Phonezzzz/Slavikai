@@ -207,21 +207,32 @@ def test_terminal_scheduled_delete_is_identity_bound() -> None:
     asyncio.run(run())
 
 
-def test_agent_lock_registries_bounded_under_churn() -> None:
+def test_agent_creation_locks_bounded_under_churn() -> None:
+    """Only the internal creation locks are bounded: run locks are
+    handed to callers that may await before acquiring, so evicting
+    an idle run lock would race a reference holder and two tasks
+    could hold different locks for one scope."""
     provider: ScopedAgentProvider[object] = ScopedAgentProvider(
         factory=lambda _scope, _config: object()
     )
     held_scope = AgentScope(principal_id="owner", session_id="held")
-    held_lock = provider.lock_for(held_scope)
+    held_lock = provider._creation_lock_for(held_scope)
 
     async def run() -> None:
         async with held_lock:
             for index in range(MAX_AGENT_SCOPE_LOCKS + 50):
-                provider.lock_for(AgentScope(principal_id="owner", session_id=f"churn-{index}"))
-            # Bounded, and the held lock was never evicted: the same
-            # object still guards the scope.
-            assert len(provider._locks) <= MAX_AGENT_SCOPE_LOCKS + 1
-            assert provider.lock_for(held_scope) is held_lock
+                provider._creation_lock_for(
+                    AgentScope(principal_id="owner", session_id=f"churn-{index}")
+                )
+            # Bounded, and the held lock was never evicted.
+            assert len(provider._creation_locks) <= MAX_AGENT_SCOPE_LOCKS + 1
+            assert provider._creation_lock_for(held_scope) is held_lock
+        # A run lock handed out before churn is still the scope lock
+        # after churn: identity is stable for reference holders.
+        run_lock = provider.lock_for(held_scope)
+        for index in range(MAX_AGENT_SCOPE_LOCKS + 50):
+            provider.lock_for(AgentScope(principal_id="owner", session_id=f"run-{index}"))
+        assert provider.lock_for(held_scope) is run_lock
 
     asyncio.run(run())
 
