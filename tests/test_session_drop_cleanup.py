@@ -300,3 +300,30 @@ def test_concurrent_terminal_close_waits_for_in_flight_kill() -> None:
         await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
 
     asyncio.run(run())
+
+
+def test_scheduled_agent_release_does_not_retire_successor() -> None:
+    """Gemini finding on the second HEAD: a scheduled release from a
+    dropped incarnation must not retire the agent a recreated
+    session creates under the same scope."""
+    created: list[object] = []
+
+    def factory(_scope: AgentScope, _config: object) -> object:
+        agent = object()
+        created.append(agent)
+        return agent
+
+    async def run() -> None:
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(factory=factory)  # type: ignore[arg-type]
+        scope = AgentScope(principal_id="owner", session_id="s1")
+        first = await provider.get_for_current_task(scope, None)
+        provider.schedule_release(scope)
+        # Recreated before any scheduled work runs: a fresh agent.
+        second = await provider.get_for_current_task(scope, None)
+        assert second is not first
+        await asyncio.sleep(0.05)
+        # The successor is still the registered agent.
+        assert await provider.get_existing_for_current_task(scope) is second
+        await provider.close()
+
+    asyncio.run(run())

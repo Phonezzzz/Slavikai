@@ -79,7 +79,6 @@ class ScopedAgentProvider[T]:
         self._locks: dict[AgentScope, asyncio.Lock] = {}
         self._creation_locks: dict[AgentScope, asyncio.Lock] = {}
         self._retirements: dict[asyncio.Task[None], _AgentEntry[T]] = {}
-        self._scheduled_releases: set[asyncio.Task[None]] = set()
         self._retirement_timeout_seconds = retirement_timeout_seconds
         self._shared_entry: _AgentEntry[T] | None = None
         self._shared_lock: asyncio.Lock | None = None
@@ -213,15 +212,22 @@ class ScopedAgentProvider[T]:
         await asyncio.sleep(0)
 
     def schedule_release(self, scope: AgentScope) -> None:
-        """Schedule scope retirement from a synchronous lifecycle callback."""
+        """Retire the scope's agent from a synchronous lifecycle callback.
+
+        The entry is popped synchronously, in the same lock section
+        that drops the session: deferring the pop to a task let a
+        session recreated under the same id create a new agent that
+        the stale release task then retired. Only the retirement
+        (waiting for borrowers and the run lock) is scheduled.
+        Creation paths mutate _agents without an await inside the
+        creation lock, so this pop cannot interleave inside one.
+        """
         if self._shared_entry is not None or self._closed:
             return
-        task = asyncio.create_task(
-            self.release(scope),
-            name=f"release-agent:{scope.principal_id}:{scope.session_id}",
-        )
-        self._scheduled_releases.add(task)
-        task.add_done_callback(self._scheduled_release_done)
+        entry = self._agents.pop(scope, None)
+        if entry is None:
+            return
+        self._schedule_retirement(scope, entry)
 
     async def apply_to_existing(
         self, callback: Callable[[T], None]
@@ -277,8 +283,6 @@ class ScopedAgentProvider[T]:
                 raise RuntimeError("Static agent lock is unavailable")
             self._schedule_entry_retirement(self._shared_entry, self._shared_lock)
             self._shared_entry = None
-        if self._scheduled_releases:
-            await asyncio.gather(*tuple(self._scheduled_releases), return_exceptions=True)
         for scope in list(self._agents):
             await self.release(scope)
         if self._retirements:
@@ -299,23 +303,6 @@ class ScopedAgentProvider[T]:
                     state="deferred",
                     reason_code="active_retirements",
                 )
-
-    def _scheduled_release_done(self, task: asyncio.Task[None]) -> None:
-        self._scheduled_releases.discard(task)
-        if task.cancelled():
-            return
-        error = task.exception()
-        if error is not None:
-            log_event(
-                logger,
-                logging.ERROR,
-                "agent_provider.release_failed",
-                "Scheduled agent release failed",
-                component="agent_provider",
-                state="failed",
-                reason_code="release_failed",
-                exc=error,
-            )
 
     def _borrow_for_current_task(self, entry: _AgentEntry[T]) -> None:
         task = asyncio.current_task()
