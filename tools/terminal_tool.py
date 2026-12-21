@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import cast
 
 from config.shell_config import DEFAULT_SHELL_CONFIG_PATH, load_shell_config
 from shared.command_safety import is_hard_unsafe_command as _is_unsafe_shell_command
@@ -30,6 +31,20 @@ DEFAULT_MAX_TOTAL_TERMINAL_SUBSCRIBERS = 256
 
 def _utc_iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()  # noqa: UP017
+
+
+# Terminal facts are must-deliver under subscriber queue overflow, the
+# same delivery class as the chat events hub: droppable output is
+# evicted first, otherwise the subscriber is marked out of sync and an
+# explicit resync signal tells the client to refetch the snapshot
+# instead of silently continuing with a gap.
+_MUST_DELIVER_EVENT_TYPES = frozenset({"terminal.closed", "terminal.exited"})
+
+
+@dataclass(eq=False)
+class _SubscriberState:
+    queue: asyncio.Queue[dict[str, JSONValue]]
+    pending_resync: bool = False
 
 
 @dataclass
@@ -53,7 +68,9 @@ class _TerminalState:
     exit_code: int | None = None
     output: str = ""
     event_buffer: deque[_EventRecord] = field(default_factory=deque)
-    subscribers: set[asyncio.Queue[dict[str, JSONValue]]] = field(default_factory=set)
+    subscribers: dict[asyncio.Queue[dict[str, JSONValue]], _SubscriberState] = field(
+        default_factory=dict
+    )
     process: subprocess.Popen[bytes] | None = None
     master_fd: int | None = None
     read_task: asyncio.Task[None] | None = None
@@ -215,20 +232,24 @@ class TerminalTool:
             state = self._states.pop(session_id, None)
             if state is None:
                 return
-            for queue in list(state.subscribers):
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(
-                        {
-                            "id": uuid.uuid4().hex,
-                            "type": "terminal.closed",
-                            "ts": _utc_iso_now(),
-                            "payload": {
-                                "session_id": session_id,
-                                "terminal_id": state.terminal_id,
-                                "status": state.status,
-                            },
-                        }
-                    )
+            closed_event: dict[str, JSONValue] = {
+                "id": uuid.uuid4().hex,
+                "type": "terminal.closed",
+                "ts": _utc_iso_now(),
+                "payload": {
+                    "session_id": session_id,
+                    "terminal_id": state.terminal_id,
+                    "status": state.status,
+                },
+            }
+            for subscriber in list(state.subscribers.values()):
+                # The state is gone after this, so no later publish or
+                # drain-flush can deliver a pending resync: flush it
+                # first, then force-deliver the terminal fact. A full
+                # queue evicts droppable output, and as a last resort
+                # its oldest event -- the closed fact supersedes it.
+                self._flush_pending_resync_locked(state, subscriber, force=True)
+                self._deliver_locked(subscriber, closed_event, force=True)
 
     async def shutdown(self) -> None:
         async with self._lock:
@@ -252,7 +273,7 @@ class TerminalTool:
             total = sum(len(item.subscribers) for item in self._states.values())
             if total >= self._max_total_subscribers:
                 raise TerminalSubscriberCapacityError("terminal subscriber capacity exceeded")
-            state.subscribers.add(queue)
+            state.subscribers[queue] = _SubscriberState(queue=queue)
         return queue
 
     async def unsubscribe(
@@ -264,7 +285,7 @@ class TerminalTool:
             state = self._states.get(session_id)
             if state is None:
                 return
-            state.subscribers.discard(queue)
+            state.subscribers.pop(queue, None)
 
     async def get_events_since(
         self,
@@ -375,19 +396,152 @@ class TerminalTool:
         while len(state.event_buffer) > self._event_buffer_size:
             state.event_buffer.popleft()
 
+    async def flush_pending_resync(
+        self,
+        session_id: str,
+        queue: asyncio.Queue[dict[str, JSONValue]],
+    ) -> None:
+        """Deliver a pending resync signal once queue space frees up.
+
+        The SSE loop calls this after draining an event: when overflow
+        left the queue full, the resync could not be queued then, and
+        no later publish is guaranteed to flush it.
+        """
+        async with self._lock:
+            state = self._states.get(session_id)
+            if state is None:
+                return
+            subscriber = state.subscribers.get(queue)
+            if subscriber is None:
+                return
+            self._flush_pending_resync_locked(state, subscriber)
+
     def _publish_to_subscribers_locked(
         self,
         state: _TerminalState,
         event: dict[str, JSONValue],
     ) -> None:
-        stale: list[asyncio.Queue[dict[str, JSONValue]]] = []
-        for queue in state.subscribers:
+        for subscriber in list(state.subscribers.values()):
+            self._flush_pending_resync_locked(state, subscriber)
+            self._deliver_locked(subscriber, event)
+
+    def _deliver_locked(
+        self,
+        subscriber: _SubscriberState,
+        event: dict[str, JSONValue],
+        *,
+        force: bool = False,
+    ) -> None:
+        queue = subscriber.queue
+        try:
+            queue.put_nowait(event)
+            return
+        except asyncio.QueueFull:
+            pass
+        event_type = event.get("type")
+        if force or event_type in _MUST_DELIVER_EVENT_TYPES:
+            # Must-deliver: evict droppable output first. Queued
+            # terminal facts are never evicted for another fact,
+            # except under force (session deletion), where no later
+            # delivery path exists and the closed fact supersedes
+            # the oldest queued event.
+            if self._evict_oldest_output(queue):
+                try:
+                    queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass
+                else:
+                    # The evicted output is a gap in the stream: the
+                    # terminal fact arrives, and a resync still tells
+                    # the client to refetch the snapshot output.
+                    # Under force (deletion) no flush path remains
+                    # and the closed fact ends the stream anyway.
+                    if not force:
+                        subscriber.pending_resync = True
+                    return
+            if force and self._evict_oldest_event(queue):
+                try:
+                    queue.put_nowait(event)
+                    return
+                except asyncio.QueueFull:
+                    pass
+        # Delivery is impossible without dropping queued events: the
+        # subscriber stays registered and is marked out of sync, so
+        # an explicit resync signal replaces the silent gap. The
+        # dropped event is recovered from the snapshot on refetch.
+        subscriber.pending_resync = True
+
+    def _flush_pending_resync_locked(
+        self,
+        state: _TerminalState,
+        subscriber: _SubscriberState,
+        *,
+        force: bool = False,
+    ) -> None:
+        if not subscriber.pending_resync:
+            return
+        # No id: the signal is not a replay position (the manager
+        # only knows buffer ids, so a fabricated cursor would
+        # resync-loop on reconnect). The client contract is the
+        # same as for a stale cursor: close the stream, refetch
+        # the snapshot, reopen cursorless.
+        event: dict[str, JSONValue] = {
+            "type": "terminal.resync_required",
+            "ts": _utc_iso_now(),
+            "payload": {
+                "session_id": state.session_id,
+                "reason": "subscriber_overflow",
+                "resync_only": True,
+            },
+        }
+        queue = subscriber.queue
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            if not self._evict_oldest_output(queue) and not (
+                force and self._evict_oldest_event(queue)
+            ):
+                # Queue holds only terminal facts; keep the resync
+                # pending until the consumer drains space
+                # (flush_pending_resync).
+                return
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
-                stale.append(queue)
-        for queue in stale:
-            state.subscribers.discard(queue)
+                return
+        subscriber.pending_resync = False
+
+    @staticmethod
+    def _queue_items(
+        queue: asyncio.Queue[dict[str, JSONValue]],
+    ) -> deque[dict[str, JSONValue]] | None:
+        items = getattr(queue, "_queue", None)
+        if not isinstance(items, deque):
+            return None
+        return cast("deque[dict[str, JSONValue]]", items)
+
+    def _evict_oldest_output(
+        self,
+        queue: asyncio.Queue[dict[str, JSONValue]],
+    ) -> bool:
+        items = self._queue_items(queue)
+        if items is None:
+            return False
+        for idx, candidate in enumerate(items):
+            if isinstance(candidate, dict) and candidate.get("type") == "terminal.output":
+                del items[idx]
+                return True
+        return False
+
+    def _evict_oldest_event(
+        self,
+        queue: asyncio.Queue[dict[str, JSONValue]],
+    ) -> bool:
+        items = self._queue_items(queue)
+        if not items:
+            return False
+        del items[0]
+        return True
 
     def _snapshot_for_state(self, state: _TerminalState) -> dict[str, JSONValue]:
         return {

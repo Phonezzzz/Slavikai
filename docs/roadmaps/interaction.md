@@ -476,10 +476,23 @@ projection и delivery-ID replay из RunState открыты. Контракт
 приватный пользовательский контент владельца сессии, не log-safe
 метка; ссылки непрозрачны, путей/секретов нет, goal возвращается
 дословно только проверенному владельцу, ответ `no-store`, в логи и
-отказы goal не попадает; поле не удалено и gate не добавлен. Честный остаток: переполненная bounded-очередь terminal
-подписчика молча выбрасывается менеджером без resync-сигнала, видимого handler'у
-(seam владельца `tools/terminal_tool.py` — Execution), cursorless terminal
-connect ничего не replay'ит (refetch — snapshot output).
+отказы goal не попадает; поле не удалено и gate не добавлен. Переполнение bounded-очереди terminal-подписчика закрыто тем же
+контрактом, что chat-поверхность: подписчик не выбрасывается молча
+(handler раньше держал соединение keep-alive, пока output и
+терминальный факт терялись), overflow ставит pending resync,
+`terminal.resync_required` (reason `subscriber_overflow`, без id)
+ставится в очередь вытеснением droppable `terminal.output` и
+flush'ится следующим publish и handler'ом после drain;
+`terminal.closed`/`exited` — must-deliver (output вытесняется
+первым, gap от вытеснения всё равно должен resync), очередь из
+одних терминальных фактов держит resync pending до drain,
+удаление сессии flush'ит pending resync и force-доставляет closed
+поверх полной очереди. Тесты —
+`tests/test_terminal_subscriber_overflow.py`, claim
+`ui.result_delivery` v8, по-прежнему partial. Честный остаток:
+UI-потребителя `terminal.resync_required` ещё нет (только серверный
+контракт, UI после интеграции #503), cursorless terminal connect
+ничего не replay'ит (refetch — snapshot output).
 
 ### Identity и principal isolation
 

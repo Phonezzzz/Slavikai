@@ -372,6 +372,10 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=20)
+                # Draining freed queue space: a resync that overflow
+                # could not queue can be delivered now, exactly like
+                # the chat events stream.
+                await manager.flush_pending_resync(session_id, queue)
                 event_id = event.get("id")
                 if isinstance(event_id, str) and event_id in replayed_event_ids:
                     continue

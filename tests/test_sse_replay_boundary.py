@@ -82,6 +82,7 @@ class _FakeTerminalManager:
         self._stale = stale
         self._queue = _FakeQueue(live)
         self.unsubscribed: list[Any] = []
+        self.flush_calls: list[Any] = []
 
     async def get_snapshot(self, session_id: str) -> dict[str, Any]:
         return {"session_id": session_id, "status": "running"}
@@ -96,6 +97,9 @@ class _FakeTerminalManager:
 
     async def unsubscribe(self, session_id: str, queue: Any) -> None:
         self.unsubscribed.append(queue)
+
+    async def flush_pending_resync(self, session_id: str, queue: Any) -> None:
+        self.flush_calls.append(queue)
 
 
 def _terminal_request(
@@ -174,6 +178,22 @@ def test_terminal_stale_reconnect_without_output_resyncs_idempotently(
         written = _written_events(fake_stream.instances[-1])
         assert [event["type"] for event in written] == ["terminal.resync_required"]
         assert "id" not in written[0]
+
+
+def test_terminal_stream_flushes_pending_resync_after_drain(
+    monkeypatch: pytest.MonkeyPatch, fake_stream: type[_FakeStreamResponse]
+) -> None:
+    # Overflow resync that could not queue behind a full subscriber
+    # queue is flushed by the stream loop after draining an event,
+    # exactly like the chat events stream.
+    manager = _FakeTerminalManager(
+        replay=[],
+        stale=False,
+        live=[_output_event("ev-live", "world")],
+    )
+    request = _terminal_request(monkeypatch, manager)
+    asyncio.run(terminal_handler.handle_ui_terminal_stream(request))
+    assert manager.flush_calls == [manager._queue]
 
 
 def test_terminal_prepare_disconnect_unsubscribes(
