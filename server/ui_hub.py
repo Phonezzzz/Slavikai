@@ -3189,13 +3189,19 @@ class UIHub:
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
-        appended, _ = await self._append_message(
-            session_id,
-            message,
-            lane=lane,
-            principal_id=principal_id,
-            expected_incarnation=expected_incarnation,
-        )
+        if expected_incarnation is None:
+            # Legacy unbound call shape: internal wrappers around
+            # _append_message (admission fencing in tests and
+            # runtime) keep their exact signature.
+            appended, _ = await self._append_message(session_id, message, lane=lane)
+        else:
+            appended, _ = await self._append_message(
+                session_id,
+                message,
+                lane=lane,
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
+            )
         return appended
 
     async def append_message_with_history(
