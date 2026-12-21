@@ -891,12 +891,35 @@ user/assistant сообщения на foreign successor с идентичной
 копией модели/workflow. Эффект, закоммиченный на захваченной
 инкарнации, докладывается own successor без successor-состояния
 и без приглашения дубля, foreign/absent на финальной записи —
-404. Тесты — `tests/test_incarnation_chat_send.py`. Честный
+404. Тесты — `tests/test_incarnation_chat_send.py`. Тот же класс
+закрыт для project command admission: handler захватывает
+owned-инкарнацию сразу после resolve, каждая hub-мутация/
+публикация пути команды (model override sync, status,
+append user/assistant, github approval decision, проекция
+step-status, activity publish) проверяет
+principal+incarnation атомарно под hub lock, snapshot-чтения
+(model/workflow/messages и свежие security/root/workflow для
+apply runtime состояния агента) sandwich-проверяются, а
+внешние эффекты (agent respond, github clone) перепроверяют
+её при admission: successor в окне получает typed отказ (409
+session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без successor-состояния в ответе),
+сохраняет сообщения, decision и status, agent и clone для
+него не запускаются, absent id не пересоздаётся — раньше
+stale project command запускал agent и писал user/assistant
+сообщения на foreign successor с идентичной копией модели,
+стирая его decision. Эффект, закоммиченный на захваченной
+инкарнации (ответ agent, clone/index, approval decision),
+докладывается own successor без successor-состояния и без
+приглашения дубля команды, foreign/absent на финальной
+записи — 404. Тесты —
+`tests/test_incarnation_project_command.py`. Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
-decision-answer/chat-send) и stale project command admission и
-approval-continue делегат к successor отдельным аудитом.
+decision-answer/chat-send/project-command) и
+approval-continue делегат к successor отдельным аудитом;
+UI-срезы — после merge #503.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым
