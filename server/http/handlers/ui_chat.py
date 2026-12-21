@@ -3296,6 +3296,64 @@ async def handle_ui_approval_continue(
     choice: str = "approve_once",
     request_cancellation: asyncio.Event | None = None,
     user_auth_choice: UserAuthChoice | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
+) -> dict[str, JSONValue]:
+    """Continue a paused approval, bound to the answered incarnation.
+
+    The decision handler captures the owned incarnation at
+    ownership and threads it in explicitly: the session id alone
+    does not name an incarnation, and import replace/merge-
+    overwrite (which takes no agent lock) can install a successor
+    carrying an identical mode/model/messages/decision copy in
+    any await window of this delegate. Every hub mutation and
+    publication below therefore verifies principal+incarnation
+    atomically under the hub lock, snapshot reads are sandwich-
+    checked, and external effects (agent creation, grants, rules,
+    the resume itself) recheck it at admission. A pre-commit
+    refusal starts, mutates and publishes nothing of the
+    successor and recreates no absent id; it answers through the
+    decision handler's final bound transition as 409
+    session_replaced for an own successor and 404
+    session_not_found for a foreign or absent one. An effect
+    already committed on the captured incarnation is reported
+    without successor state and without inviting a duplicate
+    answer; a foreign/absent successor at the final writes
+    answers 404 there.
+    """
+    try:
+        return await _handle_ui_approval_continue_impl(
+            request,
+            session_id=session_id,
+            resume_payload=resume_payload,
+            desktop_scope=desktop_scope,
+            choice=choice,
+            request_cancellation=request_cancellation,
+            user_auth_choice=user_auth_choice,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
+    except _IncarnationRefusal as refusal:
+        return {
+            "ok": False,
+            "error": (
+                "session_replaced" if refusal.response.status == 409 else "session_not_found"
+            ),
+            "resume_started": False,
+        }
+
+
+async def _handle_ui_approval_continue_impl(
+    request: web.Request,
+    *,
+    session_id: str,
+    resume_payload: dict[str, object],
+    desktop_scope: DesktopApprovalScope | None = None,
+    choice: str = "approve_once",
+    request_cancellation: asyncio.Event | None = None,
+    user_auth_choice: UserAuthChoice | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> dict[str, JSONValue]:
     def not_started(code: str) -> dict[str, JSONValue]:
         return {"ok": False, "error": code, "resume_started": False}
@@ -3305,24 +3363,79 @@ async def handle_ui_approval_continue(
     if not isinstance(identity, str) or not isinstance(parent, str):
         return not_started("approval_continuation_unavailable")
     hub: UIHub = request.app["ui_hub"]
-    workflow = await hub.get_session_workflow(session_id)
+    bound_principal_id = principal_id or _request_principal_id(request) or ""
+
+    async def _recheck() -> None:
+        """Refuse typed if the captured incarnation was replaced."""
+        if expected_incarnation is None:
+            return
+        current = await hub.capture_owned_session_incarnation(session_id, bound_principal_id)
+        if current is None:
+            raise _IncarnationRefusal(_session_not_found_response())
+        if current != expected_incarnation:
+            raise _IncarnationRefusal(_session_replaced_response())
+
+    async def _bound(awaitable: Awaitable[_BoundResult]) -> _BoundResult:
+        """Await an incarnation-bound hub mutation, typed refusal."""
+        try:
+            return await awaitable
+        except SessionReplacedError:
+            raise _IncarnationRefusal(_session_replaced_response()) from None
+        except KeyError:
+            raise _IncarnationRefusal(_session_not_found_response()) from None
+
+    async def _bound_committed(awaitable: Awaitable[object]) -> bool:
+        """Bound final write after the resume effect committed.
+
+        A successor refuses the write (nothing of it is mutated
+        or published, an absent id is not recreated) but not the
+        committed result: the decision handler reports it to an
+        own successor and answers a foreign/absent one 404 at
+        its final bound transition.
+        """
+        try:
+            await awaitable
+        except (SessionReplacedError, KeyError):
+            return False
+        return True
+
+    async def _sandwich(awaitable: Awaitable[_BoundResult]) -> _BoundResult:
+        """Read sandwich-checked against replacement (no leak)."""
+        try:
+            await _recheck()
+        except _IncarnationRefusal:
+            close = getattr(awaitable, "close", None)
+            if callable(close):
+                close()
+            raise
+        value = await awaitable
+        await _recheck()
+        return value
+
+    # Admission: the delegate was entered for the incarnation the
+    # decision handler captured at ownership; a successor already
+    # installed refuses before any snapshot lends itself.
+    await _recheck()
+    workflow = await _sandwich(hub.get_session_workflow(session_id))
     mode = resume_payload.get("execution_mode", "ask")
     if mode not in {"ask", "desktop", "auto"} or workflow.get("mode") != mode:
         return not_started("approval_continuation_unavailable")
-    selected = await hub.get_session_model(session_id)
+    selected = await _sandwich(hub.get_session_model(session_id))
     if selected != resume_payload.get("selected_model_snapshot"):
         return not_started("approval_continuation_unavailable")
-    messages = await hub.get_messages(session_id, lane="chat")
+    messages = await _sandwich(hub.get_messages(session_id, lane="chat"))
     if not any(
         message.get("message_id") == parent and message.get("role") == "user"
         for message in messages
     ):
         return not_started("approval_continuation_unavailable")
-    session_root = await _workspace_root_for_session(hub, session_id)
+    session_root = await _sandwich(_workspace_root_for_session(hub, session_id))
     if str(session_root) != resume_payload.get("workspace_root_snapshot"):
         return not_started("approval_continuation_unavailable")
     provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
-    agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
+    agent = await _sandwich(
+        provider.get_existing_for_current_task(_agent_scope(request, session_id))
+    )
     if agent is None:
         # After a real restart no Agent exists for this session yet. The decision
         # names a durable run, which is what it continues, so the scoped Agent is
@@ -3330,14 +3443,21 @@ async def handle_ui_approval_continue(
         durable_run_id = resume_payload.get("durable_run_id")
         if not isinstance(durable_run_id, str):
             return not_started("approval_continuation_unavailable")
-        restart_config = await cast(
-            RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]
-        ).resolve_main(session_id)
+        restart_config = await _sandwich(
+            cast(RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]).resolve_main(
+                session_id
+            )
+        )
         if restart_config is None:
             return not_started("approval_continuation_unavailable")
+        # Creating the scoped Agent is an external effect of the
+        # stale answer: admit it only on the captured incarnation,
+        # and refuse if a successor landed while it was created.
+        await _recheck()
         agent = await provider.get_for_current_task(
             _agent_scope(request, session_id), restart_config
         )
+        await _recheck()
     lock = _agent_lock_for_request(request, session_id)
     if lock.locked():
         return not_started("chat_generation_in_progress")
@@ -3350,7 +3470,21 @@ async def handle_ui_approval_continue(
     session_store = request.app["session_store"]
     persistent_store: DesktopPolicyStore = request.app["desktop_policy_store"]
     try:
-        generation = await registry.start(session_id=session_id, stream_id=stream_id)
+        if expected_incarnation is None:
+            generation = await registry.start(session_id=session_id, stream_id=stream_id)
+        else:
+            # Registration bound to the captured incarnation
+            # atomically under the shared hub/registry lock: a
+            # successor installed meanwhile gets no generation
+            # registered under its id by this stale continue.
+            generation = await _bound(
+                hub.run_if_incarnation_current(
+                    session_id,
+                    bound_principal_id,
+                    expected_incarnation,
+                    lambda: registry.start_now(session_id=session_id, stream_id=stream_id),
+                )
+            )
     except ChatGenerationAlreadyActive:
         return not_started("chat_generation_in_progress")
     # The try opens immediately after start: attach and the run-stop
@@ -3363,18 +3497,26 @@ async def handle_ui_approval_continue(
         # needs the same run binding as a normal send — the paused run's
         # identity is resumed, and the original send already detached its
         # sink — otherwise cancel answers no_bound_run and never stops it.
+        await _recheck()
         attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
         if callable(attach_run_sink):
             attach_run_sink(generation.run_binding)
         # Same supersede rule as a fresh send: this generation replaces the
         # previous run-stop settlement in the session workflow and bars a
         # late settlement of the previous generation from recording.
-        await hub.claim_run_stop_generation(session_id, generation.stream_id)
+        await _bound(
+            hub.claim_run_stop_generation(
+                session_id,
+                generation.stream_id,
+                principal_id=bound_principal_id,
+                expected_incarnation=expected_incarnation,
+            )
+        )
         async with lock:
-            current_workflow = await hub.get_session_workflow(session_id)
-            current_model = await hub.get_session_model(session_id)
-            current_root = await _workspace_root_for_session(hub, session_id)
-            current_messages = await hub.get_messages(session_id, lane="chat")
+            current_workflow = await _sandwich(hub.get_session_workflow(session_id))
+            current_model = await _sandwich(hub.get_session_model(session_id))
+            current_root = await _sandwich(_workspace_root_for_session(hub, session_id))
+            current_messages = await _sandwich(hub.get_messages(session_id, lane="chat"))
             current_users = [m for m in current_messages if m.get("role") == "user"]
             if (
                 current_workflow.get("mode") != mode
@@ -3399,7 +3541,7 @@ async def handle_ui_approval_continue(
                 if restart_run_id is None:
                     return not_started("approval_continuation_unavailable")
             resolver = cast(RuntimeModelResolverProtocol, request.app["runtime_model_resolver"])
-            selected_config = await resolver.resolve_main(session_id)
+            selected_config = await _sandwich(resolver.resolve_main(session_id))
             if selected_config is None:
                 return not_started("approval_continuation_unavailable")
             source = resume_payload.get("source_request")
@@ -3411,9 +3553,11 @@ async def handle_ui_approval_continue(
             expected_config = _inception_runtime_config_for_lane(selected_config, "chat")
             if source_web_search:
                 expected_config = replace(expected_config, web_search_enabled=True)
+            await _recheck()
             try:
                 _require_scoped_provider_access(request, selected_config.provider, selected_config)
                 await _validate_chatgpt_plan_grant(request, selected_config.provider)
+                await _recheck()
                 if restart_run_id is None:
                     agent.validate_chat_approval_model(
                         identity,
@@ -3432,10 +3576,10 @@ async def handle_ui_approval_continue(
             except (ChatApprovalUnavailable, ChatGPTPlanError, ValueError, PermissionError):
                 return not_started("approval_continuation_unavailable")
             resume_security = None
-            accepted_categories = await session_store.get_categories(scope)
+            accepted_categories = await _sandwich(session_store.get_categories(scope))
             if mode in {"ask", "auto"}:
-                resume_security = await _load_effective_session_security(
-                    hub=hub, session_id=session_id
+                resume_security = await _sandwich(
+                    _load_effective_session_security(hub=hub, session_id=session_id)
                 )
                 try:
                     if restart_run_id is None:
@@ -3448,9 +3592,24 @@ async def handle_ui_approval_continue(
                         )
                 except ChatApprovalUnavailable as exc:
                     return not_started(str(exc))
+            # Apply only snapshots read on the captured
+            # incarnation: refetching workflow/root/security by id
+            # here could lend a successor's state to this agent.
+            apply_security = resume_security
+            if apply_security is None:
+                apply_security = await _sandwich(
+                    _load_effective_session_security(hub=hub, session_id=session_id)
+                )
+            await _recheck()
             await _apply_agent_runtime_state(
-                agent=agent, hub=hub, session_id=session_id, security_snapshot=resume_security
+                agent=agent,
+                hub=hub,
+                session_id=session_id,
+                security_snapshot=apply_security,
+                workspace_root_snapshot=session_root,
+                workflow_snapshot=current_workflow,
             )
+            await _recheck()
             accepted_run: TaskRun | None = None
             if restart_run_id is not None:
                 # The run is named by its durable record; the store enforces
@@ -3514,23 +3673,50 @@ async def handle_ui_approval_continue(
                         subject_principal_id=principal_id,
                         description="Approved from Desktop UI",
                     )
+                    # Rule creation is a grant effect of the
+                    # answered decision: the synchronous stores
+                    # commit atomically with the incarnation
+                    # check under the hub lock, the async session
+                    # store is rechecked around and cleaned up by
+                    # the outer finally on refusal.
                     if choice == "always_allow":
-                        persistent_store.add_rule(created_rule)
+                        if expected_incarnation is None:
+                            persistent_store.add_rule(created_rule)
+                        else:
+                            await _bound(
+                                hub.run_if_incarnation_current(
+                                    session_id,
+                                    bound_principal_id,
+                                    expected_incarnation,
+                                    lambda: persistent_store.add_rule(created_rule),
+                                )
+                            )
                     elif choice == "approve_once":
-                        agent.add_chat_approval_rule(identity, created_rule)
+                        if expected_incarnation is None:
+                            agent.add_chat_approval_rule(identity, created_rule)
+                        else:
+                            await _bound(
+                                hub.run_if_incarnation_current(
+                                    session_id,
+                                    bound_principal_id,
+                                    expected_incarnation,
+                                    lambda: agent.add_chat_approval_rule(identity, created_rule),
+                                )
+                            )
                     else:
+                        await _recheck()
                         await session_store.add_desktop_rule(scope, created_rule)
+                        await _recheck()
                 # E02-T04 rework: актуальные Desktop rules перечитываются перед
                 # любым продолжением, включая «Готово»/retry ручного входа:
                 # явные ask/deny, добавленные во время паузы, действуют.
                 # Создание approval rule для user-auth по-прежнему пропускается.
-                agent.set_desktop_policy_context(
-                    await session_store.get_desktop_rules(scope), principal_id
-                )
+                desktop_rules = await _sandwich(session_store.get_desktop_rules(scope))
+                agent.set_desktop_policy_context(desktop_rules, principal_id)
             added_categories: set[ApprovalCategory] = set()
             try:
                 categories = set(accepted_categories)
-                current_categories = await session_store.get_categories(scope)
+                current_categories = await _sandwich(session_store.get_categories(scope))
                 if current_categories != accepted_categories:
                     return not_started("approval_continuation_unavailable")
                 if restart_run_id is not None and choice == "approve_session":
@@ -3547,8 +3733,11 @@ async def handle_ui_approval_continue(
                 ):
                     session_categories = set(agent.last_approval_request.required_categories)
                     added_categories = session_categories - categories
+                    await _recheck()
                     await session_store.approve(scope, session_categories)
+                    await _recheck()
                     categories.update(session_categories)
+                await _recheck()
                 agent.set_session_context(session_id, categories)
                 if restart_run_id is not None:
                     resume_call = partial(
@@ -3570,6 +3759,12 @@ async def handle_ui_approval_continue(
                         identity,
                         cancellation_token=generation.token,
                     )
+                # The resume itself is the committed effect:
+                # admit it only on the captured incarnation. A
+                # successor landing after this point receives no
+                # hub mutation or publication from the result
+                # (bound final writes below).
+                await _recheck()
                 with workspace_root_context(session_root):
                     worker = asyncio.create_task(asyncio.to_thread(resume_call))
                 try:
@@ -3593,8 +3788,21 @@ async def handle_ui_approval_continue(
                 if mode == "auto":
                     auto_state = _normalize_auto_state(getattr(agent, "last_auto_state", None))
                     if auto_state is not None:
-                        await hub.set_session_workflow(session_id, auto_state=auto_state)
-                    await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+                        await _bound_committed(
+                            hub.set_session_workflow(
+                                session_id,
+                                auto_state=auto_state,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=expected_incarnation,
+                            )
+                        )
+                    await _drain_auto_progress(
+                        hub=hub,
+                        session_id=session_id,
+                        agent=agent,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
                 result_recorded = True
                 submit_run = (
                     response.task_run
@@ -3710,18 +3918,45 @@ async def handle_ui_approval_continue(
                 # apply message.append immediately, so appending first
                 # would show the final and then a transient copy of it.
                 await _publish_chat_stream_from_text(
-                    hub, session_id=session_id, stream_id=stream_id, content=text, lane="chat"
-                )
-                await hub.append_message(
-                    session_id,
-                    hub.create_message(
-                        role="assistant", content=text, lane="chat", parent_user_message_id=parent
-                    ),
+                    hub,
+                    session_id=session_id,
+                    stream_id=stream_id,
+                    content=text,
                     lane="chat",
+                    principal_id=bound_principal_id,
+                    expected_incarnation=expected_incarnation,
                 )
-                await hub.set_session_output(session_id, text)
+                await _bound_committed(
+                    hub.append_message(
+                        session_id,
+                        hub.create_message(
+                            role="assistant",
+                            content=text,
+                            lane="chat",
+                            parent_user_message_id=parent,
+                        ),
+                        lane="chat",
+                        principal_id=bound_principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
+                )
+                await _bound_committed(
+                    hub.set_session_output(
+                        session_id,
+                        text,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
+                )
                 if next_decision is not None:
-                    await hub.set_session_decision(session_id, next_decision)
+                    await _bound_committed(
+                        hub.set_session_decision(
+                            session_id,
+                            next_decision,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=expected_incarnation,
+                        )
+                    )
                 result: dict[str, JSONValue] = {
                     "ok": result_recorded,
                     "source_endpoint": "chat.tool_continue",
@@ -3761,4 +3996,14 @@ async def handle_ui_approval_continue(
                     detach_run_sink()
             finally:
                 await registry.finish(generation)
-                await hub.publish_generation_snapshot(session_id)
+                # Bound snapshot: a successor installed meanwhile
+                # gets no generation publication from this stale
+                # continue, and an absent id is not recreated.
+                try:
+                    await hub.publish_generation_snapshot(
+                        session_id,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
+                except (SessionReplacedError, KeyError):
+                    pass

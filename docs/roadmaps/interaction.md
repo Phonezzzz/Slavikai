@@ -913,13 +913,41 @@ stale project command запускал agent и писал user/assistant
 докладывается own successor без successor-состояния и без
 приглашения дубля команды, foreign/absent на финальной
 записи — 404. Тесты —
-`tests/test_incarnation_project_command.py`. Честный
+`tests/test_incarnation_project_command.py`. Тот же класс
+закрыт для approval-continue делегата: decision handler
+передаёт делегату principal+incarnation, захваченные при
+ownership, делегат sandwich-проверяет snapshot-чтения
+(workflow/model/messages/root, agent lookup, resolver,
+categories/security/desktop-rules), каждая hub-мутация/
+публикация пути продолжения (claim run_stop, workflow/auto,
+stream publish, append assistant, output, next decision,
+generation snapshot) проверяет principal+incarnation
+атомарно под hub lock, регистрация генерации — атомарно под
+shared hub/registry lock, синхронные гранты (persistent и
+once desktop rules) коммитятся внутри той же lock-секции, а
+внешние эффекты (создание агента, session grant/rules,
+apply runtime состояния из snapshot, сам resume
+approval/user-auth) перепроверяют её при admission:
+successor в окне получает typed отказ (409
+session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без successor-состояния в ответе),
+сохраняет сообщения, decision и output, resume для него не
+запускается, absent id не пересоздаётся — раньше stale
+continue запускал resume на own successor с идентичной
+копией и писал ему assistant/output при pending копии
+decision, foreign successor после in-lock проверок
+продолжался и мутировался до финального 404, а absent
+пересоздавался claim/append/output. Эффект, закоммиченный
+на захваченной инкарнации, докладывается own successor без
+successor-состояния и без приглашения дубля ответа,
+foreign/absent на финальной записи — 404. Тесты —
+`tests/test_incarnation_approval_continue.py`. Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
-decision-answer/chat-send/project-command) и
-approval-continue делегат к successor отдельным аудитом;
-UI-срезы — после merge #503.
+decision-answer/chat-send/project-command/
+approval-continue) отдельным аудитом; UI-срезы — после
+merge #503.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

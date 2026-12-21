@@ -808,6 +808,7 @@ async def _complete_ui_decision(
                     choice=choice,
                     scope=desktop_scope,
                 )
+                await _recheck()
             return await handle_ui_approval_continue(
                 request,
                 session_id=session_id,
@@ -815,6 +816,8 @@ async def _complete_ui_decision(
                 desktop_scope=desktop_scope,
                 choice=choice,
                 request_cancellation=request_cancellation,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
             )
         if source_endpoint in {"chat.send", "workspace.send", "auto.run"}:
             return {
@@ -2189,6 +2192,8 @@ async def _complete_ui_decision(
             choice=choice,
             request_cancellation=request_cancellation,
             user_auth_choice="done" if choice == "confirm" else "retry",
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
 
     async def _resolve_computer_commit_decision() -> dict[str, JSONValue]:
