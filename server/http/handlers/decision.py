@@ -434,6 +434,27 @@ async def _complete_ui_decision(
             return {}
         return workflow
 
+    async def _read_decision_checked() -> dict[str, JSONValue] | None:
+        """Decision snapshot sandwich-checked against replacement.
+
+        A successor installed between a safe-workflow/snapshot
+        check and this read would otherwise lend its decision
+        packet to the stale answer; the recheck after the read
+        refuses typed instead.
+        """
+        await _recheck()
+        decision = await hub.get_session_decision(session_id)
+        await _recheck()
+        return decision
+
+    async def _safe_decision(
+        fallback: dict[str, JSONValue] | None,
+    ) -> dict[str, JSONValue] | None:
+        try:
+            return _normalize_ui_decision(await _read_decision_checked(), session_id=session_id)
+        except _IncarnationRefusal:
+            return fallback
+
     async def _safe_snapshot() -> tuple[dict[str, JSONValue], list[Any], Any]:
         """(workflow, messages, output) or empties once replaced."""
         try:
@@ -1856,10 +1877,7 @@ async def _complete_ui_decision(
         workflow = await _safe_workflow()
         latest_decision = normalized_latest
         if workflow:
-            latest_decision = _normalize_ui_decision(
-                await hub.get_session_decision(session_id),
-                session_id=session_id,
-            )
+            latest_decision = await _safe_decision(normalized_latest)
         return json_response(
             {
                 "ok": True,
@@ -1924,11 +1942,10 @@ async def _complete_ui_decision(
                     workflow_before.get("mode"), plan_before, task_before
                 )
                 if plan_before is None or task_before is None:
-                    await _recheck()
                     return _decision_mismatch_response(
                         expected_id=decision_id,
                         actual_decision=_normalize_ui_decision(
-                            await hub.get_session_decision(session_id), session_id=session_id
+                            await _read_decision_checked(), session_id=session_id
                         ),
                     )
                 step_id = task_before.get("current_step_id")
@@ -1965,7 +1982,7 @@ async def _complete_ui_decision(
                 if updated and isinstance(checkpoint_id, str):
                     # Пауза canonical loop (E01-T06) хранится отдельно от MWV.
                     get_plan_loop_checkpoints(request.app).take(checkpoint_id)
-                latest = rejected if updated else await hub.get_session_decision(session_id)
+                latest = rejected if updated else await _read_decision_checked()
         else:
             updated, latest = await _transition(expected_status="pending", next_decision=rejected)
         normalized_latest = _normalize_ui_decision(latest, session_id=session_id)
@@ -2461,11 +2478,9 @@ async def _complete_ui_decision(
             session_end_result_data["decision_persistence_failed"] = True
         updated_resolved = False
         try:
-            await _recheck()
+            latest_resolved = await _read_decision_checked()
         except _IncarnationRefusal:
             latest_resolved = None
-        else:
-            latest_resolved = await hub.get_session_decision(session_id)
 
     normalized_resolved = _normalize_ui_decision(latest_resolved, session_id=session_id)
     if final_refusal is not None:
@@ -2505,10 +2520,7 @@ async def _complete_ui_decision(
             workflow, messages, output = await _safe_snapshot()
             latest_decision = normalized_resolved
             if workflow:
-                latest_decision = _normalize_ui_decision(
-                    await hub.get_session_decision(session_id),
-                    session_id=session_id,
-                )
+                latest_decision = await _safe_decision(normalized_resolved)
             latest_status = latest_decision["status"] if latest_decision else "resolved"
             return json_response(
                 {
