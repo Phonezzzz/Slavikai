@@ -109,3 +109,46 @@ def test_deepseek_tool_arguments_reject_nan() -> None:
 
     with pytest.raises(RuntimeError, match="invalid tool arguments"):
         _parse_tool_arguments('{"amount": NaN}')
+
+
+def test_loads_strict_rejects_lone_surrogates() -> None:
+    for raw in (
+        '{"x": "\\ud800"}',
+        '{"x": "\\udfff"}',
+        '{"\\ud800": 1}',
+        '{"x": ["ok", "\\udc00"]}',
+        '"\\ud800"',
+    ):
+        with pytest.raises(json.JSONDecodeError):
+            loads_strict(raw)
+
+
+def test_loads_strict_lone_surrogate_error_carries_no_document() -> None:
+    with pytest.raises(json.JSONDecodeError) as exc_info:
+        loads_strict('{"secret_field": "\\ud800"}')
+    assert "secret_field" not in str(exc_info.value)
+
+
+def test_loads_strict_accepts_valid_surrogate_pair() -> None:
+    assert loads_strict('{"x": "\\ud83d\\ude00"}') == {"x": "\U0001f600"}
+
+
+def test_loads_strict_bounds_nesting_depth() -> None:
+    from llm.strict_json import MAX_JSON_DEPTH
+
+    ok = "[" * MAX_JSON_DEPTH + "1" + "]" * MAX_JSON_DEPTH
+    assert loads_strict(ok) is not None
+    too_deep = "[" * (MAX_JSON_DEPTH + 1) + "1" + "]" * (MAX_JSON_DEPTH + 1)
+    with pytest.raises(json.JSONDecodeError):
+        loads_strict(too_deep)
+    # Far beyond the parser recursion limit: still the typed error,
+    # never a bare RecursionError escaping provider error paths.
+    with pytest.raises(json.JSONDecodeError):
+        loads_strict("[" * 10000 + "1" + "]" * 10000)
+
+
+def test_deepseek_tool_arguments_reject_lone_surrogate() -> None:
+    from llm.deepseek_brain import _parse_tool_arguments
+
+    with pytest.raises(RuntimeError, match="invalid tool arguments"):
+        _parse_tool_arguments('{"path": "\\ud800"}')

@@ -674,6 +674,16 @@ JSON; ошибка по-прежнему JSONDecodeError без ключа и д
 memory config, ChatGPT plan, skills manifest, claim extraction)
 проверены: их float-поля уже finite/int-only, дублирующего
 механизма не вводилось. AC-15 открыт за Owner.
+Slice 118 (2026-12-21): тот же класс строгости для строк и глубины —
+`loads_strict` отклоняет lone surrogates (не Unicode scalar values;
+раньше принимались и ломали UTF-8 ре-сериализацию tool arguments и
+persisted memory вдали от границы парсинга) и вложенность глубже
+100 (та же граница, что у Interaction HTTP body parser; раньше
+глубина 10000 уходила голым RecursionError мимо типизированных
+error-путей провайдеров и memory). Валидная surrogate pair и
+глубина ровно 100 принимаются; ошибка по-прежнему JSONDecodeError
+без ключа и документа. Остальные strict-парсеры Intelligence в
+этом срезе не менялись. AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
+
+# Same bound the Interaction HTTP body parser applies: legitimate
+# provider/tool/memory payloads nest far shallower, and unbounded
+# nesting escapes typed error paths as RecursionError.
+MAX_JSON_DEPTH = 100
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class _DuplicateKeyError(ValueError):
@@ -10,6 +18,14 @@ class _DuplicateKeyError(ValueError):
 
 
 class _NonFiniteNumberError(ValueError):
+    pass
+
+
+class _LoneSurrogateError(ValueError):
+    pass
+
+
+class _TooDeepError(ValueError):
     pass
 
 
@@ -33,8 +49,29 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _validate_strings_and_depth(value: Any) -> None:
+    # Iterative: the parsed value may nest deeper than the Python
+    # recursion limit even though the C scanner produced it.
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, str):
+            if _LONE_SURROGATE.search(current):
+                raise _LoneSurrogateError
+        elif isinstance(current, dict):
+            if depth >= MAX_JSON_DEPTH:
+                raise _TooDeepError
+            for key, child in current.items():
+                stack.append((key, depth + 1))
+                stack.append((child, depth + 1))
+        elif isinstance(current, list):
+            if depth >= MAX_JSON_DEPTH:
+                raise _TooDeepError
+            stack.extend((child, depth + 1) for child in current)
+
+
 def loads_strict(raw: str | bytes | bytearray) -> Any:
-    """Parse JSON rejecting duplicate keys at every level.
+    """Parse JSON rejecting ambiguous or unrepresentable values.
 
     Duplicate keys are ambiguous: plain ``json.loads`` silently keeps the
     last value, so a duplicated ``content``/``usage``/tool-argument field
@@ -42,21 +79,31 @@ def loads_strict(raw: str | bytes | bytearray) -> Any:
     rejected too: ``NaN``/``Infinity`` are not JSON, and an overflowing
     literal such as ``1e999`` would silently become ``inf``; either would
     poison tool arguments, usage accounting or persisted memory values
-    and re-serialize as invalid JSON. The error is a ``JSONDecodeError``
-    (existing typed error paths keep working) and carries neither the key
-    name nor the document.
+    and re-serialize as invalid JSON. Lone surrogates are not Unicode
+    scalar values: accepted, they would crash UTF-8 re-serialization of
+    tool arguments or persisted memory far from the parse boundary.
+    Nesting deeper than ``MAX_JSON_DEPTH`` is rejected instead of
+    escaping as ``RecursionError``. The error is a ``JSONDecodeError``
+    (existing typed error paths keep working) and carries neither the
+    key name nor the document.
     """
     try:
-        return json.loads(
+        parsed = json.loads(
             raw,
             object_pairs_hook=_object_without_duplicates,
             parse_float=_finite_float,
             parse_constant=_reject_constant,
         )
+        _validate_strings_and_depth(parsed)
+        return parsed
     except _DuplicateKeyError:
         raise json.JSONDecodeError("duplicate JSON key", "", 0) from None
     except _NonFiniteNumberError:
         raise json.JSONDecodeError("non-finite JSON number", "", 0) from None
+    except _LoneSurrogateError:
+        raise json.JSONDecodeError("lone surrogate in JSON string", "", 0) from None
+    except (_TooDeepError, RecursionError):
+        raise json.JSONDecodeError("JSON nesting too deep", "", 0) from None
 
 
 def response_json_strict(response: Any) -> Any:
