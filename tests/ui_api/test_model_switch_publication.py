@@ -47,11 +47,11 @@ def test_catalog_cannot_switch_during_result_publication(monkeypatch, tmp_path, 
                 await release.wait()
             return await original_workflow(session_id, **kwargs)
 
-        async def decision(session_id, value):
+        async def decision(session_id, value, **kwargs):
             if surface in {"root", "git"} and isinstance(value, dict):
                 entered.set()
                 await release.wait()
-            return await original_decision(session_id, value)
+            return await original_decision(session_id, value, **kwargs)
 
         monkeypatch.setattr(hub, "append_message", append)
         monkeypatch.setattr(hub, "set_session_decision", decision)
@@ -160,11 +160,11 @@ def test_root_approval_packet_observes_waiting_plan_step(monkeypatch, tmp_path):
         original = hub.set_session_decision
         observed = []
 
-        async def packet(session_id, value):
+        async def packet(session_id, value, **kwargs):
             if isinstance(value, dict) and value.get("blocking"):
                 workflow = await hub.get_session_workflow(session_id)
                 observed.append(workflow["active_plan"]["steps"][0]["status"])
-            return await original(session_id, value)
+            return await original(session_id, value, **kwargs)
 
         monkeypatch.setattr(hub, "set_session_decision", packet)
         try:

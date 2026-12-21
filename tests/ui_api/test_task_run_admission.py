@@ -284,10 +284,10 @@ def test_context_change_before_admission_or_dispatch_prevents_model_call(
     monkeypatch.chdir(tmp_path)
     original = ui_chat._publish_agent_activity
 
-    async def change_context(hub, *, session_id, phase: str, detail):
+    async def change_context(hub, *, session_id, phase: str, detail, **kwargs):
         if phase == selected_phase:
             await hub.set_session_workflow(session_id, mode="auto")
-        await original(hub, session_id=session_id, phase=phase, detail=detail)
+        await original(hub, session_id=session_id, phase=phase, detail=detail, **kwargs)
 
     selected_phase = phase
     monkeypatch.setattr(ui_chat, "_publish_agent_activity", change_context)
@@ -512,18 +512,22 @@ def test_admission_snapshot_fences_security_and_early_history_mutation(
     publish = ui_chat._publish_agent_activity
     append = UIHub._append_message
 
-    async def change_security(hub, *, session_id, phase, detail):
+    async def change_security(hub, *, session_id, phase, detail, **kwargs):
         if enabled and phase == "context.prepared":
             if change == "tools":
                 await hub.set_session_tools_state(session_id, tools_state={"web": False})
             elif change == "policy":
                 await hub.set_session_policy(session_id, profile="yolo")
-        await publish(hub, session_id=session_id, phase=phase, detail=detail)
+        await publish(hub, session_id=session_id, phase=phase, detail=detail, **kwargs)
 
-    async def change_history(hub, session_id, message, *, lane="chat", expected_history=None):
+    async def change_history(
+        hub, session_id, message, *, lane="chat", expected_history=None, **kwargs
+    ):
         if enabled and change == "history" and message.get("role") == "user":
             await hub.delete_last_message_pair(session_id, lane=lane)
-        return await append(hub, session_id, message, lane=lane, expected_history=expected_history)
+        return await append(
+            hub, session_id, message, lane=lane, expected_history=expected_history, **kwargs
+        )
 
     monkeypatch.setattr(ui_chat, "_publish_agent_activity", change_security)
     monkeypatch.setattr(UIHub, "_append_message", change_history)

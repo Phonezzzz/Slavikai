@@ -465,11 +465,11 @@ def test_root_decision_and_model_change_are_serialized(monkeypatch, tmp_path):
         original_set, original_get = hub.set_session_decision, hub.get_session_decision
         lock = app["agent_provider"].lock_for(AgentScope(principal, session))
 
-        async def hold_decision(session_id, decision):
+        async def hold_decision(session_id, decision, **kwargs):
             if isinstance(decision, dict) and decision.get("blocking"):
                 entered.set()
                 await release_decision.wait()
-            await original_set(session_id, decision)
+            await original_set(session_id, decision, **kwargs)
 
         async def hold_setter_read(session_id):
             value = await original_get(session_id)

@@ -592,6 +592,7 @@ def test_cancel_first_question_while_waiting_for_lock_publishes_nothing(tmp_path
         client, sid, hub = await _setup(agent)
         registry = client.server.app["chat_cancellation_registry"]
         start = registry.start
+        start_now = registry.start_now
         started = asyncio.Event()
 
         async def mark_started(**kwargs):
@@ -599,7 +600,15 @@ def test_cancel_first_question_while_waiting_for_lock_publishes_nothing(tmp_path
             started.set()
             return generation
 
+        def mark_started_now(**kwargs):
+            # Bound end-session registration goes through start_now
+            # under the shared hub/registry lock.
+            generation = start_now(**kwargs)
+            started.set()
+            return generation
+
         monkeypatch.setattr(registry, "start", mark_started)
+        monkeypatch.setattr(registry, "start_now", mark_started_now)
         try:
             lock = client.server.app["agent_provider"].lock_for(AgentScope("static", sid))
             async with lock:

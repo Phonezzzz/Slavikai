@@ -1041,13 +1041,22 @@ def _capture_generations(client, monkeypatch) -> list:  # noqa: ANN001,ANN202
     registry = client.server.app["chat_cancellation_registry"]
     captured: list = []
     original_start = registry.start
+    original_start_now = registry.start_now
 
     async def capturing_start(*, session_id: str, stream_id: str):  # noqa: ANN202
         generation = await original_start(session_id=session_id, stream_id=stream_id)
         captured.append(generation)
         return generation
 
+    def capturing_start_now(*, session_id: str, stream_id: str):  # noqa: ANN202
+        # Bound chat send registration goes through start_now under
+        # the shared hub/registry lock (incarnation admission).
+        generation = original_start_now(session_id=session_id, stream_id=stream_id)
+        captured.append(generation)
+        return generation
+
     monkeypatch.setattr(registry, "start", capturing_start)
+    monkeypatch.setattr(registry, "start_now", capturing_start_now)
     return captured
 
 
@@ -1056,7 +1065,7 @@ def _fail_claim(client, monkeypatch):  # noqa: ANN001,ANN202
     hub = client.server.app["ui_hub"]
     original_claim = hub.claim_run_stop_generation
 
-    async def failing_claim(session_id: str, stream_id: str) -> None:
+    async def failing_claim(session_id: str, stream_id: str, **_kwargs: object) -> None:
         raise RuntimeError("sqlite write failed while clearing run_stop")
 
     monkeypatch.setattr(hub, "claim_run_stop_generation", failing_claim)
