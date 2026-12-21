@@ -884,7 +884,9 @@ successor в окне получает typed отказ (409 session_replaced
 своему, 404 session_not_found чужому/отсутствующему, без
 successor-состояния в ответе), сохраняет сообщения, decision и
 status, agent для него не запускается, absent id не
-пересоздаётся — раньше stale send запускал agent и писал
+пересоздаётся, durable run, admitted на захваченной
+инкарнации и отклонённый до dispatch, завершается aborted,
+а не остаётся running — раньше stale send запускал agent и писал
 user/assistant сообщения на foreign successor с идентичной
 копией модели/workflow. Эффект, закоммиченный на захваченной
 инкарнации, докладывается own successor без successor-состояния

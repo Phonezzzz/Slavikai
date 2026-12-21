@@ -2555,6 +2555,28 @@ async def _handle_ui_send_impl(
         # mutated or published, and the idempotency entry this
         # request created is aborted so the refusal itself records
         # nothing under the session id.
+        if admitted_run is not None:
+            # The durable run was admitted (and claimed RUNNING) on
+            # the captured incarnation, but the agent never
+            # dispatched: the incarnation it belongs to is gone, so
+            # it can never execute or be continued. Settle it
+            # terminally instead of leaving a RUNNING record for
+            # restart recovery and blocking a retry with the same
+            # Idempotency-Key as already admitted.
+            run_store = cast(TaskRunStore, request.app["task_run_store"])
+            try:
+                run_store.transition(
+                    admitted_run.scope,
+                    admitted_run.task_run_id,
+                    expected_version=admitted_run.version,
+                    state=RunState.ABORTED,
+                    authority=TransitionAuthority.RECOVERY,
+                    reason_code="session_replaced_before_dispatch",
+                )
+            except RunConflictError:
+                # Already moved on (terminal or claimed elsewhere):
+                # its recorded lifecycle stands.
+                pass
         await _abort_idempotency()
         return refusal.response
     except Exception:  # noqa: BLE001

@@ -195,6 +195,15 @@ def test_send_before_user_append_refuses_successors() -> None:
             assert payload["error"]["code"] == expected_code
             assert agent.respond_calls == 0
             _assert_successor_untouched(app, scenario)
+            # The durable run admitted on the captured incarnation
+            # is settled terminally, not left RUNNING for restart
+            # recovery: the agent never dispatched.
+            import sqlite3
+
+            store = app["task_run_store"]
+            with sqlite3.connect(store.path) as conn:
+                states = [row[0] for row in conn.execute("SELECT state FROM task_runs")]
+            assert states == ["aborted"], states
 
     asyncio.run(run())
 
