@@ -1707,16 +1707,20 @@ def test_ui_ask_stream_creates_real_network_approval(
 
                 admission_started = asyncio.Event()
                 admission_release = asyncio.Event()
-                registry = client.server.app["chat_cancellation_registry"]
-                original_start = registry.start
+                hub = client.server.app["ui_hub"]
+                original_claim = hub.claim_run_stop_generation
                 if admission == "http_cancel_before":
-
-                    async def paused_start(*, session_id, stream_id):
+                    # Bound approval-continue registration goes
+                    # through start_now under the shared hub/registry
+                    # lock (incarnation admission), so the pause
+                    # seam is the bound run-stop claim right after
+                    # registration, before the agent lock section.
+                    async def paused_claim(session_id, stream_id, **kwargs):
                         admission_started.set()
                         await admission_release.wait()
-                        return await original_start(session_id=session_id, stream_id=stream_id)
+                        return await original_claim(session_id, stream_id, **kwargs)
 
-                    monkeypatch.setattr(registry, "start", paused_start)
+                    monkeypatch.setattr(hub, "claim_run_stop_generation", paused_claim)
                 confirmation = asyncio.create_task(
                     client.post(
                         "/ui/api/decision/respond",
@@ -1744,7 +1748,7 @@ def test_ui_ask_stream_creates_real_network_approval(
                 if admission == "http_cancel_before":
                     assert current["status"] == "pending"
                     assert executions == []
-                    monkeypatch.setattr(registry, "start", original_start)
+                    monkeypatch.setattr(hub, "claim_run_stop_generation", original_claim)
                     retry = await client.post(
                         "/ui/api/decision/respond",
                         json={
@@ -1812,10 +1816,15 @@ def test_ui_ask_stream_creates_real_network_approval(
                 assert current["status"] == "pending"
                 return
             if admission.endswith("_race"):
-                original_start = cancellation_registry.start
+                # Bound approval-continue registration goes through
+                # start_now under the shared hub/registry lock, so
+                # the race lands at the bound run-stop claim right
+                # after registration, before the in-lock snapshot
+                # checks that must refuse it.
+                hub = client.server.app["ui_hub"]
+                original_claim = hub.claim_run_stop_generation
 
-                async def start_after_snapshot(*, session_id, stream_id):
-                    hub = client.server.app["ui_hub"]
+                async def claim_after_snapshot(session_id, stream_id, **kwargs):
                     if admission == "mode_race":
                         changed = await client.post(
                             "/ui/api/mode",
@@ -1829,9 +1838,9 @@ def test_ui_ask_stream_creates_real_network_approval(
                         await hub.set_workspace_root(session_id, str(alternate))
                     else:
                         await hub.set_session_model(session_id, "local", "changed-model")
-                    return await original_start(session_id=session_id, stream_id=stream_id)
+                    return await original_claim(session_id, stream_id, **kwargs)
 
-                monkeypatch.setattr(cancellation_registry, "start", start_after_snapshot)
+                monkeypatch.setattr(hub, "claim_run_stop_generation", claim_after_snapshot)
             approved = await client.post(
                 "/ui/api/decision/respond",
                 json={
