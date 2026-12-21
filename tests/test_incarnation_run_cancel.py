@@ -263,3 +263,54 @@ def test_chat_cancel_decision_branch_refuses_successor() -> None:
                 assert state.decision_packet == decision
 
     asyncio.run(run())
+
+
+def test_chat_cancel_cleanup_refusal_is_typed_not_generation_not_active() -> None:
+    """Successor installed during the decision-cancel cleanup: the
+    refusal answers typed session_replaced/session_not_found, not
+    the generic chat_generation_not_active 409."""
+
+    async def run() -> None:
+        decision = {
+            "id": "d-tool",
+            "status": "rejected",
+            "title": "tool approval",
+            "context": {
+                "source_endpoint": "chat.tool_continue",
+                "resume_payload": {"continuation_id": "cont-1"},
+            },
+        }
+        for scenario, expected_status, expected_code in SCENARIOS:
+            app = _make_app()
+            hub = app["ui_hub"]
+            await hub.get_or_create_session("s1", PRINCIPAL)
+            await hub.set_session_decision("s1", deepcopy(decision))
+            original = hub.transition_session_decision
+            done = [False]
+
+            async def scenario_then_transition(
+                *args: Any,
+                _scenario: Any = scenario,
+                _original: Any = original,
+                _done: Any = done,
+                _app: Any = app,
+                **kwargs: Any,
+            ) -> Any:
+                if not _done[0]:
+                    _done[0] = True
+                    await _scenario(_app, decision=deepcopy(decision))
+                return await _original(*args, **kwargs)
+
+            hub.transition_session_decision = scenario_then_transition
+            status, payload = await _request(app, "post", "/ui/api/chat/cancel", {})
+            assert status == expected_status, payload
+            assert payload["error"]["code"] == expected_code
+            state = hub._sessions.get("s1")
+            if scenario is _absent:
+                assert state is None
+            else:
+                assert state is not None
+                # No cleanup marker landed on the successor decision.
+                assert state.decision_packet == decision
+
+    asyncio.run(run())

@@ -2331,14 +2331,17 @@ async def _complete_decision_cancel_cleanup(
     decision: dict[str, JSONValue],
     principal_id: str,
     incarnation: str,
-) -> bool:
+) -> bool | web.Response:
     """Run (or finish) the tool-approval cancel cleanup; mark it done.
 
     Caller holds the provider lock for the session, so concurrent
     cancels and the decision endpoint serialize here. Returns True
     when the current decision is this same rejected decision with
     cleanup completed; False when the decision was replaced
-    meanwhile (the caller then keeps its 409). A cleanup or marker
+    meanwhile (the caller then keeps its 409); a typed refusal
+    response when the session incarnation was replaced meanwhile
+    (the caller answers it verbatim instead of a misleading
+    generation-not-active 409). A cleanup or marker
     failure propagates: the repeat cancel retries from the
     unmarked rejected decision instead of confirming a success
     that never happened. ``cancel_chat_approval`` is itself
@@ -2357,8 +2360,10 @@ async def _complete_decision_cancel_cleanup(
     # not tell them apart. Refuse before touching the agent; the
     # bound writes below stay the atomic gate for a successor
     # installed during the cleanup itself.
-    if await _incarnation_refusal(hub, session_id, principal_id, incarnation) is not None:
-        return False
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
     agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
     if agent is not None:
@@ -2366,12 +2371,17 @@ async def _complete_decision_cancel_cleanup(
         if payload.get("execution_mode") == "auto":
             auto_state = _normalize_auto_state(getattr(agent, "last_auto_state", None))
             if auto_state is not None:
-                await hub.set_session_workflow(
-                    session_id,
-                    auto_state=auto_state,
-                    principal_id=principal_id,
-                    expected_incarnation=incarnation,
-                )
+                try:
+                    await hub.set_session_workflow(
+                        session_id,
+                        auto_state=auto_state,
+                        principal_id=principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                except SessionReplacedError:
+                    return _session_replaced_response()
+                except KeyError:
+                    return _session_forbidden_response()
             if await _incarnation_refusal(hub, session_id, principal_id, incarnation) is None:
                 await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
     context = decision.get("context")
@@ -2388,9 +2398,13 @@ async def _complete_decision_cancel_cleanup(
             expected_incarnation=incarnation,
         )
     except SessionReplacedError:
-        return False
+        return _session_replaced_response()
     if updated:
         return True
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     current = await hub.get_session_decision(session_id)
     current_tool = _tool_continue_decision(current)
     return (
@@ -2588,7 +2602,8 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                             and current.get("status") == "rejected"
                             and current_tool is not None
                             and current_tool[0] == decision_id
-                            and await _complete_decision_cancel_cleanup(
+                        ):
+                            cleanup = await _complete_decision_cancel_cleanup(
                                 request,
                                 hub=hub,
                                 session_id=resolved_session_id,
@@ -2596,8 +2611,10 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                                 principal_id=principal_id,
                                 incarnation=incarnation,
                             )
-                        ):
-                            return _decision_cancel_response(resolved_session_id)
+                            if isinstance(cleanup, web.Response):
+                                return cleanup
+                            if cleanup:
+                                return _decision_cancel_response(resolved_session_id)
     if result is None:
         return error_response(
             status=409,
