@@ -648,11 +648,12 @@ approvals (обход санитизации import) и model override пред�
 инкарнации. SSE-подписчики уроненной сессии force-получают
 `session.resync_required` (reason `session_deleted`, без id — не
 replay-позиция) и стрим закрывается вместо orphan keep-alive;
-merge-overwrite подписчиков сохраняет. Внутренний реестр agent
-creation locks и model revisions ограничены при churn сессий (idle
-creation locks вытесняются, held/waited — никогда; run locks не
-вытесняются: они выдаются caller'ам, которые могут await до
-acquire, и вытеснение гонялось бы с держателем ссылки). Claim
+merge-overwrite подписчиков сохраняет. Agent creation locks —
+фиксированный stripe pool, model revisions ограничены при churn
+сессий (ни одна запись lock не удаляется, гонки с waiter'ами нет;
+run locks не вытесняются: они выдаются caller'ам, которые могут
+await до acquire, и вытеснение гонялось бы с держателем ссылки).
+Claim
 `identity.principal_isolation` v20 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,

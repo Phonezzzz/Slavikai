@@ -9,12 +9,12 @@ from llm.types import ModelConfig
 from server.observability import log_event
 
 DEFAULT_AGENT_RETIREMENT_TIMEOUT_SECONDS = 5.0
-# Lock registries are keyed by session scope and were never cleaned:
-# session churn grew them without bound. Idle locks (unlocked, no
-# waiters, no live agent for the scope) are evicted past this bound;
-# a held or waited-on lock is never evicted, so mutual exclusion for
-# live work is unchanged. Live sessions are capped far below this.
-MAX_AGENT_SCOPE_LOCKS = 2048
+# Creation locks are a fixed stripe pool keyed by scope hash: the
+# registry cannot grow under session churn, and no lock entry is
+# ever removed, so mutual exclusion cannot race a reference holder
+# or a waiter. A stripe collision only serializes two scopes'
+# brief synchronous creation sections.
+AGENT_CREATION_LOCK_STRIPES = 256
 logger = logging.getLogger("SlavikAI.AgentProvider")
 
 
@@ -77,7 +77,9 @@ class ScopedAgentProvider[T]:
         self._factory = factory
         self._agents: dict[AgentScope, _AgentEntry[T]] = {}
         self._locks: dict[AgentScope, asyncio.Lock] = {}
-        self._creation_locks: dict[AgentScope, asyncio.Lock] = {}
+        self._creation_locks: tuple[asyncio.Lock, ...] = tuple(
+            asyncio.Lock() for _ in range(AGENT_CREATION_LOCK_STRIPES)
+        )
         self._retirements: dict[asyncio.Task[None], _AgentEntry[T]] = {}
         self._retirement_timeout_seconds = retirement_timeout_seconds
         self._shared_entry: _AgentEntry[T] | None = None
@@ -174,9 +176,7 @@ class ScopedAgentProvider[T]:
         # acquiring, so evicting an idle one races a holder of the
         # reference: two tasks could hold different locks for one
         # scope. They stay registered for the process lifetime
-        # (one small lock per distinct scope ever seen); only the
-        # internal creation locks below are bounded, because their
-        # handout and acquire attempt never suspend in between.
+        # (one small lock per distinct scope ever seen).
         if self._shared_lock is not None:
             return self._shared_lock
         lock = self._locks.get(scope)
@@ -186,28 +186,7 @@ class ScopedAgentProvider[T]:
         return lock
 
     def _creation_lock_for(self, scope: AgentScope) -> asyncio.Lock:
-        lock = self._creation_locks.get(scope)
-        if lock is None:
-            self._evict_idle_locks(self._creation_locks)
-            lock = asyncio.Lock()
-            self._creation_locks[scope] = lock
-        return lock
-
-    def _evict_idle_locks(self, locks: dict[AgentScope, asyncio.Lock]) -> None:
-        # Creation locks only: every caller acquires immediately
-        # after handout without suspending, so an unlocked lock
-        # with no waiters has no reference holder about to acquire.
-        if len(locks) < MAX_AGENT_SCOPE_LOCKS:
-            return
-        for scope, lock in list(locks.items()):
-            if len(locks) < MAX_AGENT_SCOPE_LOCKS:
-                return
-            if scope in self._agents or lock.locked():
-                continue
-            waiters = getattr(lock, "_waiters", None)
-            if waiters:
-                continue
-            locks.pop(scope, None)
+        return self._creation_locks[hash(scope) % AGENT_CREATION_LOCK_STRIPES]
 
     async def release(self, scope: AgentScope) -> None:
         if self._shared_entry is not None:
