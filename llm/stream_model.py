@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from llm.content_text import message_content_to_text
+from llm.strict_json import loads_strict
 from llm.types import LLMResult, LLMUsage, ToolCall
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, ToolResult
@@ -244,7 +245,7 @@ def iter_openai_sse_events(
             yield from adapter.finish()
             return
         try:
-            parsed_json = json.loads(data_part)
+            parsed_json = loads_strict(data_part)
         except json.JSONDecodeError as exc:
             yield Error(
                 message=f"Некорректный JSON в потоке: {exc.msg}",
@@ -305,7 +306,7 @@ def _parse_tool_arguments(raw_arguments: str) -> dict[str, JSONValue]:
     if not raw_arguments.strip():
         return {}
     try:
-        parsed_json = json.loads(raw_arguments)
+        parsed_json = loads_strict(raw_arguments)
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"Некорректные JSON-аргументы потокового вызова инструмента: {exc.msg}"

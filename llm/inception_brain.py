@@ -17,6 +17,7 @@ from llm.cancellation import (
 from llm.content_text import message_to_text
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import StreamEvent, StreamTextMode, iter_openai_sse_events
+from llm.strict_json import response_json_strict
 from llm.types import (
     LLMResult,
     ModelConfig,
@@ -148,7 +149,7 @@ class InceptionBrain(Brain):
             ),
             provider="inception",
         )
-        data_json = response.json()
+        data_json = response_json_strict(response)
         if not isinstance(data_json, dict):
             raise RuntimeError("Некорректный ответ Inception.")
         data: dict[str, JSONValue] = data_json

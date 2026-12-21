@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
@@ -13,6 +12,7 @@ from llm.cancellation import GenerationCancelled, cancellation_requested, outcom
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.provider_http import post_stream_lines
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, ToolCallCompleted, Usage
+from llm.strict_json import loads_strict, response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec, is_chatgpt_plan_provider
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, LLMMessage
@@ -159,7 +159,7 @@ def _http_error(response: requests.Response | None) -> ChatGPTPlanError:
     header = response.headers.get("x-request-id", "")
     request_id = header if _REQUEST_ID.fullmatch(header) else None
     try:
-        body = response.json()
+        body = response_json_strict(response)
     except ValueError:
         body = None
     error = body.get("error") if isinstance(body, dict) else None
@@ -189,7 +189,7 @@ def _response_events(lines: Iterator[str]) -> Iterator[dict[str, JSONValue]]:
                 raise _protocol_error()
             data.append(value)
         elif not line and data:
-            event = json.loads("\n".join(data))
+            event = loads_strict("\n".join(data))
             data.clear()
             size = 0
             if not isinstance(event, dict):
@@ -233,7 +233,7 @@ def _function_call(item: dict[str, JSONValue]) -> ToolCall:
         or item.get("status", "completed") != "completed"
     ):
         raise _protocol_error()
-    arguments = json.loads(raw)
+    arguments = loads_strict(raw)
     if not isinstance(arguments, dict):
         raise _protocol_error()
     return ToolCall(call_id, name, arguments, raw)

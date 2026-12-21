@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 import numpy as np
 import requests
 
+from llm.strict_json import response_json_strict
 from shared.models import JSONValue, VectorSearchResult
 from shared.sqlite import ThreadLocalSQLiteConnection
 
@@ -477,7 +478,7 @@ class VectorIndex:
         if response.status_code >= 400:
             message = response.text.strip() or f"HTTP {response.status_code}"
             try:
-                payload = response.json()
+                payload = response_json_strict(response)
             except Exception:  # noqa: BLE001
                 payload = None
             if isinstance(payload, dict):
@@ -491,7 +492,7 @@ class VectorIndex:
             )
 
         try:
-            payload = response.json()
+            payload = response_json_strict(response)
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"OpenAI embeddings JSON parse failed: {exc}") from exc
 

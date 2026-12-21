@@ -17,6 +17,7 @@ from llm.cancellation import (
 from llm.content_text import message_to_text
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import StreamEvent, iter_openai_sse_events
+from llm.strict_json import response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolSpec
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, LLMMessage
@@ -121,7 +122,7 @@ class OpenRouterBrain(Brain):
             ),
             provider="openrouter",
         )
-        data_json = response.json()
+        data_json = response_json_strict(response)
         if not isinstance(data_json, dict):
             raise RuntimeError("Некорректный ответ OpenRouter.")
         data: dict[str, JSONValue] = data_json

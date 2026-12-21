@@ -647,6 +647,13 @@ load и build_manifest --check drift) и в LLM claim extraction
 или stable_key/confidence мог тихо заменить используемое
 значение); manifest-ошибки типизированы SkillManifestError,
 LLM-путь сохраняет deterministic fallback.
+Slice 115 (2026-12-21): тот же класс на границах ответов провайдеров —
+duplicate JSON-ключи в sync-ответах всех brain-ов, SSE-событиях,
+строках tool arguments и ответе embeddings отклоняются вместо
+молчаливого last-wins (дубль content/usage/tool-аргумента мог тихо
+заменить используемое значение) через общий llm/strict_json;
+ошибка — JSONDecodeError без ключа и документа, существующие
+типизированные error-пути сохранены.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

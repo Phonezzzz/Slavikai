@@ -17,6 +17,7 @@ from llm.cancellation import (
 from llm.content_text import message_to_text
 from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import StreamEvent, iter_openai_sse_events
+from llm.strict_json import loads_strict, response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, LLMMessage
@@ -32,7 +33,7 @@ def _parse_tool_arguments(value: JSONValue) -> dict[str, JSONValue]:
     if not isinstance(value, str) or not value.strip():
         raise RuntimeError("invalid tool arguments")
     try:
-        parsed = json.loads(value)
+        parsed = loads_strict(value)
     except json.JSONDecodeError as exc:
         raise RuntimeError("invalid tool arguments") from exc
     if not isinstance(parsed, dict):
@@ -214,7 +215,7 @@ class DeepSeekBrain(Brain):
             ),
             provider="deepseek",
         )
-        data_json = response.json()
+        data_json = response_json_strict(response)
         if not isinstance(data_json, dict):
             raise RuntimeError("Некорректный ответ DeepSeek API.")
         data: dict[str, JSONValue] = data_json

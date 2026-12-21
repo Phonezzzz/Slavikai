@@ -27,6 +27,7 @@ from llm.stream_model import (
     iter_openai_sse_events,
     stream_events_from_result,
 )
+from llm.strict_json import loads_strict, response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec, is_custom_provider_id
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, LLMMessage
@@ -93,7 +94,7 @@ def _parse_tool_arguments(value: JSONValue) -> dict[str, JSONValue]:
     if not isinstance(value, str) or not value.strip():
         raise ChatResponseError("invalid tool arguments")
     try:
-        parsed = json.loads(value)
+        parsed = loads_strict(value)
     except json.JSONDecodeError as exc:
         raise ChatResponseError("invalid tool arguments") from exc
     if not isinstance(parsed, dict):
@@ -239,7 +240,7 @@ class LocalHttpBrain(Brain):
             return response
 
         response = request_with_retry(send_request, provider=cfg.provider)
-        return _parse_chat_result(response.json())
+        return _parse_chat_result(response_json_strict(response))
 
     def _build_chat_payload(
         self,
@@ -395,7 +396,7 @@ class LocalHttpBrain(Brain):
             cancellation_token=cancellation_token,
             max_attempts=max_attempts,
         )
-        return _parse_chat_result(response.json())
+        return _parse_chat_result(response_json_strict(response))
 
     def _inject_system(self, messages: list[LLMMessage], config: ModelConfig) -> list[LLMMessage]:
         system_messages: list[LLMMessage] = []
