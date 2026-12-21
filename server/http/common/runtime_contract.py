@@ -490,11 +490,11 @@ async def _sync_session_runtime_override(
         # and the override write are one hub-lock section. The
         # model write itself is a no-op -- equality was just
         # verified -- it is the atomic incarnation gate.
-        incarnation = (
-            await hub.capture_owned_session_incarnation(session_id, principal_id)
-            if principal_id is not None
-            else None
-        )
+        # A missing principal reads as the legacy principal,
+        # exactly like the /v1 first-model persistence: the hub
+        # normalizes "" to it, and a foreign successor still
+        # captures None and refuses below.
+        incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id or "")
         if incarnation is None:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
         try:
@@ -502,7 +502,7 @@ async def _sync_session_runtime_override(
                 session_id,
                 provider,
                 model_id,
-                principal_id=principal_id,
+                principal_id=principal_id or "",
                 expected_incarnation=incarnation,
                 on_commit=lambda: store.set_session_override_now(session_id, main_config),
             )
