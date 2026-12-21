@@ -416,6 +416,7 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
         successor_ready = asyncio.Event()
         successor_hold = asyncio.Event()
         successor: dict[str, object] = {}
+        successor_errors: list[Exception] = []
 
         async def successor_task() -> None:
             try:
@@ -424,8 +425,8 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
                 await app["runtime_model_state"].set_session_override(
                     session_id, ModelConfig(provider="xai", model="successor")
                 )
-            except BaseException as exc:  # noqa: BLE001 - re-raised below
-                successor["error"] = exc
+            except Exception as exc:  # noqa: BLE001 - re-raised below
+                successor_errors.append(exc)
             finally:
                 successor_ready.set()
             await successor_hold.wait()
@@ -441,9 +442,8 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
             await hub.get_or_create_session(session_id, "local_unauth")
             successor["task"] = asyncio.create_task(successor_task())
             await asyncio.wait_for(successor_ready.wait(), timeout=10)
-            error = successor.get("error")
-            if isinstance(error, BaseException):
-                raise error
+            if successor_errors:
+                raise successor_errors[0]
             return deleted
 
         hub.delete_session = delete_then_recreate
