@@ -434,10 +434,24 @@ async def _apply_agent_runtime_state(
         snapshot_workflow = workflow_snapshot
 
         class _WorkflowSnapshotHub:
+            """Snapshot workflow, everything else delegates.
+
+            The loaders above receive this view as their hub;
+            without delegation a loader that does need the real
+            hub (no security/root snapshot supplied) would hit
+            AttributeError on the cast.
+            """
+
+            def __init__(self, original_hub: UIHub) -> None:
+                self._hub = original_hub
+
             async def get_session_workflow(self, _session_id: str) -> dict[str, JSONValue]:
                 return snapshot_workflow
 
-        effective_hub = cast(UIHub, _WorkflowSnapshotHub())
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._hub, name)
+
+        effective_hub = cast(UIHub, _WorkflowSnapshotHub(hub))
 
     return await _workflow_runtime.apply_agent_runtime_state(
         agent=agent,

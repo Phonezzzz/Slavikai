@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TypedDict
 
 from aiohttp import web
 
@@ -58,6 +59,13 @@ async def _active_generation_payload(
         "stream_id": snapshot["stream_id"],
         "cancelling": snapshot["cancelling"],
     }
+
+
+class _ModeWorkflowArgs(TypedDict, total=False):
+    mode: str
+    active_plan: dict[str, JSONValue] | None
+    active_task: dict[str, JSONValue] | None
+    auto_state: dict[str, JSONValue] | None
 
 
 def _session_replaced_response() -> web.Response:
@@ -343,7 +351,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                 hub=hub, session_id=session_id
             )
             workspace_root_snapshot = await _workspace_root_for_session(hub, session_id)
-        workflow_kwargs: dict[str, object] = {}
+        workflow_kwargs: _ModeWorkflowArgs = {}
         if next_mode == "ask":
             workflow_kwargs = {"mode": "ask", "active_task": None}
         elif next_mode == "auto":
@@ -364,7 +372,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                 principal_id=principal_id,
                 expected_incarnation=incarnation,
                 on_commit=_cancel_generation_now if leaving_desktop else None,
-                **workflow_kwargs,  # type: ignore[arg-type]
+                **workflow_kwargs,
             )
         except SessionReplacedError:
             return _session_replaced_response()
