@@ -259,6 +259,18 @@ class TerminalTool:
                     except TimeoutError:
                         process.kill()
                         await asyncio.to_thread(process.wait)
+                # The wait loop owns the status transition and the
+                # closed/exited event; settle it before confirming
+                # the close, or require_snapshot/delete can report
+                # a stale "running" for a dead process.
+                wait_task = state.wait_task
+                if (
+                    wait_task is not None
+                    and wait_task is not asyncio.current_task()
+                    and not wait_task.done()
+                ):
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(wait_task), timeout=2)
             finally:
                 if process is not None and process.poll() is None:
                     # Cancelled mid-kill: release ownership so a

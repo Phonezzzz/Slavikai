@@ -327,3 +327,24 @@ def test_scheduled_agent_release_does_not_retire_successor() -> None:
         await provider.close()
 
     asyncio.run(run())
+
+
+def test_terminal_close_settles_wait_loop_status() -> None:
+    """Gemini finding on the third HEAD: close must not return a
+    stale "running" snapshot while the wait loop that owns the
+    status transition has not run yet."""
+
+    async def run() -> None:
+        manager = TerminalTool()
+        state = _terminal_state("s1", "t1")
+        manager._states["s1"] = state
+
+        async def wait_loop() -> None:
+            await asyncio.sleep(0.05)
+            state.status = "closed"
+
+        state.wait_task = asyncio.create_task(wait_loop())
+        snapshot = await manager.close("s1")
+        assert snapshot["status"] == "closed"
+
+    asyncio.run(run())
