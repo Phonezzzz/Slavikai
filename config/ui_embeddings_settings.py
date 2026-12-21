@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +7,7 @@ from typing import Final, Literal, cast
 
 from config.api_keys import DEFAULT_API_KEYS_PATH, load_api_keys
 from config.private_json import write_private_json
+from llm.strict_json import loads_strict
 
 EmbeddingsProvider = Literal["local", "openai"]
 
@@ -30,7 +30,13 @@ def _load_ui_settings_blob(path: Path = DEFAULT_UI_SETTINGS_PATH) -> dict[str, o
     if not path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # Strict: a duplicated provider key must not silently switch
+        # embeddings from local to a remote provider (last-wins);
+        # rejection degrades to the local defaults below.
+        raw = loads_strict(
+            path.read_text(encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate ui settings key",
+        )
     except Exception:  # noqa: BLE001
         return {}
     if not isinstance(raw, dict):

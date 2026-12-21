@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.private_json import write_private_json
+from llm.strict_json import loads_strict
 from shared.sandbox import SandboxViolationError, normalize_shell_sandbox_root
 
 DEFAULT_SHELL_CONFIG_PATH = Path("config/shell_config.json")
@@ -39,7 +39,12 @@ def load_shell_config(path: Path | None = None) -> ShellConfig:
     if not cfg_path.exists():
         return ShellConfig()
     try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        # Strict: a duplicated allowed_commands/sandbox_root key
+        # must not silently widen the shell sandbox (last-wins).
+        data = loads_strict(
+            cfg_path.read_text(encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate shell config key",
+        )
         sandbox_root = str(data.get("sandbox_root", ShellConfig().sandbox_root))
         try:
             normalize_shell_sandbox_root(sandbox_root)

@@ -707,6 +707,16 @@ fingerprint кандидата) отклоняет alias bomb по расшир�
 catch. Тот же bare-ValueError (int за лимитом цифр, недекодируемые
 байты) в `loads_strict` — `JSONDecodeError`. Merge-key и
 recursive-anchor семантика сохранены. AC-15 открыт за Owner.
+Slice 121 (2026-12-21): strict-JSON доведён до оставшихся
+операторских config-загрузчиков (`http_server`, `shell`, `tools`,
+embeddings settings) — duplicate-ключи больше не перепривязывают
+сервер на 0.0.0.0, не расширяют shell sandbox, не выключают
+safe_mode и не переключают embeddings на remote provider молча
+(last-wins); UTF-8 BOM принимается как в model/memory config,
+surrogate/глубина остаются внутри существующих error-путей
+(embeddings деградируют в local defaults). Собственный blob-loader
+Interaction в `server/http/common/ui_settings.py` не тронут.
+AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

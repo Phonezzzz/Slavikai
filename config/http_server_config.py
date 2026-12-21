@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
 import re
 import urllib.parse
@@ -9,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from llm.strict_json import loads_strict
 from shared.identity import normalize_email
 
 DEFAULT_HOST = "127.0.0.1"
@@ -89,7 +89,13 @@ def load_http_server_config(path: Path = DEFAULT_PATH) -> HttpServerConfig:
     if not path.exists():
         return HttpServerConfig()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # Strict: a duplicated host/port key must not silently
+        # rebind the server (last-wins), and deep nesting or a lone
+        # surrogate must stay inside the RuntimeError below.
+        data = loads_strict(
+            path.read_text(encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate http_server config key",
+        )
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Ошибка чтения http_server.json: {exc}") from exc
     if not isinstance(data, dict):
