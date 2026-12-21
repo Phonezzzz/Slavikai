@@ -118,7 +118,11 @@ from server.http_api import (
 )
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PreferencesStore
-from server.ui_hub import MessageHistoryConflictError, SessionReplacedError, UIHub
+from server.ui_hub import (
+    MessageHistoryConflictError,
+    SessionReplacedError,
+    UIHub,
+)
 from shared.models import JSONValue, LLMMessage
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
