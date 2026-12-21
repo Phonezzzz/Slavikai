@@ -559,6 +559,15 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    # Bind to the incarnation resolve verified, before snapshot
+    # and body awaits: the plan id/hash/revision and workflow
+    # identity CASes below pass an imported successor carrying an
+    # identical approved plan, so admission, the decision
+    # publication, the task start and the decision cleanup are
+    # incarnation-bound at their commit points.
+    principal_id, incarnation, capture_error = await _capture_incarnation(request, hub, session_id)
+    if capture_error is not None:
+        return capture_error
     decision_model = await _resolve_runtime_main_for_session(request, session_id)
     workflow = await hub.get_session_workflow(session_id)
     # Decision this execute may clear on start: only the one present
@@ -604,6 +613,30 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="idempotency_key_required",
         )
+    execute_key: str = idempotency_key
+
+    async def _begin_refusal(state: str, fingerprint: str) -> web.Response | None:
+        # A successor installed around the idempotency begin must
+        # not receive a replay of the predecessor's result, an
+        # in-progress/conflict signal, or a fresh admission; a
+        # just-created entry is aborted so the refusal itself
+        # records nothing under the session id.
+        refusal = await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+        if refusal is not None and state == "execute":
+            await idempotency_store.abort(
+                endpoint="ui.plan.execute",
+                session_id=session_id,
+                key=execute_key,
+                fingerprint=fingerprint,
+            )
+        return refusal
+
+    if (
+        incarnation_refusal := await _incarnation_refusal(
+            hub, session_id, principal_id, incarnation
+        )
+    ) is not None:
+        return incarnation_refusal
     if mode == "act" and active_task is not None and active_task.get("status") == "running":
         running_act_fingerprint = fingerprint_json_payload(
             {
@@ -621,6 +654,10 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             key=idempotency_key,
             fingerprint=running_act_fingerprint,
         )
+        if (
+            incarnation_refusal := await _begin_refusal(state, running_act_fingerprint)
+        ) is not None:
+            return incarnation_refusal
         if state == "replay" and replay is not None:
             response = json_response(replay.payload, status=replay.status)
             response.headers[UI_SESSION_HEADER] = session_id
@@ -700,6 +737,8 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             key=idempotency_key,
             fingerprint=plan_fingerprint,
         )
+        if (incarnation_refusal := await _begin_refusal(state, plan_fingerprint)) is not None:
+            return incarnation_refusal
         if state == "replay" and replay is not None:
             response = json_response(replay.payload, status=replay.status)
             response.headers[UI_SESSION_HEADER] = session_id
@@ -725,6 +764,8 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             decision,
             decision_model,
             expected_workflow=workflow_identity_fields(workflow.get("mode"), plan, active_task),
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
         if decision_error is not None:
             await idempotency_store.abort(
@@ -794,6 +835,8 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         key=idempotency_key,
         fingerprint=act_fingerprint,
     )
+    if (incarnation_refusal := await _begin_refusal(state, act_fingerprint)) is not None:
+        return incarnation_refusal
     if state == "replay" and replay is not None:
         response = json_response(replay.payload, status=replay.status)
         response.headers[UI_SESSION_HEADER] = session_id
@@ -817,6 +860,18 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         "started_at": _utc_now_iso(),
         "updated_at": _utc_now_iso(),
     }
+    if (
+        incarnation_refusal := await _incarnation_refusal(
+            hub, session_id, principal_id, incarnation
+        )
+    ) is not None:
+        await idempotency_store.abort(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=act_fingerprint,
+        )
+        return incarnation_refusal
     workspace_root = await _workspace_root_for_session(hub, session_id)
     session_store = request.app["session_store"]
     approved_categories = sorted(
@@ -847,16 +902,33 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             code="plan_contract_invalid",
         )
     task["task_packet"] = _serialize_task_packet_payload(compiled_packet)
-    started, updated_workflow, start_error = await hub.start_plan_task_if_possible(
-        session_id,
-        expected_mode="act",
-        expected_plan_id=str(plan.get("plan_id")),
-        expected_plan_hash=str(plan.get("plan_hash")),
-        expected_plan_revision=actual_revision,
-        running_plan=running_plan,
-        task_payload=task,
-        next_mode="act",
-    )
+    try:
+        started, updated_workflow, start_error = await hub.start_plan_task_if_possible(
+            session_id,
+            expected_mode="act",
+            expected_plan_id=str(plan.get("plan_id")),
+            expected_plan_hash=str(plan.get("plan_hash")),
+            expected_plan_revision=actual_revision,
+            running_plan=running_plan,
+            task_payload=task,
+            next_mode="act",
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except (SessionReplacedError, KeyError):
+        await idempotency_store.abort(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=act_fingerprint,
+        )
+        if (
+            incarnation_refusal := await _incarnation_refusal(
+                hub, session_id, principal_id, incarnation
+            )
+        ) is not None:
+            return incarnation_refusal
+        return _session_not_found_response()
     if not started:
         await idempotency_store.abort(
             endpoint="ui.plan.execute",
@@ -903,13 +975,21 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
     snapshot_decision_status = (
         decision_snapshot.get("status") if decision_snapshot is not None else None
     )
-    cleared = await hub.clear_session_decision_if_current(
-        session_id,
-        expected_id=snapshot_decision_id if isinstance(snapshot_decision_id, str) else None,
-        expected_status=(
-            snapshot_decision_status if isinstance(snapshot_decision_status, str) else None
-        ),
-    )
+    try:
+        cleared = await hub.clear_session_decision_if_current(
+            session_id,
+            expected_id=snapshot_decision_id if isinstance(snapshot_decision_id, str) else None,
+            expected_status=(
+                snapshot_decision_status if isinstance(snapshot_decision_status, str) else None
+            ),
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except (SessionReplacedError, KeyError):
+        # The task start already committed on the captured
+        # incarnation; a successor installed since keeps its
+        # decision untouched.
+        cleared = False
     if not cleared:
         # The snapshot decision was replaced meanwhile (e.g. a
         # waiting-approval decision published after the snapshot):
@@ -919,7 +999,11 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         pass
     plan_id_raw = task.get("plan_id")
     task_id_raw = task.get("task_id")
-    if isinstance(plan_id_raw, str) and isinstance(task_id_raw, str):
+    if (
+        isinstance(plan_id_raw, str)
+        and isinstance(task_id_raw, str)
+        and await _incarnation_refusal(hub, session_id, principal_id, incarnation) is None
+    ):
         asyncio.create_task(
             _run_plan_runner(
                 app=request.app,

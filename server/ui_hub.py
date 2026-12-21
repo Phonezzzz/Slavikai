@@ -2451,6 +2451,8 @@ class UIHub:
         running_plan: dict[str, JSONValue],
         task_payload: dict[str, JSONValue],
         next_mode: str = "act",
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[bool, dict[str, JSONValue], str | None]:
         event: dict[str, JSONValue] | None = None
         subscribers: list[_SubscriberState] = []
@@ -2459,7 +2461,16 @@ class UIHub:
         cancelled = False
         payload: dict[str, JSONValue] | None = None
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # The plan id/hash/revision CAS alone would start an
+            # imported successor carrying an identical approved
+            # plan copy; the incarnation binding refuses it typed
+            # (same principal) or as missing (foreign/absent, no
+            # oracle) before any workflow payload is built.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if expected_incarnation is not None and state is None:
+                raise KeyError("session not found")
             if state is None:
                 payload = {
                     "session_id": session_id,
@@ -3795,6 +3806,8 @@ class UIHub:
         decision: dict[str, JSONValue] | None,
         *,
         expected_workflow: Mapping[str, JSONValue],
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> bool:
         """Publish a decision iff the workflow identity still holds.
 
@@ -3805,7 +3818,11 @@ class UIHub:
         displace. Check and write share the hub lock.
         """
         return await self._set_session_decision(
-            session_id, decision, expected_workflow=expected_workflow
+            session_id,
+            decision,
+            expected_workflow=expected_workflow,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
 
     async def _set_session_decision(

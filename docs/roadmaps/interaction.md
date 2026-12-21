@@ -829,10 +829,24 @@ session_replaced своему, 404 session_not_found
 сохраняет генерацию, план, decision и workflow facts — раньше
 stale plan cancel отменял approved план foreign successor, а
 stale unnamed chat cancel останавливал генерацию под id.
-Тесты — `tests/test_incarnation_run_cancel.py`. Честный
-остаток класса: прочие id-адресованные мутации вне
-перечисленных (title/folder/delete-last/delete/model/policy/
-workflow/status-state/run-cancel), plan execute, decision-
+Тесты — `tests/test_incarnation_run_cancel.py`. Тот же класс
+закрыт для plan execute admission: handler захватывает
+owned-инкарнацию после resolve до snapshot/body await, recheck
+вокруг idempotency begin (отказ abort-ит только что созданную
+запись и не отвечает replay/in-progress/conflict сигналом
+предшественника), plan-mode публикация decision и act-старт
+задачи проверяют principal+incarnation атомарно под hub lock,
+cleanup snapshot-decision и запуск runner после commit старта
+привязаны так же: successor в окне получает typed отказ (409
+session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без workflow successor в ответе) и
+сохраняет план, задачу и decision — раньше stale execute
+запускал идентичный approved план foreign successor, а
+plan-mode execute заменял его decision. Тесты —
+`tests/test_incarnation_plan_execute.py`. Честный остаток
+класса: прочие id-адресованные мутации вне перечисленных
+(title/folder/delete-last/delete/model/policy/
+workflow/status-state/run-cancel/plan-execute), decision-
 answer admission и stale chat send/project run admission к
 successor отдельным аудитом.
 

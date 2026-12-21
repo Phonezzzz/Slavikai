@@ -519,6 +519,8 @@ async def _set_model_bound_decision(
     decision: dict[str, JSONValue] | None,
     expected_model: ModelConfig | None,
     expected_workflow: Mapping[str, JSONValue] | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> web.Response | None:
     """Публикует decision атомарно относительно scoped смены модели."""
     hub = cast(UIHub, request.app["ui_hub"])
@@ -526,6 +528,26 @@ async def _set_model_bound_decision(
         ownership_error = await _ensure_session_owned(request, hub, session_id)
         if ownership_error is not None:
             return ownership_error
+        if expected_incarnation is not None:
+            # Ownership alone passes a same-principal successor;
+            # the workflow-identity CAS below would publish onto
+            # an imported copy. Refuse typed before any snapshot
+            # read lends the successor's workflow to the answer.
+            current = await hub.capture_owned_session_incarnation(session_id, principal_id or "")
+            if current is None:
+                return _error_response(
+                    status=404,
+                    message="Session not found.",
+                    error_type="invalid_request_error",
+                    code="session_not_found",
+                )
+            if current != expected_incarnation:
+                return _error_response(
+                    status=409,
+                    message="Session was replaced by a newer incarnation.",
+                    error_type="invalid_request_error",
+                    code="session_replaced",
+                )
         if await _resolve_runtime_main_for_session(request, session_id) != expected_model:
             return _error_response(
                 status=409,
@@ -558,9 +580,28 @@ async def _set_model_bound_decision(
             # identity, so a refused publication leaves no
             # waiting_approval mark on the execution that replaced
             # the snapshot.
-            published = await hub.set_session_decision_if_workflow_current(
-                session_id, decision, expected_workflow=expected_workflow
-            )
+            try:
+                published = await hub.set_session_decision_if_workflow_current(
+                    session_id,
+                    decision,
+                    expected_workflow=expected_workflow,
+                    principal_id=principal_id,
+                    expected_incarnation=expected_incarnation,
+                )
+            except SessionReplacedError:
+                return _error_response(
+                    status=409,
+                    message="Session was replaced by a newer incarnation.",
+                    error_type="invalid_request_error",
+                    code="session_replaced",
+                )
+            except KeyError:
+                return _error_response(
+                    status=404,
+                    message="Session not found.",
+                    error_type="invalid_request_error",
+                    code="session_not_found",
+                )
             if not published:
                 return _error_response(
                     status=409,
