@@ -64,8 +64,28 @@ def load_manifest(
         _rebuild_manifest(manifest_path)
     if not manifest_path.exists():
         raise SkillManifestError(f"Skills manifest not found: {manifest_path}")
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_object_without_duplicates,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        # Duplicate keys are ambiguous: a second "instructions"/"risk"
+        # must not silently replace the first (Slice 114, same class as
+        # Slice 107/110/112/113 strict-JSON boundaries).
+        raise SkillManifestError(f"Skills manifest is not valid JSON: {exc}") from exc
     return _parse_manifest(data)
+
+
+def _object_without_duplicates(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate manifest key: {key}")
+        result[key] = value
+    return result
 
 
 def _rebuild_manifest(manifest_path: Path) -> None:

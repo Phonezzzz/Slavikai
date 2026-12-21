@@ -174,8 +174,11 @@ class ClaimExtractor:
         payload: ClaimExtractionInput,
     ) -> list[Claim]:
         try:
-            parsed = json.loads(_strip_json_code_fence(raw))
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(
+                _strip_json_code_fence(raw),
+                object_pairs_hook=_object_without_duplicates,
+            )
+        except ValueError as exc:
             _LOGGER.warning("llm_claim_json_invalid: %s", exc)
             return []
         if not isinstance(parsed, list):
@@ -602,6 +605,19 @@ def _merge_claims(primary: list[Claim], enrichment: list[Claim]) -> list[Claim]:
             continue
         by_key[claim.stable_key] = claim
     return list(by_key.values())
+
+
+def _object_without_duplicates(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    # LLM output is untrusted: a duplicate "stable_key"/"confidence"/
+    # "value_json" must not silently replace the first value.
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate LLM claim key: {key}")
+        result[key] = value
+    return result
 
 
 def _strip_json_code_fence(raw: str) -> str:

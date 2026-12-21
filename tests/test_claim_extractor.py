@@ -196,6 +196,20 @@ def test_llm_duplicate_stable_key_first_wins() -> None:
     assert editor[0].value_json == {"value": "neovim"}
 
 
+def test_llm_duplicate_json_keys_rejected() -> None:
+    # Duplicate keys in untrusted LLM JSON must not last-wins replace
+    # stable_key/confidence; the whole LLM payload is dropped and only
+    # the deterministic fallback survives.
+    extractor = _llm_extractor(
+        '[{"claim_type":"ENVIRONMENT","stable_key":"environment:editor",'
+        '"stable_key":"environment:other",'
+        '"value_json":{"value":"neovim"},"summary_text":"editor",'
+        '"confidence":0.1,"confidence":0.99}]'
+    )
+    claims = extractor.extract(_payload("remember i use neovim"))
+    assert [claim.stable_key for claim in claims] == ["fact:i_use_neovim"]
+
+
 def test_extractor_config_rejects_negative_llm_cap() -> None:
     import pytest
 

@@ -88,8 +88,11 @@ def manifest_drift(path: Path, manifest: dict[str, object]) -> list[str]:
     if not path.exists():
         return [f"manifest missing: {path}"]
     try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        existing = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_object_without_duplicates,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return [f"manifest unreadable: {exc}"]
     if not isinstance(existing, dict):
         return ["manifest payload is not an object"]
@@ -115,6 +118,17 @@ def manifest_drift(path: Path, manifest: dict[str, object]) -> list[str]:
         if changed:
             drift.append(f"skill changed: {skill_id} ({', '.join(changed)})")
     return drift
+
+
+def _object_without_duplicates(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate manifest key: {key}")
+        result[key] = value
+    return result
 
 
 def _skills_by_id(raw: object) -> dict[str, dict[str, object]] | None:

@@ -640,6 +640,13 @@ credentials-хранилища и в upstream-ответах token/JWKS/discover
 отклоняются вместо молчаливого last-wins (дубль exp/alg или поля
 credential мог тихо заменить используемое значение); ошибки
 остаются типизированными, ключи и значения в них не попадают.
+Slice 114 (2026-12-21): тот же класс на оставшихся границах
+Intelligence — duplicate JSON-ключи в skills manifest (runtime
+load и build_manifest --check drift) и в LLM claim extraction
+отклоняются вместо молчаливого last-wins (дубль instructions/risk
+или stable_key/confidence мог тихо заменить используемое
+значение); manifest-ошибки типизированы SkillManifestError,
+LLM-путь сохраняет deterministic fallback.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

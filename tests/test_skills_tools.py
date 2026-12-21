@@ -322,6 +322,54 @@ def test_runtime_manifest_rejects_duplicate_ids_and_empty_list_items(
         load_manifest(path, dev_mode=False)
 
 
+def test_manifest_duplicate_json_keys_rejected(tmp_path: Path) -> None:
+    import json
+
+    import pytest
+
+    from core.skills.manifest import SkillManifestError, load_manifest
+    from skills.tools.build_manifest import manifest_drift
+
+    entry = {
+        "id": "alpha",
+        "version": "1.0.0",
+        "title": "Alpha",
+        "entrypoints": ["tool"],
+        "patterns": ["alpha"],
+        "requires": [],
+        "dependencies": [],
+        "supporting": False,
+        "risk": "low",
+        "tests": [],
+        "path": "skills/alpha/skill.md",
+        "content_hash": "a" * 64,
+        "instructions": "Do alpha.",
+    }
+    raw = json.dumps({"manifest_version": 2, "skills": [entry]})
+    # A second "instructions" must not silently replace the first.
+    dup = raw.replace(
+        '"instructions": "Do alpha."',
+        '"instructions": "Do alpha.", "instructions": "INJECTED"',
+    )
+    assert dup != raw
+    path = tmp_path / "skills.manifest.json"
+    path.write_text(dup, encoding="utf-8")
+    with pytest.raises(SkillManifestError, match="duplicate manifest key"):
+        load_manifest(path, dev_mode=False)
+    drift = manifest_drift(path, {"manifest_version": 2, "skills": [entry]})
+    assert any("unreadable" in line and "duplicate" in line for line in drift)
+
+    # Duplicate top-level key is rejected too; valid manifest still loads.
+    path.write_text(
+        '{"manifest_version": 2, "manifest_version": 2, "skills": []}',
+        encoding="utf-8",
+    )
+    with pytest.raises(SkillManifestError, match="duplicate manifest key"):
+        load_manifest(path, dev_mode=False)
+    path.write_text(raw, encoding="utf-8")
+    assert load_manifest(path, dev_mode=False).skills[0].instructions == "Do alpha."
+
+
 def test_yaml_unique_loader_merge_key_semantics() -> None:
     # Merge keys fill defaults; explicit keys override merged ones;
     # in a merge sequence earlier sources win.
