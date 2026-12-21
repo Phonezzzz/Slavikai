@@ -346,7 +346,12 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
         await response.prepare(request)
         try:
             replay_events, stale_last_event_id = await manager.get_events_since(
-                session_id, last_event_id=last_event_id
+                session_id,
+                last_event_id=last_event_id,
+                # A genuine cursorless connect replays the bounded
+                # buffer; an ambiguous (duplicated) cursor names no
+                # position and stays resync-only below.
+                from_start=last_event_id is None and not ambiguous_cursor,
             )
         except KeyError:
             # Session deleted after subscribe: the state is gone and
@@ -372,21 +377,27 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             if isinstance(replay_id, str) and replay_id:
                 replayed_event_ids.add(replay_id)
             await response.write(_encode_sse_event(replay_event))
-        if ambiguous_cursor or (stale_last_event_id and last_event_id is not None):
-            # The cursor fell out of the bounded event buffer: output
-            # between the cursor and now is not replayable. Say so
-            # explicitly instead of silently continuing from live
-            # events. The signal carries no id: it is not a replay
-            # position (the manager only knows buffer ids, so a
-            # fabricated cursor would resync-loop on reconnect). The
-            # client contract is to close the stream, refetch the
-            # snapshot, and reopen cursorless; live events after the
-            # signal carry real buffer ids again.
+        if ambiguous_cursor or stale_last_event_id:
+            # The cursor fell out of the bounded event buffer, or a
+            # cursorless replay started after evicted events: output
+            # before the replayed suffix is not replayable. Say so
+            # explicitly instead of silently continuing. The signal
+            # carries no id: it is not a replay position (the manager
+            # only knows buffer ids, so a fabricated cursor would
+            # resync-loop on reconnect). The client contract is to
+            # close the stream, refetch the snapshot, and reopen with
+            # the snapshot's last_event_id cursor (cursorless only
+            # when it is null); live events after the signal carry
+            # real buffer ids again.
             resync_event: dict[str, JSONValue] = {
                 "type": "terminal.resync_required",
                 "payload": {
                     "session_id": session_id,
-                    "reason": "last_event_id_stale",
+                    "reason": (
+                        "replay_truncated"
+                        if stale_last_event_id and last_event_id is None and not ambiguous_cursor
+                        else "last_event_id_stale"
+                    ),
                     "resync_only": True,
                 },
             }

@@ -91,7 +91,7 @@ class _FakeTerminalManager:
         return self._queue
 
     async def get_events_since(
-        self, session_id: str, *, last_event_id: str | None
+        self, session_id: str, *, last_event_id: str | None, from_start: bool = False
     ) -> tuple[list[dict[str, Any]], bool]:
         return list(self._replay), self._stale
 

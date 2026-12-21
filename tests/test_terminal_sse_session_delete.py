@@ -218,7 +218,7 @@ class _FakeTerminalManager:
         return self._queue
 
     async def get_events_since(
-        self, session_id: str, *, last_event_id: str | None
+        self, session_id: str, *, last_event_id: str | None, from_start: bool = False
     ) -> tuple[list[dict[str, Any]], bool]:
         if self._replay_error:
             raise KeyError("terminal not started")

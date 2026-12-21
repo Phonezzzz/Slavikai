@@ -85,6 +85,11 @@ class _TerminalState:
     # subscribers: concurrent delete paths (explicit delete plus
     # the scheduled prune cleanup) must not deliver it twice.
     session_deleted_notified: bool = False
+    # Set when the bounded event buffer evicts its oldest event: a
+    # cursorless replay from the buffer start is then a suffix, not
+    # the whole history, and must say so instead of silently
+    # presenting a truncated prefix as complete.
+    events_evicted: bool = False
 
 
 class TerminalTool:
@@ -396,13 +401,27 @@ class TerminalTool:
         session_id: str,
         *,
         last_event_id: str | None,
+        from_start: bool = False,
     ) -> tuple[list[dict[str, JSONValue]], bool]:
         async with self._lock:
             state = self._states.get(session_id)
             if state is None:
                 raise KeyError("terminal not started")
             if last_event_id is None:
-                return [], False
+                if not from_start:
+                    # No replay position was named (ambiguous
+                    # cursor): the caller signals resync instead.
+                    return [], False
+                # Cursorless connect replays the whole bounded
+                # buffer: output and terminal facts published
+                # before the connect (or between a snapshot fetch
+                # and subscribe) are delivered, not silently lost
+                # behind keep-alives. The flag reports a truncated
+                # prefix when the buffer already evicted events.
+                return (
+                    [dict(record.event) for record in state.event_buffer],
+                    state.events_evicted,
+                )
             events = list(state.event_buffer)
             replay_start = -1
             for idx, record in enumerate(events):
@@ -499,6 +518,7 @@ class TerminalTool:
         state.event_buffer.append(_EventRecord(event_id=event_id, event=event))
         while len(state.event_buffer) > self._event_buffer_size:
             state.event_buffer.popleft()
+            state.events_evicted = True
 
     async def flush_pending_resync(
         self,
@@ -664,6 +684,13 @@ class TerminalTool:
             "closed_at": state.closed_at,
             "exit_code": state.exit_code,
             "output": state.output,
+            # Replay position of this snapshot: a client that
+            # refetches the snapshot reopens the stream with this
+            # cursor and receives exactly the events after the
+            # snapshot -- no gap, no duplicate output. None when
+            # nothing was published yet (cursorless replay is then
+            # the whole history).
+            "last_event_id": (state.event_buffer[-1].event_id if state.event_buffer else None),
         }
 
     def _cleanup_process_handles_locked(self, state: _TerminalState) -> None:

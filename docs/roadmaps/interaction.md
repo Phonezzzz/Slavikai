@@ -498,10 +498,25 @@ orphan keep-alive, включая удаление в окне subscribe/replay
 `terminal.closed`/`exited` без этого reason стрим не завершает.
 Тесты — `tests/test_terminal_subscriber_overflow.py`,
 `tests/test_terminal_sse_session_delete.py`, claim
-`ui.result_delivery` v9, по-прежнему partial. Честный остаток:
-UI-потребителя `terminal.resync_required` ещё нет (только серверный
-контракт, UI после интеграции #503), cursorless terminal connect
-ничего не replay'ит (refetch — snapshot output).
+`ui.result_delivery` v9, по-прежнему partial. Cursorless terminal
+connect закрыт следующим срезом: подлинный connect без курсора
+replay'ит весь bounded event buffer (output и exited/closed,
+опубликованные до connect или между snapshot GET и subscribe,
+доставляются, а не теряются за keep-alive; overlap replay/live
+подавляется по id, как раньше), буфер с уже вытесненными событиями
+после выжившего суффикса сигналит `terminal.resync_required`
+reason `replay_truncated`, а не выдаёт суффикс за полную историю,
+snapshot несёт `last_event_id` (null до первого события), поэтому
+refetch переоткрывает стрим ровно после snapshot — без gap, дубля
+output и resync-loop; ambiguous (дублированный) курсор остаётся
+resync-only. Chat-поверхность проверена тем же аудитом: атомарные
+subscribe+replay+initial snapshot, этого дефекта там нет. Тесты —
+`tests/test_terminal_cursorless_replay.py`, claim
+`ui.result_delivery` v10, по-прежнему partial. Честный остаток:
+UI-потребителя terminal stream/`terminal.resync_required` ещё нет
+(только серверный контракт, UI после интеграции #503); replay
+bounded буфером (256 событий), префикс за его пределами
+восстанавливается только из snapshot output (64K trim).
 
 ### Identity и principal isolation
 
