@@ -59,6 +59,19 @@ EXIT7_CMD = (
 )
 SLEEP_CMD = ("python", "-c", "import time;time.sleep(30)")
 RO_PROBE_CMD = ("python", "-c", "open('/slavikai-ro-probe.txt','w').write('x')")
+CAP_DROP = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYS_CHROOT",
+]
 
 PROCESS_E2E_FLAG = "SLAVIK_RUN_QUALIFIED_PROCESS_E2E"
 
@@ -102,12 +115,17 @@ class _RecordingPool:
         self.profile = profile
         self._env = env_revision
         self.prepared = 0
+        self.current_error: Exception | None = None
         self.released_unstarted: list[BoundedStage] = []
         self.released_unpublished: list[BoundedStage] = []
 
     @property
     def execution_revision(self) -> str:
         return self._env
+
+    def check_current(self) -> None:
+        if self.current_error is not None:
+            raise self.current_error
 
     def check_stage(self, bounded: BoundedStage) -> None:
         return None
@@ -329,6 +347,62 @@ def test_process_executor_refuses_when_rootless_podman_unavailable(
     assert pool.prepared == 0
 
 
+def test_process_executor_requires_live_matching_staging_pool_before_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _engine_profile(tmp_path)
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda self: None)
+    workspace = _workspace(tmp_path)
+    process_profile = QualifiedProcessProfile("smoke", (OK_CMD,))
+    capture_calls: list[int] = []
+
+    def capture(self: ManagedWorkspace, *args: object, **kwargs: object) -> object:
+        capture_calls.append(1)
+        raise AssertionError("capture must not run when staging pool is unavailable")
+
+    monkeypatch.setattr(ManagedWorkspace, "capture", capture)
+    monkeypatch.setattr("subprocess.run", _forbidden_engine)
+    monkeypatch.setattr("subprocess.Popen", _forbidden_engine)
+
+    healthy_pool = _RecordingPool(profile)
+    dead_pool = _RecordingPool(profile)
+    dead_pool.current_error = WorkspaceUnavailable("staging helper is unavailable")
+    wrong_profile_pool = _RecordingPool(_engine_profile(tmp_path))
+
+    for staging_pool in (None, dead_pool, wrong_profile_pool):
+        executor = RootlessProcessExecutor(
+            profile,
+            workspace,
+            _limits(),
+            1024,
+            profiles=(process_profile,),
+            staging_pool=staging_pool,
+        )
+        assert executor.is_available() is False
+        outcome = executor.execute_process(
+            _binding(workspace), OK_CMD, process_profile=process_profile, timeout=3
+        )
+        assert outcome.state == "unavailable"
+        assert outcome.reason_code == "sandbox_execution_unavailable"
+        assert outcome.execution_started is False
+        assert outcome.publication == "none"
+        assert outcome.handle is None
+
+    assert capture_calls == []
+    assert healthy_pool.prepared == 0
+    assert dead_pool.prepared == 0
+    assert wrong_profile_pool.prepared == 0
+    healthy_executor = RootlessProcessExecutor(
+        profile,
+        workspace,
+        _limits(),
+        1024,
+        profiles=(process_profile,),
+        staging_pool=healthy_pool,
+    )
+    assert healthy_executor.is_available() is True
+
+
 # --- container admission / verification / identity / STOP ------------------
 
 
@@ -478,30 +552,107 @@ def _prepared_for_identity(
     )
 
 
+def _fake_proc_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pid: int,
+    cgroup_path: str,
+    start_ticks: int = 4242,
+) -> None:
+    root = tmp_path / "proc"
+    proc = root / str(pid)
+    proc.mkdir(parents=True)
+    fields = " ".join(["0"] * 18)
+    (proc / "stat").write_text(f"{pid} (python) S {fields} {start_ticks}\n")
+    (proc / "cgroup").write_text(f"0::{cgroup_path}\n")
+    monkeypatch.setattr("core.rootless_podman._PROC_ROOT", root)
+
+
+def _container_scope(container_id: str) -> str:
+    return f"/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-{container_id}.scope"
+
+
 def test_running_identity_reads_owner_bound_proc_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profile, prepared = _prepared_for_identity(tmp_path)
-    record = _process_record(prepared=prepared, status="running", running=True, pid=os.getpid())
-    monkeypatch.setattr(RootlessPodmanProfile, "json_control", lambda self, args: [record])
+    pid = 4242
+    scope = _container_scope(prepared.container_id)
+    _fake_proc_identity(tmp_path, monkeypatch, pid=pid, cgroup_path=scope)
+    record = _process_record(prepared=prepared, status="running", running=True, pid=pid)
+    calls: list[list[str]] = []
+
+    def control(self: RootlessPodmanProfile, args: list[str]) -> list[dict[str, object]]:
+        calls.append(list(args))
+        return [record]
+
+    monkeypatch.setattr(RootlessPodmanProfile, "json_control", control)
     identity = profile.running_identity(prepared)
     assert identity.container_id == prepared.container_id
     assert identity.container_name == prepared.name
     assert identity.engine_revision == profile.revision
-    assert identity.host_pid == os.getpid()
-    assert identity.start_ticks is not None and identity.start_ticks > 0
-    assert identity.cgroup_path is not None and identity.cgroup_path.startswith("/")
+    assert identity.host_pid == pid
+    assert identity.start_ticks == 4242
+    assert identity.cgroup_path == scope
+    assert calls == [["inspect", prepared.container_id], ["inspect", prepared.container_id]]
 
-    for status, running, pid in (("created", False, 0), ("exited", False, 0), ("running", True, 0)):
+    for status, running, pid_value in (
+        ("created", False, 0),
+        ("exited", False, 0),
+        ("running", True, 0),
+    ):
         monkeypatch.setattr(
             RootlessPodmanProfile,
             "json_control",
-            lambda self, args, s=status, r=running, p=pid: [
+            lambda self, args, s=status, r=running, p=pid_value: [
                 _process_record(prepared=prepared, status=s, running=r, pid=p)
             ],
         )
         with pytest.raises(WorkspaceUnavailable, match="not running"):
             profile.running_identity(prepared)
+
+
+def test_running_identity_rejects_cgroup_of_another_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, prepared = _prepared_for_identity(tmp_path)
+    pid = 4242
+    _fake_proc_identity(
+        tmp_path,
+        monkeypatch,
+        pid=pid,
+        cgroup_path=_container_scope("d" * 64),
+    )
+    record = _process_record(prepared=prepared, status="running", running=True, pid=pid)
+    monkeypatch.setattr(RootlessPodmanProfile, "json_control", lambda self, args: [record])
+    with pytest.raises(WorkspaceUnavailable, match="cgroup mismatch"):
+        profile.running_identity(prepared)
+
+
+def test_running_identity_rejects_reused_pid_when_container_exited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, prepared = _prepared_for_identity(tmp_path)
+    pid = 4242
+    _fake_proc_identity(
+        tmp_path,
+        monkeypatch,
+        pid=pid,
+        cgroup_path=_container_scope(prepared.container_id),
+    )
+    running = _process_record(prepared=prepared, status="running", running=True, pid=pid)
+    exited = _process_record(prepared=prepared, status="exited", running=False, pid=0)
+    calls: list[list[str]] = []
+
+    def control(self: RootlessPodmanProfile, args: list[str]) -> list[dict[str, object]]:
+        calls.append(list(args))
+        return [running] if len(calls) == 1 else [exited]
+
+    monkeypatch.setattr(RootlessPodmanProfile, "json_control", control)
+    with pytest.raises(WorkspaceUnavailable, match="identity changed"):
+        profile.running_identity(prepared)
+    assert calls == [["inspect", prepared.container_id], ["inspect", prepared.container_id]]
 
 
 def test_stop_owned_confirms_engine_stop_and_returns_typed_confirmation(
@@ -710,6 +861,7 @@ def _process_inspect_record(
             "UsernsMode": "private",
             "Devices": [],
             "CapAdd": [],
+            "CapDrop": list(CAP_DROP),
             "GroupAdd": [],
             "VolumesFrom": None,
             "Links": None,
@@ -900,7 +1052,9 @@ def test_verify_created_process_accepts_and_rejects_effective_spec_mismatches(
         ("image", mutated(("Image",), QUALIFIED_COMMAND_IMAGE)),
         ("read_only", mutated(("HostConfig", "ReadonlyRootfs"), False)),
         ("network", mutated(("HostConfig", "NetworkMode"), "bridge")),
-        ("caps", mutated(("HostConfig", "CapAdd"), ["NET_RAW"])),
+        ("cap_add", mutated(("HostConfig", "CapAdd"), ["NET_RAW"])),
+        ("cap_drop_extra", mutated(("HostConfig", "CapDrop"), [*CAP_DROP, "CAP_SYS_ADMIN"])),
+        ("cap_drop_missing", mutated(("HostConfig", "CapDrop"), CAP_DROP[:-1])),
         ("mount", mutated(("Mounts", 0, "Source"), str(tmp_path))),
     ]
     for name, record in cases:
@@ -916,7 +1070,14 @@ def test_running_identity_uses_prepared_profile_revision(
     profile, prepared = _prepared_for_identity(tmp_path)
     profile = replace(profile, command_revision="command-rev")
     prepared = replace(prepared, profile_revision="command-rev")
-    record = _process_record(prepared=prepared, status="running", running=True, pid=os.getpid())
+    pid = 4242
+    _fake_proc_identity(
+        tmp_path,
+        monkeypatch,
+        pid=pid,
+        cgroup_path=_container_scope(prepared.container_id),
+    )
+    record = _process_record(prepared=prepared, status="running", running=True, pid=pid)
     monkeypatch.setattr(RootlessPodmanProfile, "json_control", lambda self, args: [record])
     identity = profile.running_identity(prepared)
     assert identity.engine_revision == "command-rev"
@@ -975,6 +1136,56 @@ def test_execute_process_happy_path_returns_handle_and_releases_stage(
     assert len(pool.released_unpublished) == 1
     assert pool.released_unpublished[0].stage._state == "settled"
     assert pool.released_unstarted == []
+
+
+def test_execute_process_timeout_budget_includes_identity_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _workspace_, _profile, pool, executor, process_profile, binding = _executor_fixture(
+        tmp_path, monkeypatch
+    )
+    from core.workspace_process_execution import _AttachedCapture
+
+    _stub_lifecycle(
+        monkeypatch,
+        attached=_AttachedCapture(b"", b"", None, "workspace_process_timeout"),
+        finished_exit=None,
+        stop=True,
+        remove=True,
+    )
+
+    def slow_identity(
+        self: RootlessPodmanProfile, prepared: PreparedProcessContainer
+    ) -> EngineProcessIdentity:
+        time.sleep(0.08)
+        raise ValueError("identity not ready")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "running_identity", slow_identity)
+    collected: dict[str, float] = {}
+
+    def fake_collect(
+        process: object,
+        *,
+        timeout: float,
+        limit: int,
+        capture: object = None,
+    ) -> _AttachedCapture:
+        collected["timeout"] = timeout
+        return _AttachedCapture(b"", b"", None, "workspace_process_timeout")
+
+    monkeypatch.setattr("core.workspace_process_execution._collect", fake_collect)
+    outcome = executor.execute_process(
+        binding, OK_CMD, process_profile=process_profile, timeout=0.05
+    )
+    assert collected["timeout"] == 0.0
+    assert outcome.state == "timed_out"
+    assert outcome.reason_code == "workspace_process_timeout"
+    assert outcome.handle is not None
+    assert outcome.handle.state == "timed_out"
+    assert outcome.handle.deadline_monotonic == pytest.approx(
+        outcome.handle.started_monotonic + 0.05, abs=0.001
+    )
+    assert len(pool.released_unpublished) == 1
 
 
 def test_execute_process_timeout_stops_real_container_then_removes_it(

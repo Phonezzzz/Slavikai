@@ -166,8 +166,13 @@ class RootlessProcessExecutor:
         return pool.execution_revision
 
     def is_available(self) -> bool:
+        """Живая проверка profile и staging pool без capture и engine."""
+        pool = self.staging_pool
+        if pool is None or pool.profile is not self.profile:
+            return False
         try:
             self.profile.check_current()
+            pool.check_current()
         except (OSError, ValueError, subprocess.SubprocessError):
             return False
         return True
@@ -420,16 +425,19 @@ class RootlessProcessExecutor:
             except OSError as exc:
                 spawn_failed = True
                 raise WorkspaceUnavailable("isolated process spawn unavailable") from exc
-            identity_deadline = time.monotonic() + min(2.0, max(0.1, float(timeout)))
+            # Один deadline на весь запуск: identity polling и сбор вывода
+            # тратят тот же бюджет, что и timeout процесса.
+            identity_deadline = min(deadline, time.monotonic() + 2.0)
             while process.poll() is None and time.monotonic() < identity_deadline:
                 try:
                     engine_identity = self.profile.running_identity(prepared)
                     break
                 except (OSError, ValueError, subprocess.SubprocessError):
                     time.sleep(0.02)
+            remaining = max(0.0, deadline - time.monotonic())
             attached = _collect(
                 process,
-                timeout=timeout,
+                timeout=remaining,
                 limit=self.max_output_bytes,
                 capture=None,
             )
