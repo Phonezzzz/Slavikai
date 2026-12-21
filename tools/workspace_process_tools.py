@@ -53,6 +53,7 @@ _REASON_MESSAGES: Final[dict[str, str]] = {
     "offset_out_of_range": "Смещение вывода больше доступного объёма.",
     "process_log_invalid": "Журнал процесса недоступен.",
     "process_registry_corrupt": "Запись реестра процессов повреждена.",
+    "process_reference_store_unsupported": "Хранилище прогона не умеет записывать привязку процесса.",
     "process_run_binding_failed": "Процесс запущен, но привязка к прогону не записана.",
     "process_registry_error": "Ошибка реестра процессов.",
     "workspace_process_registry_unavailable": "Реестр процессов недоступен.",

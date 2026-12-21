@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from core.agent import Agent
 from core.run_state_stop import (
     RUN_STOP_FENCE_ACTIVE,
@@ -20,12 +22,15 @@ from core.workspace_process_registry import (
     ProcessKillResult,
     ProcessLogTail,
     ProcessProbe,
+    ProcessRegistryError,
     ProcessSpawned,
     ProcessSpawnRequest,
     WorkspaceProcessRegistry,
 )
 from core.workspace_process_service import (
     WORKSPACE_PROCESS_STOP_TARGET_PREFIX,
+    ProcessReferenceStoreUnsupported,
+    ProcessRunBindingError,
     WorkspaceProcessService,
     stop_workspace_processes,
     workspace_process_stop_target,
@@ -44,6 +49,7 @@ from tools.workspace_process_tools import (
     WorkspaceProcessKillTool,
     WorkspaceProcessLogTool,
     WorkspaceProcessPollTool,
+    failure_from_registry,
 )
 from tools.workspace_tools import RunCodeTool, workspace_root_context
 
@@ -73,6 +79,7 @@ class FakeProcessBackend:
         self.spawn_calls: list[ProcessSpawnRequest] = []
         self.kill_calls: list[str] = []
         self.kill_error: Exception | None = None
+        self.kill_errors: dict[str, Exception] = {}
         self._next_pid = 100
 
     def is_available(self) -> bool:
@@ -102,6 +109,8 @@ class FakeProcessBackend:
 
     def kill(self, record: Any) -> ProcessKillResult:
         self.kill_calls.append(record.process_id)
+        if record.process_id in self.kill_errors:
+            raise self.kill_errors[record.process_id]
         if self.kill_error is not None:
             raise self.kill_error
         process = self.processes.get(record.process_id)
@@ -583,3 +592,188 @@ def test_agent_publishes_process_tools_only_with_registry(tmp_path: Path) -> Non
     backend.available = False
     degraded = {spec.name for spec in with_registry.tool_registry.list_tool_specs()}
     assert not {"workspace_poll", "workspace_log", "workspace_kill"} & degraded
+    backend.available = True
+    safe = Agent(
+        process_registry=registry,
+        enable_tools={"safe_mode": True},
+        **common,  # type: ignore[arg-type]
+    )
+    assert {"workspace_poll", "workspace_log", "workspace_kill"} <= {
+        spec.name for spec in with_registry.tool_registry.list_tool_specs()
+    }
+    (tmp_path / "safe").mkdir(mode=0o700, exist_ok=True)
+    store, run, _registry, _service, _backend, ws = _setup(tmp_path / "safe")
+    process_id = _launch(store, run, _service, ws).data["process_id"]
+    assert isinstance(process_id, str)
+    capture = _capture(store, run)
+    for tool_name, args in (
+        ("workspace_poll", {"process_id": process_id}),
+        ("workspace_log", {"process_id": process_id, "stream": "stdout"}),
+        ("workspace_kill", {"process_id": process_id}),
+    ):
+        refused = safe.tool_registry.call(
+            ToolRequest(tool_name, args, capture=capture)
+        )
+        assert not refused.ok
+        assert refused.error == "Safe mode: инструмент отключён"
+
+
+class _FailingRefStore:
+    """Run store whose process reference write fails; other methods unused."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.calls = 0
+
+    def record_process_reference(self, scope: object, task_run_id: str, ref: object) -> int:
+        del scope, task_run_id, ref
+        self.calls += 1
+        raise self.error
+
+
+def test_record_failure_after_launch_is_unknown_and_keeps_process_id(tmp_path: Path) -> None:
+    store, run, registry, service, backend, ws = _setup(tmp_path)
+    failing = _FailingRefStore(RuntimeError("run state write failed"))
+    with pytest.raises(ProcessRunBindingError) as excinfo:
+        service.launch_script(
+            run=run,
+            store=failing,
+            binding=_binding(run.scope),
+            relative_path="scripts/run.py",
+        )
+    exc = excinfo.value
+    assert failing.calls == 1
+    process_id = exc.process_id
+    assert isinstance(process_id, str) and len(process_id) == 32
+    assert backend.spawn_calls, "process was launched before the reference write"
+    assert backend.kill_calls == [process_id]
+    assert backend.processes[process_id].state == "killed"
+    # No false "not started": the outcome is unknown and the id is kept.
+    result = failure_from_registry(exc)
+    assert not result.ok
+    assert result.meta["reason_code"] == "process_run_binding_failed"
+    assert result.data["process_id"] == process_id
+    assert "execution_started" not in result.meta
+    assert store.run_state(SCOPE, run.task_run_id).processes == ()
+
+
+def test_record_failure_keeps_process_id_when_best_effort_kill_fails(tmp_path: Path) -> None:
+    _store_obj, run, registry, service, backend, _ws = _setup(tmp_path)
+    backend.kill_error = RuntimeError("engine answer lost")
+    failing = _FailingRefStore(RuntimeError("run state write failed"))
+    with pytest.raises(ProcessRunBindingError) as excinfo:
+        service.launch_script(
+            run=run,
+            store=failing,
+            binding=_binding(run.scope),
+            relative_path="scripts/run.py",
+        )
+    exc = excinfo.value
+    process_id = exc.process_id
+    assert isinstance(process_id, str) and len(process_id) == 32
+    assert backend.kill_calls == [process_id]
+    assert backend.processes[process_id].state == "running"
+    result = failure_from_registry(exc)
+    assert result.meta["reason_code"] == "process_run_binding_failed"
+    assert result.data["process_id"] == process_id
+    assert "execution_started" not in result.meta
+    caller = WorkspaceProcessService.caller_for_run(run)
+    assert [record.process_id for record in registry.list_for_run(caller, refresh=False)] == [
+        process_id
+    ]
+
+
+def test_unsupported_ref_store_refuses_before_launch(tmp_path: Path) -> None:
+    _store_obj, run, registry, service, backend, _ws = _setup(tmp_path)
+    with pytest.raises(ProcessReferenceStoreUnsupported) as excinfo:
+        service.launch_script(
+            run=run,
+            store=object(),
+            binding=_binding(run.scope),
+            relative_path="scripts/run.py",
+        )
+    assert backend.spawn_calls == []
+    result = failure_from_registry(excinfo.value)
+    assert result.meta["reason_code"] == "process_reference_store_unsupported"
+    assert result.meta["execution_started"] is False
+    assert registry.list_for_run(WorkspaceProcessService.caller_for_run(run), refresh=False) == ()
+
+
+def test_stop_partial_kill_reports_confirmed_and_unconfirmed(tmp_path: Path) -> None:
+    backend = FakeProcessBackend()
+    store, run, registry, service, _backend, ws = _setup(tmp_path, backend=backend)
+    pid_a = _launch(store, run, service, ws).data["process_id"]
+    pid_b = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid_a, str) and isinstance(pid_b, str)
+    backend.kill_errors[pid_b] = RuntimeError("engine answer lost")
+    stop = UnifiedStop(store)
+    result = stop_workspace_processes(stop, registry, SCOPE.principal_id, run.task_run_id)
+    assert result.stopped is False
+    assert result.unconfirmed is True
+    by_target = {record.target: record for record in result.targets}
+    target_a = workspace_process_stop_target(pid_a)
+    target_b = workspace_process_stop_target(pid_b)
+    assert by_target[target_a].state is StopTargetState.CONFIRMED
+    assert by_target[target_b].state is StopTargetState.UNCONFIRMED
+    assert "process_kill_unconfirmed" in by_target[target_b].evidence
+    assert backend.processes[pid_a].state == "killed"
+    assert backend.processes[pid_b].state == "running"
+    assert set(result.expected_targets) == {target_a, target_b}
+
+
+def test_stop_catches_process_added_after_first_census(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    backend = FakeProcessBackend()
+    store, run, registry, service, _backend, ws = _setup(tmp_path, backend=backend)
+    pid_a = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid_a, str)
+    original = registry.list_for_run
+    calls: dict[str, int] = {"n": 0}
+
+    def racing_list(caller: Any, *, refresh: bool = True):
+        calls["n"] += 1
+        records = original(caller, refresh=refresh)
+        if calls["n"] == 1:
+            # Simulate the first snapshot before a late process was inserted.
+            return tuple(record for record in records if record.process_id == pid_a)
+        return records
+
+    monkeypatch.setattr(registry, "list_for_run", racing_list)
+    pid_b = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid_b, str)
+    backend.kill_errors[pid_b] = RuntimeError("late process kill lost")
+    stop = UnifiedStop(store)
+    result = stop_workspace_processes(stop, registry, SCOPE.principal_id, run.task_run_id)
+    assert calls["n"] == 2
+    assert result.stopped is False
+    assert result.unconfirmed is True
+    by_target = {record.target: record for record in result.targets}
+    assert by_target[workspace_process_stop_target(pid_a)].state is StopTargetState.CONFIRMED
+    late = by_target[workspace_process_stop_target(pid_b)]
+    assert late.state is StopTargetState.UNCONFIRMED
+    assert "process_kill_unconfirmed" in late.evidence
+    assert backend.processes[pid_b].state == "running"
+
+
+def test_stop_enumeration_failure_still_writes_durable_fence(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store, run, registry, service, backend, ws = _setup(tmp_path)
+    pid = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid, str)
+
+    def broken_list(caller: Any, *, refresh: bool = True):
+        del caller, refresh
+        raise ProcessRegistryError("registry unreadable")
+
+    monkeypatch.setattr(registry, "list_for_run", broken_list)
+    stop = UnifiedStop(store)
+    result = stop_workspace_processes(stop, registry, SCOPE.principal_id, run.task_run_id)
+    assert result.requested is True
+    assert result.stopped is False
+    assert result.unconfirmed is True
+    assert stop.dispatch_denied(SCOPE.principal_id, run.task_run_id) is True
+    assert store.run_stop_requested(SCOPE.principal_id, run.task_run_id) is True
+    assert backend.kill_calls == []
+    assert backend.processes[pid].state == "running"
