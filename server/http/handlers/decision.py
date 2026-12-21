@@ -428,7 +428,7 @@ async def _complete_ui_decision(
         """
         try:
             await _recheck()
-            workflow = await hub.get_session_workflow(session_id)
+            workflow: dict[str, JSONValue] = await hub.get_session_workflow(session_id)
             await _recheck()
         except _IncarnationRefusal:
             return {}
@@ -438,7 +438,7 @@ async def _complete_ui_decision(
         """(workflow, messages, output) or empties once replaced."""
         try:
             await _recheck()
-            workflow = await hub.get_session_workflow(session_id)
+            workflow: dict[str, JSONValue] = await hub.get_session_workflow(session_id)
             messages = await hub.get_messages(session_id, lane="chat")
             output = await hub.get_session_output(session_id)
             await _recheck()
