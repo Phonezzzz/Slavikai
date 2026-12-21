@@ -83,6 +83,7 @@ from server.ui_hub import (
     FolderNameConflictError,
     FolderNameTooLongError,
     SessionCapacityError,
+    SessionReplacedError,
     UIHub,
 )
 from server.ui_session_storage import PersistedSession
@@ -994,6 +995,46 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
     return json_response({"session_id": session_id, "lane": lane, "messages": messages})
 
 
+async def _capture_owned_incarnation(
+    request: web.Request,
+    hub: UIHub,
+    session_id: str,
+) -> tuple[str, object] | web.Response:
+    """Bind a mutation to the incarnation verified as owned.
+
+    Ownership alone names no incarnation: the handler awaits
+    (request body, hub lock) before mutating by id, and import
+    replace/merge-overwrite can install a successor under the
+    same id in that window -- including a foreign principal's
+    session, which a stale id-only mutation would then modify.
+    Capturing the incarnation first and passing it to the hub
+    mutation makes the check atomic under the hub lock.
+    Missing and foreign sessions refuse identically (404, no
+    existence oracle), exactly like ``_ensure_session_owned``.
+    """
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return _session_not_found_response()
+    return principal_id, incarnation
+
+
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
 async def handle_ui_session_messages_last_delete(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_id = request.match_info.get("session_id", "").strip()
@@ -1004,17 +1045,24 @@ async def handle_ui_session_messages_last_delete(request: web.Request) -> web.Re
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     try:
         expected_id = single_header(request, "If-Match")
     except AmbiguousHeaderError:
         expected_id = None
     try:
-        removed = await hub.delete_last_message_pair(
-            session_id, lane="chat", expected_assistant_message_id=expected_id
+        removed, messages = await hub.delete_last_message_pair(
+            session_id,
+            lane="chat",
+            expected_assistant_message_id=expected_id,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
     except ValueError:
         return error_response(
             status=409,
@@ -1036,7 +1084,9 @@ async def handle_ui_session_messages_last_delete(request: web.Request) -> web.Re
             error_type="invalid_request_error",
             code="last_message_pair_not_found",
         )
-    messages = await hub.get_messages(session_id, lane="chat")
+    # ``messages`` is the hub snapshot from the same lock
+    # section as the removal; refetching by id here could read
+    # a successor incarnation installed after the delete.
     response = json_response(
         {
             "session_id": session_id,
@@ -1318,9 +1368,10 @@ async def handle_ui_session_title_update(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     payload, payload_error = await json_object_or_error(request)
     if payload_error is not None:
         return payload_error
@@ -1334,7 +1385,14 @@ async def handle_ui_session_title_update(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     try:
-        result = await hub.set_session_title(session_id, title_raw)
+        result = await hub.set_session_title(
+            session_id,
+            title_raw,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
     except KeyError:
         return error_response(
             status=404,
@@ -1362,9 +1420,10 @@ async def handle_ui_session_folder_update(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     payload, payload_error = await json_object_or_error(request)
     if payload_error is not None:
         return payload_error
@@ -1383,7 +1442,14 @@ async def handle_ui_session_folder_update(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     try:
-        result = await hub.assign_session_folder(session_id, folder_id)
+        result = await hub.assign_session_folder(
+            session_id,
+            folder_id,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
     except KeyError as exc:
         if "folder" in str(exc).lower():
             return error_response(

@@ -741,7 +741,7 @@ merge-overwrite chat-подписчиков сохраняет. Терминал
 run locks не вытесняются: они выдаются caller'ам, которые могут
 await до acquire, и вытеснение гонялось бы с держателем ссылки).
 Claim
-`identity.principal_isolation` v22 (partial — остаток ниже
+`identity.principal_isolation` v23 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
@@ -768,11 +768,21 @@ identity-less delete; теперь typed отказ `409 session_replaced`
 для своего successor и `404 session_not_found` для чужого или
 отсутствующего (без oracle), successor сохраняет сессию, terminal
 и decision-expiry task. Тесты — `tests/test_incarnation_delete.py`.
-Честный остаток класса: прочие мутирующие session-handler-ы
-(folder assign, rename, model/policy switch) по-прежнему
-адресуются id после ownership-проверки — stale-запрос может
-примениться к successor того же principal; это не destructive
-delete и отдельным аудитом.
+Тот же класс закрыт для мутаций title, folder assign и
+delete-last-message: handler захватывает owned-инкарнацию до
+await тела запроса, hub проверяет её атомарно под своим lock —
+successor в окне раньше получал stale-мутацию (title мог
+переименовать foreign-сессию, delete-last без If-Match удалял
+последнюю пару successor); теперь typed отказ
+`409 session_replaced` для своего successor и
+`404 session_not_found` для чужого/отсутствующего, отказ ничего
+у successor не мутирует, а messages в ответе delete-last —
+snapshot из той же lock-секции, что удаление, не refetch по id.
+Тесты — `tests/test_incarnation_mutations.py`.
+Честный остаток класса: model/policy switch по-прежнему
+адресуется id после ownership-проверки внутри agent lock
+(import lock не берёт, runtime override вне hub) — stale-запрос
+может примениться к successor; отдельным аудитом.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

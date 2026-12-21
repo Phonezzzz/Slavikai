@@ -92,6 +92,18 @@ class MessageHistoryConflictError(RuntimeError):
     """Accepted lane history changed before the atomic append."""
 
 
+class SessionReplacedError(RuntimeError):
+    """The session id now names a successor incarnation.
+
+    Raised by incarnation-bound mutations when the incarnation
+    whose ownership was verified has been replaced (import
+    replace/merge-overwrite, prune and recreate) by a successor
+    of the same principal. A foreign or absent successor reads
+    as missing instead, so the refusal is not an existence
+    oracle across principals.
+    """
+
+
 class SessionListItem(TypedDict):
     session_id: str
     title: str
@@ -1050,6 +1062,32 @@ class UIHub:
             self._drop_sessions_locked([normalized_session])
             return "deleted"
 
+    def _check_incarnation_locked(
+        self,
+        state: _SessionState | None,
+        principal_id: str | None,
+        expected_incarnation: object | None,
+    ) -> _SessionState | None:
+        """Resolve a mutation target under the hub lock.
+
+        Without an expected incarnation the legacy id-only
+        behaviour is kept (internal callers). With one, the
+        mutation is bound to the incarnation whose ownership
+        was verified: a same-principal successor raises
+        :class:`SessionReplacedError`, a foreign or absent
+        successor returns ``None`` (missing, no oracle).
+        """
+        if expected_incarnation is None:
+            return state
+        if state is None:
+            return None
+        normalized_principal = self._normalize_principal_id(principal_id or "")
+        if state.principal_id != normalized_principal:
+            return None
+        if state is not expected_incarnation:
+            raise SessionReplacedError("session replaced by a newer incarnation")
+        return state
+
     def _messages_for_lane(
         self,
         messages: list[dict[str, JSONValue]],
@@ -1563,12 +1601,21 @@ class UIHub:
                     session_state.folder_id = None
             return {"folder_id": normalized_folder, "deleted": True}
 
-    async def set_session_title(self, session_id: str, title: str) -> dict[str, JSONValue]:
+    async def set_session_title(
+        self,
+        session_id: str,
+        title: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: object | None = None,
+    ) -> dict[str, JSONValue]:
         normalized = title.strip()
         if not normalized:
             raise ValueError("title required")
         async with self._lock:
-            state = self._sessions.get(session_id)
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 raise KeyError("session not found")
             if state.title_override == normalized:
@@ -1584,9 +1631,14 @@ class UIHub:
         self,
         session_id: str,
         folder_id: str | None,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: object | None = None,
     ) -> dict[str, JSONValue]:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 raise KeyError("session not found")
             normalized_folder = folder_id.strip() if folder_id else None
@@ -3066,27 +3118,41 @@ class UIHub:
         *,
         lane: MessageLane = "chat",
         expected_assistant_message_id: str | None = None,
-    ) -> list[dict[str, JSONValue]] | None:
+        principal_id: str | None = None,
+        expected_incarnation: object | None = None,
+    ) -> tuple[list[dict[str, JSONValue]] | None, list[dict[str, JSONValue]]]:
+        """Remove the last pair; return (removed, remaining lane).
+
+        The remaining messages are snapshotted under the same
+        lock section: refetching them by id afterwards could
+        read a successor incarnation installed in between.
+        ``removed`` is ``None`` when the session (or the bound
+        incarnation) is missing/foreign.
+        """
         normalized_lane = _normalize_message_lane(lane)
         event: dict[str, JSONValue] | None = None
         cancelled = False
         subscribers: list[_SubscriberState] = []
+        remaining: list[dict[str, JSONValue]] = []
         async with self._lock:
-            state = self._sessions.get(session_id)
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
-                return None
+                return None, []
+            remaining = self._messages_for_lane(state.messages, lane=normalized_lane)
             if expected_assistant_message_id is not None and not any(
                 message.get("message_id") == expected_assistant_message_id
                 for message in state.messages
             ):
-                return []
+                return [], remaining
             lane_indices = [
                 index
                 for index, message in enumerate(state.messages)
                 if _normalize_message_lane(message.get("lane"), default="chat") == normalized_lane
             ]
             if len(lane_indices) < 2:
-                return []
+                return [], remaining
             user_index, assistant_index = lane_indices[-2:]
             if (
                 expected_assistant_message_id is not None
@@ -3097,11 +3163,11 @@ class UIHub:
             user_message = state.messages[user_index]
             assistant_message = state.messages[assistant_index]
             if user_message.get("role") != "user" or assistant_message.get("role") != "assistant":
-                return []
+                return [], remaining
             user_id = user_message.get("message_id")
             parent_id = assistant_message.get("parent_user_message_id")
             if parent_id is not None and parent_id != user_id:
-                return []
+                return [], remaining
             removed = [dict(user_message), dict(assistant_message)]
             previous_messages = state.messages
             state.messages = [
@@ -3128,11 +3194,12 @@ class UIHub:
                 },
             )
             self._append_event_record_locked(state, event)
+            remaining = self._messages_for_lane(state.messages, lane=normalized_lane)
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
         if cancelled:
             raise asyncio.CancelledError()
-        return removed
+        return removed, remaining
 
     def _check_subscriber_admission_locked(self, state: _SessionState) -> None:
         # One admission point for every subscribe path, under the hub
