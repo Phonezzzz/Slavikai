@@ -128,12 +128,24 @@ def load_memory_config(path: Path = DEFAULT_PATH) -> MemoryConfig:
     if not path.exists():
         return MemoryConfig()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_object_without_duplicates,
+        )
         if not isinstance(data, dict):
             raise ValueError("memory.json должен содержать объект.")
         return MemoryConfig.from_dict(data)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Ошибка чтения конфигурации memory: {exc}") from exc
+
+
+def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate memory config key: {key}")
+        result[key] = value
+    return result
 
 
 def save_memory_config(config: MemoryConfig, path: Path = DEFAULT_PATH) -> None:

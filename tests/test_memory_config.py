@@ -111,3 +111,20 @@ def test_memory_config_invalid_payload(tmp_path: Path) -> None:
     path.write_text(json.dumps(["bad"]), encoding="utf-8")
     with pytest.raises(RuntimeError):
         load_memory_config(path)
+
+
+def test_memory_config_duplicate_keys_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "memory.json"
+    path.write_text(
+        '{"inbox_max_items": 100, "inbox_max_items": 5}',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="duplicate memory config key: inbox_max_items"):
+        load_memory_config(path)
+
+    path.write_text(
+        '{"context_budget": {"total_chars": 9000, "total_chars": 10}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="duplicate memory config key: total_chars"):
+        load_memory_config(path)
