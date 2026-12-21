@@ -2479,8 +2479,9 @@ async def _complete_ui_decision(
         updated_resolved = False
         try:
             latest_resolved = await _read_decision_checked()
-        except _IncarnationRefusal:
+        except _IncarnationRefusal as exc:
             latest_resolved = None
+            final_refusal = exc.response
 
     normalized_resolved = _normalize_ui_decision(latest_resolved, session_id=session_id)
     if final_refusal is not None:
