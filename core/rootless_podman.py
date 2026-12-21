@@ -37,6 +37,22 @@ QUALIFIED_COMMAND_AMD64_DIGEST = (
 QUALIFIED_COMMAND_PROFILE_VERSION = "i1-ubuntu-podman-5.7-command-bounded-v1"
 CANONICAL_CHECK_COMMAND: tuple[str, ...] = ("make", "-B", "-r", "-f", "Makefile", "check")
 QUALIFIED_PROCESS_PROFILE_VERSION = "i1-ubuntu-podman-5.7-generic-process-bounded-v1"
+# Фактический inspect rootless Podman 5.7.0 для `--cap-drop=ALL` в userns keep-id:
+# Podman нормализует ALL в список capability, доступных в rootless userns.
+QUALIFIED_CAP_DROP: tuple[str, ...] = (
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYS_CHROOT",
+)
+_PROC_ROOT = Path("/proc")
 _PROCESS_SHELL_EXECUTABLES = frozenset(
     {
         "sh",
@@ -932,6 +948,7 @@ class RootlessPodmanProfile:
             ("HostConfig", "UsernsMode"): "private",
             ("HostConfig", "Devices"): [],
             ("HostConfig", "CapAdd"): [],
+            ("HostConfig", "CapDrop"): list(QUALIFIED_CAP_DROP),
             ("HostConfig", "GroupAdd"): [],
             ("HostConfig", "VolumesFrom"): None,
             ("HostConfig", "Links"): None,
@@ -1048,7 +1065,7 @@ class RootlessPodmanProfile:
         if status != "running" or running is not True or type(pid) is not int or pid <= 0:
             raise WorkspaceUnavailable("container process is not running")
         try:
-            proc = Path(f"/proc/{pid}")
+            proc = _PROC_ROOT / str(pid)
             info = proc.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.uid:
                 raise WorkspaceUnavailable("container process identity mismatch")
@@ -1085,6 +1102,23 @@ class RootlessPodmanProfile:
                     break
             if cgroup_path is None:
                 raise WorkspaceUnavailable("container process cgroup unavailable")
+            expected_scope = f"libpod-{prepared.container_id}.scope"
+            if expected_scope not in cgroup_path.split("/"):
+                raise WorkspaceUnavailable("container process cgroup mismatch")
+            # Re-inspect after reading /proc: the container must still be
+            # running with the same PID, otherwise the PID could have been
+            # reused by another same-UID process after container exit.
+            current = self._owned_record(prepared)
+            current_status = _required_field(current, "State", "Status")
+            current_running = _required_field(current, "State", "Running")
+            current_pid = _required_field(current, "State", "Pid")
+            if (
+                current_status != "running"
+                or current_running is not True
+                or type(current_pid) is not int
+                or current_pid != pid
+            ):
+                raise WorkspaceUnavailable("container process identity changed")
         except (OSError, ValueError, UnicodeError) as exc:
             if isinstance(exc, WorkspaceUnavailable):
                 raise
