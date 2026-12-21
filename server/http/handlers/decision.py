@@ -443,7 +443,7 @@ async def _complete_ui_decision(
         refuses typed instead.
         """
         await _recheck()
-        decision = await hub.get_session_decision(session_id)
+        decision: dict[str, JSONValue] | None = await hub.get_session_decision(session_id)
         await _recheck()
         return decision
 
