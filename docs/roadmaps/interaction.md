@@ -741,7 +741,7 @@ merge-overwrite chat-подписчиков сохраняет. Терминал
 run locks не вытесняются: они выдаются caller'ам, которые могут
 await до acquire, и вытеснение гонялось бы с держателем ссылки).
 Claim
-`identity.principal_isolation` v24 (partial — остаток ниже
+`identity.principal_isolation` v28 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
@@ -843,12 +843,35 @@ session_replaced своему, 404 session_not_found
 сохраняет план, задачу и decision — раньше stale execute
 запускал идентичный approved план foreign successor, а
 plan-mode execute заменял его decision. Тесты —
-`tests/test_incarnation_plan_execute.py`. Честный остаток
+`tests/test_incarnation_plan_execute.py`. Тот же класс
+закрыт для decision-answer admission: handler захватывает
+owned-инкарнацию сразу после ownership, каждая hub-мутация
+пути ответа (transition decision
+pending->executing/rejected/expired/resolved/restore,
+workflow+decision CAS, plan edit и старт задачи, записи
+workflow/workspace-root/message/publish, проекция
+step-status) проверяет principal+incarnation атомарно под
+hub lock, внешние эффекты и делегаты resume
+(tool/git/clone/memory/computer-commit, гранты,
+approval-continue/send-resume/session-end/запуск
+plan-runner, stored-pause rejection и approval/auto
+cancel, teardown-cancel брошенного запроса) перепроверяют
+её при admission, а эффект, уже закоммиченный на захваченной
+инкарнации, докладывается без successor-состояния в ответе и
+без приглашения повторно ответить его копии: successor в
+окне получает typed отказ (409 session_replaced своему, 404
+session_not_found чужому/отсутствующему, без decision/
+workflow successor в ответе) и сохраняет decision, план,
+задачу и workflow — раньше stale plan-execute answer
+запускал идентичный approved план foreign successor и
+резолвил его decision. Тесты —
+`tests/test_incarnation_decision_answer.py`. Честный остаток
 класса: прочие id-адресованные мутации вне перечисленных
 (title/folder/delete-last/delete/model/policy/
-workflow/status-state/run-cancel/plan-execute), decision-
-answer admission и stale chat send/project run admission к
-successor отдельным аудитом.
+workflow/status-state/run-cancel/plan-execute/
+decision-answer) и stale chat send/project run admission к
+successor (включая successor внутри resume-делегата после
+decision admission) отдельным аудитом.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

@@ -1992,11 +1992,28 @@ class UIHub:
         policy = self._workspace_root_policy
         return policy(principal, root) if policy is not None else root
 
-    async def set_workspace_root(self, session_id: str, root_path: str | None) -> None:
+    async def set_workspace_root(
+        self,
+        session_id: str,
+        root_path: str | None,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         normalized = root_path.strip() if isinstance(root_path, str) and root_path.strip() else None
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # With an expected incarnation the root write binds to
+            # the incarnation verified at admission: a successor
+            # installed meanwhile refuses typed (same principal) or
+            # as missing (foreign/absent, no oracle) instead of
+            # receiving the stale root, and an absent id is not
+            # recreated as a legacy session.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             policy = self._workspace_root_policy
@@ -3169,8 +3186,16 @@ class UIHub:
         message: dict[str, JSONValue],
         *,
         lane: MessageLane = "chat",
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
-        appended, _ = await self._append_message(session_id, message, lane=lane)
+        appended, _ = await self._append_message(
+            session_id,
+            message,
+            lane=lane,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
         return appended
 
     async def append_message_with_history(
@@ -3193,6 +3218,8 @@ class UIHub:
         *,
         lane: MessageLane = "chat",
         expected_history: list[dict[str, JSONValue]] | None = None,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[dict[str, JSONValue], list[dict[str, JSONValue]]]:
         normalized_message = _normalize_message_payload(message)
         normalized_message["lane"] = _normalize_message_lane(lane)
@@ -3201,8 +3228,18 @@ class UIHub:
         cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # With an expected incarnation the append binds to the
+            # incarnation verified at admission (same-principal
+            # successor raises SessionReplacedError, foreign/absent
+            # raises KeyError): the stale message is not appended
+            # to -- or published on -- a successor, and an absent
+            # id is not recreated as a legacy session.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             existing_message = next(
@@ -3524,13 +3561,30 @@ class UIHub:
                 return
             state.subscribers.pop(queue, None)
 
-    async def publish(self, session_id: str, event: dict[str, JSONValue]) -> None:
+    async def publish(
+        self,
+        session_id: str,
+        event: dict[str, JSONValue],
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         subscribers: list[_SubscriberState] = []
         events: list[dict[str, JSONValue]] = []
         cancelled = False
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # With an expected incarnation the publication (and
+            # the auto_state record an auto.progress event makes)
+            # binds to the incarnation verified at admission:
+            # same-principal successor raises SessionReplacedError,
+            # foreign/absent raises KeyError, nothing is published
+            # to or recorded on the successor.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 return
             previous_auto = (
                 state.auto_state,

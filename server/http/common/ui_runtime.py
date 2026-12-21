@@ -14,7 +14,12 @@ from core.mwv.models import TaskPacket
 from core.user_auth import UserAuthRequest
 from server.http.common import decision_flow, plan_edit, streaming, workflow_runtime, workflow_state
 from server.observability import correlation_fields, log_event
-from server.ui_hub import UIHub, workflow_identity_fields, workflow_identity_matches
+from server.ui_hub import (
+    SessionReplacedError,
+    UIHub,
+    workflow_identity_fields,
+    workflow_identity_matches,
+)
 from shared.auto_models import normalize_auto_state
 from shared.models import JSONValue
 
@@ -488,6 +493,8 @@ async def _set_current_plan_step_status(
     session_id: str,
     status: str,
     expected_workflow: Mapping[str, JSONValue] | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> bool:
     """Project the current step status; False when nothing was written.
 
@@ -498,7 +505,11 @@ async def _set_current_plan_step_status(
     it the CAS is on the identity just read. Refusal is a no-op --
     this step status is a projection, not the decision -- but the
     result is returned so callers that pair it with a CAS decision
-    publication can order and bound the two writes.
+    publication can order and bound the two writes. With
+    ``expected_incarnation`` the projection also binds to that
+    incarnation: an imported successor carrying an identical
+    workflow identity is not marked, and the refusal stays a
+    no-op False like every other projection refusal.
     """
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
@@ -520,17 +531,22 @@ async def _set_current_plan_step_status(
         step_id=step_id_raw.strip(),
         status=status,
     )
-    applied, _current = await hub.set_session_workflow_if_current(
-        session_id,
-        expected_workflow=(
-            expected_workflow
-            if expected_workflow is not None
-            else workflow_identity_fields(workflow.get("mode"), active_plan, active_task)
-        ),
-        mode="act",
-        active_plan=updated_plan,
-        active_task=active_task,
-    )
+    try:
+        applied, _current = await hub.set_session_workflow_if_current(
+            session_id,
+            expected_workflow=(
+                expected_workflow
+                if expected_workflow is not None
+                else workflow_identity_fields(workflow.get("mode"), active_plan, active_task)
+            ),
+            mode="act",
+            active_plan=updated_plan,
+            active_task=active_task,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
+    except (SessionReplacedError, KeyError):
+        return False
     return applied
 
 

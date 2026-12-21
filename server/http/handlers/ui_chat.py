@@ -191,7 +191,14 @@ async def _iterate_stream_in_thread(
             await asyncio.to_thread(close)
 
 
-async def _drain_auto_progress(*, hub: UIHub, session_id: str, agent: object) -> None:
+async def _drain_auto_progress(
+    *,
+    hub: UIHub,
+    session_id: str,
+    agent: object,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
+) -> None:
     drain = getattr(agent, "drain_auto_progress_events", None)
     if not callable(drain):
         return
@@ -200,16 +207,23 @@ async def _drain_auto_progress(*, hub: UIHub, session_id: str, agent: object) ->
         for item in drained:
             normalized = _normalize_auto_state(item)
             if normalized is not None:
-                await hub.publish(
-                    session_id,
-                    {
-                        "type": "auto.progress",
-                        "payload": {
-                            "session_id": session_id,
-                            "auto_state": normalized,
+                try:
+                    await hub.publish(
+                        session_id,
+                        {
+                            "type": "auto.progress",
+                            "payload": {
+                                "session_id": session_id,
+                                "auto_state": normalized,
+                            },
                         },
-                    },
-                )
+                        principal_id=principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
+                except (SessionReplacedError, KeyError):
+                    # The incarnation this progress belongs to was
+                    # replaced: publish nothing to the successor.
+                    return
 
 
 async def _publish_auto_progress_while(

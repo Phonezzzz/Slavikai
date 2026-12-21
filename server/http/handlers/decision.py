@@ -6,7 +6,7 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from aiohttp import web
 
@@ -21,7 +21,12 @@ from core.desktop_policy import (
     RuleSource,
 )
 from server.agent_provider import ScopedAgentProvider
-from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
+from server.http.common.auth import (
+    _owner_principal_id,
+    _request_principal_id,
+    _require_owner,
+    _session_not_found_response,
+)
 from server.http.common.idempotency import fingerprint_json_payload
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
@@ -87,12 +92,37 @@ from server.http_api import (
 )
 from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
-from server.ui_hub import workflow_identity_fields
+from server.ui_hub import SessionReplacedError, workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.task_run import RunScope
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
 
 _log = logging.getLogger(__name__)
+
+
+class _IncarnationRefusal(Exception):
+    """Typed refusal: the answered session was replaced meanwhile.
+
+    Raised at incarnation-bound commit points and rechecks inside
+    the decision handler, caught at its edge: a same-principal
+    successor answers 409 session_replaced, a foreign or absent
+    one 404 session_not_found (no existence oracle, no successor
+    decision/workflow in the answer), and nothing of the
+    successor was mutated or started by the stale answer.
+    """
+
+    def __init__(self, response: web.Response) -> None:
+        super().__init__("session incarnation replaced")
+        self.response = response
+
+
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
 
 
 def _decision_state_body(
@@ -209,16 +239,36 @@ def _claimed_approval_rejection_response(run_id: str) -> web.Response:
 
 async def handle_ui_decision_respond(request: web.Request) -> web.Response:
     request_cancellation = asyncio.Event()
-    owned_session: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    owned_session: asyncio.Future[tuple[str, str, str]] = asyncio.get_running_loop().create_future()
     operation = asyncio.create_task(
         _complete_ui_decision(request, request_cancellation, owned_session)
     )
     try:
         return await asyncio.shield(operation)
+    except _IncarnationRefusal as refusal:
+        return refusal.response
     except asyncio.CancelledError:
         request_cancellation.set()
         if owned_session.done():
-            await request.app["chat_cancellation_registry"].request_cancel(owned_session.result())
+            # The teardown cancel binds to the incarnation whose
+            # decision was being answered: a successor installed
+            # meanwhile keeps its generation -- the token commit
+            # shares the hub/registry lock section with the
+            # incarnation check, exactly like chat cancel.
+            session_id, principal_id, incarnation = owned_session.result()
+            registry = request.app["chat_cancellation_registry"]
+            try:
+                outcome = await request.app["ui_hub"].run_if_incarnation_current(
+                    session_id,
+                    principal_id,
+                    incarnation,
+                    lambda: registry.request_cancel_now(session_id),
+                )
+            except (SessionReplacedError, KeyError):
+                outcome = None
+            stream_id = getattr(outcome, "stream_id", None)
+            if isinstance(stream_id, str):
+                await registry.request_cancel(session_id, expected_stream_id=stream_id)
         else:
             operation.cancel()
         try:
@@ -227,7 +277,10 @@ async def handle_ui_decision_respond(request: web.Request) -> web.Response:
                     await asyncio.shield(operation)
                 except asyncio.CancelledError:
                     continue
-            operation.result()
+            try:
+                operation.result()
+            except _IncarnationRefusal:
+                pass
         finally:
             raise
 
@@ -235,7 +288,7 @@ async def handle_ui_decision_respond(request: web.Request) -> web.Response:
 async def _complete_ui_decision(
     request: web.Request,
     request_cancellation: asyncio.Event,
-    owned_session: asyncio.Future[str],
+    owned_session: asyncio.Future[tuple[str, str, str]],
 ) -> web.Response:
     hub = request.app["ui_hub"]
     session_store = request.app["session_store"]
@@ -309,7 +362,90 @@ async def _complete_ui_decision(
     ownership_error = await _ensure_session_owned(request, hub, session_id)
     if ownership_error is not None:
         return ownership_error
-    owned_session.set_result(session_id)
+    # Bind the answer to the incarnation ownership just verified.
+    # The session id alone does not name an incarnation: import
+    # replace/merge-overwrite (which takes no agent lock) can
+    # install a successor carrying an identical decision copy in
+    # any await window below, and every CAS here compares only
+    # decision id/status or plan identity, which the copy passes.
+    # All hub mutations below therefore verify
+    # principal+incarnation atomically under the hub lock, and
+    # external effects/delegates recheck it at admission: a
+    # same-principal successor refuses 409 session_replaced, a
+    # foreign or absent one 404 session_not_found, and the stale
+    # answer mutates and starts nothing of the successor.
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return _session_not_found_response()
+    owned_session.set_result((session_id, principal_id, incarnation))
+
+    async def _recheck() -> None:
+        current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+        if current is None:
+            raise _IncarnationRefusal(_session_not_found_response())
+        if current != incarnation:
+            raise _IncarnationRefusal(_session_replaced_response())
+
+    async def _transition(
+        *, expected_status: str, next_decision: dict[str, JSONValue]
+    ) -> tuple[bool, dict[str, JSONValue] | None]:
+        try:
+            updated, latest = await hub.transition_session_decision(
+                session_id,
+                expected_id=decision_id,
+                expected_status=expected_status,
+                next_decision=next_decision,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+            )
+        except SessionReplacedError:
+            raise _IncarnationRefusal(_session_replaced_response()) from None
+        if not updated and latest is None:
+            # Foreign/absent successor: missing, no decision leak.
+            raise _IncarnationRefusal(_session_not_found_response())
+        return updated, latest
+
+    async def _bound(awaitable: Any) -> Any:
+        """Await an incarnation-bound hub mutation, typed refusal."""
+        try:
+            return await awaitable
+        except SessionReplacedError:
+            raise _IncarnationRefusal(_session_replaced_response()) from None
+        except KeyError:
+            raise _IncarnationRefusal(_session_not_found_response()) from None
+        except ValueError as exc:
+            if str(exc) == "session_not_found":
+                raise _IncarnationRefusal(_session_not_found_response()) from None
+            raise
+
+    async def _safe_workflow() -> dict[str, JSONValue]:
+        """Workflow for a response body, or {} once replaced.
+
+        Used after an effect already committed on the captured
+        incarnation: the answer keeps its committed result but
+        never lends the successor workflow to the body.
+        """
+        try:
+            await _recheck()
+            workflow = await hub.get_session_workflow(session_id)
+            await _recheck()
+        except _IncarnationRefusal:
+            return {}
+        return workflow
+
+    async def _safe_snapshot() -> tuple[dict[str, JSONValue], list[Any], Any]:
+        """(workflow, messages, output) or empties once replaced."""
+        try:
+            await _recheck()
+            workflow = await hub.get_session_workflow(session_id)
+            messages = await hub.get_messages(session_id, lane="chat")
+            output = await hub.get_session_output(session_id)
+            await _recheck()
+        except _IncarnationRefusal:
+            return {}, [], None
+        return workflow, messages, output
+
     if choice == "always_allow":
         owner_error = _require_owner(request)
         if owner_error is not None:
@@ -319,6 +455,9 @@ async def _complete_ui_decision(
         await hub.get_session_decision(session_id),
         session_id=session_id,
     )
+    # The snapshot may already be a successor copy installed after
+    # the capture: refuse typed before any answer embeds it.
+    await _recheck()
     if current_decision is None:
         return error_response(
             status=404,
@@ -335,12 +474,7 @@ async def _complete_ui_decision(
     current_status = current_decision.get("status")
     if current_status == "pending" and _decision_is_expired(current_decision):
         expired = _decision_with_status(current_decision, status="expired", resolved=True)
-        _, latest_expired = await hub.transition_session_decision(
-            session_id,
-            expected_id=decision_id,
-            expected_status="pending",
-            next_decision=expired,
-        )
+        _, latest_expired = await _transition(expected_status="pending", next_decision=expired)
         normalized_expired = _normalize_ui_decision(latest_expired, session_id=session_id)
         return error_response(
             status=410,
@@ -386,6 +520,7 @@ async def _complete_ui_decision(
                             code="approval_rejection_failed",
                         )
                     retry_scope = _agent_scope(request, session_id)
+                    await _recheck()
                     try:
                         retry_result = await asyncio.to_thread(
                             reject_stored_pause,
@@ -416,7 +551,7 @@ async def _complete_ui_decision(
                     normalized_retry = _normalize_ui_decision(
                         current_decision, session_id=session_id
                     )
-                    retry_workflow = await hub.get_session_workflow(session_id)
+                    retry_workflow = await _safe_workflow()
                     return json_response(
                         _decision_state_body(
                             retry_workflow,
@@ -644,6 +779,7 @@ async def _complete_ui_decision(
                 "source_endpoint": source_endpoint,
             }
         if source_endpoint == "chat.tool_continue":
+            await _recheck()
             if desktop_scope is not None:
                 await _trace_desktop_approval_choice(
                     request,
@@ -705,6 +841,7 @@ async def _complete_ui_decision(
                     "error": "approval_continuation_unavailable",
                     "resume_started": False,
                 }
+            await _recheck()
             started = await _run_plan_runner(
                 app=request.app,
                 session_id=session_id,
@@ -729,10 +866,11 @@ async def _complete_ui_decision(
             "always_allow",
             "edit_and_approve",
         }:
+            await _recheck()
             if choice == "always_allow":
                 persistent_store: DesktopPolicyStore = request.app["desktop_policy_store"]
-                principal_id = _request_principal_id(request)
-                if principal_id is None:
+                rule_principal_id = _request_principal_id(request)
+                if rule_principal_id is None:
                     return {
                         "ok": False,
                         "error": "request_principal_missing",
@@ -744,7 +882,7 @@ async def _complete_ui_decision(
                         scope=desktop_scope,
                         source="persistent",
                         description="Approved from Desktop UI",
-                        subject_principal_id=principal_id,
+                        subject_principal_id=rule_principal_id,
                     )
                 )
             else:
@@ -759,6 +897,7 @@ async def _complete_ui_decision(
                     ),
                 )
         elif choice == "approve_session" and required_categories:
+            await _recheck()
             await session_store.approve(_agent_scope(request, session_id), required_categories)
         if desktop_scope is not None:
             await _trace_desktop_approval_choice(
@@ -809,7 +948,14 @@ async def _complete_ui_decision(
                     "source_endpoint": source_endpoint,
                 }
             async with _agent_lock_for_request(request, session_id):
-                await hub.set_workspace_root(session_id, str(target_root))
+                await _bound(
+                    hub.set_workspace_root(
+                        session_id,
+                        str(target_root),
+                        principal_id=principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
             return {
                 "ok": True,
                 "source_endpoint": source_endpoint,
@@ -848,12 +994,13 @@ async def _complete_ui_decision(
                         "error": str(exc),
                         "source_endpoint": source_endpoint,
                     }
-                principal_id = _agent_scope(request, session_id).principal_id
+                import_principal_id = _agent_scope(request, session_id).principal_id
                 owner_principal_id = _owner_principal_id(request.app["auth_config"])
-                principal_root = _principal_workspace_root(principal_id, owner_principal_id)
+                principal_root = _principal_workspace_root(import_principal_id, owner_principal_id)
                 target_path, relative_target = _resolve_github_target(
                     repo_url, workspace_root=principal_root
                 )
+                await _recheck()
                 cloned, clone_result = await _clone_github_repository(
                     repo_url=repo_url,
                     branch=branch,
@@ -870,7 +1017,7 @@ async def _complete_ui_decision(
                         relative_target,
                         workspace_root=principal_root,
                         vectors_db_path=principal_storage_paths(
-                            principal_id=principal_id,
+                            principal_id=import_principal_id,
                             owner_principal_id=owner_principal_id,
                             memory_root=PROJECT_ROOT / "memory",
                         ).vectors_db,
@@ -891,10 +1038,25 @@ async def _complete_ui_decision(
                     role="assistant",
                     content=response_text,
                 )
-                await hub.append_message(session_id, assistant_message, lane="workspace")
+                await _bound(
+                    hub.append_message(
+                        session_id,
+                        assistant_message,
+                        lane="workspace",
+                        principal_id=principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
                 if cloned:
                     async with _agent_lock_for_request(request, session_id):
-                        await hub.set_workspace_root(session_id, str(target_path))
+                        await _bound(
+                            hub.set_workspace_root(
+                                session_id,
+                                str(target_path),
+                                principal_id=principal_id,
+                                expected_incarnation=incarnation,
+                            )
+                        )
                 return {
                     "ok": cloned,
                     "source_endpoint": source_endpoint,
@@ -925,6 +1087,7 @@ async def _complete_ui_decision(
                 }
             operation = operation_raw.strip()
             session_root = await _workspace_root_for_session(hub, session_id)
+            await _recheck()
 
             if operation == "stage":
                 try:
@@ -1033,6 +1196,7 @@ async def _complete_ui_decision(
             }
         session_root = await _workspace_root_for_session(hub, session_id)
         async with agent_lock:
+            await _recheck()
             set_runtime_workspace_root(session_root)
             try:
                 await _apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
@@ -1132,6 +1296,7 @@ async def _complete_ui_decision(
             "lane": lane,
             "attachments": attachments,
         }
+        await _recheck()
         resumed_response = await handle_ui_send_resume(
             request,
             payload=resume_request_payload,
@@ -1209,6 +1374,7 @@ async def _complete_ui_decision(
                 "resume_started": False,
             }
         async with agent_lock:
+            await _recheck()
             if choice == "edit_and_confirm":
                 edited_text_raw = edited_action.get("text") if edited_action is not None else None
                 if not isinstance(edited_text_raw, str) or not edited_text_raw.strip():
@@ -1361,12 +1527,16 @@ async def _complete_ui_decision(
             # handler owns the decision lifecycle (pending -> executing ->
             # resolved/pending), so clear_decision=False.
             assert isinstance(raw_plan, dict)
-            committed, cas_reason = await hub.edit_plan_if_current(
-                session_id,
-                expected_plan=deepcopy(raw_plan),
-                updated_plan=updated_plan,
-                allow_approved=True,
-                clear_decision=False,
+            committed, cas_reason = await _bound(
+                hub.edit_plan_if_current(
+                    session_id,
+                    expected_plan=deepcopy(raw_plan),
+                    updated_plan=updated_plan,
+                    allow_approved=True,
+                    clear_decision=False,
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
             )
             if committed is None:
                 if cas_reason == "not_draft":
@@ -1429,15 +1599,19 @@ async def _complete_ui_decision(
                 purpose="chat",
                 embedded_api_key=plan_main_config.api_key,
             )
-        started, _, start_error = await hub.start_plan_task_if_possible(
-            session_id,
-            expected_mode="plan",
-            expected_plan_id=str(plan.get("plan_id")),
-            expected_plan_hash=str(plan.get("plan_hash")),
-            expected_plan_revision=_plan_revision_value(plan),
-            running_plan=running_plan,
-            task_payload=task_payload,
-            next_mode="act",
+        started, _, start_error = await _bound(
+            hub.start_plan_task_if_possible(
+                session_id,
+                expected_mode="plan",
+                expected_plan_id=str(plan.get("plan_id")),
+                expected_plan_hash=str(plan.get("plan_hash")),
+                expected_plan_revision=_plan_revision_value(plan),
+                running_plan=running_plan,
+                task_payload=task_payload,
+                next_mode="act",
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+            )
         )
         if not started:
             if start_error == "mode_mismatch":
@@ -1448,14 +1622,22 @@ async def _complete_ui_decision(
         plan_id_raw = task_payload.get("plan_id")
         task_id_raw = task_payload.get("task_id")
         if isinstance(plan_id_raw, str) and isinstance(task_id_raw, str):
-            asyncio.create_task(
-                _run_plan_runner(
-                    app=request.app,
-                    session_id=session_id,
-                    plan_id=plan_id_raw,
-                    task_id=task_id_raw,
+            # The start committed on the captured incarnation; a
+            # successor installed since must not be run by the
+            # runner launch (it addresses the session by id).
+            try:
+                await _recheck()
+            except _IncarnationRefusal:
+                pass
+            else:
+                asyncio.create_task(
+                    _run_plan_runner(
+                        app=request.app,
+                        session_id=session_id,
+                        plan_id=plan_id_raw,
+                        task_id=task_id_raw,
+                    )
                 )
-            )
         return {
             "ok": True,
             "action": "approve_once",
@@ -1471,19 +1653,14 @@ async def _complete_ui_decision(
         and choice == "approve_once"
     ):
         resolved = _decision_with_status(current_decision, status="resolved", resolved=True)
-        updated, latest = await hub.transition_session_decision(
-            session_id,
-            expected_id=decision_id,
-            expected_status="pending",
-            next_decision=resolved,
-        )
+        updated, latest = await _transition(expected_status="pending", next_decision=resolved)
         normalized_latest = _normalize_ui_decision(latest, session_id=session_id)
         if not updated:
             return _decision_mismatch_response(
                 expected_id=decision_id,
                 actual_decision=normalized_latest,
             )
-        workflow = await hub.get_session_workflow(session_id)
+        workflow = await _safe_workflow()
         return json_response(
             {
                 "ok": True,
@@ -1611,14 +1788,16 @@ async def _complete_ui_decision(
                     error_type="invalid_request_error",
                     code="task_run_context_changed",
                 )
-            await hub.set_workspace_root(session_id, str(root_candidate))
-            resolved = _decision_with_status(current_decision, status="resolved", resolved=True)
-            updated, latest = await hub.transition_session_decision(
-                session_id,
-                expected_id=decision_id,
-                expected_status="pending",
-                next_decision=resolved,
+            await _bound(
+                hub.set_workspace_root(
+                    session_id,
+                    str(root_candidate),
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
             )
+            resolved = _decision_with_status(current_decision, status="resolved", resolved=True)
+            updated, latest = await _transition(expected_status="pending", next_decision=resolved)
         normalized_latest = _normalize_ui_decision(latest, session_id=session_id)
         if not updated:
             return _decision_mismatch_response(
@@ -1634,6 +1813,7 @@ async def _complete_ui_decision(
             "attachments": source_request_raw.get("attachments"),
         }
         resume_lane = _normalize_message_lane(source_request_raw.get("lane"))
+        await _recheck()
         resumed_response = await handle_ui_send_resume(
             request,
             payload=resume_request_payload,
@@ -1673,11 +1853,13 @@ async def _complete_ui_decision(
             if resume_error is None:
                 resume_error = f"chat.run_root failed: {resumed_response.status}"
 
-        workflow = await hub.get_session_workflow(session_id)
-        latest_decision = _normalize_ui_decision(
-            await hub.get_session_decision(session_id),
-            session_id=session_id,
-        )
+        workflow = await _safe_workflow()
+        latest_decision = normalized_latest
+        if workflow:
+            latest_decision = _normalize_ui_decision(
+                await hub.get_session_decision(session_id),
+                session_id=session_id,
+            )
         return json_response(
             {
                 "ok": True,
@@ -1720,6 +1902,7 @@ async def _complete_ui_decision(
             except ValueError:
                 rejected_scope = None
             if rejected_scope is not None:
+                await _recheck()
                 await _trace_desktop_approval_choice(
                     request,
                     session_id=session_id,
@@ -1741,6 +1924,7 @@ async def _complete_ui_decision(
                     workflow_before.get("mode"), plan_before, task_before
                 )
                 if plan_before is None or task_before is None:
+                    await _recheck()
                     return _decision_mismatch_response(
                         expected_id=decision_id,
                         actual_decision=_normalize_ui_decision(
@@ -1758,15 +1942,19 @@ async def _complete_ui_decision(
                 execution["stop_reason_code"] = "APPROVAL_REQUIRED"
                 execution["rejected_step_id"] = resume_payload.get("blocked_step_id")
                 task_before["execution"] = execution
-                updated = await hub.set_session_workflow_and_decision(
-                    session_id,
-                    mode="act",
-                    active_plan=plan_before,
-                    active_task=task_before,
-                    decision=rejected,
-                    expected_decision_id=decision_id,
-                    expected_decision_status="pending",
-                    expected_workflow=reject_identity,
+                updated = await _bound(
+                    hub.set_session_workflow_and_decision(
+                        session_id,
+                        mode="act",
+                        active_plan=plan_before,
+                        active_task=task_before,
+                        decision=rejected,
+                        expected_decision_id=decision_id,
+                        expected_decision_status="pending",
+                        expected_workflow=reject_identity,
+                        principal_id=principal_id,
+                        expected_incarnation=incarnation,
+                    )
                 )
                 # Checkpoint remains resumable unless the CAS commit
                 # landed: on refusal (workflow/decision identity
@@ -1777,14 +1965,9 @@ async def _complete_ui_decision(
                 if updated and isinstance(checkpoint_id, str):
                     # Пауза canonical loop (E01-T06) хранится отдельно от MWV.
                     get_plan_loop_checkpoints(request.app).take(checkpoint_id)
-                latest = await hub.get_session_decision(session_id)
+                latest = rejected if updated else await hub.get_session_decision(session_id)
         else:
-            updated, latest = await hub.transition_session_decision(
-                session_id,
-                expected_id=decision_id,
-                expected_status="pending",
-                next_decision=rejected,
-            )
+            updated, latest = await _transition(expected_status="pending", next_decision=rejected)
         normalized_latest = _normalize_ui_decision(latest, session_id=session_id)
         if not updated:
             return _decision_mismatch_response(
@@ -1807,6 +1990,7 @@ async def _complete_ui_decision(
                     code="approval_rejection_failed",
                 )
             rejection_scope = _agent_scope(request, session_id)
+            await _recheck()
             try:
                 rejection_result = await asyncio.to_thread(
                     reject_stored_pause,
@@ -1843,6 +2027,7 @@ async def _complete_ui_decision(
                 )
                 if agent is not None:
                     async with _agent_lock_for_request(request, session_id):
+                        await _recheck()
                         cancelled = await asyncio.to_thread(agent.cancel_chat_approval, identity)
                         if isinstance(cancelled, dict) and (
                             cancelled.get("status") == "already_claimed"
@@ -1857,8 +2042,24 @@ async def _complete_ui_decision(
                                 getattr(agent, "last_auto_state", None)
                             )
                             if auto_state is not None:
-                                await hub.set_session_workflow(session_id, auto_state=auto_state)
-                            await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+                                try:
+                                    await _bound(
+                                        hub.set_session_workflow(
+                                            session_id,
+                                            auto_state=auto_state,
+                                            principal_id=principal_id,
+                                            expected_incarnation=incarnation,
+                                        )
+                                    )
+                                except _IncarnationRefusal:
+                                    pass
+                            await _drain_auto_progress(
+                                hub=hub,
+                                session_id=session_id,
+                                agent=agent,
+                                principal_id=principal_id,
+                                expected_incarnation=incarnation,
+                            )
         normalized = (
             normalized_latest
             if normalized_latest is not None
@@ -1881,6 +2082,7 @@ async def _complete_ui_decision(
                 )
                 if agent is not None:
                     async with agent_lock:
+                        await _recheck()
                         await _apply_agent_runtime_state(
                             agent=agent,
                             hub=hub,
@@ -1902,20 +2104,31 @@ async def _complete_ui_decision(
                                 return _claimed_approval_rejection_response(run_id)
                             cancelled_state = _normalize_auto_state(cancelled)
                             if cancelled_state is not None:
-                                await hub.set_session_workflow(
-                                    session_id,
-                                    auto_state=cancelled_state,
-                                )
-                                await hub.publish(
-                                    session_id,
-                                    {
-                                        "type": "auto.progress",
-                                        "payload": {
-                                            "session_id": session_id,
-                                            "auto_state": cancelled_state,
-                                        },
-                                    },
-                                )
+                                try:
+                                    await _bound(
+                                        hub.set_session_workflow(
+                                            session_id,
+                                            auto_state=cancelled_state,
+                                            principal_id=principal_id,
+                                            expected_incarnation=incarnation,
+                                        )
+                                    )
+                                    await _bound(
+                                        hub.publish(
+                                            session_id,
+                                            {
+                                                "type": "auto.progress",
+                                                "payload": {
+                                                    "session_id": session_id,
+                                                    "auto_state": cancelled_state,
+                                                },
+                                            },
+                                            principal_id=principal_id,
+                                            expected_incarnation=incarnation,
+                                        )
+                                    )
+                                except _IncarnationRefusal:
+                                    pass
                                 resume_payload_response = {
                                     "ok": True,
                                     "source_endpoint": source_endpoint,
@@ -1924,7 +2137,7 @@ async def _complete_ui_decision(
                                         "status": "cancelled",
                                     },
                                 }
-        workflow = await hub.get_session_workflow(session_id)
+        workflow = await _safe_workflow()
         return json_response(
             _decision_state_body(
                 workflow,
@@ -1945,6 +2158,7 @@ async def _complete_ui_decision(
                 "error": "approval_continuation_unavailable",
                 "resume_started": False,
             }
+        await _recheck()
         return await handle_ui_approval_continue(
             request,
             session_id=session_id,
@@ -1985,6 +2199,7 @@ async def _complete_ui_decision(
                 "error": "invalid_commit_data",
                 "resume_started": False,
             }
+        await _recheck()
         result = execute_local_commit(commit_msg, changed_files, _AgentCallGateway(agent))
         output = result.data.get("output") if isinstance(result.data, dict) else None
         return {
@@ -2001,12 +2216,7 @@ async def _complete_ui_decision(
             dict(session_end_context_raw) if isinstance(session_end_context_raw, dict) else {}
         )
         executing["context"] = {**session_end_context, "session_end_choice": choice}
-    updated, latest = await hub.transition_session_decision(
-        session_id,
-        expected_id=decision_id,
-        expected_status="pending",
-        next_decision=executing,
-    )
+    updated, latest = await _transition(expected_status="pending", next_decision=executing)
     normalized_latest = _normalize_ui_decision(latest, session_id=session_id)
     if not updated:
         return _decision_mismatch_response(
@@ -2016,6 +2226,7 @@ async def _complete_ui_decision(
 
     try:
         if is_session_end_decision(current_decision):
+            await _recheck()
             resume = await resolve_session_end(
                 request,
                 session_id,
@@ -2060,6 +2271,8 @@ async def _complete_ui_decision(
             hub=hub,
             session_id=session_id,
             status="done" if resume.get("ok") is True else "blocked",
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
     validation_error_codes = {
         "approval_continuation_unavailable",
@@ -2118,11 +2331,8 @@ async def _complete_ui_decision(
         and resume_error_code in validation_error_codes
     ):
         pending = _decision_with_status(executing, status="pending")
-        restored, latest_restored = await hub.transition_session_decision(
-            session_id,
-            expected_id=decision_id,
-            expected_status="executing",
-            next_decision=pending,
+        restored, latest_restored = await _transition(
+            expected_status="executing", next_decision=pending
         )
         if not restored:
             # The decision moved on meanwhile (resolved/replaced):
@@ -2190,13 +2400,14 @@ async def _complete_ui_decision(
 
     published_decision = resume.pop("published_decision", None)
     if isinstance(published_decision, dict) and is_session_end_decision(current_decision):
+        _workflow, messages, output = await _safe_snapshot()
         return json_response(
             {
                 "ok": True,
                 "decision": _normalize_ui_decision(published_decision, session_id=session_id),
                 "status": "pending",
-                "messages": await hub.get_messages(session_id, lane="chat"),
-                "output": await hub.get_session_output(session_id),
+                "messages": messages,
+                "output": output,
                 "resume_started": False,
                 "already_resolved": False,
                 "resume": resume,
@@ -2210,13 +2421,28 @@ async def _complete_ui_decision(
         and session_end_result_data.get("closed") is True
     )
     resolved = _decision_with_status(executing, status="resolved", resolved=True)
+    final_refusal: web.Response | None = None
     try:
         updated_resolved, latest_resolved = await hub.transition_session_decision(
             session_id,
             expected_id=decision_id,
             expected_status="executing",
             next_decision=resolved,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
+        if not updated_resolved and latest_resolved is None:
+            # Foreign/absent successor at the final write.
+            final_refusal = _session_not_found_response()
+    except SessionReplacedError:
+        # Own successor at the final write: the resume effect
+        # already committed on the captured incarnation, so the
+        # answer below reports it without touching -- or lending
+        # -- the successor, instead of inviting a duplicate answer
+        # to the successor copy.
+        updated_resolved = False
+        latest_resolved = None
+        final_refusal = _session_replaced_response()
     except Exception:  # noqa: BLE001
         if not completed_session_end:
             raise
@@ -2234,9 +2460,39 @@ async def _complete_ui_decision(
         if isinstance(session_end_result_data, dict):
             session_end_result_data["decision_persistence_failed"] = True
         updated_resolved = False
-        latest_resolved = await hub.get_session_decision(session_id)
+        try:
+            await _recheck()
+        except _IncarnationRefusal:
+            latest_resolved = None
+        else:
+            latest_resolved = await hub.get_session_decision(session_id)
 
     normalized_resolved = _normalize_ui_decision(latest_resolved, session_id=session_id)
+    if final_refusal is not None:
+        if resume.get("ok") is not True:
+            raise _IncarnationRefusal(final_refusal)
+        return json_response(
+            {
+                "ok": True,
+                "decision": _normalize_ui_decision(resolved, session_id=session_id),
+                "status": "resolved",
+                "messages": [],
+                "output": None,
+                "resume_started": resume_started,
+                "already_resolved": True,
+                "resume": resume,
+                "mode": "ask",
+                "active_plan": None,
+                "active_task": None,
+                "auto_state": None,
+                "run_stop": None,
+                "plan_cancel": None,
+                "active_generation": None,
+                "generation_snapshot_seq": None,
+                "generation_snapshot_epoch": None,
+                "mode_transitions": _mode_transitions_payload({}),
+            }
+        )
     if not updated_resolved:
         nested_chat_resume = (
             decision_type in {"tool_approval", "user_auth"}
@@ -2246,19 +2502,21 @@ async def _complete_ui_decision(
         )
         # Закрытие уже выполнено; запись (если была) подтверждена ToolResult.
         if decision_type == "agent_decision" or nested_chat_resume or completed_session_end:
-            workflow = await hub.get_session_workflow(session_id)
-            latest_decision = _normalize_ui_decision(
-                await hub.get_session_decision(session_id),
-                session_id=session_id,
-            )
+            workflow, messages, output = await _safe_snapshot()
+            latest_decision = normalized_resolved
+            if workflow:
+                latest_decision = _normalize_ui_decision(
+                    await hub.get_session_decision(session_id),
+                    session_id=session_id,
+                )
             latest_status = latest_decision["status"] if latest_decision else "resolved"
             return json_response(
                 {
                     "ok": True,
                     "decision": latest_decision,
                     "status": latest_status,
-                    "messages": await hub.get_messages(session_id, lane="chat"),
-                    "output": await hub.get_session_output(session_id),
+                    "messages": messages,
+                    "output": output,
                     "resume_started": resume_started,
                     "already_resolved": latest_status in {"resolved", "rejected"},
                     "resume": resume,
@@ -2278,14 +2536,14 @@ async def _complete_ui_decision(
             expected_id=decision_id,
             actual_decision=normalized_resolved,
         )
-    workflow = await hub.get_session_workflow(session_id)
+    workflow, messages, output = await _safe_snapshot()
     return json_response(
         {
             "ok": True,
             "decision": normalized_resolved,
             "status": "resolved",
-            "messages": await hub.get_messages(session_id, lane="chat"),
-            "output": await hub.get_session_output(session_id),
+            "messages": messages,
+            "output": output,
             "resume_started": resume_started,
             "already_resolved": True,
             "resume": resume,
