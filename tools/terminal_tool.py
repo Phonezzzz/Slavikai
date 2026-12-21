@@ -527,11 +527,15 @@ class TerminalTool:
         items = self._queue_items(queue)
         if items is None:
             return False
+        target_idx = None
         for idx, candidate in enumerate(items):
-            if isinstance(candidate, dict) and candidate.get("type") == "terminal.output":
-                del items[idx]
-                return True
-        return False
+            if candidate.get("type") == "terminal.output":
+                target_idx = idx
+                break
+        if target_idx is None:
+            return False
+        del items[target_idx]
+        return True
 
     def _evict_oldest_event(
         self,
