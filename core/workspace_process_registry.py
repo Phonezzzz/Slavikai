@@ -859,7 +859,10 @@ class WorkspaceProcessRegistry:
             name=f"process-attempt-{process_id[:8]}",
         )
         heartbeat.start()
-        keep_spawn_attempt = False
+        # Only a confirmed durable non-starting write allows clearing the
+        # attempt marker.  Any earlier failure keeps the marker so lease expiry
+        # yields unknown with a held slot, never lost.
+        keep_spawn_attempt = True
         spawned_identity: ProcessIdentity | None = None
         try:
             try:
@@ -877,37 +880,74 @@ class WorkspaceProcessRegistry:
                 spawned_identity = spawned.identity
             except ProcessBackendUnavailable as exc:
                 self._settle_spawn_failure(process_id, "lost", "process_unavailable")
+                keep_spawn_attempt = False
                 raise ProcessBackendUnavailable(
                     "process backend is unavailable", process_id=process_id
                 ) from exc
             except ProcessSpawnRejected as exc:
                 self._settle_spawn_failure(process_id, "lost", "process_spawn_rejected")
+                keep_spawn_attempt = False
                 raise ProcessSpawnRejected(
                     "process spawn was rejected", process_id=process_id
                 ) from exc
             except Exception as exc:  # noqa: BLE001 - a failed spawn may still have started
                 logger.warning("workspace process spawn unconfirmed", exc_info=True)
                 self._settle_spawn_failure(process_id, "unknown", "process_spawn_unconfirmed")
+                keep_spawn_attempt = False
                 raise ProcessSpawnUnconfirmed(
                     "process spawn was not confirmed", process_id=process_id
                 ) from exc
             started = _now(self._clock).isoformat()
-            return self._confirm_spawn_running(record, spawned_identity, started)
+            confirmed = self._confirm_spawn_running(record, spawned_identity, started)
+            keep_spawn_attempt = False
+            return confirmed
         except BaseException as exc:
-            if isinstance(exc, Exception):
+            if spawned_identity is not None:
+                # After backend.spawn() returned identity, any failure to
+                # durably confirm running (including ordinary Exception from
+                # SQLite) must keep the identity in unknown, hold the slot and
+                # preserve the durable attempt marker.  Never fall through to
+                # a starting row that later becomes lost while the process is
+                # alive.
+                reason_code = (
+                    "process_spawn_interrupted"
+                    if not isinstance(exc, Exception)
+                    else "process_spawn_unconfirmed"
+                )
+                logger.warning("workspace process spawn unconfirmed after identity", exc_info=True)
+                try:
+                    self._settle_spawn_failure(
+                        process_id,
+                        "unknown",
+                        reason_code,
+                        identity=spawned_identity,
+                    )
+                except Exception:  # noqa: BLE001 - keep the marker fail-closed
+                    logger.warning(
+                        "workspace process spawn settlement failed after identity",
+                        exc_info=True,
+                    )
                 raise
-            # KeyboardInterrupt/SystemExit during spawn: the process may have
-            # been born already.  Keep the row unknown, hold the slot and keep
-            # the durable attempt marker (the heartbeat stops, so its lease
-            # expires) instead of clearing the marker and becoming lost.
-            logger.warning("workspace process spawn interrupted", exc_info=True)
-            self._settle_spawn_failure(
-                process_id,
-                "unknown",
-                "process_spawn_interrupted",
-                identity=spawned_identity,
-            )
-            keep_spawn_attempt = True
+            if not isinstance(exc, Exception) and keep_spawn_attempt:
+                # KeyboardInterrupt/SystemExit during spawn before identity:
+                # the process may have been born already.  Keep the row
+                # unknown, hold the slot and keep the durable attempt marker
+                # (the heartbeat stops, so its lease expires) instead of
+                # clearing the marker and becoming lost.
+                logger.warning("workspace process spawn interrupted", exc_info=True)
+                try:
+                    self._settle_spawn_failure(
+                        process_id,
+                        "unknown",
+                        "process_spawn_interrupted",
+                        identity=None,
+                    )
+                except Exception:  # noqa: BLE001 - keep the marker fail-closed
+                    logger.warning(
+                        "workspace process spawn settlement failed after interrupt",
+                        exc_info=True,
+                    )
+                raise
             raise
         finally:
             stop_event.set()
@@ -1227,13 +1267,9 @@ class WorkspaceProcessRegistry:
             # An active durable attempt marker on this database protects the
             # row even from another WorkspaceProcessRegistry instance.
             return self._settle_stale_starting(record)
-        if record.state == "unknown":
-            if resolve_unknown:
-                return self._resolve_unknown(record)
-            return record
-        if record.state != "running":
-            return record
-        if record.backend != self.backend.name:
+        if record.state in {"running", "unknown"} and record.backend != self.backend.name:
+            # Name mismatch is deterministic and needs no backend calls, so it
+            # resolves before any availability check for running/unknown rows.
             updated = replace(
                 record,
                 state="lost",
@@ -1241,6 +1277,12 @@ class WorkspaceProcessRegistry:
                 reason_code="process_backend_mismatch",
             )
             return self._write_if_unchanged(record, updated)
+        if record.state == "unknown":
+            if resolve_unknown:
+                return self._resolve_unknown(record)
+            return record
+        if record.state != "running":
+            return record
         if not self.backend.is_available():
             raise ProcessBackendUnavailable(
                 "process backend is unavailable", process_id=record.process_id
@@ -1266,6 +1308,28 @@ class WorkspaceProcessRegistry:
             record = self._load_for_caller(conn, caller, process_id)
         return self._refresh_one(record, resolve_unknown=False)
 
+    def _refresh_active(
+        self, active: Sequence[ProcessRecord], *, resolve_unknown: bool
+    ) -> tuple[ProcessRecord, ...]:
+        refreshed: dict[str, ProcessRecord] = {}
+        requires_backend: list[ProcessRecord] = []
+        for record in active:
+            if record.backend != self.backend.name:
+                # Deterministic mismatch resolution does not need the new
+                # backend and must not be blocked by its availability.
+                refreshed[record.process_id] = self._refresh_one(
+                    record, resolve_unknown=resolve_unknown
+                )
+            else:
+                requires_backend.append(record)
+        if requires_backend and not self.backend.is_available():
+            raise ProcessBackendUnavailable("process backend is unavailable")
+        for record in requires_backend:
+            refreshed[record.process_id] = self._refresh_one(
+                record, resolve_unknown=resolve_unknown
+            )
+        return tuple(refreshed[record.process_id] for record in active)
+
     def reconcile(self, caller: ProcessCaller) -> tuple[ProcessRecord, ...]:
         """Refresh active records in caller scope without holding write-lock."""
 
@@ -1282,9 +1346,7 @@ class WorkspaceProcessRegistry:
             ).fetchall()
         records = [self._row_to_record(row) for row in rows]
         active = [record for record in records if record.state in _ACTIVE_STATES]
-        if active and not self.backend.is_available():
-            raise ProcessBackendUnavailable("process backend is unavailable")
-        return tuple(self._refresh_one(record, resolve_unknown=True) for record in active)
+        return self._refresh_active(active, resolve_unknown=True)
 
     def _validate_log_request(self, offset: int, max_bytes: int) -> None:
         if type(offset) is not int or offset < 0:
@@ -1583,11 +1645,12 @@ class WorkspaceProcessRegistry:
             ).fetchall()
         records = [self._row_to_record(row) for row in rows]
         active = [record for record in records if record.state in _ACTIVE_STATES]
-        if active and not self.backend.is_available():
-            raise ProcessBackendUnavailable("process backend is unavailable")
-        return tuple(
-            self._refresh_one(record, resolve_unknown=False)
-            if record.state in _ACTIVE_STATES
-            else record
-            for record in records
-        )
+        refreshed = {
+            record.process_id: record for record in records if record.state not in _ACTIVE_STATES
+        }
+        if active:
+            refreshed.update(
+                (record.process_id, record)
+                for record in self._refresh_active(active, resolve_unknown=False)
+            )
+        return tuple(refreshed[record.process_id] for record in records)
