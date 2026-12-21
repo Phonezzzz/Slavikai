@@ -78,6 +78,11 @@ async def _handle_ui_events_stream(
         ) = await hub.subscribe_with_initial_snapshot(
             session_id,
             last_event_id=last_event_id,
+            # A genuine cursorless connect replays the bounded
+            # buffer (symmetry with the terminal stream); an
+            # ambiguous (duplicated) cursor names no position and
+            # stays resync-only below.
+            from_start=last_event_id is None and not ambiguous_cursor,
         )
     except KeyError:
         return error_response(
@@ -122,10 +127,23 @@ async def _handle_ui_events_stream(
                 replayed_event_ids.add(replay_id)
             if _event_matches_lane(replay_event, lane):
                 await response.write(_encode_sse_event(replay_event))
-        if ambiguous_cursor or (stale_last_event_id and last_event_id is not None):
+        if ambiguous_cursor or stale_last_event_id:
+            # The cursor fell out of the bounded event buffer, or a
+            # cursorless replay started after evicted events: the
+            # prefix before the replayed suffix is not replayable.
+            # Say so explicitly instead of silently continuing --
+            # the same reason dialect as the terminal stream. The
+            # signal carries no id (not a replay position), and the
+            # initial snapshot written right after re-anchors the
+            # client cursor at the buffer tail; the client refetch
+            # restores whatever the truncated prefix held.
             resync_event = hub.build_resync_required_event(
                 session_id=session_id,
-                reason="last_event_id_stale",
+                reason=(
+                    "replay_truncated"
+                    if stale_last_event_id and last_event_id is None
+                    else "last_event_id_stale"
+                ),
                 resync_only=True,
             )
             await response.write(_encode_sse_event(resync_event))

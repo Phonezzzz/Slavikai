@@ -2371,12 +2371,14 @@ def test_ui_events_stream_replay_live_race_delivers_event_once() -> None:
             )
             original_subscribe = hub.subscribe_with_initial_snapshot
 
-            async def racing_subscribe(sid, *, last_event_id):
+            async def racing_subscribe(sid, *, last_event_id, from_start=False):
                 # Subscribe+replay+snapshot are one locked section, so
                 # an event published right after it is live-only: it
                 # postdates the snapshot and is delivered exactly
                 # once, after it -- never in both replay and queue.
-                result = await original_subscribe(sid, last_event_id=last_event_id)
+                result = await original_subscribe(
+                    sid, last_event_id=last_event_id, from_start=from_start
+                )
                 await hub.publish(
                     sid,
                     {

@@ -553,15 +553,30 @@ snapshot (пустой buffer — без id), reconnect replay-ит ровно �
 восстанавливается за один шаг (resync без id, snapshot
 переякоривает курсор на хвост), chat resync и terminal final
 fact — без id. Тесты — `tests/test_snapshot_cursor_identity.py`,
-claim `ui.result_delivery` v12, по-прежнему partial. Честный
-остаток: UI-потребителя terminal stream/`terminal.resync_required`
-и reason `session_replaced` ещё нет (только серверный контракт,
-UI после интеграции #503); replay bounded буфером (256 событий),
-префикс за его пределами восстанавливается только из snapshot
-output (64K trim); chat cursorless connect buffer не replay-ит
-(в отличие от terminal), поэтому message-события между REST
-snapshot и connect восстанавливаются только последующим resync
-refetch — кандидат следующего среза.
+claim `ui.result_delivery` v12, по-прежнему partial. Chat
+cursorless connect закрыт следующим срезом симметрично terminal:
+подлинный connect без курсора replay-ит весь bounded buffer (512
+событий) в той же lock-секции, что подписка и initial
+status/workflow snapshot, поэтому message-события, опубликованные
+до connect или между REST snapshot fetch и subscribe,
+доставляются, а не теряются до последующего resync refetch; уже
+вытесненный префикс (size или TTL trim) после выжившего суффикса и
+перед initial snapshot сигналится `session.resync_required`
+reason `replay_truncated` (без id, тот же диалект, что terminal),
+snapshot переякоривает курсор на хвост buffer, ambiguous
+(дублированный) курсор остаётся resync-only,
+successor-инкарнация replay-ит только свой buffer со свежим
+фактом вытеснения. Тесты — `tests/test_chat_cursorless_replay.py`,
+claim `ui.result_delivery` v13, по-прежнему partial. Честный
+остаток: UI-потребителя terminal stream/`terminal.resync_required`,
+reason `session_replaced` и chat reason `replay_truncated` ещё нет
+(только серверный контракт, UI после интеграции #503;
+существующий UI resync-обработчик refetch-ит snapshot на любой
+`session.resync_required`); replay bounded буферами (terminal 256,
+chat 512 событий), префикс за их пределами восстанавливается
+только из snapshot (terminal output 64K trim, chat REST snapshot);
+delivery-ID replay из RunState по-прежнему заблокирован
+Execution projection.
 
 ### Identity и principal isolation
 

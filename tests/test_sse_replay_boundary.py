@@ -209,7 +209,7 @@ class _FakeHub:
         self.unsubscribed: list[Any] = []
 
     async def subscribe_with_initial_snapshot(
-        self, session_id: str, *, last_event_id: str | None
+        self, session_id: str, *, last_event_id: str | None, from_start: bool = False
     ) -> tuple[Any, list[dict[str, Any]], bool, dict[str, Any], dict[str, Any]]:
         return (
             self.queue,

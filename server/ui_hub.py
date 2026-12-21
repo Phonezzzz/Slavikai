@@ -351,6 +351,12 @@ class _SessionState:
         _SubscriberState,
     ] = field(default_factory=dict)
     event_buffer: deque[_EventRecord] = field(default_factory=deque)
+    # Set when the bounded event buffer evicts its oldest event
+    # (size or TTL trim): a cursorless replay from the buffer start
+    # is then a suffix, not the whole history, and must say so
+    # instead of silently presenting a truncated prefix as
+    # complete. Same contract as the terminal surface.
+    events_evicted: bool = False
     last_decision_id: str | None = None
     decision_packet: dict[str, JSONValue] | None = None
     status_state: SessionStatus = "ok"
@@ -2159,6 +2165,7 @@ class UIHub:
         session_id: str,
         *,
         last_event_id: str | None,
+        from_start: bool = False,
     ) -> tuple[list[dict[str, JSONValue]], bool]:
         normalized_last_id = (
             last_event_id.strip()
@@ -2171,7 +2178,21 @@ class UIHub:
                 return [], normalized_last_id is not None
             self._trim_event_buffer_locked(state)
             if normalized_last_id is None:
-                return [], False
+                if not from_start:
+                    # No replay position was named (ambiguous
+                    # cursor): the caller signals resync instead.
+                    return [], False
+                # Cursorless connect replays the whole bounded
+                # buffer: message events published before the
+                # connect (or between a REST snapshot fetch and
+                # subscribe) are delivered, not silently lost
+                # until a later resync refetch. The flag reports
+                # a truncated prefix when the buffer already
+                # evicted events. Same contract as terminal.
+                return (
+                    [dict(record.event) for record in state.event_buffer],
+                    state.events_evicted,
+                )
             if not state.event_buffer:
                 return [], True
             events = list(state.event_buffer)
@@ -3088,6 +3109,7 @@ class UIHub:
         session_id: str,
         *,
         last_event_id: str | None,
+        from_start: bool = False,
     ) -> tuple[
         asyncio.Queue[dict[str, JSONValue]],
         list[dict[str, JSONValue]],
@@ -3127,7 +3149,25 @@ class UIHub:
             self._trim_event_buffer_locked(state)
             replay: list[dict[str, JSONValue]] = []
             stale_last_event_id = False
-            if normalized_last_id is not None:
+            if normalized_last_id is None and from_start:
+                # Genuine cursorless connect: replay the whole
+                # bounded buffer, exactly like the terminal
+                # surface. Message events published before the
+                # connect -- in particular between the client's
+                # REST snapshot fetch and this subscribe -- are
+                # delivered instead of being lost until a later
+                # resync refetch. The slice is taken in this same
+                # lock section as the subscription and the initial
+                # snapshot below, so replayed events predate the
+                # snapshot and live-queued events postdate it; the
+                # handler suppresses any replay/live overlap by
+                # event id. An already-evicted prefix is reported
+                # through stale_last_event_id so the handler can
+                # signal replay_truncated after the surviving
+                # suffix instead of presenting it as complete.
+                replay = [dict(record.event) for record in state.event_buffer]
+                stale_last_event_id = state.events_evicted
+            elif normalized_last_id is not None:
                 if not state.event_buffer:
                     stale_last_event_id = True
                 else:
@@ -4136,8 +4176,10 @@ class UIHub:
         cutoff = current_now - timedelta(seconds=self._event_buffer_ttl_seconds)
         while state.event_buffer and state.event_buffer[0].recorded_at < cutoff:
             state.event_buffer.popleft()
+            state.events_evicted = True
         while len(state.event_buffer) > self._event_buffer_size:
             state.event_buffer.popleft()
+            state.events_evicted = True
 
     def _restore_sessions(self) -> None:
         migrated_session_ids: list[str] = []

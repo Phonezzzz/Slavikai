@@ -385,7 +385,7 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
                     "session_id": session_id,
                     "reason": (
                         "replay_truncated"
-                        if stale_last_event_id and last_event_id is None and not ambiguous_cursor
+                        if stale_last_event_id and last_event_id is None
                         else "last_event_id_stale"
                     ),
                     "resync_only": True,
