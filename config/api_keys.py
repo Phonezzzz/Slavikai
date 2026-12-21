@@ -57,11 +57,24 @@ def load_api_keys(*, path: Path = DEFAULT_API_KEYS_PATH) -> dict[str, str]:
 
 
 def save_api_keys(api_keys: dict[str, str], *, path: Path = DEFAULT_API_KEYS_PATH) -> None:
-    normalized = {
-        provider.strip().lower(): value.strip()
-        for provider, value in api_keys.items()
-        if provider.strip() and value.strip()
-    }
+    normalized: dict[str, str] = {}
+    for provider, value in api_keys.items():
+        normalized_provider = provider.strip().lower()
+        normalized_key = value.strip()
+        if not normalized_provider or not normalized_key:
+            # Blank entries keep the existing skip semantics and
+            # never collide, exactly as on the load side.
+            continue
+        if normalized_provider in normalized:
+            # Same rule as load_api_keys: "OpenAI" and " openai " are
+            # one provider after normalization; writing the last
+            # silently would swap the credential in use. Reject
+            # before touching the file. Name no key values.
+            raise ApiKeyStoreError(
+                "Хранилище API-ключей содержит дублирующегося провайдера "
+                f"после нормализации: {normalized_provider}"
+            )
+        normalized[normalized_provider] = normalized_key
     # Preserve the pre-write_private_json error semantics (DOT P3 on #484):
     # a parent-directory creation failure surfaces as the raw OSError, not
     # wrapped in ApiKeyStoreError. write_private_json re-runs this mkdir

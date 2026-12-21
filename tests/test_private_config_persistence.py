@@ -255,3 +255,23 @@ def test_load_api_keys_blank_entry_does_not_collide_and_bom_tolerated(
     keys_path = tmp_path / "api_keys.json"
     keys_path.write_text('\ufeff{"openai": "", "OpenAI": "kept-value"}', encoding="utf-8")
     assert load_api_keys(path=keys_path) == {"openai": "kept-value"}
+
+
+def test_save_api_keys_rejects_normalized_provider_collision(tmp_path: Path) -> None:
+    keys_path = tmp_path / "api_keys.json"
+    save_api_keys({"openai": "previous-value"}, path=keys_path)
+    with pytest.raises(ApiKeyStoreError) as excinfo:
+        save_api_keys(
+            {"OpenAI": "first-value", " openai ": "second-value"},
+            path=keys_path,
+        )
+    assert "first-value" not in str(excinfo.value)
+    assert "second-value" not in str(excinfo.value)
+    # Rejected before any write: the previous credential survives.
+    assert load_api_keys(path=keys_path) == {"openai": "previous-value"}
+
+
+def test_save_api_keys_blank_entry_does_not_collide(tmp_path: Path) -> None:
+    keys_path = tmp_path / "api_keys.json"
+    save_api_keys({"openai": "", "OpenAI": "kept-value", " ": "orphan"}, path=keys_path)
+    assert load_api_keys(path=keys_path) == {"openai": "kept-value"}
