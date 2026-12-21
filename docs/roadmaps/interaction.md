@@ -533,12 +533,35 @@ reason `session_replaced` (без id, не позиция replay, стрим н�
 завершает — EOF только `session_deleted`), включая полную очередь;
 merge-import новой сессии никого не уведомляет. Тесты —
 `tests/test_incarnation_cursor_semantics.py`, claim
-`ui.result_delivery` v11, по-прежнему partial. Честный остаток:
-UI-потребителя terminal stream/`terminal.resync_required` и reason
-`session_replaced` ещё нет (только серверный контракт, UI после
-интеграции #503); replay bounded буфером (256 событий), префикс за
-его пределами восстанавливается только из snapshot output
-(64K trim).
+`ui.result_delivery` v11, по-прежнему partial. Симметрия
+unsubscribe/flush и id начальных событий закрыта следующим срезом
+аудитом класса: chat unsubscribe/flush identity-bound по
+queue-keyed реестру подписчиков (successor с тем же id чужие
+операции не поглощает, negative controls), но initial
+status/workflow snapshot и chat `session.resync_required` минтили
+свежие uuid id вне replay buffer — reconnect с курсором на
+snapshot-событии (нормальный EventSource `Last-Event-ID` сразу
+после connect) читался stale и терял replay всего опубликованного
+после snapshot, а resync-id читался stale повторно вместо
+продолжения с последнего реального курсора; terminal финальный
+`terminal.closed` reason `session_deleted` минтил тот же
+fabricated id в отличие от chat-аналога. Теперь событие на обеих
+SSE-поверхностях либо в replay buffer (id — позиция replay), либо
+без id: initial snapshot несёт id хвоста buffer на момент
+snapshot (пустой buffer — без id), reconnect replay-ит ровно то,
+что следовало за snapshot, stale/ambiguous reconnect
+восстанавливается за один шаг (resync без id, snapshot
+переякоривает курсор на хвост), chat resync и terminal final
+fact — без id. Тесты — `tests/test_snapshot_cursor_identity.py`,
+claim `ui.result_delivery` v12, по-прежнему partial. Честный
+остаток: UI-потребителя terminal stream/`terminal.resync_required`
+и reason `session_replaced` ещё нет (только серверный контракт,
+UI после интеграции #503); replay bounded буфером (256 событий),
+префикс за его пределами восстанавливается только из snapshot
+output (64K trim); chat cursorless connect buffer не replay-ит
+(в отличие от terminal), поэтому message-события между REST
+snapshot и connect восстанавливаются только последующим resync
+refetch — кандидат следующего среза.
 
 ### Identity и principal isolation
 

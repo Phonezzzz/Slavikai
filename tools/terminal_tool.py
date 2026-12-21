@@ -343,8 +343,14 @@ class TerminalTool:
             # exactly like the chat events stream. A successor
             # already installed under the same id survives; only
             # this incarnation's subscribers are notified.
+            # No id: the final fact is not appended to the replay
+            # buffer (the incarnation is gone), so a minted id is
+            # not a replay position -- a client reconnecting with
+            # it against a successor read stale instead of keeping
+            # its last real cursor, which already reads stale
+            # against the successor honestly. Same contract as the
+            # chat session_deleted signal.
             closed_event: dict[str, JSONValue] = {
-                "id": uuid.uuid4().hex,
                 "type": "terminal.closed",
                 "ts": _utc_iso_now(),
                 "payload": {

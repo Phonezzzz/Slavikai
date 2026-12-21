@@ -2101,7 +2101,11 @@ class UIHub:
         async with self._lock:
             state = self._sessions.get(session_id) or _SessionState()
             payload = self._status_payload(session_id, state.status_state)
-        return self._build_event("status", payload)
+        # A snapshot is not a replay position: it is never appended
+        # to the event buffer, so a minted id would read stale on
+        # reconnect and poison the client cursor. No id, exactly
+        # like the resync/drop signals.
+        return self._build_snapshot_event("status", payload)
 
     async def get_session_workflow_event(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
@@ -2117,7 +2121,7 @@ class UIHub:
                 plan_cancel=state.plan_cancel,
                 generation_snapshot=self._generation_snapshot(session_id, state.run_stop),
             )
-        return self._build_event("session.workflow", payload)
+        return self._build_snapshot_event("session.workflow", payload)
 
     async def publish_generation_snapshot(self, session_id: str) -> None:
         """Publish the current workflow pair as a session.workflow event.
@@ -3137,10 +3141,25 @@ class UIHub:
                         stale_last_event_id = True
                     else:
                         replay = [dict(record.event) for record in events[replay_start:]]
-            status_event = self._build_event(
-                "status", self._status_payload(session_id, state.status_state)
+            # The initial snapshot is taken at a known buffer
+            # position, so it carries that position as its id: the
+            # tail event id at snapshot time (no id when the buffer
+            # is empty). A freshly minted id is not in the buffer,
+            # so a client whose last seen event is the snapshot
+            # (the normal EventSource Last-Event-ID after connect)
+            # reconnected stale and lost the replay of everything
+            # published after the snapshot. With the tail id the
+            # reconnect replays exactly the events after the
+            # snapshot, and a stale/ambiguous reconnect recovers in
+            # one step: resync signal (no id), then the snapshot
+            # re-anchors the cursor at the tail.
+            cursor_id = state.event_buffer[-1].event_id if state.event_buffer else None
+            status_event = self._build_snapshot_event(
+                "status",
+                self._status_payload(session_id, state.status_state),
+                cursor_id=cursor_id,
             )
-            workflow_event = self._build_event(
+            workflow_event = self._build_snapshot_event(
                 "session.workflow",
                 _workflow_payload(
                     session_id,
@@ -3153,6 +3172,7 @@ class UIHub:
                     plan_cancel=state.plan_cancel,
                     generation_snapshot=self._generation_snapshot(session_id, state.run_stop),
                 ),
+                cursor_id=cursor_id,
             )
         return queue, replay, stale_last_event_id, status_event, workflow_event
 
@@ -3687,6 +3707,31 @@ class UIHub:
             "payload": payload,
         }
 
+    def _build_snapshot_event(
+        self,
+        event_type: str,
+        payload: dict[str, JSONValue],
+        *,
+        cursor_id: str | None = None,
+    ) -> dict[str, JSONValue]:
+        """Snapshot/signal event that is not appended to the buffer.
+
+        It carries an id only when the caller names a real replay
+        position (the buffer tail at snapshot time); otherwise it
+        carries none, so the client cursor does not advance onto a
+        fabricated id that would read stale on reconnect. Buffered
+        events keep using ``_build_event``: their minted id is the
+        replay position because the event is appended.
+        """
+        event: dict[str, JSONValue] = {
+            "type": event_type,
+            "ts": _utc_iso_now(),
+            "payload": payload,
+        }
+        if cursor_id is not None:
+            event["id"] = cursor_id
+        return event
+
     def build_resync_required_event(
         self,
         *,
@@ -4021,7 +4066,13 @@ class UIHub:
         reason: str,
         resync_only: bool,
     ) -> dict[str, JSONValue]:
-        return self._build_event(
+        # No id: a resync signal is not a replay position (the
+        # same contract as the terminal resync and the chat
+        # session_deleted/session_replaced signals). A minted id
+        # is not in the buffer, so a client reconnecting with it
+        # as Last-Event-ID read stale again instead of continuing
+        # from its last real cursor.
+        return self._build_snapshot_event(
             "session.resync_required",
             {
                 "session_id": session_id,
