@@ -379,6 +379,136 @@ def test_interrupted_spawn_is_unknown_with_slot_and_marker_never_running(
         _launch(restarted)
 
 
+def test_exception_after_spawn_identity_is_unknown_with_marker_and_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+
+    def fail_confirm(*args: object, **kwargs: object) -> object:
+        raise ProcessRegistryCorrupt("database locked after spawn")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkspaceProcessRegistry, "_confirm_spawn_running", fail_confirm)
+        with pytest.raises(ProcessRegistryCorrupt, match="database locked"):
+            _launch(registry)
+    rows = registry.list_for_run(ALICE)
+    assert len(rows) == 1
+    record = rows[0]
+    process_id = record.process_id
+    assert record.state == "unknown"
+    assert record.live is False
+    assert record.reason_code == "process_spawn_unconfirmed"
+    assert record.identity == backend.processes[process_id].identity
+    assert record.ended_at is not None
+    with sqlite3.connect(db_path) as conn:
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM process_spawn_attempts WHERE process_id = ?",
+            (process_id,),
+        ).fetchone()[0]
+    assert attempts == 1
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    restarted, _ = _registry(tmp_path, backend, limits=limits)
+    resolved = restarted.reconcile(ALICE)
+    assert len(resolved) == 1
+    assert resolved[0].process_id == process_id
+    assert resolved[0].state == "killed"
+    assert resolved[0].live is False
+    assert backend.kill_calls == [process_id]
+    assert _launch(restarted).state == "running"
+
+
+def test_failed_spawn_settlement_keeps_marker_until_lease_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+
+    def fail_confirm(*args: object, **kwargs: object) -> object:
+        raise ProcessRegistryCorrupt("database locked after spawn")
+
+    def fail_settle(*args: object, **kwargs: object) -> None:
+        raise ProcessRegistryCorrupt("settlement write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkspaceProcessRegistry, "_confirm_spawn_running", fail_confirm)
+        patch.setattr(WorkspaceProcessRegistry, "_settle_spawn_failure", fail_settle)
+        with pytest.raises(ProcessRegistryCorrupt, match="database locked"):
+            _launch(registry)
+    rows = registry.list_for_run(ALICE)
+    assert len(rows) == 1
+    process_id = rows[0].process_id
+    assert rows[0].state == "starting"
+    assert rows[0].identity is None
+    with sqlite3.connect(db_path) as conn:
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM process_spawn_attempts WHERE process_id = ?",
+            (process_id,),
+        ).fetchone()[0]
+    assert attempts == 1
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE process_spawn_attempts SET lease_expires_at = 0 WHERE process_id = ?",
+            (process_id,),
+        )
+    restarted, _ = _registry(tmp_path, backend, limits=limits)
+    reconciled = restarted.reconcile(ALICE)
+    assert len(reconciled) == 1
+    assert reconciled[0].process_id == process_id
+    assert reconciled[0].state == "unknown"
+    assert reconciled[0].reason_code == "process_spawn_attempt_expired"
+    assert reconciled[0].live is False
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(restarted)
+
+
+@pytest.mark.parametrize("spawn_error", [KeyboardInterrupt(), SystemExit(2)])
+def test_interrupted_confirm_after_spawn_identity_is_unknown_with_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spawn_error: BaseException,
+) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+
+    def interrupt_confirm(*args: object, **kwargs: object) -> object:
+        raise spawn_error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkspaceProcessRegistry, "_confirm_spawn_running", interrupt_confirm)
+        with pytest.raises(type(spawn_error)):
+            _launch(registry)
+    rows = registry.list_for_run(ALICE)
+    assert len(rows) == 1
+    record = rows[0]
+    process_id = record.process_id
+    assert record.state == "unknown"
+    assert record.live is False
+    assert record.reason_code == "process_spawn_interrupted"
+    assert record.identity == backend.processes[process_id].identity
+    assert record.ended_at is not None
+    with sqlite3.connect(db_path) as conn:
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM process_spawn_attempts WHERE process_id = ?",
+            (process_id,),
+        ).fetchone()[0]
+    assert attempts == 1
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    killed = registry.kill(ALICE, process_id)
+    assert killed.state == "killed"
+    assert killed.live is False
+    assert killed.identity == record.identity
+    assert backend.kill_calls == [process_id]
+    assert _launch(registry).state == "running"
+
+
 def test_unconfirmed_spawn_exception_is_unknown_and_reconciles_lost(tmp_path: Path) -> None:
     limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
     registry, backend = _registry(tmp_path, limits=limits)
@@ -614,6 +744,60 @@ def test_backend_mismatch_unknown_is_lost_with_slot_released(tmp_path: Path) -> 
     assert lost.state == "lost"
     assert lost.live is False
     assert lost.reason_code == "process_backend_mismatch"
+    backend.probe_error = None
+    assert _launch(registry).state == "running"
+
+
+@pytest.mark.parametrize("initial_state", ["running", "unknown"])
+def test_reconcile_resolves_backend_mismatch_when_new_backend_unavailable(
+    tmp_path: Path, initial_state: str
+) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    record = _launch(registry)
+    if initial_state == "unknown":
+        backend.probe_error = RuntimeError("probe transport failed")
+        assert registry.poll(ALICE, record.process_id).record.state == "unknown"
+    other = FakeProcessBackend("different-backend")
+    other.available = False
+    mismatched = WorkspaceProcessRegistry(
+        tmp_path / "processes.sqlite3", backend=other, limits=limits
+    )
+    reconciled = mismatched.reconcile(ALICE)
+    assert len(reconciled) == 1
+    assert reconciled[0].process_id == record.process_id
+    assert reconciled[0].state == "lost"
+    assert reconciled[0].live is False
+    assert reconciled[0].reason_code == "process_backend_mismatch"
+    assert other.kill_calls == []
+    assert other.available is False
+    backend.probe_error = None
+    assert _launch(registry).state == "running"
+
+
+@pytest.mark.parametrize("initial_state", ["running", "unknown"])
+def test_list_for_run_resolves_backend_mismatch_when_new_backend_unavailable(
+    tmp_path: Path, initial_state: str
+) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    record = _launch(registry)
+    if initial_state == "unknown":
+        backend.probe_error = RuntimeError("probe transport failed")
+        assert registry.poll(ALICE, record.process_id).record.state == "unknown"
+    other = FakeProcessBackend("different-backend")
+    other.available = False
+    mismatched = WorkspaceProcessRegistry(
+        tmp_path / "processes.sqlite3", backend=other, limits=limits
+    )
+    rows = mismatched.list_for_run(ALICE)
+    assert len(rows) == 1
+    assert rows[0].process_id == record.process_id
+    assert rows[0].state == "lost"
+    assert rows[0].live is False
+    assert rows[0].reason_code == "process_backend_mismatch"
+    assert other.kill_calls == []
+    assert other.available is False
     backend.probe_error = None
     assert _launch(registry).state == "running"
 
