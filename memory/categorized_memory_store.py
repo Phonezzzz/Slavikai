@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
+from llm.strict_json import loads_strict
 from shared.memory_category_models import MemoryCategory, MemoryItem, MemorySource
 from shared.models import JSONValue
 from shared.sqlite import ThreadLocalSQLiteConnection
@@ -439,7 +440,7 @@ def _loads_str_list(text: str) -> list[str]:
 
 
 def _loads_dict(text: str) -> dict[str, JSONValue]:
-    raw = json.loads(text)
+    raw = loads_strict(text)
     if not isinstance(raw, dict):
         raise ValueError("Expected JSON object.")
     return raw

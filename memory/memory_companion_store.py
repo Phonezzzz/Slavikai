@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Final
 
+from llm.strict_json import loads_strict
 from shared.batch_review_models import (
     BatchReviewRun,
     CandidateStatus,
@@ -33,9 +34,9 @@ from shared.policy_models import (
     PolicyRule,
     PolicyScope,
     PolicyTrigger,
-    policy_action_from_json,
+    policy_action_from_dict,
     policy_action_to_json,
-    policy_trigger_from_json,
+    policy_trigger_from_dict,
     policy_trigger_to_json,
 )
 from shared.sqlite import ThreadLocalSQLiteConnection
@@ -105,8 +106,22 @@ def _coerce_json_value(value: object) -> JSONValue:
     raise ValueError(f"Unsupported JSON value type: {type(value)}")
 
 
+def _policy_trigger_from_json(text: str) -> PolicyTrigger:
+    parsed = loads_strict(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Policy trigger JSON должен быть объектом.")
+    return policy_trigger_from_dict(parsed)
+
+
+def _policy_action_from_json(text: str) -> PolicyAction:
+    parsed = loads_strict(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Policy action JSON должен быть объектом.")
+    return policy_action_from_dict(parsed)
+
+
 def _loads_json_value(text: str) -> JSONValue:
-    parsed = json.loads(text)
+    parsed = loads_strict(text)
     return _coerce_json_value(parsed)
 
 
@@ -1095,8 +1110,8 @@ class MemoryCompanionStore:
             rule_id=rule_id,
             user_id=user_id,
             scope=PolicyScope(scope_raw),
-            trigger=policy_trigger_from_json(trigger_json),
-            action=policy_action_from_json(action_json),
+            trigger=_policy_trigger_from_json(trigger_json),
+            action=_policy_action_from_json(action_json),
             priority=priority,
             confidence=float(confidence),
             decay_half_life_days=decay_half_life_days,
@@ -1287,8 +1302,8 @@ class MemoryCompanionStore:
             candidate_id=candidate_id,
             batch_review_run_id=run_id,
             user_id=user_id,
-            proposed_trigger=policy_trigger_from_json(trigger_json),
-            proposed_action=policy_action_from_json(action_json),
+            proposed_trigger=_policy_trigger_from_json(trigger_json),
+            proposed_action=_policy_action_from_json(action_json),
             priority_suggestion=priority,
             confidence_suggestion=float(confidence),
             evidence=evidence,

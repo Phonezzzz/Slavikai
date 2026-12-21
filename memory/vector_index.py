@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 import numpy as np
 import requests
 
-from llm.strict_json import response_json_strict
+from llm.strict_json import loads_strict, response_json_strict
 from shared.models import JSONValue, VectorSearchResult
 from shared.sqlite import ThreadLocalSQLiteConnection
 
@@ -289,7 +289,7 @@ class VectorIndex:
         records: list[VectorRecord] = []
         for path, content, embedding, meta_json in cur.fetchall():
             try:
-                meta = json.loads(meta_json) if meta_json else {}
+                meta = loads_strict(meta_json) if meta_json else {}
             except json.JSONDecodeError as exc:
                 raise ValueError(f"vector meta is not valid JSON for {path}: {exc}") from exc
             if not isinstance(meta, dict):
@@ -373,7 +373,7 @@ class VectorIndex:
             if not isinstance(emb_blob, (bytes, bytearray, memoryview)) or len(emb_blob) % 4:
                 continue
             try:
-                meta = json.loads(meta_json) if meta_json else {}
+                meta = loads_strict(meta_json) if meta_json else {}
             except (ValueError, TypeError):
                 # JSONDecodeError и UnicodeDecodeError (meta-BLOB с
                 # невалидным UTF-8) — оба ValueError.

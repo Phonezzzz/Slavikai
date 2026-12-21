@@ -18,7 +18,7 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def loads_strict(raw: str | bytes | bytearray) -> Any:
-    """Parse provider JSON rejecting duplicate keys at every level.
+    """Parse JSON rejecting duplicate keys at every level.
 
     Duplicate keys are ambiguous: plain ``json.loads`` silently keeps the
     last value, so a duplicated ``content``/``usage``/tool-argument field

@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
+from llm.strict_json import loads_strict
 from shared.canonical_atom_models import (
     AtomStatus,
     CanonicalAtom,
@@ -22,7 +23,6 @@ from shared.canonical_atom_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue
-from shared.sanitize import safe_json_loads
 from shared.sqlite import ThreadLocalSQLiteConnection
 
 ClaimSourceRelation = Literal["support", "contradict", "type_conflict"]
@@ -445,7 +445,10 @@ class CanonicalAtomStore:
 
     def _row_to_atom(self, row: sqlite3.Row) -> CanonicalAtom:
         value_raw = row["value_json"]
-        value_parsed = safe_json_loads(value_raw) if isinstance(value_raw, str) else None
+        try:
+            value_parsed = loads_strict(value_raw) if isinstance(value_raw, str) else None
+        except json.JSONDecodeError:
+            value_parsed = None
         if value_parsed is None and value_raw not in {"null", None}:
             value_json: JSONValue = str(value_raw)
         else:

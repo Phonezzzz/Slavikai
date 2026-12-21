@@ -654,6 +654,14 @@ duplicate JSON-ключи в sync-ответах всех brain-ов, SSE-соб
 заменить используемое значение) через общий llm/strict_json;
 ошибка — JSONDecodeError без ключа и документа, существующие
 типизированные error-пути сохранены.
+Slice 116 (2026-12-21): тот же класс на границах persistence
+memory/* — duplicate JSON-ключи в canonical value_json, companion
+payload и policy trigger/action, categorized metadata, vector meta
+и legacy memory meta отклоняются вместо
+молчаливого last-wins (дубль revision/source/key мог тихо заменить
+используемое значение) через llm/strict_json.loads_strict; search
+по-прежнему пропускает повреждённую vector-строку, list_namespace
+называет её проблемой rebuild/verify.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

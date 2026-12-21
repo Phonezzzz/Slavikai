@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 
+from llm.strict_json import loads_strict
 from shared.models import MemoryItem, MemoryKind, MemoryRecord, ProjectFact, UserPreference
 from shared.sqlite import ThreadLocalSQLiteConnection
 
@@ -99,7 +100,7 @@ class MemoryManager:
 
     def _row_to_record(self, row: Iterable[str]) -> MemoryRecord:
         id_val, kind_val, content, tags, meta_json, timestamp = row
-        meta = json.loads(meta_json) if meta_json else {}
+        meta = loads_strict(meta_json) if meta_json else {}
         tags_list = tags.split(",") if tags else []
         return MemoryRecord(
             id=id_val,
