@@ -7,6 +7,7 @@ legacy memory meta key was accepted as whichever copy came last.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -104,3 +105,68 @@ def test_companion_policy_duplicate_key_rejected() -> None:
     with pytest.raises(ValueError):
         _policy_action_from_json('{"kind": "add_instruction", "text": "a", "text": "b"}')
     assert _policy_trigger_from_json('{"kind": "always"}') is not None
+
+
+def test_categorized_tags_strict_json() -> None:
+    from memory.categorized_memory_store import _loads_str_list
+
+    assert _loads_str_list('["a", "b"]') == ["a", "b"]
+    # Lone surrogate tag would crash UTF-8 re-serialization far from
+    # the parse boundary; deep nesting must be ValueError, not
+    # RecursionError escaping typed error paths.
+    with pytest.raises(ValueError):
+        _loads_str_list('["\\ud800"]')
+    with pytest.raises(ValueError):
+        _loads_str_list("[" * 10000 + "]" * 10000)
+
+
+def test_management_cursor_strict_json(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import json
+
+    from memory.management import MemoryManagement
+
+    management = MemoryManagement(
+        canonical_path=tmp_path / "atoms.db",
+        vectors_path=tmp_path / "vectors.db",
+        principal_id="owner",
+    )
+    subject = hashlib.sha256(b"memory-management:owner").hexdigest()
+    surrogate = base64.urlsafe_b64encode(json.dumps([subject, "\ud800"]).encode()).decode()
+    with pytest.raises(ValueError, match="memory_cursor_invalid"):
+        management.list_items(cursor=surrogate, limit=1)
+    deep = base64.urlsafe_b64encode(("[" * 3000 + "]" * 3000).encode()).decode()
+    with pytest.raises(ValueError, match="memory_cursor_invalid"):
+        management.list_items(cursor=deep, limit=1)
+    # A well-formed cursor still pages.
+    page = management.list_items(cursor=None, limit=1)
+    assert page["items"] == []
+
+
+def test_duplicate_key_error_sanitizes_unprintable_key() -> None:
+    from llm.strict_json import loads_strict
+
+    # Operator error text must itself be printable/UTF-8 encodable:
+    # a lone-surrogate or newline-bearing duplicate key must not crash
+    # logging or inject extra log lines.
+    with pytest.raises(json.JSONDecodeError) as excinfo:
+        loads_strict(
+            '{"\\ud800x": 1, "\\ud800x": 2}',
+            duplicate_key_prefix="duplicate config key",
+        )
+    message = str(excinfo.value)
+    message.encode("utf-8")
+    assert "\\ud800x" in message
+    with pytest.raises(json.JSONDecodeError) as excinfo:
+        loads_strict(
+            '{"a\\nFAKE": 1, "a\\nFAKE": 2}',
+            duplicate_key_prefix="duplicate config key",
+        )
+    assert "\n" not in str(excinfo.value).split(": line")[0]
+    # Normal keys are still named verbatim.
+    with pytest.raises(json.JSONDecodeError, match="duplicate config key: safe_mode"):
+        loads_strict(
+            '{"safe_mode": true, "safe_mode": false}',
+            duplicate_key_prefix="duplicate config key",
+        )

@@ -717,6 +717,16 @@ surrogate/глубина остаются внутри существующих 
 (embeddings деградируют в local defaults). Собственный blob-loader
 Interaction в `server/http/common/ui_settings.py` не тронут.
 AC-15 открыт за Owner.
+Slice 122 (2026-12-21): остаток того же класса — последние plain
+`json.loads` в Intelligence-путях (categorized tags, management
+cursor) переведены на `loads_strict`: surrogate-тег и surrogate-id в
+курсоре больше не принимаются (курсор — `memory_cursor_invalid`),
+глубокая вложенность — `ValueError`, а не `RecursionError` мимо
+типизированных error-путей. Имя duplicate-ключа в операторской
+ошибке санитизируется: непечатаемые и surrogate-символы экранируются
+как `\uXXXX`, поэтому текст ошибки сам печатаем и UTF-8-кодируем, а
+ключ с newline не инжектит строки в лог; обычные ключи называются
+дословно. AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

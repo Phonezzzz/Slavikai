@@ -19,6 +19,13 @@ class _DuplicateKeyError(ValueError):
         self.key = key
 
 
+def _printable_key(key: str) -> str:
+    # The operator error naming a duplicate key must itself be
+    # printable and UTF-8 encodable: a lone-surrogate key would crash
+    # logging the error, a newline-bearing key would inject log lines.
+    return "".join(char if char.isprintable() else f"\\u{ord(char):04x}" for char in key)
+
+
 class _NonFiniteNumberError(ValueError):
     pass
 
@@ -110,7 +117,9 @@ def loads_strict(
         return parsed
     except _DuplicateKeyError as exc:
         message = (
-            f"{duplicate_key_prefix}: {exc.key}" if duplicate_key_prefix else "duplicate JSON key"
+            f"{duplicate_key_prefix}: {_printable_key(exc.key)}"
+            if duplicate_key_prefix
+            else "duplicate JSON key"
         )
         raise json.JSONDecodeError(message, "", 0) from None
     except _NonFiniteNumberError:

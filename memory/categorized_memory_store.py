@@ -433,7 +433,7 @@ def _dumps(value: object) -> str:
 
 
 def _loads_str_list(text: str) -> list[str]:
-    raw = json.loads(text)
+    raw = loads_strict(text)
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise ValueError("Expected JSON list[str].")
     return raw

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from core.tool_gateway import ToolGateway
+from llm.strict_json import loads_strict
 from memory.canonical_atom_store import CanonicalAtomStore
 from memory.vector_index import VectorIndex
 from shared.canonical_atom_models import CanonicalAtom
@@ -67,7 +68,7 @@ class MemoryManagement:
             try:
                 if len(cursor) > 8192:
                     raise ValueError("cursor length")
-                raw: object = json.loads(
+                raw: object = loads_strict(
                     base64.b64decode(cursor.encode("ascii"), altchars=b"-_", validate=True)
                 )
                 if (
