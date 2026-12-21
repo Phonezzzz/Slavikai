@@ -40,6 +40,8 @@ from core.skills.candidates import SkillCandidateWriter
 from core.skills.index import SkillIndex, SkillMatch
 from core.tracer import Tracer
 from core.user_auth import UserAuthRequest
+from core.workspace_process_registry import WorkspaceProcessRegistry
+from core.workspace_process_service import WorkspaceProcessService
 from core.workspace_python_execution import RootlessPythonExecutor
 from llm.brain_base import Brain
 from llm.brain_factory import create_brain
@@ -105,6 +107,11 @@ from tools.tool_descriptors import get_tool_metadata
 from tools.tool_registry import ToolCapability, ToolHandler, ToolRegistry
 from tools.tts_tool import TtsTool
 from tools.web_search_tool import WebSearchTool
+from tools.workspace_process_tools import (
+    WorkspaceProcessKillTool,
+    WorkspaceProcessLogTool,
+    WorkspaceProcessPollTool,
+)
 from tools.workspace_tools import (
     MAX_FILE_BYTES,  # noqa: F401 — re-export для core.agent_tools._max_file_bytes
     WORKSPACE_ROOT,
@@ -145,6 +152,9 @@ SAFE_MODE_TOOLS_OFF = {
     "image_generate",
     "workspace_run",
     "workspace_terminal_run",
+    "workspace_poll",
+    "workspace_log",
+    "workspace_kill",
 }
 SKILL_CANDIDATE_TOOL_ERROR_THRESHOLD = 3
 CHAT_EXPOSED_READ_TOOLS: Final[frozenset[str]] = frozenset(
@@ -206,6 +216,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         workspace_executor: RootlessPythonExecutor | None = None,
         workspace_access: WorkspaceAccess | None = None,
         workspace_pool: ManagedWorkspacePool | None = None,
+        process_registry: WorkspaceProcessRegistry | None = None,
         chatgpt_plan: ChatGPTPlan | None = None,
         fallback_workspace_root: Path | str | None = None,
         fallback_sandbox_root: Path | str | None = None,
@@ -230,6 +241,10 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self._workspace_run_observation: _WorkspaceRunObservation | None = None
         self._workspace_access = workspace_access
         self._workspace_pool = workspace_pool
+        self._workspace_process_registry = process_registry
+        self._workspace_process_service = (
+            WorkspaceProcessService(process_registry) if process_registry is not None else None
+        )
         # Per-principal fallback sandbox root bound by the server
         # factory (owner: legacy sandbox/project; member: its
         # principals root; managed pool: the managed root). None
@@ -590,6 +605,20 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             stage_blocked=reading.principal_stage_busy,
         )
 
+    def _workspace_process_availability(self) -> ToolAvailability:
+        """Health of the registry backend that would run process tools."""
+        service = self._workspace_process_service
+        if service is None:
+            return ToolAvailability.UNAVAILABLE
+        try:
+            return (
+                ToolAvailability.AVAILABLE
+                if service.is_available()
+                else ToolAvailability.UNAVAILABLE
+            )
+        except Exception:  # noqa: BLE001 - a failed probe proves nothing
+            return ToolAvailability.UNKNOWN
+
     def _workspace_run_hidden_detail(
         self, availability: ToolAvailability
     ) -> tuple[str, str, bool] | None:
@@ -813,9 +842,14 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             enabled=True,
             capability="read",
         )
+        process_service = self._workspace_process_service
         register_tool(
             "workspace_run",
-            RunCodeTool(backend=self._python_backend, principal_id=self.user_id),
+            RunCodeTool(
+                backend=self._python_backend,
+                principal_id=self.user_id,
+                process_service=process_service,
+            ),
             enabled=self.tools_enabled.get("workspace_run", True),
             capability="exec",
             risk_classes=["execute"],
@@ -835,6 +869,28 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             # the internal LocalComputerBackend lane, but the model must not
             # see a tool that can only answer "unavailable" (E04-T04).
             model_exposed=False,
+        )
+        register_tool(
+            "workspace_poll",
+            WorkspaceProcessPollTool(process_service),
+            enabled=self.tools_enabled.get("workspace_run", True),
+            capability="read",
+            availability=self._workspace_process_availability,
+        )
+        register_tool(
+            "workspace_log",
+            WorkspaceProcessLogTool(process_service),
+            enabled=self.tools_enabled.get("workspace_run", True),
+            capability="read",
+            availability=self._workspace_process_availability,
+        )
+        register_tool(
+            "workspace_kill",
+            WorkspaceProcessKillTool(process_service),
+            enabled=self.tools_enabled.get("workspace_run", True),
+            capability="exec",
+            risk_classes=["execute"],
+            availability=self._workspace_process_availability,
         )
         desktop_open = DesktopOpenTool(self.desktop_security)
         desktop_launcher = DesktopLaunchTool(

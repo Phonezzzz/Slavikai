@@ -120,10 +120,23 @@ SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверк
 и слота; `reconcile(caller)` ограничен парой `(principal_id, run_id)`; backend
 вызовы не держат SQLite lock.
 
-**Остаток.** Реальный backend E04-T03/workspace execution и model-facing
-проводка `workspace_run`/poll/log/kill, удержание staging slot на lifetime,
-интеграция с `TaskRunStore`/`RunProcessRef`/§9-P6 и общим STOP E05-T07,
-timeout/reaper/orphan cleanup; реальный Podman restart не проверялся.
+**Второй срез (ветка `pr-execution-e04-t05-process-tools`, база `4c3f301a`).**
+`core/workspace_process_service.py` (`WorkspaceProcessService`,
+`stop_workspace_processes`), `tools/workspace_process_tools.py`
+(`workspace_poll`/`workspace_log`/`workspace_kill`), detached-режим
+`workspace_run` (возврат стабильного `process_id` без PID/identity),
+`TaskRunStore.record_process_reference` (`RunProcessRef` в durable `processes`
+без дублирования authority реестра), bounded-бюджет `max_bytes≤2048` /
+ответ ≤32768 байт, STOP-адаптер общего `UnifiedStop` (CONFIRMED только при
+подтверждённом kill, иначе UNCONFIRMED с evidence) и trusted capture для всех
+четырёх инструментов через `ToolRequest.capture`. Тесты:
+`tests/test_workspace_process_tools.py`. Статус E04-T05 остаётся `partial`.
+
+**Остаток.** Реальный backend E04-T03/workspace execution (Podman
+PID/start ticks/cgroup, ротация логов на engine), серверная проводка
+`RunStopCaller`/Interaction к STOP-адаптеру, удержание staging slot на lifetime,
+timeout/reaper/orphan cleanup и полная приёмка E04-T05; реальный Podman restart
+не проверялся.
 
 **Пакет.** `docs/refinement/E04-T05.md`.
 

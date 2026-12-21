@@ -723,6 +723,10 @@ class WorkspaceProcessRegistry:
                 return candidate
         raise ProcessRegistryError("could not allocate a unique process_id")
 
+    def is_available(self) -> bool:
+        """Backend health for tool availability; never spawns or probes a process."""
+        return self.backend.is_available() is True
+
     def _require_backend(self) -> None:
         if not self.backend.is_available():
             raise ProcessBackendUnavailable("process backend is unavailable")
@@ -1631,7 +1635,9 @@ class WorkspaceProcessRegistry:
         )
         self._write_kill_outcome(record, updated)
 
-    def list_for_run(self, caller: ProcessCaller) -> tuple[ProcessRecord, ...]:
+    def list_for_run(
+        self, caller: ProcessCaller, *, refresh: bool = True
+    ) -> tuple[ProcessRecord, ...]:
         if not isinstance(caller, ProcessCaller):
             raise ProcessInvalidRequest("caller is required")
         with self._connection() as conn:
@@ -1644,6 +1650,8 @@ class WorkspaceProcessRegistry:
                 (caller.principal_id, caller.run_id),
             ).fetchall()
         records = [self._row_to_record(row) for row in rows]
+        if not refresh:
+            return tuple(records)
         active = [record for record in records if record.state in _ACTIVE_STATES]
         refreshed = {
             record.process_id: record for record in records if record.state not in _ACTIVE_STATES

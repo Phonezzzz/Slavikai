@@ -2074,6 +2074,64 @@ class TaskRunStore:
         }
         return self._append_run_state(scope, task_run_id, "processes", payload)
 
+    def record_process_reference(
+        self, scope: RunScope, task_run_id: str, ref: RunProcessRef
+    ) -> int:
+        """Append one process reference to the run's ``processes`` record.
+
+        Only the stable ``process_id`` and its owner are stored here. Process
+        state, identity and output stay in ``WorkspaceProcessRegistry``. A
+        repeated reference is idempotent and appends nothing.
+        """
+        if not isinstance(ref, RunProcessRef):
+            raise RunStateCorruptError("process reference must be RunProcessRef")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            row = conn.execute(
+                "SELECT version, kind, schema_version, payload, payload_sha256 "
+                "FROM run_state_records WHERE task_run_id = ? AND kind = 'processes' "
+                "ORDER BY version DESC LIMIT 1",
+                (task_run_id,),
+            ).fetchone()
+            existing: list[RunProcessRef] = []
+            current_version = 0
+            if row is not None:
+                current_version = int(row["version"])
+                payload_existing = self._verified_payload(row)
+                existing = [
+                    RunProcessRef.from_payload(item)
+                    for item in self._record_items(payload_existing, "refs", "processes")
+                ]
+            if any(
+                item.process_id == ref.process_id and item.owner == ref.owner for item in existing
+            ):
+                return current_version
+            refs = [*existing, ref]
+            payload: dict[str, object] = {
+                "refs": self._bounded_list([item.to_payload() for item in refs], "processes")
+            }
+            text = canonical_json(payload)
+            if len(text.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
+                raise RunStateCorruptError(
+                    f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт"
+                )
+            version = current_version + 1
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, 'processes', ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    version,
+                    RUN_STATE_SCHEMA_VERSION,
+                    text,
+                    sha256_hex(text),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            return version
+
     def _process_bindings_conn(
         self, conn: sqlite3.Connection
     ) -> tuple[AuthoritativeProcessBinding, ...]:

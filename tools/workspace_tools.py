@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Final
 
+from core.workspace_process_registry import ProcessRegistryError
+from core.workspace_process_service import WorkspaceProcessService
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.patch import apply_unified_patch, validate_patch_contract
 from shared.sandbox import (
@@ -24,6 +26,11 @@ from shared.tool_availability import ToolAvailability
 from shared.tool_capture import MAX_CAPTURE_BYTES, MAX_VIEW_BYTES, ToolCaptureFault
 from shared.workspace_binding import WorkspaceFileBudgetExceeded, WorkspaceUnavailable
 from tools.terminal_tool import TerminalTool
+from tools.workspace_process_tools import (
+    detached_run_success,
+    failure_from_registry,
+    trusted_context_failure,
+)
 
 if TYPE_CHECKING:
     from core.computer_backend import ComputerBackend
@@ -2379,12 +2386,61 @@ class RunCodeTool:
         *,
         backend: ComputerBackend | None = None,
         principal_id: str | None = None,
+        process_service: WorkspaceProcessService | None = None,
     ) -> None:
         self.timeout = timeout
         self.backend = backend
         # The principal whose retained stage would block this run. It comes from
         # the caller, like the scoped binding: the model cannot set it.
         self.principal_id = principal_id
+        # E04-T05 slice 2: detached launches go through the durable registry.
+        self.process_service = process_service
+
+    def _run_detached(self, request: ToolRequest, relative_path: str) -> ToolResult:
+        service = self.process_service
+        if not isinstance(service, WorkspaceProcessService):
+            return ToolResult.failure(
+                "Реестр процессов недоступен.",
+                meta={
+                    "reason_code": "workspace_process_registry_unavailable",
+                    "execution_started": False,
+                },
+            )
+        if not service.is_available():
+            return ToolResult.failure(
+                "Бэкенд процессов недоступен; состояние не подтверждено.",
+                meta={"reason_code": "process_unavailable", "execution_started": False},
+            )
+        capture = request.capture
+        if capture is None:
+            return trusted_context_failure()
+        binding = request.workspace_binding
+        if binding is None:
+            return ToolResult.failure(
+                "Запуск требует scoped workspace binding.",
+                meta={
+                    "reason_code": "workspace_binding_required",
+                    "execution_started": False,
+                },
+            )
+        try:
+            record = service.launch_script(
+                run=capture.binding.run,
+                store=capture.binding.store,
+                binding=binding,
+                relative_path=relative_path,
+            )
+        except ProcessRegistryError as exc:
+            return failure_from_registry(exc)
+        except Exception:  # noqa: BLE001 - never claim an unconfirmed launch started
+            logging.getLogger("SlavikAI.Workspace").exception(
+                "detached workspace process launch failed unexpectedly"
+            )
+            return ToolResult.failure(
+                "Запуск процесса не подтверждён.",
+                meta={"reason_code": "process_spawn_unconfirmed", "execution_started": None},
+            )
+        return detached_run_success(record)
 
     def handle(self, request: ToolRequest) -> ToolResult:
         not_started: dict[str, JSONValue] = {"execution_started": False}
@@ -2406,6 +2462,17 @@ class RunCodeTool:
                 )
         except (OSError, RuntimeError, ValueError) as exc:
             return ToolResult.failure(f"Ошибка запуска: {exc}", meta=not_started)
+        detached = request.args.get("detached", False)
+        if type(detached) is not bool:
+            return ToolResult.failure(
+                "Параметр detached должен быть true или false.",
+                meta={
+                    "reason_code": "invalid_process_request",
+                    "execution_started": False,
+                },
+            )
+        if detached:
+            return self._run_detached(request, relative_path)
         try:
             if self.backend is None:
                 return sandbox_execution_failure()
