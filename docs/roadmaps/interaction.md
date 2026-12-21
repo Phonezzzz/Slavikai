@@ -741,7 +741,7 @@ merge-overwrite chat-подписчиков сохраняет. Терминал
 run locks не вытесняются: они выдаются caller'ам, которые могут
 await до acquire, и вытеснение гонялось бы с держателем ссылки).
 Claim
-`identity.principal_isolation` v21 (partial — остаток ниже
+`identity.principal_isolation` v22 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
@@ -756,7 +756,23 @@ drop cleanup — `tests/test_session_drop_cleanup.py`. Explicit delete
 id в этом окне, теряла свой Agent (retired и closed), approvals и
 model override от stale delete предшественника; теперь единственная
 точка очистки — синхронный drop-callback, terminal delete до drop
-identity-bound по captured state.
+identity-bound по captured state. Explicit delete привязан к
+инкарнации классом: ownership-проверка захватывает identity
+состояния сессии, terminal cleanup закрывает только захваченное
+terminal-состояние, hub роняет сессию только если инкарнация всё
+ещё текущая — successor, установленный import
+replace/merge-overwrite или пересозданием в окне await terminal
+cleanup (import agent lock не берёт), раньше удалялся stale
+delete предшественника с ответом 200, а его terminal закрывался
+identity-less delete; теперь typed отказ `409 session_replaced`
+для своего successor и `404 session_not_found` для чужого или
+отсутствующего (без oracle), successor сохраняет сессию, terminal
+и decision-expiry task. Тесты — `tests/test_incarnation_delete.py`.
+Честный остаток класса: прочие мутирующие session-handler-ы
+(folder assign, rename, model/policy switch) по-прежнему
+адресуются id после ownership-проверки — stale-запрос может
+примениться к successor того же principal; это не destructive
+delete и отдельным аудитом.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

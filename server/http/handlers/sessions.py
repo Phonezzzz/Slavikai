@@ -1423,13 +1423,46 @@ async def handle_ui_session_delete(request: web.Request) -> web.Response:
             code="unauthorized",
         )
     async with _agent_lock_for_request(request, session_id):
-        ownership_error = await _ensure_session_owned(request, hub, session_id)
-        if ownership_error is not None:
-            return ownership_error
+        # Bind the delete to the incarnation whose ownership is
+        # verified here. The terminal cleanup below awaits, and
+        # import replace/merge-overwrite (which does not take the
+        # agent lock) can install a successor under the same id
+        # in that window; an id-only delete would then drop the
+        # successor and report success for a session the caller
+        # never asked to delete.
+        incarnation = await hub.capture_owned_session_incarnation(
+            session_id,
+            principal_id,
+        )
+        if incarnation is None:
+            return error_response(
+                status=404,
+                message="Session not found.",
+                error_type="invalid_request_error",
+                code="session_not_found",
+            )
         terminal_manager = cast(TerminalTool, request.app["terminal_manager"])
-        await terminal_manager.delete_session(session_id)
-        deleted = await hub.delete_session(session_id)
-        if not deleted:
+        terminal_state = terminal_manager.capture_session_state(session_id)
+        await terminal_manager.delete_captured_session_state(
+            session_id,
+            terminal_state,
+        )
+        outcome = await hub.delete_owned_session_incarnation(
+            session_id,
+            principal_id,
+            incarnation,
+        )
+        if outcome == "replaced":
+            # The caller's own successor is live under this id.
+            # Refuse typed instead of deleting it; a fresh delete
+            # after refetch targets the successor deliberately.
+            return error_response(
+                status=409,
+                message="Session was replaced by a newer incarnation.",
+                error_type="invalid_request_error",
+                code="session_replaced",
+            )
+        if outcome != "deleted":
             return error_response(
                 status=404,
                 message="Session not found.",

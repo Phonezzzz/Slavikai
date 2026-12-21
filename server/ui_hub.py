@@ -990,12 +990,65 @@ class UIHub:
         normalized = session_id.strip()
         if not normalized:
             return False
-        self._schedule_decision_expiry(normalized, None)
         async with self._lock:
             if normalized not in self._sessions:
                 return False
             self._drop_sessions_locked([normalized])
             return True
+
+    async def capture_owned_session_incarnation(
+        self,
+        session_id: str,
+        principal_id: str,
+    ) -> object | None:
+        """Opaque identity of the incarnation currently owned.
+
+        A session id alone does not name an incarnation: import
+        replace/merge-overwrite, prune and recreate install a
+        successor under the same id. A destructive operation that
+        verified ownership and then awaited (terminal cleanup)
+        must bind to the incarnation it verified, or the stale
+        operation deletes the successor. The returned token is
+        the state object itself; callers only pass it back to
+        :meth:`delete_owned_session_incarnation`.
+        """
+        normalized_session = session_id.strip()
+        normalized_principal = self._normalize_principal_id(principal_id)
+        if not normalized_session:
+            return None
+        async with self._lock:
+            state = self._sessions.get(normalized_session)
+            if state is None or state.principal_id != normalized_principal:
+                return None
+            return state
+
+    async def delete_owned_session_incarnation(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: object,
+    ) -> Literal["deleted", "missing", "replaced"]:
+        """Drop the session only if it is still the captured one.
+
+        ``replaced`` is reported only when the successor belongs
+        to the same principal: a successor owned by another
+        principal (or no session at all) reads ``missing``, so
+        the refusal is not an existence oracle across principals.
+        Nothing is cleared on refusal -- in particular the
+        successor's decision-expiry task is not cancelled.
+        """
+        normalized_session = session_id.strip()
+        normalized_principal = self._normalize_principal_id(principal_id)
+        if not normalized_session:
+            return "missing"
+        async with self._lock:
+            state = self._sessions.get(normalized_session)
+            if state is None or state.principal_id != normalized_principal:
+                return "missing"
+            if state is not expected_incarnation:
+                return "replaced"
+            self._drop_sessions_locked([normalized_session])
+            return "deleted"
 
     def _messages_for_lane(
         self,

@@ -431,11 +431,15 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
                 successor_ready.set()
             await successor_hold.wait()
 
-        original_delete = hub.delete_session
+        original_delete = hub.delete_owned_session_incarnation
 
-        async def delete_then_recreate(target: str) -> bool:
-            deleted = await original_delete(target)
-            assert deleted is True
+        async def delete_then_recreate(
+            target: str,
+            principal_id: str,
+            incarnation: object,
+        ) -> str:
+            deleted = await original_delete(target, principal_id, incarnation)
+            assert deleted == "deleted"
             # Negative control: the drop itself cleared the old state.
             assert await app["session_store"].get_categories(scope) == set()
             assert await app["runtime_model_state"].get_session_override(session_id) is None
@@ -446,7 +450,7 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
                 raise successor_errors[0]
             return deleted
 
-        hub.delete_session = delete_then_recreate
+        hub.delete_owned_session_incarnation = delete_then_recreate
         client = TestClient(TestServer(app))
         await client.start_server()
         try:

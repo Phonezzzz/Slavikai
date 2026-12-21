@@ -322,6 +322,26 @@ class TerminalTool:
             return
         await self._delete_session_state(session_id, state)
 
+    def capture_session_state(self, session_id: str) -> object | None:
+        """Opaque identity of the terminal incarnation now live.
+
+        Pairs with :meth:`delete_captured_session_state`: a
+        caller that verified a session incarnation and then
+        awaits must close only the terminal that belonged to
+        that incarnation, never a successor terminal created
+        under the same session id in the window.
+        """
+        return self._states.get(session_id)
+
+    async def delete_captured_session_state(
+        self,
+        session_id: str,
+        expected: object | None,
+    ) -> None:
+        if expected is None:
+            return
+        await self._delete_session_state(session_id, cast(_TerminalState, expected))
+
     async def _delete_session_state(self, session_id: str, expected: _TerminalState) -> None:
         await self._close_state(expected)
         async with self._lock:
