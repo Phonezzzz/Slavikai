@@ -312,15 +312,107 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "workspace_run": ToolMetadata(
-        description="Run a Python script from the selected workspace.",
+        description=(
+            "Run a Python script from the selected workspace. With detached=true, "
+            "launch it in the background through the durable process registry and "
+            "return its stable process_id (use workspace_poll, workspace_log and "
+            "workspace_kill with that id)."
+        ),
         parameters_schema=_schema(
             {
                 "path": {
                     "type": "string",
                     "description": "Python file path relative to workspace root.",
-                }
+                },
+                "detached": {
+                    "type": "boolean",
+                    "description": (
+                        "Launch in the background and return a stable process_id "
+                        "instead of waiting for the script to finish."
+                    ),
+                },
             },
             required=["path"],
+        ),
+    ),
+    "workspace_poll": ToolMetadata(
+        capability="read",
+        description=(
+            "Read bounded stdout/stderr fragments of a workspace process by byte "
+            "offsets. Each stream returns at most 2048 raw bytes per call."
+        ),
+        parameters_schema=_schema(
+            {
+                "process_id": {
+                    "type": "string",
+                    "description": "Stable process_id returned by workspace_run.",
+                },
+                "stdout_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Next stdout byte offset (default 0).",
+                },
+                "stderr_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Next stderr byte offset (default 0).",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048,
+                    "description": "Maximum raw bytes per stream (default 2048, capped at 2048).",
+                },
+            },
+            required=["process_id"],
+        ),
+    ),
+    "workspace_log": ToolMetadata(
+        capability="read",
+        description=(
+            "Read one bounded stream fragment of a workspace process by byte offset. "
+            "At most 2048 raw bytes are returned per call."
+        ),
+        parameters_schema=_schema(
+            {
+                "process_id": {
+                    "type": "string",
+                    "description": "Stable process_id returned by workspace_run.",
+                },
+                "stream": {
+                    "type": "string",
+                    "enum": ["stdout", "stderr"],
+                    "description": "Output stream to read.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Byte offset in the stream (default 0).",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048,
+                    "description": "Maximum raw bytes returned (default 2048, capped at 2048).",
+                },
+            },
+            required=["process_id", "stream"],
+        ),
+    ),
+    "workspace_kill": ToolMetadata(
+        capability="exec",
+        description=(
+            "Stop one workspace process by stable process_id. Repeating the call "
+            "for a terminal process is idempotent and returns the same state."
+        ),
+        parameters_schema=_schema(
+            {
+                "process_id": {
+                    "type": "string",
+                    "description": "Stable process_id returned by workspace_run.",
+                }
+            },
+            required=["process_id"],
         ),
     ),
     "workspace_terminal_run": ToolMetadata(

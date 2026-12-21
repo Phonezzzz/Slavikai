@@ -1228,10 +1228,15 @@ def _dispatch_model_tool_call(
     return gateway.call(_captured_tool_request(tool_call, capture_binding))
 
 
+_WORKSPACE_PROCESS_TOOL_NAMES = frozenset(
+    {"workspace_run", "workspace_poll", "workspace_log", "workspace_kill"}
+)
+
+
 def _captured_tool_request(call: ToolCall, binding: CaptureBinding | None) -> ToolRequest:
     context = (
         ToolCaptureContext(binding, call.id)
-        if binding is not None and call.name == "workspace_run"
+        if binding is not None and call.name in _WORKSPACE_PROCESS_TOOL_NAMES
         else None
     )
     return ToolRequest(call.name, dict(call.arguments), capture=context)

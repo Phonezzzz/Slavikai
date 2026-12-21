@@ -2324,13 +2324,22 @@ def test_every_workspace_file_tool_is_fail_closed_guarded() -> None:
     # Review minor 1: fail-closed rests on the gateway's explicit name
     # sets; a future workspace_* file tool registered without joining
     # them would silently bypass the guard. Pin the sets against the
-    # canonical descriptors (workspace_run has its own fence and
-    # workspace_terminal_run is not a file op).
+    # canonical descriptors (workspace_run has its own fence,
+    # workspace_terminal_run is not a file op, and the process tools
+    # workspace_poll/workspace_log/workspace_kill use trusted run capture
+    # over the durable process registry instead of the file binding).
     guarded = _WORKSPACE_WRITERS | _WORKSPACE_READERS
+    non_file_tools = {
+        "workspace_run",
+        "workspace_terminal_run",
+        "workspace_poll",
+        "workspace_log",
+        "workspace_kill",
+    }
     file_tools = {
         name
         for name in TOOL_METADATA
-        if name.startswith("workspace_") and name not in {"workspace_run", "workspace_terminal_run"}
+        if name.startswith("workspace_") and name not in non_file_tools
     }
     assert file_tools, "no workspace file tools found in descriptors"
     assert file_tools == guarded, f"unguarded workspace file tools: {file_tools - guarded}"
