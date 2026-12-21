@@ -941,13 +941,40 @@ decision, foreign successor после in-lock проверок
 на захваченной инкарнации, докладывается own successor без
 successor-состояния и без приглашения дубля ответа,
 foreign/absent на финальной записи — 404. Тесты —
-`tests/test_incarnation_approval_continue.py`. Честный
+`tests/test_incarnation_approval_continue.py`. Тот же класс
+закрыт для /v1 chat completions admission с явной сессией:
+handler захватывает owned-инкарнацию до delegation
+preflight-чтений (сессия, созданная по client-supplied id,
+привязывает инкарнацию, которую установило создание),
+sandwich-перепроверяет principal+incarnation вокруг
+snapshot-чтений approval categories, модели, session-model,
+security и workspace root и перепроверяет её перед durable
+run admission, конфигурацией агента и самим respond:
+successor в окне получает typed отказ (409 session_replaced
+своему, 404 session_not_found чужому/отсутствующему, без
+successor-состояния и без idempotency-сигнала
+предшественника в ответе), run для него не admits, agent не
+запускается, security profile и workspace root foreign
+successor не попадают в agent вызывающего, absent id не
+пересоздаётся — раньше к инкарнации была привязана только
+first-model persistence, и stale /v1 запрос dispatch-ился на
+own successor с идентичной копией модели, admits его durable
+run и отвечал 200 foreign successor на финальной записи.
+Run, admitted на захваченной инкарнации и отклонённый до
+dispatch, завершается aborted, а не остаётся RUNNING; ответ,
+закоммиченный на захваченной инкарнации, докладывается own
+successor без приглашения дубля запроса, foreign/absent на
+финальной записи — 404 после settlement lifecycle admitted
+run. Тесты — `tests/test_incarnation_v1_chat.py`. Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
-approval-continue) отдельным аудитом; UI-срезы — после
-merge #503.
+approval-continue/v1-chat) отдельным аудитом — terminal
+(create/input/resize за sandbox-fence, close/get/stream),
+model qualification, workspace file/git/run и root-select,
+approve-session, desktop approval rules, memory мутации;
+UI-срезы — после merge #503.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

@@ -171,6 +171,48 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         )
 
     key_access = _key_access_for_request(request)
+    # Bind the whole admission to the incarnation whose ownership
+    # is verified here, not only the first-model persistence:
+    # import replace/merge-overwrite takes no agent lock and can
+    # install a successor under the same id during any await
+    # below, and the model/security/root/category context checks
+    # compare values an identical successor copy passes. A
+    # session created by client-supplied id below binds the
+    # incarnation that creation installs.
+    session_incarnation = (
+        await hub.capture_owned_session_incarnation(explicit_session_id, scope.principal_id)
+        if explicit_session_id is not None
+        else None
+    )
+
+    async def incarnation_refusal() -> web.Response | None:
+        """Typed refusal iff the captured incarnation is gone.
+
+        A same-principal successor reads 409 session_replaced; a
+        foreign or absent one reads 404 session_not_found, with
+        no successor state in the answer (no existence oracle).
+        """
+        if explicit_session_id is None or session_incarnation is None:
+            return None
+        current = await hub.capture_owned_session_incarnation(
+            explicit_session_id, scope.principal_id
+        )
+        if current == session_incarnation:
+            return None
+        if current is None:
+            return error_response(
+                status=404,
+                message="Session not found.",
+                error_type="invalid_request_error",
+                code="session_not_found",
+            )
+        return error_response(
+            status=409,
+            message="Session was replaced by a newer incarnation.",
+            error_type="invalid_request_error",
+            code="session_replaced",
+        )
+
     # A foreign session keeps its anti-oracle 404: the delegation
     # preflight must not answer before the ownership refusal.
     foreign_session = (
@@ -201,6 +243,11 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             embedded_api_key=preflight_config.api_key,
         )
 
+    if (refusal := await incarnation_refusal()) is not None:
+        # Successor installed during the preflight reads: refuse
+        # before get_or_create can recreate an absent id or lend
+        # the successor to this stale admission.
+        return refusal
     if explicit_session_id is not None:
         principal_id = _request_principal_id(request)
         if principal_id is None:
@@ -229,16 +276,21 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="session_not_found",
             )
-    # Bind the first-model persistence below to this incarnation:
-    # import takes no agent lock and can install a successor
-    # under the same id during the awaits inside it.
-    session_incarnation = (
-        await hub.capture_owned_session_incarnation(
-            explicit_session_id, _request_principal_id(request) or ""
+    if explicit_session_id is not None and session_incarnation is None:
+        # Client-id creation (or a session installed since the
+        # capture above): bind the incarnation now owned. A
+        # foreign successor in this window captures None and
+        # refuses as missing, exactly like a foreign session.
+        session_incarnation = await hub.capture_owned_session_incarnation(
+            explicit_session_id, scope.principal_id
         )
-        if explicit_session_id is not None
-        else None
-    )
+        if session_incarnation is None:
+            return error_response(
+                status=404,
+                message="Session not found.",
+                error_type="invalid_request_error",
+                code="session_not_found",
+            )
 
     agent_lock = _agent_lock_for_request(request, explicit_session_id)
 
@@ -259,11 +311,42 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     run_scope = RunScope(scope.principal_id, session_id)
     command_lane = parsed.messages[-1].content.strip().startswith("/")
     admitted_run: TaskRun | None = None
+
+    def settle_pre_dispatch_refusal(response: web.Response) -> web.Response:
+        """Settle an admitted-but-undispatched run on refusal.
+
+        The run was admitted (and claimed RUNNING) on the captured
+        incarnation, but the agent never dispatched: settle it
+        terminally instead of leaving a RUNNING record for restart
+        recovery and blocking a retry with the same
+        Idempotency-Key as already admitted.
+        """
+        if admitted_run is not None:
+            try:
+                run_store.transition(
+                    run_scope,
+                    admitted_run.task_run_id,
+                    expected_version=admitted_run.version,
+                    state=RunState.ABORTED,
+                    authority=TransitionAuthority.RECOVERY,
+                    reason_code="session_replaced_before_dispatch",
+                )
+            except RunConflictError:
+                # Already moved on (terminal or claimed elsewhere):
+                # its recorded lifecycle stands.
+                pass
+        return response
+
     trace_id: str | None = None
     decision_type: str | None = None
     mwv_report: dict[str, JSONValue] | None = None
     try:
         async with agent_lock:
+            if (refusal := await incarnation_refusal()) is not None:
+                # Before the idempotency reads: a successor gets
+                # the typed refusal, not the predecessor's
+                # replay/conflict signal.
+                return refusal
             if legacy_durable_key is not None and (
                 run_store.find_by_request(run_scope, legacy_durable_key) is not None
             ):
@@ -284,6 +367,10 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             approved_categories = await session_store.get_categories(scope)
             resolver = cast(RuntimeModelResolverProtocol, request.app["runtime_model_resolver"])
             execution_config = await resolver.resolve_main(explicit_session_id)
+            if (refusal := await incarnation_refusal()) is not None:
+                # Categories/model snapshots may name a successor:
+                # discard them before any gate or effect uses them.
+                return refusal
             if execution_config is None:
                 return _model_not_selected_response()
             try:
@@ -305,14 +392,13 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 purpose="chat",
                 embedded_api_key=execution_config.api_key,
             )
-            if explicit_session_id is not None and await hub.get_session_model(session_id) is None:
-                if session_incarnation is None:
-                    return error_response(
-                        status=404,
-                        message="Session not found.",
-                        error_type="invalid_request_error",
-                        code="session_not_found",
-                    )
+            session_model = (
+                await hub.get_session_model(session_id) if explicit_session_id is not None else None
+            )
+            if (refusal := await incarnation_refusal()) is not None:
+                return refusal
+            if explicit_session_id is not None and session_model is None:
+                assert session_incarnation is not None
                 model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
                 try:
                     committed = await hub.set_session_model(
@@ -360,6 +446,11 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 )
 
             security_snapshot, accepted_root = await request_context()
+            if (refusal := await incarnation_refusal()) is not None:
+                # Security/root snapshots may name a successor
+                # (a foreign one's profile and root included):
+                # discard them before admission or agent use.
+                return refusal
 
             async def context_current() -> bool:
                 return (
@@ -376,7 +467,10 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 )
 
             if not command_lane:
-                if not await context_current():
+                context_ok = await context_current()
+                if (refusal := await incarnation_refusal()) is not None:
+                    return refusal
+                if not context_ok:
                     return error_response(
                         status=409,
                         message="Контекст запроса изменился до dispatch.",
@@ -429,6 +523,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 )
             provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
             agent = await provider.get_for_current_task(scope, execution_config)
+            if (refusal := await incarnation_refusal()) is not None:
+                return settle_pre_dispatch_refusal(refusal)
             previous_trace_id = agent.last_chat_interaction_id
             previous_decision_packet = getattr(agent, "last_decision_packet", None)
             agent.response_preferences = ResponsePreferences()
@@ -453,12 +549,17 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 auto_state=None,
                 enforce_plan_guard=False,
             )
-            if not await context_current():
-                return error_response(
-                    status=409,
-                    message="Контекст запроса изменился до dispatch.",
-                    error_type="invalid_request_error",
-                    code="task_run_context_changed",
+            context_ok = await context_current()
+            if (refusal := await incarnation_refusal()) is not None:
+                return settle_pre_dispatch_refusal(refusal)
+            if not context_ok:
+                return settle_pre_dispatch_refusal(
+                    error_response(
+                        status=409,
+                        message="Контекст запроса изменился до dispatch.",
+                        error_type="invalid_request_error",
+                        code="task_run_context_changed",
+                    )
                 )
             with workspace_root_context(accepted_root):
                 if runtime_mode == "auto" and admitted_run is not None:
@@ -467,7 +568,27 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                     )
                 else:
                     agent_response = agent.respond(parsed.messages)
+            # The agent effect is committed on the captured
+            # incarnation. An own successor is reported the result
+            # without successor state and without inviting a
+            # duplicate request; a foreign/absent successor
+            # answers 404 at this final write, after the admitted
+            # run's own lifecycle is settled below.
+            final_refusal = await incarnation_refusal()
             if admitted_run is not None:
+                if final_refusal is not None and final_refusal.status == 404:
+                    # Foreign/absent: settle the run, but do not
+                    # bind an approval continuation for a session
+                    # this caller no longer owns.
+                    if agent_response.runtime_result is not None:
+                        run_store.submit_result(
+                            run_scope,
+                            admitted_run.task_run_id,
+                            expected_version=admitted_run.version,
+                            report=agent_response.producer_report(),
+                            reason_code="api_result_submitted",
+                        )
+                    return final_refusal
                 if getattr(agent, "last_approval_source_endpoint", None) == "chat.tool_continue":
                     pending = agent.last_approval_resume_payload
                     if isinstance(pending, dict) and isinstance(
@@ -489,6 +610,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                         report=agent_response.producer_report(),
                         reason_code="api_result_submitted",
                     )
+            if admitted_run is None and final_refusal is not None and final_refusal.status == 404:
+                return final_refusal
             response_text, mwv_report = _project_agent_response(agent_response)
             trace_id = agent.last_chat_interaction_id
             if trace_id == previous_trace_id:
