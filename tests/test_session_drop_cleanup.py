@@ -418,12 +418,16 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
         successor: dict[str, object] = {}
 
         async def successor_task() -> None:
-            successor["agent"] = await provider.get_for_current_task(scope, None)
-            await app["session_store"].approve(scope, {"NETWORK_RISK"})
-            await app["runtime_model_state"].set_session_override(
-                session_id, ModelConfig(provider="xai", model="successor")
-            )
-            successor_ready.set()
+            try:
+                successor["agent"] = await provider.get_for_current_task(scope, None)
+                await app["session_store"].approve(scope, {"NETWORK_RISK"})
+                await app["runtime_model_state"].set_session_override(
+                    session_id, ModelConfig(provider="xai", model="successor")
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                successor["error"] = exc
+            finally:
+                successor_ready.set()
             await successor_hold.wait()
 
         original_delete = hub.delete_session
@@ -436,7 +440,10 @@ def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
             assert await app["runtime_model_state"].get_session_override(session_id) is None
             await hub.get_or_create_session(session_id, "local_unauth")
             successor["task"] = asyncio.create_task(successor_task())
-            await successor_ready.wait()
+            await asyncio.wait_for(successor_ready.wait(), timeout=10)
+            error = successor.get("error")
+            if isinstance(error, BaseException):
+                raise error
             return deleted
 
         hub.delete_session = delete_then_recreate
