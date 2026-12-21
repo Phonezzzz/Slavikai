@@ -1547,17 +1547,30 @@ def create_app(
         allow_destructive_reset=destructive_reset,
     )
     provider = cast(ScopedAgentProvider[AgentProtocol], app["agent_provider"])
+    approval_store = cast(SessionApprovalStore, app["session_store"])
+    terminal_manager = cast(TerminalTool, app["terminal_manager"])
 
     def _default_session_model() -> tuple[str, str] | None:
         config = runtime_model_state.peek_global_main()
         return (config.provider, config.model) if config is not None else None
 
     def _on_session_pruned(principal_id: str, session_id: str) -> None:
-        provider.schedule_release(AgentScope(principal_id=principal_id, session_id=session_id))
+        # One drop point for every session incarnation end: explicit
+        # delete, TTL/capacity prune, import replace/merge-overwrite.
+        # Every per-session in-memory store is cleared here, in the
+        # same lock section that drops the session, so a session
+        # recreated or imported under the same id never inherits the
+        # previous incarnation's approvals (import sanitization
+        # would be bypassed), model override, terminal or agent.
+        scope = AgentScope(principal_id=principal_id, session_id=session_id)
+        provider.schedule_release(scope)
         # Паузы canonical plan loop хранятся отдельно от Agent: без
         # очистки store накапливал бы недоступное состояние при удалении
         # и автоматическом вытеснении сессий.
         plan_loop_checkpoints.clear_session(session_id)
+        approval_store.clear_session_now(scope)
+        runtime_model_state.drop_session_now(session_id)
+        terminal_manager.schedule_delete_session(session_id)
 
     app["ui_hub"] = UIHub(
         storage=resolved_ui_storage,

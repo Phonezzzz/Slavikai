@@ -635,14 +635,30 @@ create; persist-before-publish под тем же lock. Delete сессии не
 ни rename, ни delete. Новые routes внутри всех закрытых gate-классов
 (effects/query/body; accept/conditional/client-intent закрыты по
 умолчанию), folder-мутации read-only hub отказывают fail-closed.
-UI-потребление rename/delete — следующий срез. Claim
-`identity.principal_isolation` v19 (partial — остаток ниже
+UI-потребление rename/delete — следующий срез. Конец инкарнации
+сессии — одна точка drop классом: явный delete, TTL/capacity-prune и
+import replace/merge-overwrite чистят все per-session in-memory
+store в той же lock-секции, что роняет сессию (approve_session
+категории и desktop rules, runtime model override с bounded
+revision tombstone, terminal identity-bound cleanup, Agent, plan
+checkpoints, generation-snapshot cache, decision-expiry task);
+раньше prune/import чистили только Agent и plan checkpoints, и
+пересозданная/импортированная сессия с тем же id наследовала
+approvals (обход санитизации import) и model override предыдущей
+инкарнации. SSE-подписчики уроненной сессии force-получают
+`session.resync_required` (reason `session_deleted`, без id — не
+replay-позиция) и стрим закрывается вместо orphan keep-alive;
+merge-overwrite подписчиков сохраняет. Agent lock-реестры и model
+revisions ограничены при churn сессий (idle locks вытесняются,
+held/waited — никогда). Claim
+`identity.principal_isolation` v20 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
 rollback резерва/публикации — `tests/test_reserve_rollback.py`,
 audio — `tests/test_principal_audio_isolation.py`,
-trace attribution — `tests/test_trace_principal_attribution.py`.
+trace attribution — `tests/test_trace_principal_attribution.py`,
+drop cleanup — `tests/test_session_drop_cleanup.py`.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

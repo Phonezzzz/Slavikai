@@ -1702,7 +1702,20 @@ class UIHub:
                     next_state,
                     expected_security_revision=existing.security_revision if existing else None,
                 )
+                if existing is not None:
+                    # Merge-import overwrites the live incarnation
+                    # with a sanitized snapshot: the previous
+                    # incarnation's approvals, model override,
+                    # terminal, agent and plan checkpoints must not
+                    # carry into it (replace-import gets the same
+                    # cleanup through _drop_sessions_locked).
+                    # Subscribers are carried over deliberately and
+                    # are not notified.
+                    self._generation_snapshot_by_session.pop(item.session_id, None)
+                    if self._on_session_pruned is not None:
+                        self._on_session_pruned(normalized_principal, item.session_id)
                 self._sessions[item.session_id] = next_state
+                self._schedule_decision_expiry(item.session_id, decision)
                 if cancelled:
                     raise asyncio.CancelledError()
             self._prune_sessions_locked()
@@ -4424,12 +4437,69 @@ class UIHub:
         removed_scopes = [
             (self._sessions[session_id].principal_id, session_id) for session_id in to_remove
         ]
+        removed_subscribers = [
+            (session_id, list(self._sessions[session_id].subscribers.values()))
+            for session_id in to_remove
+        ]
         for session_id in to_remove:
             self._sessions.pop(session_id, None)
+            # Per-session hub registries die with the session: a
+            # recreated id must not inherit the generation-snapshot
+            # signature/sequence, and a pending-decision expiry
+            # task must not fire against a successor incarnation.
+            self._generation_snapshot_by_session.pop(session_id, None)
+            self._schedule_decision_expiry(session_id, None)
         self._storage.delete_sessions(to_remove)
         if self._on_session_pruned is not None:
             for principal_id, session_id in removed_scopes:
                 self._on_session_pruned(principal_id, session_id)
+        for session_id, subscribers in removed_subscribers:
+            self._notify_session_dropped(session_id, subscribers)
+
+    def _notify_session_dropped(self, session_id: str, subscribers: list[_SubscriberState]) -> None:
+        """Terminal signal for subscribers of a dropped session.
+
+        Without it the SSE handler holds an orphan stream on
+        keep-alives forever: the state (and its subscriber count)
+        is gone, no event can ever arrive, and the client believes
+        the session is still live. The signal carries no id -- it
+        is not a replay position, the same contract as the
+        terminal stream: close, refetch, reopen cursorless (the
+        refetch 404s for a deleted session). Force-delivered like
+        terminal.closed: a full queue evicts droppable/snapshot
+        events first and its oldest event as a last resort, because
+        this fact supersedes everything queued for the session.
+        """
+        if not subscribers:
+            return
+        event: dict[str, JSONValue] = {
+            "type": "session.resync_required",
+            "payload": {
+                "session_id": session_id,
+                "reason": "session_deleted",
+                "resync_only": True,
+            },
+        }
+        for subscriber in subscribers:
+            subscriber.pending_resync = False
+            subscriber.out_of_sync = False
+            queue = subscriber.queue
+            try:
+                queue.put_nowait(event)
+                continue
+            except asyncio.QueueFull:
+                pass
+            if not (
+                self._evict_oldest_droppable_event(queue)
+                or self._evict_oldest_snapshot_event(queue)
+            ):
+                queue_items_raw = getattr(queue, "_queue", None)
+                if isinstance(queue_items_raw, deque) and queue_items_raw:
+                    queue_items_raw.popleft()
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                continue
 
     def _parse_session_timestamp(self, value: str) -> datetime:
         try:

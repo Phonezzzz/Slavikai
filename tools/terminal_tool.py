@@ -109,6 +109,7 @@ class TerminalTool:
         self._default_cols = max(1, default_cols)
         self._states: dict[str, _TerminalState] = {}
         self._lock = asyncio.Lock()
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
     def handle(self, request: ToolRequest) -> ToolResult:
         mode = str(request.args.get("mode") or "oneshot").strip().lower()
@@ -210,8 +211,13 @@ class TerminalTool:
             state = self._states.get(session_id)
             if state is None:
                 raise KeyError("terminal not started")
+        await self._close_state(state)
+        return await self.require_snapshot(session_id)
+
+    async def _close_state(self, state: _TerminalState) -> None:
+        async with self._lock:
             if state.status != "running":
-                return self._snapshot_for_state(state)
+                return
             state.close_requested = True
             process = state.process
         if process is not None and process.poll() is None:
@@ -221,14 +227,37 @@ class TerminalTool:
             except TimeoutError:
                 process.kill()
                 await asyncio.to_thread(process.wait)
-        return await self.require_snapshot(session_id)
+
+    def schedule_delete_session(self, session_id: str) -> None:
+        """Schedule cleanup from the synchronous session-prune callback.
+
+        The state object is captured now: if the session is
+        recreated under the same id before the task runs, the
+        cleanup must close and drop only the incarnation that was
+        pruned, never its successor.
+        """
+        state = self._states.get(session_id)
+        if state is None:
+            return
+        task = asyncio.create_task(
+            self._delete_session_state(session_id, state),
+            name=f"terminal-delete:{session_id}",
+        )
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     async def delete_session(self, session_id: str) -> None:
-        snapshot = await self.get_snapshot(session_id)
-        if snapshot is None:
-            return
-        await self.close(session_id)
         async with self._lock:
+            state = self._states.get(session_id)
+        if state is None:
+            return
+        await self._delete_session_state(session_id, state)
+
+    async def _delete_session_state(self, session_id: str, expected: _TerminalState) -> None:
+        await self._close_state(expected)
+        async with self._lock:
+            if self._states.get(session_id) is not expected:
+                return
             state = self._states.pop(session_id, None)
             if state is None:
                 return
@@ -252,6 +281,8 @@ class TerminalTool:
                 self._deliver_locked(subscriber, closed_event, force=True)
 
     async def shutdown(self) -> None:
+        if self._cleanup_tasks:
+            await asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
         async with self._lock:
             session_ids = list(self._states.keys())
         for session_id in session_ids:

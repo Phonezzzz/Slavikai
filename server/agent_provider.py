@@ -9,6 +9,12 @@ from llm.types import ModelConfig
 from server.observability import log_event
 
 DEFAULT_AGENT_RETIREMENT_TIMEOUT_SECONDS = 5.0
+# Lock registries are keyed by session scope and were never cleaned:
+# session churn grew them without bound. Idle locks (unlocked, no
+# waiters, no live agent for the scope) are evicted past this bound;
+# a held or waited-on lock is never evicted, so mutual exclusion for
+# live work is unchanged. Live sessions are capped far below this.
+MAX_AGENT_SCOPE_LOCKS = 2048
 logger = logging.getLogger("SlavikAI.AgentProvider")
 
 
@@ -130,7 +136,7 @@ class ScopedAgentProvider[T]:
             self.assert_scope_allowed(scope)
             self._borrow_for_current_task(self._shared_entry)
             return self._shared_entry.agent
-        creation_lock = self._creation_locks.setdefault(scope, asyncio.Lock())
+        creation_lock = self._creation_lock_for(scope)
         async with creation_lock:
             if self._closed:
                 raise RuntimeError("Agent provider is closed")
@@ -154,7 +160,7 @@ class ScopedAgentProvider[T]:
                 return None
             self._borrow_for_current_task(self._shared_entry)
             return self._shared_entry.agent
-        creation_lock = self._creation_locks.setdefault(scope, asyncio.Lock())
+        creation_lock = self._creation_lock_for(scope)
         async with creation_lock:
             if self._closed:
                 return None
@@ -167,12 +173,38 @@ class ScopedAgentProvider[T]:
     def lock_for(self, scope: AgentScope) -> asyncio.Lock:
         if self._shared_lock is not None:
             return self._shared_lock
-        return self._locks.setdefault(scope, asyncio.Lock())
+        lock = self._locks.get(scope)
+        if lock is None:
+            self._evict_idle_locks(self._locks)
+            lock = asyncio.Lock()
+            self._locks[scope] = lock
+        return lock
+
+    def _creation_lock_for(self, scope: AgentScope) -> asyncio.Lock:
+        lock = self._creation_locks.get(scope)
+        if lock is None:
+            self._evict_idle_locks(self._creation_locks)
+            lock = asyncio.Lock()
+            self._creation_locks[scope] = lock
+        return lock
+
+    def _evict_idle_locks(self, locks: dict[AgentScope, asyncio.Lock]) -> None:
+        if len(locks) < MAX_AGENT_SCOPE_LOCKS:
+            return
+        for scope, lock in list(locks.items()):
+            if len(locks) < MAX_AGENT_SCOPE_LOCKS:
+                return
+            if scope in self._agents or lock.locked():
+                continue
+            waiters = getattr(lock, "_waiters", None)
+            if waiters:
+                continue
+            locks.pop(scope, None)
 
     async def release(self, scope: AgentScope) -> None:
         if self._shared_entry is not None:
             return
-        creation_lock = self._creation_locks.setdefault(scope, asyncio.Lock())
+        creation_lock = self._creation_lock_for(scope)
         async with creation_lock:
             entry = self._agents.pop(scope, None)
         if entry is None:

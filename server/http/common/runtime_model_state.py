@@ -5,6 +5,13 @@ from collections.abc import Awaitable, Callable
 
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 
+# Revisions double as drop tombstones: dropping a session bumps its
+# revision so an operation that captured the old value cannot match
+# a recreated session by ABA. The registry is bounded (live sessions
+# are capped far below this); the oldest tombstones are forgotten
+# first, the same bounded-horizon trade-off as artifact tombstones.
+MAX_SESSION_MODEL_REVISIONS = 4096
+
 
 class RuntimeModelStateStore:
     """Server-owned runtime model state.
@@ -54,7 +61,7 @@ class RuntimeModelStateStore:
             return
         async with self._lock:
             if self._session_overrides.get(normalized) != main:
-                self._session_revisions[normalized] = self._session_revisions.get(normalized, 0) + 1
+                self._bump_revision_locked(normalized)
             if main is None:
                 self._session_overrides.pop(normalized, None)
             else:
@@ -65,6 +72,29 @@ class RuntimeModelStateStore:
         if normalized is None:
             return
         await self.set_session_override(normalized, None)
+
+    def drop_session_now(self, session_id: str) -> None:
+        """Synchronous drop for the session-prune callback.
+
+        Same reasoning as the approval store: the clear must land
+        in the same lock section that drops the session, or a
+        recreated/imported session under the same id inherits the
+        previous incarnation's model override. The revision stays
+        as a bounded tombstone (see MAX_SESSION_MODEL_REVISIONS).
+        Async methods mutate without an await inside the lock, so
+        this pop cannot interleave inside one.
+        """
+        normalized = _normalize_session_id(session_id)
+        if normalized is None:
+            return
+        self._session_overrides.pop(normalized, None)
+        self._bump_revision_locked(normalized)
+
+    def _bump_revision_locked(self, normalized: str) -> None:
+        revision = self._session_revisions.pop(normalized, 0) + 1
+        self._session_revisions[normalized] = revision
+        while len(self._session_revisions) > MAX_SESSION_MODEL_REVISIONS:
+            self._session_revisions.pop(next(iter(self._session_revisions)))
 
 
 class RuntimeModelResolver:

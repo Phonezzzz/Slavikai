@@ -110,6 +110,20 @@ class SessionApprovalStore:
             self._approved.pop(scope, None)
             self._desktop_rules.pop(scope, None)
 
+    def clear_session_now(self, scope: AgentScope) -> None:
+        """Synchronous drop for the session-prune callback.
+
+        The callback runs under the hub lock while the session is
+        being dropped; deferring the clear to a task would let a
+        session recreated under the same id inherit (or lose) the
+        previous incarnation's approvals depending on scheduling.
+        Every async method above mutates these dicts without an
+        await inside the lock, so a synchronous pop cannot
+        interleave inside one of those critical sections.
+        """
+        self._approved.pop(scope, None)
+        self._desktop_rules.pop(scope, None)
+
 
 class TracerProtocol(Protocol):
     def log(

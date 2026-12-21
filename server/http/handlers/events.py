@@ -145,6 +145,18 @@ async def _handle_ui_events_stream(
                     continue
                 if _event_matches_lane(event, lane):
                     await response.write(_encode_sse_event(event))
+                payload = event.get("payload")
+                if (
+                    event.get("type") == "session.resync_required"
+                    and isinstance(payload, dict)
+                    and payload.get("reason") == "session_deleted"
+                ):
+                    # The session is gone; no event can ever follow.
+                    # Close instead of holding an orphan stream on
+                    # keep-alives -- the client refetches (404) and
+                    # stops, or reopens cursorless for a recreated
+                    # session.
+                    return response
             except asyncio.TimeoutError:  # noqa: UP041
                 await response.write(b": keep-alive\n\n")
     except (asyncio.CancelledError, ConnectionResetError):

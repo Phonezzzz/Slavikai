@@ -1,0 +1,258 @@
+"""Session-drop cleanup completeness (Interaction identity/delivery).
+
+Explicit session delete always cleared the per-session in-memory
+stores (approvals, model override, terminal). TTL/capacity prune and
+import replace/merge-overwrite drop the session through the hub
+without that cleanup, so a session recreated or imported under the
+same id inherited the previous incarnation's approve_session
+categories and desktop rules (bypassing import sanitization), its
+runtime model override and its terminal state; SSE subscribers of a
+dropped session held an orphan stream on keep-alives forever; and
+the agent lock registries / model revisions grew without bound
+under session churn. These tests pin one drop point that clears the
+whole class.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from llm.types import ModelConfig
+from server.agent_provider import MAX_AGENT_SCOPE_LOCKS, AgentScope, ScopedAgentProvider
+from server.http.common.runtime_contract import SessionApprovalStore
+from server.http.common.runtime_model_state import (
+    MAX_SESSION_MODEL_REVISIONS,
+    RuntimeModelStateStore,
+)
+from server.ui_hub import UIHub
+from server.ui_session_storage import InMemoryUISessionStorage, PersistedSession
+from tools.terminal_tool import TerminalTool, _TerminalState
+
+
+def _persisted(session_id: str) -> PersistedSession:
+    return PersistedSession(
+        session_id=session_id,
+        created_at="2026-12-21T00:00:00+00:00",
+        updated_at="2026-12-21T00:00:00+00:00",
+        status="ok",
+        decision=None,
+        messages=[],
+    )
+
+
+def _drain(queue: asyncio.Queue[dict[str, Any]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return events
+
+
+def test_drop_notifies_subscribers_and_clears_hub_registries() -> None:
+    async def run() -> None:
+        dropped: list[tuple[str, str]] = []
+        hub = UIHub(
+            storage=InMemoryUISessionStorage(),
+            subscriber_queue_maxsize=16,
+            on_session_pruned=lambda principal, session: dropped.append((principal, session)),
+            active_generation_provider=lambda _session: None,
+        )
+        session_id = await hub.get_or_create_session("s1", "owner")
+        queue = await hub.subscribe(session_id)
+        # Fill the queue with terminal events: the drop signal must
+        # still be force-delivered, superseding the oldest event.
+        for index in range(16):
+            queue.put_nowait(
+                {"id": f"ev-{index}", "type": "message.append", "payload": {"session_id": "s1"}}
+            )
+        await hub.get_session(session_id)  # seeds generation snapshot cache
+        assert "s1" in hub._generation_snapshot_by_session
+        hub._schedule_decision_expiry(
+            "s1",
+            {
+                "id": "d1",
+                "status": "pending",
+                "expires_at": "2999-01-01T00:00:00+00:00",
+            },
+        )
+        assert "s1" in hub._decision_expiry_tasks
+
+        assert await hub.delete_session("s1") is True
+
+        events = _drain(queue)
+        signal = events[-1]
+        assert signal["type"] == "session.resync_required"
+        assert signal["payload"]["reason"] == "session_deleted"
+        assert signal["payload"]["session_id"] == "s1"
+        assert signal["payload"]["resync_only"] is True
+        assert "id" not in signal  # not a replay position
+        assert dropped == [("owner", "s1")]
+        assert "s1" not in hub._generation_snapshot_by_session
+        assert "s1" not in hub._decision_expiry_tasks
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_prune_and_import_replace_notify_dropped_subscribers() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage(), max_sessions=1)
+        await hub.get_or_create_session("old", "owner")
+        queue = await hub.subscribe("old")
+        # Capacity prune evicts "old" when "new" is created.
+        await hub.get_or_create_session("new", "owner")
+        events = _drain(queue)
+        assert events[-1]["payload"]["reason"] == "session_deleted"
+
+        # Import replace drops "new" (not in the import) and installs
+        # "imported": the dropped subscriber is notified, the import
+        # itself is not.
+        queue_new = await hub.subscribe("new")
+        imported = await hub.import_sessions(
+            [_persisted("imported")], principal_id="owner", mode="replace"
+        )
+        assert imported == 1
+        events = _drain(queue_new)
+        assert events[-1]["payload"]["reason"] == "session_deleted"
+        assert await hub.get_session_access("imported", "owner") == "owned"
+
+    asyncio.run(run())
+
+
+def test_import_merge_overwrite_cleans_previous_incarnation() -> None:
+    async def run() -> None:
+        dropped: list[tuple[str, str]] = []
+        hub = UIHub(
+            storage=InMemoryUISessionStorage(),
+            on_session_pruned=lambda principal, session: dropped.append((principal, session)),
+        )
+        await hub.get_or_create_session("s1", "owner")
+        queue = await hub.subscribe("s1")
+        imported = await hub.import_sessions([_persisted("s1")], principal_id="owner", mode="merge")
+        assert imported == 1
+        # The previous incarnation is cleaned exactly like a drop...
+        assert dropped == [("owner", "s1")]
+        # ...but subscribers are carried over, not notified.
+        assert _drain(queue) == []
+        # A merge import of a brand-new session cleans nothing.
+        await hub.import_sessions([_persisted("s2")], principal_id="owner", mode="merge")
+        assert dropped == [("owner", "s1")]
+
+    asyncio.run(run())
+
+
+def test_approval_store_sync_clear() -> None:
+    async def run() -> None:
+        store = SessionApprovalStore()
+        scope = AgentScope(principal_id="owner", session_id="s1")
+        await store.approve(scope, {"EXEC_ARBITRARY"})  # type: ignore[arg-type]
+        assert await store.get_categories(scope) == {"EXEC_ARBITRARY"}
+        store.clear_session_now(scope)
+        assert await store.get_categories(scope) == set()
+        assert await store.get_desktop_rules(scope) == []
+
+    asyncio.run(run())
+
+
+def test_model_state_drop_tombstone_and_bound() -> None:
+    async def run() -> None:
+        store = RuntimeModelStateStore()
+        await store.set_session_override("s1", ModelConfig(provider="xai", model="m1"))
+        revision_before = await store.get_session_revision("s1")
+        store.drop_session_now("s1")
+        assert await store.get_session_override("s1") is None
+        # Revision tombstone: a captured revision cannot ABA-match a
+        # recreated session.
+        assert await store.get_session_revision("s1") > revision_before
+        # Bounded under churn.
+        for index in range(MAX_SESSION_MODEL_REVISIONS + 10):
+            store.drop_session_now(f"churn-{index}")
+        assert len(store._session_revisions) <= MAX_SESSION_MODEL_REVISIONS
+
+    asyncio.run(run())
+
+
+def _terminal_state(session_id: str, terminal_id: str) -> _TerminalState:
+    return _TerminalState(
+        terminal_id=terminal_id,
+        session_id=session_id,
+        workspace_root="/tmp",
+        spawn_cwd="/tmp",
+        rows=24,
+        cols=80,
+    )
+
+
+def test_terminal_scheduled_delete_is_identity_bound() -> None:
+    async def run() -> None:
+        manager = TerminalTool()
+        old = _terminal_state("s1", "t-old")
+        manager._states["s1"] = old
+        queue = await manager.subscribe("s1")
+        manager.schedule_delete_session("s1")
+        # Recreated under the same id before the cleanup runs: the
+        # successor must survive, the old incarnation is dropped.
+        new = _terminal_state("s1", "t-new")
+        manager._states["s1"] = new
+        await asyncio.gather(*tuple(manager._cleanup_tasks))
+        assert manager._states["s1"] is new
+        assert _drain(queue) == []
+
+        # Without a successor the scheduled cleanup drops the state
+        # and force-delivers the closed fact.
+        manager.schedule_delete_session("s1")
+        await asyncio.gather(*tuple(manager._cleanup_tasks))
+        assert "s1" not in manager._states
+
+    asyncio.run(run())
+
+
+def test_agent_lock_registries_bounded_under_churn() -> None:
+    provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+        factory=lambda _scope, _config: object()
+    )
+    held_scope = AgentScope(principal_id="owner", session_id="held")
+    held_lock = provider.lock_for(held_scope)
+
+    async def run() -> None:
+        async with held_lock:
+            for index in range(MAX_AGENT_SCOPE_LOCKS + 50):
+                provider.lock_for(AgentScope(principal_id="owner", session_id=f"churn-{index}"))
+            # Bounded, and the held lock was never evicted: the same
+            # object still guards the scope.
+            assert len(provider._locks) <= MAX_AGENT_SCOPE_LOCKS + 1
+            assert provider.lock_for(held_scope) is held_lock
+
+    asyncio.run(run())
+
+
+def test_app_prune_callback_clears_approvals_model_and_terminal() -> None:
+    """End-to-end wiring: the hub drop callback installed by
+    create_app clears every per-session store, not only agent/plan."""
+    from config.http_server_config import HttpAuthConfig
+    from server.http_api import create_app
+    from tests.ui_api.fakes import DummyAgent
+
+    async def run() -> None:
+        app = create_app(
+            agent=DummyAgent(),
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+        )
+        hub = app["ui_hub"]
+        session_id = await hub.get_or_create_session("s1", "local_unauth")
+        scope = AgentScope(principal_id="local_unauth", session_id=session_id)
+        await app["session_store"].approve(scope, {"EXEC_ARBITRARY"})
+        await app["runtime_model_state"].set_session_override(
+            session_id, ModelConfig(provider="xai", model="m1")
+        )
+        app["terminal_manager"]._states[session_id] = _terminal_state(session_id, "t1")
+
+        hub._drop_sessions_locked([session_id])
+        await asyncio.sleep(0.05)
+
+        assert await app["session_store"].get_categories(scope) == set()
+        assert await app["runtime_model_state"].get_session_override(session_id) is None
+        assert session_id not in app["terminal_manager"]._states
+
+    asyncio.run(run())
