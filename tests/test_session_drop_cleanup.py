@@ -256,3 +256,47 @@ def test_app_prune_callback_clears_approvals_model_and_terminal() -> None:
         assert session_id not in app["terminal_manager"]._states
 
     asyncio.run(run())
+
+
+def test_concurrent_terminal_close_waits_for_in_flight_kill() -> None:
+    """Gemini finding on the first HEAD: a concurrent close/delete
+    must not confirm the stop while another caller's kill is still
+    in flight."""
+    import threading
+
+    class SlowProcess:
+        def __init__(self) -> None:
+            self.dead = threading.Event()
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return 0 if self.dead.is_set() else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.dead.set()
+
+        def wait(self) -> int:
+            self.dead.wait(timeout=5)
+            return 0
+
+    async def run() -> None:
+        manager = TerminalTool()
+        state = _terminal_state("s1", "t1")
+        process = SlowProcess()
+        state.process = process  # type: ignore[assignment]
+        manager._states["s1"] = state
+        first = asyncio.create_task(manager._close_state(state))
+        await asyncio.sleep(0.05)
+        assert process.terminated
+        second = asyncio.create_task(manager._close_state(state))
+        await asyncio.sleep(0.05)
+        # Neither caller has confirmed: the kill is still in flight.
+        assert not first.done()
+        assert not second.done()
+        process.dead.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+
+    asyncio.run(run())

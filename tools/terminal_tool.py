@@ -76,6 +76,10 @@ class _TerminalState:
     read_task: asyncio.Task[None] | None = None
     wait_task: asyncio.Task[None] | None = None
     close_requested: bool = False
+    # Set when the in-flight close attempt settles; concurrent
+    # close/delete callers wait on it instead of confirming a stop
+    # that is still being killed.
+    close_settled: asyncio.Event | None = None
 
 
 class TerminalTool:
@@ -215,18 +219,56 @@ class TerminalTool:
         return await self.require_snapshot(session_id)
 
     async def _close_state(self, state: _TerminalState) -> None:
-        async with self._lock:
-            if state.status != "running":
-                return
-            state.close_requested = True
-            process = state.process
-        if process is not None and process.poll() is None:
-            process.terminate()
+        while True:
+            async with self._lock:
+                if state.status != "running":
+                    return
+                if (
+                    state.close_requested
+                    and state.close_settled is not None
+                    and state.close_settled.is_set()
+                    and (state.process is None or state.process.poll() is not None)
+                ):
+                    # A previous close attempt already settled with
+                    # the process dead; the wait loop owns the
+                    # status transition, this caller only confirms.
+                    return
+                if state.close_requested and state.close_settled is not None:
+                    settled = state.close_settled
+                    process = None
+                    owner = False
+                else:
+                    state.close_requested = True
+                    settled = asyncio.Event()
+                    state.close_settled = settled
+                    process = state.process
+                    owner = True
+            if not owner:
+                # Another caller owns the in-flight kill; wait for
+                # it to settle, then re-check: if that attempt was
+                # cancelled with the process still alive, this
+                # caller becomes the next owner instead of
+                # confirming a stop that never completed.
+                await settled.wait()
+                continue
             try:
-                await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=2)
-            except TimeoutError:
-                process.kill()
-                await asyncio.to_thread(process.wait)
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=2)
+                    except TimeoutError:
+                        process.kill()
+                        await asyncio.to_thread(process.wait)
+            finally:
+                if process is not None and process.poll() is None:
+                    # Cancelled mid-kill: release ownership so a
+                    # waiting caller retries the stop.
+                    async with self._lock:
+                        if state.close_settled is settled:
+                            state.close_requested = False
+                            state.close_settled = None
+                settled.set()
+            return
 
     def schedule_delete_session(self, session_id: str) -> None:
         """Schedule cleanup from the synchronous session-prune callback.
