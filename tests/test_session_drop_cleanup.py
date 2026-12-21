@@ -369,3 +369,98 @@ def test_terminal_close_settles_wait_loop_status() -> None:
         assert snapshot["status"] == "closed"
 
     asyncio.run(run())
+
+
+def test_explicit_delete_does_not_clear_successor_incarnation_state() -> None:
+    """The drop callback clears the dropped incarnation synchronously;
+    the delete handler must not repeat identity-less async clears
+    after the drop, or a session recreated under the same id in that
+    window loses its agent, approvals and model override to the stale
+    delete of its predecessor."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from config.http_server_config import HttpAuthConfig
+    from server.http_api import create_app
+
+    class _Agent:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    async def run() -> None:
+        app = create_app(
+            agent=None,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+        )
+        hub = app["ui_hub"]
+        provider = app["agent_provider"]
+        created: list[_Agent] = []
+
+        def factory(_scope: AgentScope, _config: object) -> _Agent:
+            agent = _Agent()
+            created.append(agent)
+            return agent
+
+        provider._factory = factory
+        session_id = await hub.get_or_create_session("s1", "local_unauth")
+        scope = AgentScope(principal_id="local_unauth", session_id=session_id)
+        old_agent = await provider.get_for_current_task(scope, None)
+        await app["session_store"].approve(scope, {"EXEC_ARBITRARY"})
+        await app["runtime_model_state"].set_session_override(
+            session_id, ModelConfig(provider="xai", model="old")
+        )
+
+        successor_ready = asyncio.Event()
+        successor_hold = asyncio.Event()
+        successor: dict[str, object] = {}
+
+        async def successor_task() -> None:
+            successor["agent"] = await provider.get_for_current_task(scope, None)
+            await app["session_store"].approve(scope, {"NETWORK_RISK"})
+            await app["runtime_model_state"].set_session_override(
+                session_id, ModelConfig(provider="xai", model="successor")
+            )
+            successor_ready.set()
+            await successor_hold.wait()
+
+        original_delete = hub.delete_session
+
+        async def delete_then_recreate(target: str) -> bool:
+            deleted = await original_delete(target)
+            assert deleted is True
+            # Negative control: the drop itself cleared the old state.
+            assert await app["session_store"].get_categories(scope) == set()
+            assert await app["runtime_model_state"].get_session_override(session_id) is None
+            await hub.get_or_create_session(session_id, "local_unauth")
+            successor["task"] = asyncio.create_task(successor_task())
+            await successor_ready.wait()
+            return deleted
+
+        hub.delete_session = delete_then_recreate
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.delete(f"/ui/api/sessions/{session_id}")
+            assert response.status == 200
+            assert (await response.json()).get("deleted") is True
+            await asyncio.sleep(0.05)
+
+            successor_agent = successor["agent"]
+            assert isinstance(successor_agent, _Agent)
+            assert successor_agent is not old_agent
+            assert successor_agent.closed is False
+            assert await provider.get_existing_for_current_task(scope) is successor_agent
+            assert await app["session_store"].get_categories(scope) == {"NETWORK_RISK"}
+            override = await app["runtime_model_state"].get_session_override(session_id)
+            assert override is not None and override.model == "successor"
+        finally:
+            successor_hold.set()
+            task = successor.get("task")
+            if isinstance(task, asyncio.Task):
+                await task
+            await client.close()
+
+    asyncio.run(run())

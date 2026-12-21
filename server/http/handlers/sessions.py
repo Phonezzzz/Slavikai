@@ -17,7 +17,7 @@ from aiohttp import web
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.types import is_chatgpt_plan_provider
 from server import http_api as api
-from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.agent_provider import ScopedAgentProvider
 from server.http.common import ui_settings
 from server.http.common.auth import (
     _key_access_for_request,
@@ -40,7 +40,6 @@ from server.http.common.responses import download_response, error_response, json
 from server.http.common.runtime_contract import (
     AgentProtocol,
     RuntimeModelStateProtocol,
-    SessionApprovalStore,
     _agent_scope,
     _resolve_runtime_main_for_session,
 )
@@ -1437,13 +1436,13 @@ async def handle_ui_session_delete(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="session_not_found",
             )
-        runtime_model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
-        await runtime_model_state.clear_session_override(session_id)
-        session_store = cast(SessionApprovalStore, request.app["session_store"])
-        scope = AgentScope(principal_id=principal_id, session_id=session_id)
-        await session_store.clear_session(scope)
-    provider = cast(ScopedAgentProvider[object], request.app["agent_provider"])
-    await provider.release(scope)
+        # Per-session in-memory state (agent, approvals, model
+        # override, terminal, plan checkpoints) is cleared by the
+        # hub drop callback synchronously, in the same lock section
+        # that drops the session. Repeating those clears here as
+        # identity-less async operations would wipe the state of a
+        # successor session recreated under the same id between the
+        # drop and this handler resuming.
     return json_response({"session_id": session_id, "deleted": True})
 
 

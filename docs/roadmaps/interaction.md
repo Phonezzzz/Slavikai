@@ -741,14 +741,22 @@ merge-overwrite chat-подписчиков сохраняет. Терминал
 run locks не вытесняются: они выдаются caller'ам, которые могут
 await до acquire, и вытеснение гонялось бы с держателем ссылки).
 Claim
-`identity.principal_isolation` v20 (partial — остаток ниже
+`identity.principal_isolation` v21 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
 rollback резерва/публикации — `tests/test_reserve_rollback.py`,
 audio — `tests/test_principal_audio_isolation.py`,
 trace attribution — `tests/test_trace_principal_attribution.py`,
-drop cleanup — `tests/test_session_drop_cleanup.py`.
+drop cleanup — `tests/test_session_drop_cleanup.py`. Explicit delete
+не повторяет drop-очистку identity-less async операциями после drop:
+раньше handler после `hub.delete_session` повторно делал
+`clear_session_override`/`clear_session` и вне agent lock
+`provider.release(scope)`, и successor-сессия, пересозданная с тем же
+id в этом окне, теряла свой Agent (retired и closed), approvals и
+model override от stale delete предшественника; теперь единственная
+точка очистки — синхронный drop-callback, terminal delete до drop
+identity-bound по captured state.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым
