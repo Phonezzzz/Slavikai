@@ -152,3 +152,12 @@ def test_deepseek_tool_arguments_reject_lone_surrogate() -> None:
 
     with pytest.raises(RuntimeError, match="invalid tool arguments"):
         _parse_tool_arguments('{"path": "\\ud800"}')
+
+
+def test_loads_strict_huge_int_is_json_decode_error() -> None:
+    # Past the int conversion digit limit the scanner raises bare
+    # ValueError; typed paths catch JSONDecodeError.
+    with pytest.raises(json.JSONDecodeError):
+        loads_strict('{"total_tokens": ' + "1" * 5000 + "}")
+    with pytest.raises(json.JSONDecodeError):
+        loads_strict(b"{\xff}")

@@ -696,6 +696,17 @@ model config, ValueError-catch claim extraction). Именование
 duplicate-ключа в ошибках операторских конфигов сохранено
 (`duplicate_key_prefix`), значения не называются. AC-15 открыт за
 Owner.
+Slice 120 (2026-12-21): тот же класс строгости на YAML-границе
+skills — `load_yaml_unique` (front matter lint/build, schema,
+fingerprint кандидата) отклоняет alias bomb по расширенному
+размеру графа (anchor-алиасы разделяют объекты при конструировании
+и взрываются только у потребителя), вложенность глубже 100,
+`.nan`/`.inf` и lone surrogates; голые `RecursionError`/`ValueError`
+конструирования (глубокая вложенность, int за лимитом цифр) —
+`yaml.YAMLError`, поэтому fail-closed fingerprint не падает мимо
+catch. Тот же bare-ValueError (int за лимитом цифр, недекодируемые
+байты) в `loads_strict` — `JSONDecodeError`. Merge-key и
+recursive-anchor семантика сохранены. AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

@@ -434,6 +434,152 @@ def test_yaml_unique_loader_cyclic_merge_and_aliased_key() -> None:
     assert loaded["s"]["t"] == {"x"}
 
 
+def test_yaml_unique_loader_rejects_alias_bomb_and_bounds() -> None:
+    # Anchors share objects at construction; the expanded graph is
+    # what a consumer would materialize, so it is what is bounded.
+    lines = ["a: &a [" + ", ".join('"xxxxxxxxxx"' for _ in range(10)) + "]"]
+    prev = "a"
+    for i in range(1, 7):
+        lines.append(f"b{i}: &b{i} [" + ", ".join([f"*{prev}"] * 10) + "]")
+        prev = f"b{i}"
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+    # Modest alias reuse stays legitimate.
+    assert load_yaml_unique("a: &a [1, 2]\nb: [*a, *a]\n") == {
+        "a": [1, 2],
+        "b": [[1, 2], [1, 2]],
+    }
+
+
+def test_yaml_unique_loader_rejects_deep_surrogate_nonfinite_huge_int() -> None:
+    with pytest.raises(yaml.YAMLError, match="nesting too deep"):
+        load_yaml_unique("a: " + "[" * 5000 + "]" * 5000 + "\n")
+    with pytest.raises(yaml.YAMLError, match="lone surrogate"):
+        load_yaml_unique('a: "\\ud800"\n')
+    with pytest.raises(yaml.YAMLError, match="non-finite"):
+        load_yaml_unique("a: .nan\n")
+    with pytest.raises(yaml.YAMLError, match="non-finite"):
+        load_yaml_unique("a: -.inf\n")
+    # Bare ValueError from the int digit limit becomes YAMLError, so
+    # the candidate fingerprint fail-closed catch keeps working.
+    with pytest.raises(yaml.YAMLError, match="invalid YAML scalar"):
+        load_yaml_unique("a: " + "1" * 5000 + "\n")
+    assert load_yaml_unique("a: 1.5\nb: ok\n") == {"a": 1.5, "b": "ok"}
+
+
+def test_yaml_unique_loader_rejects_merge_binary_and_huge_hex_bombs() -> None:
+    # Merge bomb: flatten_mapping copies merged pairs during
+    # construction, keys collapse afterwards — bound before flatten.
+    lines = ["a: &a {" + ", ".join(f"k{i}: {i}" for i in range(10)) + "}"]
+    prev = "a"
+    for i in range(1, 8):
+        lines.append(f"b{i}: &b{i} {{<<: [" + ", ".join([f"*{prev}"] * 10) + "]}")
+        prev = f"b{i}"
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+    # !!binary counts toward the expanded budget like a string.
+    import base64
+
+    blob = base64.b64encode(b"x" * 200_000).decode()
+    lines = [f"a: &a !!binary {blob}"]
+    prev = "a"
+    for i in range(1, 5):
+        lines.append(f"b{i}: &b{i} [" + ", ".join([f"*{prev}"] * 10) + "]")
+        prev = f"b{i}"
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+    # Huge hex int bypasses the decimal digit limit.
+    with pytest.raises(yaml.YAMLError, match="integer too large"):
+        load_yaml_unique("a: 0x" + "f" * 100_000 + "\n")
+    assert load_yaml_unique("a: 0xff\n") == {"a": 255}
+
+
+def test_yaml_unique_loader_rejects_set_value_and_cumulative_merge_bombs() -> None:
+    # !!set as a value reaches flatten_mapping through
+    # SafeConstructor, not the plain mapping constructor.
+    lines = ["a: &a {" + ", ".join(f"k{i}: {i}" for i in range(10)) + "}"]
+    prev = "a"
+    for i in range(1, 8):
+        lines.append(f"b{i}: &b{i} !!set {{<<: [" + ", ".join([f"*{prev}"] * 10) + "]}")
+        prev = f"b{i}"
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+    # Cumulative flatten work across siblings is bounded, not only
+    # per mapping: each sibling below flattens ~10k pairs.
+    lines = ["a: &a {" + ", ".join(f"k{i}: {i}" for i in range(10)) + "}"]
+    prev = "a"
+    for i in range(1, 4):
+        lines.append(f"b{i}: &b{i} {{<<: [" + ", ".join([f"*{prev}"] * 10) + "]}")
+        prev = f"b{i}"
+    lines += [f"s{i}: {{<<: *b3}}" for i in range(30)]
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+    # A modest merge still works.
+    assert load_yaml_unique("a: &a {x: 1}\nb: {<<: *a, y: 2}\n") == {
+        "a": {"x": 1},
+        "b": {"x": 1, "y": 2},
+    }
+
+
+def test_yaml_unique_loader_rejects_reentrant_set_self_merge_bomb() -> None:
+    # Deferred !!set nodes merging themselves then their predecessor:
+    # flatten re-entry doubles the pair list per level, which a
+    # cycle-aware estimate cannot see; actual copies are counted.
+    lines = ["items:"]
+    for i in range(20):
+        prev = f"*b{i - 1}" if i else "{k0: 0, k1: 1}"
+        lines.append(f"  - &b{i} !!set {{<<: *b{i}, <<: {prev}, x{i}: {i}}}")
+    lines.append("final: {<<: *b19}")
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+
+
+def test_yaml_unique_loader_malformed_scalars_are_yaml_errors() -> None:
+    for text in (
+        "a: !!bool maybe\n",
+        'a: !!int ""\n',
+        'a: !!float ""\n',
+        "a: !!timestamp not-a-date\n",
+        "a: !!map [1]\n",
+        'a: !!binary "!!!"\n',
+    ):
+        with pytest.raises(yaml.YAMLError):
+            load_yaml_unique(text)
+    assert load_yaml_unique("a: !!binary aGk=\n") == {"a": b"hi"}
+
+
+def test_yaml_unique_loader_sequence_merge_alias_scan_is_bounded() -> None:
+    # Repeated aliases of a flattened source in one merge sequence:
+    # spend must happen per subnode, not after scanning all of them.
+    lines = ["a: &a {" + ", ".join(f"k{i}: {i}" for i in range(10)) + "}"]
+    prev = "a"
+    for i in range(1, 4):
+        lines.append(f"b{i}: &b{i} {{<<: [" + ", ".join([f"*{prev}"] * 10) + "]}")
+        prev = f"b{i}"
+    lines.append("z: {<<: [" + ", ".join(["*b3"] * 2000) + "]}")
+    with pytest.raises(yaml.YAMLError, match="expanded size"):
+        load_yaml_unique("\n".join(lines) + "\n")
+
+
+def test_yaml_unique_loader_rejects_sexagesimal_and_bad_null() -> None:
+    for text in ("a: 1:30\n", "a: !!float 1:30.5\n", "a: !!null garbage\n"):
+        with pytest.raises(yaml.YAMLError):
+            load_yaml_unique(text)
+    assert load_yaml_unique("a: ~\nb: 42\nc: 1.5\n") == {"a": None, "b": 42, "c": 1.5}
+
+
+def test_yaml_unique_loader_unhashable_alias_bomb_key_error_is_small() -> None:
+    # Anchors inside the key itself: repr(key) in the error would
+    # expand the shared graph exponentially.
+    parts = ['&a ["xxxxxxxxxx"' + ', "xxxxxxxxxx"' * 9 + "]"]
+    for i in range(1, 7):
+        parts.append(f"&b{i} [" + ", ".join([f"*{'a' if i == 1 else f'b{i - 1}'}"] * 10) + "]")
+    text = "? [" + ", ".join(parts) + "]\n: 1\n"
+    with pytest.raises(yaml.YAMLError, match="unhashable key") as exc_info:
+        load_yaml_unique(text)
+    assert len(str(exc_info.value)) < 200
+
+
 def test_front_matter_block_scalar_indented_delimiter_is_content(tmp_path: Path) -> None:
     # An indented --- inside a YAML block scalar is content, not the
     # closing delimiter: treating it as the delimiter truncated front

@@ -119,6 +119,13 @@ def loads_strict(
         raise json.JSONDecodeError("lone surrogate in JSON string", "", 0) from None
     except (_TooDeepError, RecursionError):
         raise json.JSONDecodeError("JSON nesting too deep", "", 0) from None
+    except json.JSONDecodeError:
+        raise
+    except ValueError:
+        # Bare ValueError from the scanner: an integer past the
+        # conversion digit limit, or undecodable bytes. Typed error
+        # paths catch JSONDecodeError, not bare ValueError.
+        raise json.JSONDecodeError("invalid JSON value", "", 0) from None
 
 
 def response_json_strict(response: Any) -> Any:
