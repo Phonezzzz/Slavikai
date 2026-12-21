@@ -611,9 +611,7 @@ def test_agent_publishes_process_tools_only_with_registry(tmp_path: Path) -> Non
         ("workspace_log", {"process_id": process_id, "stream": "stdout"}),
         ("workspace_kill", {"process_id": process_id}),
     ):
-        refused = safe.tool_registry.call(
-            ToolRequest(tool_name, args, capture=capture)
-        )
+        refused = safe.tool_registry.call(ToolRequest(tool_name, args, capture=capture))
         assert not refused.ok
         assert refused.error == "Safe mode: инструмент отключён"
 
@@ -721,9 +719,7 @@ def test_stop_partial_kill_reports_confirmed_and_unconfirmed(tmp_path: Path) -> 
     assert set(result.expected_targets) == {target_a, target_b}
 
 
-def test_stop_catches_process_added_after_first_census(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_stop_catches_process_added_after_first_census(tmp_path: Path, monkeypatch: Any) -> None:
     backend = FakeProcessBackend()
     store, run, registry, service, _backend, ws = _setup(tmp_path, backend=backend)
     pid_a = _launch(store, run, service, ws).data["process_id"]
