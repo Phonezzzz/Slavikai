@@ -100,20 +100,33 @@ class ChatCancellationRegistry:
         self._lock = lock if lock is not None else asyncio.Lock()
 
     async def start(self, *, session_id: str, stream_id: str) -> ActiveChatGeneration:
+        async with self._lock:
+            return self.start_now(session_id=session_id, stream_id=stream_id)
+
+    def start_now(self, *, session_id: str, stream_id: str) -> ActiveChatGeneration:
+        """Synchronous generation start; caller holds the lock.
+
+        UIHub runs this via ``run_if_incarnation_current`` under the
+        shared hub/registry lock, so the incarnation check and the
+        generation registration are one section: a successor
+        installed by import either lands first -- and the stale
+        send starts no generation under its id -- or after the
+        generation committed. The caller must hold the registry
+        lock; this method takes none.
+        """
         generation = ActiveChatGeneration(
             session_id=session_id,
             stream_id=stream_id,
             token=asyncio.Event(),
             finished=asyncio.Event(),
         )
-        async with self._lock:
-            existing = self._active.get(session_id)
-            if existing is not None and not existing.finished.is_set():
-                raise ChatGenerationAlreadyActive(session_id)
-            self._active[session_id] = generation
-            # A new generation supersedes the retained cancelled one:
-            # a later cancel targets the new generation, never the old.
-            self._cancelled.pop(session_id, None)
+        existing = self._active.get(session_id)
+        if existing is not None and not existing.finished.is_set():
+            raise ChatGenerationAlreadyActive(session_id)
+        self._active[session_id] = generation
+        # A new generation supersedes the retained cancelled one:
+        # a later cancel targets the new generation, never the old.
+        self._cancelled.pop(session_id, None)
         return generation
 
     async def request_cancel(

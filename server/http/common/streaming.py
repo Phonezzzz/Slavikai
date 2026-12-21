@@ -12,6 +12,7 @@ from llm.stream_model import (
     ToolCallStarted,
     Usage,
 )
+from server.ui_hub import SessionReplacedError
 from shared.models import JSONValue
 
 CHAT_STREAM_CHUNK_SIZE = 80
@@ -19,7 +20,45 @@ CHAT_STREAM_WARMUP_CHARS = 96
 
 
 class SessionPublisher(Protocol):
-    async def publish(self, session_id: str, event: dict[str, JSONValue]) -> None: ...
+    async def publish(
+        self,
+        session_id: str,
+        event: dict[str, JSONValue],
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None: ...
+
+
+async def _publish_bound(
+    hub: SessionPublisher,
+    session_id: str,
+    event: dict[str, JSONValue],
+    *,
+    principal_id: str | None,
+    expected_incarnation: str | None,
+) -> None:
+    """Publish, bound to an incarnation when one is named.
+
+    A bound publication to a successor installed after admission
+    publishes nothing: the hub refuses typed (same principal) or
+    as missing (foreign/absent), and the refusal is swallowed --
+    the generation this stream belongs to was admitted on the
+    captured incarnation and its result is still reported to the
+    requester, it just never reaches the successor's subscribers.
+    """
+    if expected_incarnation is None:
+        await hub.publish(session_id, event)
+        return
+    try:
+        await hub.publish(
+            session_id,
+            event,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
+    except (SessionReplacedError, KeyError):
+        return
 
 
 def _split_chat_stream_chunks(content: str) -> list[str]:
@@ -49,8 +88,11 @@ async def _publish_chat_stream_start(
     session_id: str,
     stream_id: str,
     lane: str = "chat",
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
-    await hub.publish(
+    await _publish_bound(
+        hub,
         session_id,
         {
             "type": "chat.stream.start",
@@ -60,6 +102,8 @@ async def _publish_chat_stream_start(
                 "lane": lane,
             },
         },
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )
 
 
@@ -71,11 +115,14 @@ async def _publish_chat_stream_delta(
     delta: str,
     mode: Literal["append", "replace"] = "append",
     lane: str = "chat",
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
     if not delta:
         return
     normalized_mode: Literal["append", "replace"] = "replace" if mode == "replace" else "append"
-    await hub.publish(
+    await _publish_bound(
+        hub,
         session_id,
         {
             "type": "chat.stream.delta",
@@ -87,6 +134,8 @@ async def _publish_chat_stream_delta(
                 "lane": lane,
             },
         },
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )
 
 
@@ -96,8 +145,11 @@ async def _publish_chat_stream_done(
     session_id: str,
     stream_id: str,
     lane: str = "chat",
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
-    await hub.publish(
+    await _publish_bound(
+        hub,
         session_id,
         {
             "type": "chat.stream.done",
@@ -107,6 +159,8 @@ async def _publish_chat_stream_done(
                 "lane": lane,
             },
         },
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )
 
 
@@ -117,6 +171,8 @@ async def _publish_chat_protocol_event(
     stream_id: str,
     event: StreamEvent,
     lane: str = "chat",
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
     event_type: str
     payload: dict[str, JSONValue] = {
@@ -166,7 +222,13 @@ async def _publish_chat_protocol_event(
         payload.update({"message": event.message, "code": event.code})
     else:
         raise TypeError(f"Unsupported auxiliary stream event: {type(event).__name__}")
-    await hub.publish(session_id, {"type": event_type, "payload": payload})
+    await _publish_bound(
+        hub,
+        session_id,
+        {"type": event_type, "payload": payload},
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
+    )
 
 
 def _tool_result_payload(event: ToolCallCompleted) -> dict[str, JSONValue] | None:
@@ -198,8 +260,17 @@ async def _publish_chat_stream_from_text(
     stream_id: str,
     content: str,
     lane: str = "chat",
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
-    await _publish_chat_stream_start(hub, session_id=session_id, stream_id=stream_id, lane=lane)
+    await _publish_chat_stream_start(
+        hub,
+        session_id=session_id,
+        stream_id=stream_id,
+        lane=lane,
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
+    )
     for chunk in _split_chat_stream_chunks(content):
         await _publish_chat_stream_delta(
             hub,
@@ -207,9 +278,18 @@ async def _publish_chat_stream_from_text(
             stream_id=stream_id,
             delta=chunk,
             lane=lane,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         await asyncio.sleep(0.01)
-    await _publish_chat_stream_done(hub, session_id=session_id, stream_id=stream_id, lane=lane)
+    await _publish_chat_stream_done(
+        hub,
+        session_id=session_id,
+        stream_id=stream_id,
+        lane=lane,
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
+    )
 
 
 def _split_canvas_stream_chunks(content: str) -> list[str]:
@@ -236,9 +316,12 @@ async def _publish_canvas_stream(
     session_id: str,
     artifact_id: str,
     content: str,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
     """Публикует контент в Canvas stream."""
-    await hub.publish(
+    await _publish_bound(
+        hub,
         session_id,
         {
             "type": "canvas.stream.start",
@@ -247,10 +330,13 @@ async def _publish_canvas_stream(
                 "artifact_id": artifact_id,
             },
         },
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )
     chunks = _split_canvas_stream_chunks(content)
     if not chunks:
-        await hub.publish(
+        await _publish_bound(
+            hub,
             session_id,
             {
                 "type": "canvas.stream.done",
@@ -259,10 +345,13 @@ async def _publish_canvas_stream(
                     "artifact_id": artifact_id,
                 },
             },
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         return
     for delta in chunks:
-        await hub.publish(
+        await _publish_bound(
+            hub,
             session_id,
             {
                 "type": "canvas.stream.delta",
@@ -272,9 +361,12 @@ async def _publish_canvas_stream(
                     "delta": delta,
                 },
             },
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         await asyncio.sleep(0.02)
-    await hub.publish(
+    await _publish_bound(
+        hub,
         session_id,
         {
             "type": "canvas.stream.done",
@@ -283,4 +375,6 @@ async def _publish_canvas_stream(
                 "artifact_id": artifact_id,
             },
         },
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )

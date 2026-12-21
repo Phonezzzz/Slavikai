@@ -5,10 +5,10 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 
 from aiohttp import web
 
@@ -24,7 +24,11 @@ from llm.chatgpt_plan import ChatGPTPlanError
 from llm.stream_model import Done, Error, StreamEvent, TextDelta
 from llm.types import ModelConfig
 from server.agent_provider import ScopedAgentProvider
-from server.http.common.auth import _key_access_for_request, _request_principal_id
+from server.http.common.auth import (
+    _extract_ui_session_id,
+    _key_access_for_request,
+    _request_principal_id,
+)
 from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
     ChatCancellationMismatch,
@@ -107,6 +111,7 @@ from server.http_api import (
     _serialize_approval_request,
     _serialize_user_auth_request,
     _session_forbidden_response,
+    _session_not_found_response,
     _set_current_plan_step_status,
     _should_render_result_in_canvas,
     _split_chat_stream_chunks,
@@ -133,11 +138,29 @@ logger = logging.getLogger("SlavikAI.HttpAPI")
 
 MessageLane = Literal["chat", "workspace"]
 
+_BoundResult = TypeVar("_BoundResult")
+
 _STREAM_EXHAUSTED = object()
 
 
 class _ChatGenerationCancelled(RuntimeError):
     pass
+
+
+class _IncarnationRefusal(Exception):
+    """Typed refusal: the captured incarnation was replaced.
+
+    Carries the response to return (409 session_replaced for a
+    same-principal successor, 404 session_not_found for a foreign
+    or absent one). Raised at admission/recheck points before the
+    send commits; after the agent effect commits, bound final
+    writes are settled locally instead of raising, so a committed
+    result is reported without inviting a duplicate send.
+    """
+
+    def __init__(self, response: web.Response) -> None:
+        super().__init__("session incarnation replaced")
+        self.response = response
 
 
 def _next_stream_item(iterator: Iterator[object]) -> object:
@@ -236,13 +259,21 @@ async def _publish_auto_progress_while(
     session_id: str,
     agent: object,
     stop_event: asyncio.Event,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
     """Публикует auto.progress в hub параллельно с выполнением auto-run."""
     drain = getattr(agent, "drain_auto_progress_events", None)
     if not callable(drain):
         return
     while not stop_event.is_set():
-        await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+        await _drain_auto_progress(
+            hub=hub,
+            session_id=session_id,
+            agent=agent,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=0.2)
         except TimeoutError:
@@ -446,6 +477,9 @@ async def _handle_ui_send_impl(
     idempotency_enabled: bool = True,
     durable_request_key: str | None = None,
     root_context: tuple[str, dict[str, str], str] | None = None,
+    expected_session_id: str | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> web.Response:
     header_key: str | None = None
     header_legacy_key: str | None = None
@@ -475,6 +509,20 @@ async def _handle_ui_send_impl(
     idempotency_active = False
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
+    # Incarnation admission binding, captured at resolve below
+    # (or threaded in by the decision resume delegate, which
+    # captured it at decision ownership): every hub mutation and
+    # publication on this path verifies principal+incarnation
+    # atomically under the hub lock, and external effects recheck
+    # it at admission, so a successor installed in any await
+    # window is never sent to, mutated or published on.
+    incarnation: str | None = expected_incarnation
+    bound_principal_id: str = principal_id or ""
+    # Final bound writes after the agent effect commits settle
+    # locally: own successor keeps the committed result,
+    # foreign/absent answers 404 at the end instead of refusing
+    # in a way that invites a duplicate send.
+    replaced_foreign = False
 
     async def _complete_idempotency(payload: dict[str, JSONValue], *, status: int) -> None:
         if (
@@ -529,6 +577,93 @@ async def _handle_ui_send_impl(
         await _complete_idempotency(error_payload, status=status)
 
     idempotency_endpoint = f"ui.{lane}.send"
+
+    async def _recheck() -> None:
+        """Refuse typed if the captured incarnation was replaced."""
+        if incarnation is None or session_id is None:
+            return
+        current = await hub.capture_owned_session_incarnation(session_id, bound_principal_id)
+        if current is None:
+            raise _IncarnationRefusal(_session_not_found_response())
+        if current != incarnation:
+            raise _IncarnationRefusal(_session_replaced_response())
+
+    async def _bound(awaitable: Awaitable[_BoundResult]) -> _BoundResult:
+        """Await an incarnation-bound hub mutation, typed refusal."""
+        try:
+            return await awaitable
+        except SessionReplacedError:
+            raise _IncarnationRefusal(_session_replaced_response()) from None
+        except KeyError:
+            raise _IncarnationRefusal(_session_not_found_response()) from None
+
+    async def _bound_committed(awaitable: Awaitable[object]) -> bool:
+        """Bound final write after the effect committed.
+
+        A successor refuses the write (nothing of it is mutated or
+        published) but not the committed result: own successor is
+        reported the result without successor state, foreign or
+        absent answers 404 at the end. Returns True when written.
+        """
+        nonlocal replaced_foreign
+        try:
+            await awaitable
+        except SessionReplacedError:
+            return False
+        except KeyError:
+            replaced_foreign = True
+            return False
+        return True
+
+    async def _sandwich(awaitable: Awaitable[_BoundResult]) -> _BoundResult:
+        """Read sandwich-checked against replacement (no leak)."""
+        try:
+            await _recheck()
+        except _IncarnationRefusal:
+            close = getattr(awaitable, "close", None)
+            if callable(close):
+                close()
+            raise
+        value = await awaitable
+        await _recheck()
+        return value
+
+    async def _committed_read(
+        awaitable: Awaitable[_BoundResult], fallback: _BoundResult
+    ) -> _BoundResult:
+        """Post-commit read: successor state never lends itself.
+
+        On replacement the local fallback (snapshots taken on the
+        captured incarnation) is used and the own/foreign flag is
+        recorded for the final answer shape.
+        """
+        nonlocal replaced_foreign
+        try:
+            return await _sandwich(awaitable)
+        except _IncarnationRefusal as refusal:
+            if refusal.response.status == 404:
+                replaced_foreign = True
+            return fallback
+
+    async def _committed_model(fallback: dict[str, str]) -> dict[str, str]:
+        """Post-commit selected-model read with predecessor fallback."""
+        if session_id is None:
+            return dict(fallback)
+        model_fallback: dict[str, str] | None = dict(fallback)
+        current = await _committed_read(hub.get_session_model(session_id), model_fallback)
+        return current or dict(fallback)
+
+    async def _activity(phase: str, detail: str | None = None) -> None:
+        if session_id is None:
+            return
+        await _publish_agent_activity(
+            hub,
+            session_id=session_id,
+            phase=phase,
+            detail=detail,
+            principal_id=bound_principal_id,
+            expected_incarnation=incarnation,
+        )
 
     try:
         if not isinstance(payload, dict):
@@ -613,15 +748,37 @@ async def _handle_ui_send_impl(
                 code="payload_too_large",
             )
 
-        resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
-            request,
-            hub,
-        )
-        if session_error is not None:
-            return session_error
-        if resolved_session_id is None:
-            return _session_forbidden_response()
-        session_id = resolved_session_id
+        if expected_incarnation is not None and expected_session_id is not None:
+            # Resume delegate: admission was bound by the decision
+            # handler at ownership. Resolve must not create or
+            # adopt a successor here -- the named session either
+            # still is the captured incarnation or refuses typed.
+            session_id = expected_session_id
+            if not bound_principal_id:
+                bound_principal_id = _request_principal_id(request) or ""
+            await _recheck()
+        else:
+            resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
+                request,
+                hub,
+            )
+            if session_error is not None:
+                return session_error
+            if resolved_session_id is None:
+                return _session_forbidden_response()
+            session_id = resolved_session_id
+            # Capture the owned incarnation resolve just verified,
+            # before any further await: import replace/merge-
+            # overwrite (which takes no agent lock) can install a
+            # successor carrying an identical model/workflow/
+            # history copy in every window below, and the context
+            # checks alone would pass it.
+            bound_principal_id = _request_principal_id(request) or ""
+            incarnation = await hub.capture_owned_session_incarnation(
+                session_id, bound_principal_id
+            )
+            if incarnation is None:
+                return _session_not_found_response()
         if idempotency_enabled:
             idempotency_key = header_key
         if idempotency_key is not None:
@@ -636,12 +793,28 @@ async def _handle_ui_send_impl(
                     "bypass_root_gate": bypass_root_gate,
                 }
             )
+            await _recheck()
             idempotency_state, replay = await idempotency_store.begin(
                 endpoint=idempotency_endpoint,
                 session_id=session_id,
                 key=idempotency_key,
                 fingerprint=idempotency_fingerprint,
             )
+            try:
+                # A successor installed around the begin receives
+                # no replay of the predecessor result and no
+                # in-progress/conflict signal for it; a just-created
+                # entry is aborted so the refusal records nothing.
+                await _recheck()
+            except _IncarnationRefusal:
+                if idempotency_state == "execute":
+                    await idempotency_store.abort(
+                        endpoint=idempotency_endpoint,
+                        session_id=session_id,
+                        key=idempotency_key,
+                        fingerprint=idempotency_fingerprint,
+                    )
+                raise
             if idempotency_state == "replay" and replay is not None:
                 # The stored payload is the old request's result, not a
                 # current snapshot: its artifact list predates finals
@@ -657,7 +830,7 @@ async def _handle_ui_send_impl(
                     None,
                     "chat",
                 ):
-                    current_artifacts = await hub.get_session_artifacts(session_id) or []
+                    current_artifacts = await _sandwich(hub.get_session_artifacts(session_id)) or []
                     replay_payload["artifacts"] = current_artifacts
                     display = replay_payload.get("display")
                     if isinstance(display, dict):
@@ -711,7 +884,19 @@ async def _handle_ui_send_impl(
                 code="end_session_attachments_not_supported",
             )
         if command in {"/end-session", "/end_session"}:
-            result = await begin_session_end(request, session_id, content_raw.strip())
+            await _recheck()
+            try:
+                result = await begin_session_end(
+                    request,
+                    session_id,
+                    content_raw.strip(),
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
+            except SessionReplacedError:
+                raise _IncarnationRefusal(_session_replaced_response()) from None
+            except KeyError:
+                raise _IncarnationRefusal(_session_not_found_response()) from None
             if "error" in result:
                 await _abort_idempotency()
                 return error_response(
@@ -723,15 +908,15 @@ async def _handle_ui_send_impl(
             response_payload: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "decision": result["decision"],
-                "messages": await hub.get_messages(session_id, lane="chat"),
-                "output": await hub.get_session_output(session_id),
+                "messages": await _sandwich(hub.get_messages(session_id, lane="chat")),
+                "output": await _sandwich(hub.get_session_output(session_id)),
                 "lane": "chat",
             }
             await _complete_idempotency(response_payload, status=200)
             response = json_response(response_payload)
             response.headers[UI_SESSION_HEADER] = session_id
             return response
-        if pending_session_end(await hub.get_session_decision(session_id)):
+        if pending_session_end(await _sandwich(hub.get_session_decision(session_id))):
             await _abort_idempotency()
             return error_response(
                 status=409,
@@ -739,15 +924,30 @@ async def _handle_ui_send_impl(
                 error_type="invalid_request_error",
                 code="decision_pending",
             )
-        selected_model_metadata = await hub.get_session_model(session_id)
+        selected_model_metadata = await _sandwich(hub.get_session_model(session_id))
         try:
-            await _sync_session_runtime_override(request, session_id, selected_model_metadata)
+            await _sync_session_runtime_override(
+                request,
+                session_id,
+                selected_model_metadata,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
+            )
+            await _recheck()
             agent, selected_main_config = await _resolve_agent_for_ui_session(
                 request,
                 session_id,
             )
+            await _recheck()
             if selected_main_config is not None:
                 await _validate_chatgpt_plan_grant(request, selected_main_config.provider)
+            await _recheck()
+        except _IncarnationRefusal:
+            raise
+        except SessionReplacedError:
+            raise _IncarnationRefusal(_session_replaced_response()) from None
+        except KeyError:
+            raise _IncarnationRefusal(_session_not_found_response()) from None
         except SessionModelChangedError as exc:
             await _abort_idempotency()
             return error_response(
@@ -789,7 +989,7 @@ async def _handle_ui_send_impl(
             return _model_not_selected_response()
         agent_lock = _agent_lock_for_request(request, session_id)
         selected_model = _selected_model_snapshot(selected_main_config)
-        workflow = await hub.get_session_workflow(session_id)
+        workflow = await _sandwich(hub.get_session_workflow(session_id))
         mode = _normalize_mode_value(workflow.get("mode"), default="ask")
         if root_context is not None and (mode, selected_model) != root_context[:2]:
             return error_response(
@@ -801,10 +1001,10 @@ async def _handle_ui_send_impl(
         active_plan = _normalize_plan_payload(workflow.get("active_plan"))
         active_task = _normalize_task_payload(workflow.get("active_task"))
         auto_state = _normalize_auto_state(workflow.get("auto_state"))
-        session_root = await _workspace_root_for_session(hub, session_id)
-        session_messages = await hub.get_messages(session_id, lane=lane)
-        chat_messages_payload = await hub.get_messages(session_id, lane="chat")
-        workspace_messages_payload = await hub.get_messages(session_id, lane="workspace")
+        session_root = await _sandwich(_workspace_root_for_session(hub, session_id))
+        session_messages = await _sandwich(hub.get_messages(session_id, lane=lane))
+        chat_messages_payload = await _sandwich(hub.get_messages(session_id, lane="chat"))
+        workspace_messages_payload = await _sandwich(hub.get_messages(session_id, lane="workspace"))
         preflight_messages = _ui_messages_to_llm(session_messages)
 
         requires_root_gate = _request_requires_root_gate(
@@ -816,8 +1016,11 @@ async def _handle_ui_send_impl(
         )
         gate_fingerprint = None
         if requires_root_gate or root_context is not None:
-            gate_security = await _load_effective_session_security(hub=hub, session_id=session_id)
+            gate_security = await _sandwich(
+                _load_effective_session_security(hub=hub, session_id=session_id)
+            )
             gate_categories = await session_store.get_categories(_agent_scope(request, session_id))
+            await _recheck()
             gate_fingerprint = fingerprint_json_payload(
                 {
                     "tools": gate_security[0],
@@ -834,7 +1037,7 @@ async def _handle_ui_send_impl(
                 )
         if requires_root_gate and not bypass_root_gate:
             existing_decision = _normalize_ui_decision(
-                await hub.get_session_decision(session_id),
+                await _sandwich(hub.get_session_decision(session_id)),
                 session_id=session_id,
             )
             if _decision_is_pending_blocking(existing_decision):
@@ -893,25 +1096,43 @@ async def _handle_ui_send_impl(
                     if isinstance(item, dict) and item.get("action") in {"approve_once", "reject"}
                 ]
                 root_gate_decision["default_option_id"] = "approve_once"
+            await _recheck()
             decision_error = await _set_model_bound_decision(
-                request, session_id, root_gate_decision, selected_main_config
+                request,
+                session_id,
+                root_gate_decision,
+                selected_main_config,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
             )
             if decision_error is not None:
                 await _abort_idempotency()
                 return decision_error
-            await _publish_agent_activity(
-                hub,
-                session_id=session_id,
-                phase="approval.required",
-                detail=f"{lane}.run_root",
+            # Decision committed on the captured incarnation: a
+            # successor now refuses only the response reads, which
+            # fall back to predecessor snapshots (own) or 404
+            # (foreign/absent) without lending successor state.
+            await _activity("approval.required", f"{lane}.run_root")
+            output_payload = await _committed_read(
+                hub.get_session_output(session_id),
+                {"content": None, "updated_at": None},
             )
-            output_payload = await hub.get_session_output(session_id)
-            files_payload = await hub.get_session_files(session_id)
+            files_payload = await _committed_read(hub.get_session_files(session_id), [])
             artifacts_payload = (
-                await hub.get_session_artifacts(session_id) if lane == "chat" else []
+                await _committed_read(hub.get_session_artifacts(session_id), [])
+                if lane == "chat"
+                else []
             )
-            current_model = await hub.get_session_model(session_id) or dict(selected_model)
-            current_workflow = await hub.get_session_workflow(session_id)
+            current_model = await _committed_model(selected_model)
+            current_workflow = await _committed_read(hub.get_session_workflow(session_id), workflow)
+            if replaced_foreign:
+                await _complete_idempotency_error(
+                    status=404,
+                    message="Session not found.",
+                    error_type="invalid_request_error",
+                    code="session_not_found",
+                )
+                return _session_not_found_response()
             response_payload_root_gate: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "lane": lane,
@@ -947,9 +1168,22 @@ async def _handle_ui_send_impl(
 
         chat_stream_id = uuid.uuid4().hex
         try:
-            active_generation = await cancellation_registry.start(
-                session_id=session_id,
-                stream_id=chat_stream_id,
+            # Generation registration bound to the captured
+            # incarnation atomically under the shared hub/registry
+            # lock: a successor installed meanwhile gets no
+            # generation registered under its id by this stale
+            # send (and its own generation is never displaced).
+            assert incarnation is not None
+            active_generation = await _bound(
+                hub.run_if_incarnation_current(
+                    session_id,
+                    bound_principal_id,
+                    incarnation,
+                    lambda: cancellation_registry.start_now(
+                        session_id=session_id,
+                        stream_id=chat_stream_id,
+                    ),
+                )
             )
         except ChatGenerationAlreadyActive:
             await _abort_idempotency()
@@ -973,20 +1207,30 @@ async def _handle_ui_send_impl(
         # the previous generation (its cancel may still be waiting on
         # the bridge) from being recorded as this generation's fact.
         # Publishes nothing when the fact is already absent.
-        await hub.claim_run_stop_generation(session_id, active_generation.stream_id)
-
-        await hub.set_session_status(session_id, "busy")
-        status_opened = True
-        await _publish_agent_activity(
-            hub,
-            session_id=session_id,
-            phase="request.received",
-            detail=lane,
+        await _bound(
+            hub.claim_run_stop_generation(
+                session_id,
+                active_generation.stream_id,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
+            )
         )
+
+        await _bound(
+            hub.set_session_status(
+                session_id,
+                "busy",
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
+            )
+        )
+        status_opened = True
+        await _activity("request.received", lane)
 
         approval_scope = _agent_scope(request, session_id)
         approved_categories = await session_store.get_categories(approval_scope)
         desktop_rules = await session_store.get_desktop_rules(approval_scope)
+        await _recheck()
         user_message = hub.create_message(
             role="user",
             content=content_raw.strip(),
@@ -1004,12 +1248,18 @@ async def _handle_ui_send_impl(
             purpose="chat",
             embedded_api_key=execution_model_config.api_key,
         )
-        execution_security = await _load_effective_session_security(hub=hub, session_id=session_id)
+        execution_security = await _sandwich(
+            _load_effective_session_security(hub=hub, session_id=session_id)
+        )
         accepted_history: list[dict[str, JSONValue]] = []
 
         async def admission_context_current() -> bool:
+            # Incarnation first: an identical successor copy passes
+            # every context comparison below, so replacement is a
+            # typed refusal, not a context change.
+            await _recheck()
             current_workflow = await hub.get_session_workflow(session_id)
-            return (
+            current = (
                 not pending_session_end(await hub.get_session_decision(session_id))
                 and _normalize_mode_value(current_workflow.get("mode"), default="ask") == mode
                 and await hub.get_session_model(session_id) == selected_model_metadata
@@ -1027,10 +1277,13 @@ async def _handle_ui_send_impl(
                 and await _load_effective_session_security(hub=hub, session_id=session_id)
                 == execution_security
             )
+            await _recheck()
+            return current
 
         run_store: TaskRunStore = request.app["task_run_store"]
         run_scope = RunScope(approval_scope.principal_id, session_id)
         async with agent_lock:
+            await _recheck()
             if root_context is not None and root_context[2] != fingerprint_json_payload(
                 {
                     "tools": execution_security[0],
@@ -1073,7 +1326,7 @@ async def _handle_ui_send_impl(
                         code="idempotency_key_reused",
                     )
             if mode in {"ask", "auto"} and not command_lane:
-                accepted_history = await hub.get_messages(session_id, lane=lane)
+                accepted_history = await _sandwich(hub.get_messages(session_id, lane=lane))
                 request_binding: dict[str, JSONValue] = {
                     "content": content_raw,
                     "attachments": attachments,
@@ -1091,6 +1344,11 @@ async def _handle_ui_send_impl(
                     "workspace_root": str(session_root),
                     "endpoint": idempotency_endpoint,
                 }
+                # Run admission is an external durable effect keyed
+                # by principal+session: recheck immediately before
+                # it, and again before the RUNNING claim, so a
+                # successor copy never inherits a stale admitted run.
+                await _recheck()
                 try:
                     admitted_run = run_store.admit(
                         run_scope,
@@ -1126,6 +1384,7 @@ async def _handle_ui_send_impl(
                         error_type="invalid_request_error",
                         code="task_run_continuation_unavailable",
                     )
+                await _recheck()
                 try:
                     admitted_run = run_store.transition(
                         run_scope,
@@ -1147,22 +1406,51 @@ async def _handle_ui_send_impl(
             if isinstance(pending_payload, dict):
                 pending_identity = pending_payload.get("continuation_id")
                 if isinstance(pending_identity, str):
+                    await _recheck()
                     await asyncio.to_thread(agent.cancel_chat_approval, pending_identity)
                     if pending_payload.get("execution_mode") == "auto":
                         auto_state = _normalize_auto_state(getattr(agent, "last_auto_state", None))
                         if auto_state is not None:
-                            await hub.set_session_workflow(session_id, auto_state=auto_state)
-                        await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+                            await _bound(
+                                hub.set_session_workflow(
+                                    session_id,
+                                    auto_state=auto_state,
+                                    principal_id=bound_principal_id,
+                                    expected_incarnation=incarnation,
+                                )
+                            )
+                        await _drain_auto_progress(
+                            hub=hub,
+                            session_id=session_id,
+                            agent=agent,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
+                        )
+                    await _recheck()
                     await session_store.remove_desktop_rules(
                         approval_scope,
                         {rule.rule_id for rule in desktop_rules if rule.source == "once"},
                     )
                     desktop_rules = [rule for rule in desktop_rules if rule.source != "once"]
-                    await hub.set_session_decision(session_id, None)
+                    await _bound(
+                        hub.set_session_decision(
+                            session_id,
+                            None,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
+                        )
+                    )
             if admitted_run is not None:
                 try:
-                    dispatch_history = await hub.append_message_with_history(
-                        session_id, user_message, lane=lane, expected_history=accepted_history
+                    dispatch_history = await _bound(
+                        hub.append_message_with_history(
+                            session_id,
+                            user_message,
+                            lane=lane,
+                            expected_history=accepted_history,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
+                        )
                     )
                 except MessageHistoryConflictError:
                     await _abort_idempotency()
@@ -1173,8 +1461,16 @@ async def _handle_ui_send_impl(
                         code="task_run_context_changed",
                     )
             else:
-                await hub.append_message(session_id, user_message, lane=lane)
-                dispatch_history = await hub.get_messages(session_id, lane=lane)
+                await _bound(
+                    hub.append_message(
+                        session_id,
+                        user_message,
+                        lane=lane,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
+                dispatch_history = await _sandwich(hub.get_messages(session_id, lane=lane))
         user_message_id_raw = user_message.get("message_id")
         user_message_id = (
             user_message_id_raw
@@ -1183,12 +1479,7 @@ async def _handle_ui_send_impl(
         )
 
         llm_messages = _ui_messages_to_llm(dispatch_history)
-        await _publish_agent_activity(
-            hub,
-            session_id=session_id,
-            phase="context.prepared",
-            detail=lane,
-        )
+        await _activity("context.prepared", lane)
 
         mwv_report: dict[str, JSONValue] | None = None
         approval_request: dict[str, JSONValue] | None = None
@@ -1200,9 +1491,10 @@ async def _handle_ui_send_impl(
         generation_cancelled = False
         set_runtime_workspace_root(session_root)
         async with agent_lock:
+            await _recheck()
             if admitted_run is not None and (
                 not await admission_context_current()
-                or await hub.get_messages(session_id, lane=lane) != dispatch_history
+                or await _sandwich(hub.get_messages(session_id, lane=lane)) != dispatch_history
             ):
                 await _abort_idempotency()
                 return error_response(
@@ -1214,6 +1506,7 @@ async def _handle_ui_send_impl(
             previous_trace_id = _normalize_trace_id(
                 getattr(agent, "last_chat_interaction_id", None)
             )
+            await _recheck()
             try:
                 agent.reconfigure_models(
                     execution_model_config,
@@ -1248,8 +1541,11 @@ async def _handle_ui_send_impl(
                     agent=agent,
                     hub=hub,
                     session_id=session_id,
-                    security_snapshot=execution_security if admitted_run is not None else None,
+                    security_snapshot=execution_security,
+                    workspace_root_snapshot=session_root,
+                    workflow_snapshot=workflow,
                 )
+                await _recheck()
                 agent.set_session_context(session_id, approved_categories)
                 set_desktop_policy_context = getattr(agent, "set_desktop_policy_context", None)
                 clear_desktop_policy_context = getattr(agent, "clear_desktop_policy_context", None)
@@ -1262,6 +1558,8 @@ async def _handle_ui_send_impl(
                     set_desktop_policy_context(desktop_rules, principal_id)
                 elif callable(clear_desktop_policy_context):
                     clear_desktop_policy_context()
+            except _IncarnationRefusal:
+                raise
             except Exception:  # noqa: BLE001
                 log_event(
                     logger,
@@ -1296,15 +1594,10 @@ async def _handle_ui_send_impl(
                         if mode == "desktop"
                         else "runtime_context_apply_failed",
                     )
-            await _publish_agent_activity(
-                hub,
-                session_id=session_id,
-                phase="agent.respond.start",
-                detail=lane,
-            )
+            await _activity("agent.respond.start", lane)
             if admitted_run is not None and (
                 not await admission_context_current()
-                or await hub.get_messages(session_id, lane=lane) != dispatch_history
+                or await _sandwich(hub.get_messages(session_id, lane=lane)) != dispatch_history
             ):
                 await _abort_idempotency()
                 return error_response(
@@ -1322,6 +1615,12 @@ async def _handle_ui_send_impl(
             agent.response_preferences = ResponsePreferences(
                 tone=preferences.tone, instructions=preferences.system_prompt
             )
+            # Final admission recheck before the agent effect: a
+            # successor installed in any window above never has
+            # the agent run for it by this stale send. From the
+            # respond call on, the effect is committed on the
+            # captured incarnation.
+            await _recheck()
             response_raw: str
             agent_response: AgentResponse | None = None
             auto_capture_args = (
@@ -1342,6 +1641,8 @@ async def _handle_ui_send_impl(
                         session_id=session_id,
                         agent=agent,
                         stop_event=stream_finished,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
                     )
                 )
                 try:
@@ -1389,6 +1690,8 @@ async def _handle_ui_send_impl(
                                     session_id=session_id,
                                     stream_id=chat_stream_id,
                                     lane=lane,
+                                    principal_id=bound_principal_id,
+                                    expected_incarnation=incarnation,
                                 )
                                 chat_content_stream_open = True
                             await _publish_chat_protocol_event(
@@ -1397,6 +1700,8 @@ async def _handle_ui_send_impl(
                                 stream_id=chat_stream_id,
                                 event=stream_item,
                                 lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
                             )
                             live_stream_sent = True
                             continue
@@ -1422,6 +1727,8 @@ async def _handle_ui_send_impl(
                                     delta=delta,
                                     mode="replace",
                                     lane=lane,
+                                    principal_id=bound_principal_id,
+                                    expected_incarnation=incarnation,
                                 )
                                 live_stream_sent = True
                             else:
@@ -1433,6 +1740,8 @@ async def _handle_ui_send_impl(
                                         delta=chunk,
                                         mode="append",
                                         lane=lane,
+                                        principal_id=bound_principal_id,
+                                        expected_incarnation=incarnation,
                                     )
                                     live_stream_sent = True
                                     await asyncio.sleep(0.005)
@@ -1444,6 +1753,8 @@ async def _handle_ui_send_impl(
                                 session_id=session_id,
                                 stream_id=chat_stream_id,
                                 lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
                             )
                             chat_content_stream_open = True
                             await _publish_chat_stream_delta(
@@ -1453,6 +1764,8 @@ async def _handle_ui_send_impl(
                                 delta=delta,
                                 mode="replace",
                                 lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
                             )
                             live_stream_sent = True
                             continue
@@ -1470,6 +1783,8 @@ async def _handle_ui_send_impl(
                             session_id=session_id,
                             stream_id=chat_stream_id,
                             lane=lane,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
                         )
                         chat_content_stream_open = True
                         if delta_mode == "replace":
@@ -1480,6 +1795,8 @@ async def _handle_ui_send_impl(
                                 delta=pending_preview,
                                 mode="replace",
                                 lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
                             )
                             live_stream_sent = True
                         else:
@@ -1491,6 +1808,8 @@ async def _handle_ui_send_impl(
                                     delta=chunk,
                                     mode="append",
                                     lane=lane,
+                                    principal_id=bound_principal_id,
+                                    expected_incarnation=incarnation,
                                 )
                                 live_stream_sent = True
                                 await asyncio.sleep(0.005)
@@ -1520,6 +1839,8 @@ async def _handle_ui_send_impl(
                             session_id=session_id,
                             stream_id=chat_stream_id,
                             lane=lane,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
                         )
                         chat_content_stream_open = True
                         for chunk in _split_chat_stream_chunks(pending_preview):
@@ -1530,6 +1851,8 @@ async def _handle_ui_send_impl(
                                 delta=chunk,
                                 mode="append",
                                 lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
                             )
                             live_stream_sent = True
                             await asyncio.sleep(0.005)
@@ -1540,6 +1863,8 @@ async def _handle_ui_send_impl(
                             session_id=session_id,
                             stream_id=chat_stream_id,
                             lane=lane,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
                         )
                         chat_content_stream_open = False
                     if agent_response is not None:
@@ -1556,6 +1881,8 @@ async def _handle_ui_send_impl(
                             session_id=session_id,
                             stream_id=chat_stream_id,
                             lane=lane,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
                         )
                         chat_content_stream_open = False
                     raise
@@ -1583,6 +1910,8 @@ async def _handle_ui_send_impl(
                             session_id=session_id,
                             stream_id=chat_stream_id,
                             lane=lane,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
                         )
                         chat_content_stream_open = True
                     await _publish_chat_protocol_event(
@@ -1591,6 +1920,8 @@ async def _handle_ui_send_impl(
                         stream_id=chat_stream_id,
                         event=stream_error,
                         lane=lane,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
                     )
                     live_stream_sent = True
                     if chat_content_stream_open:
@@ -1599,6 +1930,8 @@ async def _handle_ui_send_impl(
                             session_id=session_id,
                             stream_id=chat_stream_id,
                             lane=lane,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
                         )
                         chat_content_stream_open = False
                     response_raw = f"[Ошибка ответа: {exc}]"
@@ -1656,12 +1989,7 @@ async def _handle_ui_send_impl(
             if agent_response is None:
                 agent_response = AgentResponse(response_raw)
             response_text, mwv_report = _project_agent_response(agent_response)
-            await _publish_agent_activity(
-                hub,
-                session_id=session_id,
-                phase="agent.respond.end",
-                detail=lane,
-            )
+            await _activity("agent.respond.end", lane)
             decision = _extract_decision_payload(response_text)
             if isinstance(decision, dict):
                 decision = _normalize_agent_decision(
@@ -1716,7 +2044,14 @@ async def _handle_ui_send_impl(
                         item for item in raw_computer_events if isinstance(item, dict)
                     ]
                     if drained_computer and session_id:
-                        await hub.append_computer_events(session_id, drained_computer)
+                        await _bound_committed(
+                            hub.append_computer_events(
+                                session_id,
+                                drained_computer,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
+                            )
+                        )
             ui_decision = _normalize_ui_decision(
                 decision,
                 session_id=session_id,
@@ -1807,18 +2142,33 @@ async def _handle_ui_send_impl(
                 )
         set_runtime_workspace_root(None)
 
+        # Post-commit settlement: every write below is bound, a
+        # successor refuses it without being mutated/published,
+        # and the committed result is still reported (own) or
+        # answered 404 (foreign/absent) at the end.
         if latest_auto_state is not None:
-            await hub.set_session_workflow(session_id, auto_state=latest_auto_state)
+            await _bound_committed(
+                hub.set_session_workflow(
+                    session_id,
+                    auto_state=latest_auto_state,
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
+            )
         for progress_state in auto_progress_states:
-            await hub.publish(
-                session_id,
-                {
-                    "type": "auto.progress",
-                    "payload": {
-                        "session_id": session_id,
-                        "auto_state": progress_state,
+            await _bound_committed(
+                hub.publish(
+                    session_id,
+                    {
+                        "type": "auto.progress",
+                        "payload": {
+                            "session_id": session_id,
+                            "auto_state": progress_state,
+                        },
                     },
-                },
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
             )
 
         missing_paths = _auto_missing_paths(latest_auto_state)
@@ -1837,7 +2187,7 @@ async def _handle_ui_send_impl(
             response_text = f"{trimmed}\n\n{guidance}" if trimmed else guidance
 
         if mode == "desktop" and _decision_is_pending_blocking(ui_decision):
-            latest_workflow = await hub.get_session_workflow(session_id)
+            latest_workflow = await _committed_read(hub.get_session_workflow(session_id), workflow)
             latest_mode = _normalize_mode_value(latest_workflow.get("mode"), default="ask")
             if latest_mode != "desktop":
                 ui_decision = None
@@ -1846,26 +2196,55 @@ async def _handle_ui_send_impl(
 
         if _decision_is_pending_blocking(ui_decision):
             await _set_current_plan_step_status(
-                hub=hub, session_id=session_id, status="waiting_approval"
-            )
-            await hub.set_session_decision(session_id, ui_decision)
-            await _publish_agent_activity(
-                hub,
+                hub=hub,
                 session_id=session_id,
-                phase="approval.required",
-                detail=lane,
+                status="waiting_approval",
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
             )
-            messages = await hub.get_messages(session_id, lane="chat")
-            workspace_messages = await hub.get_messages(session_id, lane="workspace")
-            output_payload = await hub.get_session_output(session_id)
-            files_payload = await hub.get_session_files(session_id)
+            await _bound_committed(
+                hub.set_session_decision(
+                    session_id,
+                    ui_decision,
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
+            )
+            await _activity("approval.required", lane)
+            messages = await _committed_read(
+                hub.get_messages(session_id, lane="chat"),
+                dispatch_history if lane == "chat" else chat_messages_payload,
+            )
+            workspace_messages = await _committed_read(
+                hub.get_messages(session_id, lane="workspace"),
+                dispatch_history if lane == "workspace" else workspace_messages_payload,
+            )
+            output_payload = await _committed_read(
+                hub.get_session_output(session_id),
+                {"content": None, "updated_at": None},
+            )
+            files_payload = await _committed_read(hub.get_session_files(session_id), [])
             artifacts_payload = (
-                await hub.get_session_artifacts(session_id) if lane == "chat" else []
+                await _committed_read(hub.get_session_artifacts(session_id), [])
+                if lane == "chat"
+                else []
             )
-            current_decision = await hub.get_session_decision(session_id)
-            current_model = await hub.get_session_model(session_id) or dict(selected_model)
-            current_workflow = await hub.get_session_workflow(session_id)
-            computer_events_blocking = await hub.get_computer_events(session_id)
+            current_decision = await _committed_read(
+                hub.get_session_decision(session_id), ui_decision
+            )
+            current_model = await _committed_model(selected_model)
+            current_workflow = await _committed_read(hub.get_session_workflow(session_id), workflow)
+            computer_events_blocking = await _committed_read(
+                hub.get_computer_events(session_id), []
+            )
+            if replaced_foreign:
+                await _complete_idempotency_error(
+                    status=404,
+                    message="Session not found.",
+                    error_type="invalid_request_error",
+                    code="session_not_found",
+                )
+                return _session_not_found_response()
             response_payload_blocking_decision: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "lane": lane,
@@ -1898,16 +2277,18 @@ async def _handle_ui_send_impl(
             await _complete_idempotency(response_payload_blocking_decision, status=200)
             response = json_response(response_payload_blocking_decision)
             response.headers[UI_SESSION_HEADER] = session_id
-            await _publish_agent_activity(
-                hub,
-                session_id=session_id,
-                phase="response.ready",
-                detail=lane,
-            )
+            await _activity("response.ready", lane)
             return response
 
         if lane == "chat":
-            await hub.set_session_output(session_id, response_text)
+            await _bound_committed(
+                hub.set_session_output(
+                    session_id,
+                    response_text,
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
+            )
         files_from_tools: list[str] = []
         if lane == "chat" and trace_id:
             agent_principal = getattr(agent, "user_id", None)
@@ -1932,7 +2313,14 @@ async def _handle_ui_send_impl(
             )
             files_from_tools = _extract_files_from_tool_calls(tool_calls)
             if files_from_tools:
-                await hub.merge_session_files(session_id, files_from_tools)
+                await _bound_committed(
+                    hub.merge_session_files(
+                        session_id,
+                        files_from_tools,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
         named_files_count = (
             len(_extract_named_files_from_output(response_text)) if lane == "chat" else 0
         )
@@ -1959,7 +2347,14 @@ async def _handle_ui_send_impl(
                 files_from_tools=files_from_tools,
             )
             for artifact in artifact_payloads:
-                await hub.append_session_artifact(session_id, artifact)
+                await _bound_committed(
+                    hub.append_session_artifact(
+                        session_id,
+                        artifact,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
         first_artifact = artifact_payloads[0] if artifact_payloads else None
         artifact_id_raw = first_artifact.get("id") if first_artifact is not None else None
         artifact_id = artifact_id_raw if isinstance(artifact_id_raw, str) else None
@@ -1976,6 +2371,8 @@ async def _handle_ui_send_impl(
                     session_id=session_id,
                     artifact_id=artifact_id,
                     content=stream_source,
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
                 )
             )
         if display_target == "chat" and not live_stream_sent:
@@ -1985,6 +2382,8 @@ async def _handle_ui_send_impl(
                 stream_id=chat_stream_id,
                 content=response_text,
                 lane=lane,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
             )
         if lane == "chat":
             chat_summary = response_text
@@ -1997,17 +2396,57 @@ async def _handle_ui_send_impl(
             trace_id=trace_id,
             parent_user_message_id=user_message_id,
         )
-        await hub.append_message(session_id, assistant_message, lane=lane)
-        await hub.set_session_decision(session_id, ui_decision)
-        messages = await hub.get_messages(session_id, lane="chat")
-        workspace_messages = await hub.get_messages(session_id, lane="workspace")
-        output_payload = await hub.get_session_output(session_id)
-        files_payload = await hub.get_session_files(session_id)
-        artifacts_payload = await hub.get_session_artifacts(session_id) if lane == "chat" else []
-        current_decision = await hub.get_session_decision(session_id)
-        current_model = await hub.get_session_model(session_id) or dict(selected_model)
-        current_workflow = await hub.get_session_workflow(session_id)
-        computer_events_final = await hub.get_computer_events(session_id)
+        await _bound_committed(
+            hub.append_message(
+                session_id,
+                assistant_message,
+                lane=lane,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
+            )
+        )
+        await _bound_committed(
+            hub.set_session_decision(
+                session_id,
+                ui_decision,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
+            )
+        )
+        final_history = [*dispatch_history, assistant_message]
+        messages = await _committed_read(
+            hub.get_messages(session_id, lane="chat"),
+            final_history if lane == "chat" else chat_messages_payload,
+        )
+        workspace_messages = await _committed_read(
+            hub.get_messages(session_id, lane="workspace"),
+            final_history if lane == "workspace" else workspace_messages_payload,
+        )
+        output_payload = await _committed_read(
+            hub.get_session_output(session_id),
+            {
+                "content": response_text if lane == "chat" else None,
+                "updated_at": None,
+            },
+        )
+        files_payload = await _committed_read(hub.get_session_files(session_id), files_from_tools)
+        artifacts_payload = (
+            await _committed_read(hub.get_session_artifacts(session_id), artifact_payloads)
+            if lane == "chat"
+            else []
+        )
+        current_decision = await _committed_read(hub.get_session_decision(session_id), ui_decision)
+        current_model = await _committed_model(selected_model)
+        current_workflow = await _committed_read(hub.get_session_workflow(session_id), workflow)
+        computer_events_final = await _committed_read(hub.get_computer_events(session_id), [])
+        if replaced_foreign:
+            await _complete_idempotency_error(
+                status=404,
+                message="Session not found.",
+                error_type="invalid_request_error",
+                code="session_not_found",
+            )
+            return _session_not_found_response()
         response_payload_final: dict[str, JSONValue] = {
             "session_id": session_id,
             "lane": lane,
@@ -2043,30 +2482,41 @@ async def _handle_ui_send_impl(
             response_payload_final,
         )
         response.headers[UI_SESSION_HEADER] = session_id
-        await _publish_agent_activity(
-            hub,
-            session_id=session_id,
-            phase="response.ready",
-            detail=lane,
-        )
+        await _activity("response.ready", lane)
         return response
     except _ChatGenerationCancelled:
         if session_id is None:
             raise
-        await _publish_agent_activity(
-            hub,
-            session_id=session_id,
-            phase="agent.respond.cancelled",
-            detail=lane,
+        await _activity("agent.respond.cancelled", lane)
+        messages = await _committed_read(
+            hub.get_messages(session_id, lane="chat"),
+            dispatch_history if lane == "chat" else chat_messages_payload,
         )
-        messages = await hub.get_messages(session_id, lane="chat")
-        workspace_messages = await hub.get_messages(session_id, lane="workspace")
-        output_payload = await hub.get_session_output(session_id)
-        files_payload = await hub.get_session_files(session_id)
-        artifacts_payload = await hub.get_session_artifacts(session_id) if lane == "chat" else []
-        current_decision = await hub.get_session_decision(session_id)
-        current_model = await hub.get_session_model(session_id) or dict(selected_model)
-        current_workflow = await hub.get_session_workflow(session_id)
+        workspace_messages = await _committed_read(
+            hub.get_messages(session_id, lane="workspace"),
+            dispatch_history if lane == "workspace" else workspace_messages_payload,
+        )
+        output_payload = await _committed_read(
+            hub.get_session_output(session_id),
+            {"content": None, "updated_at": None},
+        )
+        files_payload = await _committed_read(hub.get_session_files(session_id), [])
+        artifacts_payload = (
+            await _committed_read(hub.get_session_artifacts(session_id), [])
+            if lane == "chat"
+            else []
+        )
+        current_decision = await _committed_read(hub.get_session_decision(session_id), None)
+        current_model = await _committed_model(selected_model)
+        current_workflow = await _committed_read(hub.get_session_workflow(session_id), workflow)
+        if replaced_foreign:
+            await _complete_idempotency_error(
+                status=404,
+                message="Session not found.",
+                error_type="invalid_request_error",
+                code="session_not_found",
+            )
+            return _session_not_found_response()
         response_payload_cancelled: dict[str, JSONValue] = {
             "session_id": session_id,
             "lane": lane,
@@ -2100,6 +2550,13 @@ async def _handle_ui_send_impl(
         response = json_response(response_payload_cancelled)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
+    except _IncarnationRefusal as refusal:
+        # Pre-commit refusal: nothing of the successor was started,
+        # mutated or published, and the idempotency entry this
+        # request created is aborted so the refusal itself records
+        # nothing under the session id.
+        await _abort_idempotency()
+        return refusal.response
     except Exception:  # noqa: BLE001
         error = True
         resolved_trace_id = trace_id or _normalize_trace_id(
@@ -2117,13 +2574,15 @@ async def _handle_ui_send_impl(
             **correlation_fields(session_id=session_id),
         )
         if status_opened and session_id is not None:
-            await _publish_agent_activity(
-                hub,
-                session_id=session_id,
-                phase="error",
-                detail=f"{lane}: internal_error",
+            await _activity("error", f"{lane}: internal_error")
+            await _bound_committed(
+                hub.set_session_status(
+                    session_id,
+                    "error",
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
             )
-            await hub.set_session_status(session_id, "error")
         await _complete_idempotency_error(
             status=500,
             message="Внутренняя ошибка агента. См. trace_id.",
@@ -2142,7 +2601,15 @@ async def _handle_ui_send_impl(
         set_runtime_workspace_root(None)
         try:
             if status_opened and session_id is not None and not error:
-                await hub.set_session_status(session_id, "ok")
+                # Bound reset: a successor keeps its own status.
+                await _bound_committed(
+                    hub.set_session_status(
+                        session_id,
+                        "ok",
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
         finally:
             if active_generation is not None:
                 try:
@@ -2155,8 +2622,16 @@ async def _handle_ui_send_impl(
                         # Early refusal before stream.start ends the
                         # generation with no stream event: publish
                         # the authoritative pair so tabs that
-                        # adopted it drop Stop/composer block.
-                        await hub.publish_generation_snapshot(session_id)
+                        # adopted it drop Stop/composer block. Bound:
+                        # a successor installed meanwhile receives
+                        # no snapshot from this stale generation.
+                        await _bound_committed(
+                            hub.publish_generation_snapshot(
+                                session_id,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
+                            )
+                        )
 
 
 async def _read_ui_send_payload(request: web.Request) -> dict[str, JSONValue] | web.Response:
@@ -2183,6 +2658,24 @@ def _validate_endpoint_lane(
 
 
 async def handle_ui_chat_send(request: web.Request) -> web.Response:
+    # Capture the owned incarnation the request names before the
+    # body await: a successor installed while the body streams in
+    # must not receive this send. Read-only capture -- an absent,
+    # foreign or unnamed session captures nothing and admission
+    # resolves (and captures) as before, so no session is created
+    # for an invalid body.
+    hub: UIHub = request.app["ui_hub"]
+    declared_session_id: str | None = None
+    captured_incarnation: str | None = None
+    capture_principal_id = _request_principal_id(request) or ""
+    try:
+        declared_session_id = _extract_ui_session_id(request)
+    except ValueError:
+        declared_session_id = None
+    if declared_session_id is not None and capture_principal_id:
+        captured_incarnation = await hub.capture_owned_session_incarnation(
+            declared_session_id, capture_principal_id
+        )
     payload_or_response = await _read_ui_send_payload(request)
     if isinstance(payload_or_response, web.Response):
         return payload_or_response
@@ -2190,6 +2683,15 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
     lane_error = _validate_endpoint_lane(payload, "chat")
     if lane_error is not None:
         return lane_error
+    if captured_incarnation is not None and declared_session_id is not None:
+        return await _handle_ui_send_impl(
+            request,
+            payload=payload,
+            lane="chat",
+            expected_session_id=declared_session_id,
+            principal_id=capture_principal_id,
+            expected_incarnation=captured_incarnation,
+        )
     return await _handle_ui_send_impl(request, payload=payload, lane="chat")
 
 
@@ -2728,6 +3230,9 @@ async def handle_ui_send_resume(
     bypass_root_gate: bool,
     durable_request_key: str | None = None,
     root_context: tuple[str, dict[str, str], str] | None = None,
+    expected_session_id: str | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> web.Response:
     return await _handle_ui_send_impl(
         request,
@@ -2737,6 +3242,9 @@ async def handle_ui_send_resume(
         idempotency_enabled=False,
         durable_request_key=durable_request_key,
         root_context=root_context,
+        expected_session_id=expected_session_id,
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )
 
 

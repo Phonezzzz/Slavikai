@@ -329,12 +329,16 @@ async def _publish_canvas_stream(
     session_id: str,
     artifact_id: str,
     content: str,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
     await streaming._publish_canvas_stream(
         hub,
         session_id=session_id,
         artifact_id=artifact_id,
         content=content,
+        principal_id=principal_id,
+        expected_incarnation=expected_incarnation,
     )
 
 
@@ -556,6 +560,8 @@ async def _publish_agent_activity(
     session_id: str,
     phase: str,
     detail: str | None = None,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> None:
     payload: dict[str, JSONValue] = {"session_id": session_id, "phase": phase}
     if detail is not None and detail.strip():
@@ -565,7 +571,20 @@ async def _publish_agent_activity(
         "payload": payload,
     }
     try:
-        await hub.publish(session_id, event)
+        if expected_incarnation is None:
+            await hub.publish(session_id, event)
+        else:
+            # Bound activity: a successor installed after admission
+            # receives no activity event from the stale request;
+            # the typed/missing refusal is swallowed like every
+            # other activity publish failure (activity is a
+            # projection, never the admission decision itself).
+            await hub.publish(
+                session_id,
+                event,
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
+            )
     except Exception:  # noqa: BLE001
         log_event(
             logger,

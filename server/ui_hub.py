@@ -1233,11 +1233,26 @@ class UIHub:
                 "updated_at": state.output_updated_at,
             }
 
-    async def set_session_output(self, session_id: str, content: str | None) -> None:
+    async def set_session_output(
+        self,
+        session_id: str,
+        content: str | None,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         normalized = content.strip() if isinstance(content, str) else ""
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound write: a successor installed after admission
+            # refuses typed (same principal) or as missing
+            # (foreign/absent) instead of receiving the stale
+            # output, and an absent id is not recreated.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             next_content: str | None = normalized or None
@@ -1257,7 +1272,14 @@ class UIHub:
                 return None
             return list(state.files)
 
-    async def merge_session_files(self, session_id: str, paths: list[str]) -> list[str]:
+    async def merge_session_files(
+        self,
+        session_id: str,
+        paths: list[str],
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> list[str]:
         normalized: list[str] = []
         for item in paths:
             path = item.strip()
@@ -1265,11 +1287,20 @@ class UIHub:
                 normalized.append(path)
         if not normalized:
             async with self._lock:
-                state = self._sessions.get(session_id)
+                state = self._check_incarnation_locked(
+                    self._sessions.get(session_id), principal_id, expected_incarnation
+                )
+                if state is None and expected_incarnation is not None:
+                    raise KeyError("session not found")
                 return list(state.files) if state is not None else []
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound merge: see set_session_output.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             existing = list(state.files)
@@ -1302,6 +1333,9 @@ class UIHub:
         self,
         session_id: str,
         artifact: dict[str, JSONValue],
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
         """Deliver one output artifact exactly once per identity/version.
 
@@ -1328,8 +1362,16 @@ class UIHub:
         cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound delivery: a successor installed after admission
+            # refuses typed/missing instead of receiving (and
+            # publishing) the stale artifact; absent is not
+            # recreated.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
             previous_artifacts = state.artifacts
@@ -1972,12 +2014,20 @@ class UIHub:
         self,
         session_id: str,
         events: list[dict[str, JSONValue]],
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> None:
         if not events:
             return
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound append: successor refuses typed/missing.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 return
             state.computer_events.extend(events)
             if len(state.computer_events) > MAX_COMPUTER_EVENTS:
@@ -2353,7 +2403,13 @@ class UIHub:
             )
         return self._build_snapshot_event("session.workflow", payload)
 
-    async def publish_generation_snapshot(self, session_id: str) -> None:
+    async def publish_generation_snapshot(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         """Publish the current workflow pair as a session.workflow event.
 
         A generation can end without any stream event (early
@@ -2365,8 +2421,15 @@ class UIHub:
         sequenced after the pair it supersedes.
         """
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound snapshot: a stale generation ending after a
+            # successor was installed publishes nothing onto it
+            # (typed/missing refusal; teardown callers swallow).
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
+                if expected_incarnation is not None:
+                    raise KeyError("session not found")
                 return
             payload: dict[str, JSONValue] = _workflow_payload(
                 session_id,
@@ -2822,6 +2885,9 @@ class UIHub:
         self,
         session_id: str,
         generation_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
         """A new chat generation supersedes the previous STOP settlement.
 
@@ -2836,6 +2902,8 @@ class UIHub:
             run_stop=None,
             run_stop_generation_id=generation_id,
             claim_run_stop_generation=True,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
         )
         return payload
 
@@ -3211,10 +3279,23 @@ class UIHub:
         *,
         lane: MessageLane,
         expected_history: list[dict[str, JSONValue]],
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> list[dict[str, JSONValue]]:
-        _, history = await self._append_message(
-            session_id, message, lane=lane, expected_history=expected_history
-        )
+        if expected_incarnation is None:
+            # Legacy unbound call shape, as in append_message.
+            _, history = await self._append_message(
+                session_id, message, lane=lane, expected_history=expected_history
+            )
+        else:
+            _, history = await self._append_message(
+                session_id,
+                message,
+                lane=lane,
+                expected_history=expected_history,
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
+            )
         return history
 
     async def _append_message(

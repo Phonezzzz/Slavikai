@@ -24,6 +24,7 @@ from server.http.common.runtime_contract import (
     _resolve_agent,
 )
 from server.observability import correlation_fields, log_event
+from server.ui_hub import SessionReplacedError
 from shared.models import JSONValue
 
 
@@ -45,12 +46,32 @@ async def _busy(request: web.Request, session_id: str) -> bool:
 
 
 async def begin_session_end(
-    request: web.Request, session_id: str, content: str
+    request: web.Request,
+    session_id: str,
+    content: str,
+    *,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> dict[str, JSONValue]:
     hub = request.app["ui_hub"]
     registry = cast(ChatCancellationRegistry, request.app["chat_cancellation_registry"])
     try:
-        generation = await registry.start(session_id=session_id, stream_id=uuid.uuid4().hex)
+        if expected_incarnation is None:
+            generation = await registry.start(session_id=session_id, stream_id=uuid.uuid4().hex)
+        else:
+            # Generation start bound to the incarnation chat send
+            # admission verified, atomically under the shared
+            # hub/registry lock: a successor installed meanwhile
+            # starts no generation and receives no session-end
+            # decision/message from the stale command. Refusal is
+            # typed (SessionReplacedError own, KeyError
+            # foreign/absent) for the caller to map.
+            generation = await hub.run_if_incarnation_current(
+                session_id,
+                principal_id or "",
+                expected_incarnation,
+                lambda: registry.start_now(session_id=session_id, stream_id=uuid.uuid4().hex),
+            )
     except ChatGenerationAlreadyActive:
         return {"error": "chat_generation_in_progress"}
     try:
@@ -78,24 +99,42 @@ async def begin_session_end(
             }
             previous_id = previous.get("id")
             previous_status = previous.get("status")
-            started, _ = await hub.transition_session_decision(
+            started, latest = await hub.transition_session_decision(
                 session_id,
                 expected_id=previous_id if isinstance(previous_id, str) else None,
                 expected_status=previous_status if isinstance(previous_status, str) else None,
                 next_decision=decision,
                 cancellation_tokens=(generation.token,),
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
             )
+            if expected_incarnation is not None and not started and latest is None:
+                raise KeyError("session not found")
             if not started:
                 return {
                     "error": "session_end_cancelled"
                     if generation.token.is_set()
                     else "decision_pending"
                 }
-            await hub.append_message(session_id, message, lane="chat")
+            await hub.append_message(
+                session_id,
+                message,
+                lane="chat",
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
+            )
             return {"decision": decision}
     finally:
         await registry.finish(generation)
-        await hub.publish_generation_snapshot(session_id)
+        try:
+            await hub.publish_generation_snapshot(
+                session_id,
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
+            )
+        except (SessionReplacedError, KeyError):
+            # Successor installed meanwhile: publish nothing onto it.
+            pass
 
 
 async def _publish_close_notice(

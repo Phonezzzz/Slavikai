@@ -1323,6 +1323,9 @@ async def _complete_ui_decision(
             payload=resume_request_payload,
             lane=lane,
             bypass_root_gate=False,
+            expected_session_id=session_id,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
         parsed_resume_payload: dict[str, JSONValue] = {}
         body_raw = resumed_response.text
@@ -1842,6 +1845,9 @@ async def _complete_ui_decision(
             bypass_root_gate=True,
             durable_request_key=durable_request_key,
             root_context=(saved_mode, saved_model, saved_security),
+            expected_session_id=session_id,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
         resume_data: dict[str, JSONValue] | None = None
         resume_ok = resumed_response.status < 400

@@ -468,6 +468,9 @@ async def _sync_session_runtime_override(
     request: web.Request,
     session_id: str,
     selected_model: dict[str, str] | None,
+    *,
+    principal_id: str | None = None,
+    expected_incarnation: str | None = None,
 ) -> ModelConfig | None:
     if not isinstance(selected_model, dict):
         return None
@@ -479,7 +482,8 @@ async def _sync_session_runtime_override(
     main_config = _build_model_config(provider, model_id)
     store = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
     hub = cast(UIHub, request.app["ui_hub"])
-    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        principal_id = _request_principal_id(request)
     async with _agent_lock_for_request(request, session_id):
         if await hub.get_session_model(session_id) != selected_model:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
@@ -496,7 +500,15 @@ async def _sync_session_runtime_override(
         # captures None and refuses below.
         incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id or "")
         if incarnation is None:
+            if expected_incarnation is not None:
+                # The caller bound admission to an incarnation that
+                # is now foreign/absent: typed missing, no oracle.
+                raise KeyError("session not found")
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
+        if expected_incarnation is not None and incarnation != expected_incarnation:
+            # A same-principal successor carrying an identical
+            # model copy must not receive the stale override sync.
+            raise SessionReplacedError("session replaced by a newer incarnation")
         try:
             committed = await hub.set_session_model(
                 session_id,
@@ -507,7 +519,13 @@ async def _sync_session_runtime_override(
                 on_commit=lambda: store.set_session_override_now(session_id, main_config),
             )
         except SessionReplacedError as exc:
+            if expected_incarnation is not None:
+                raise
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.") from exc
+        except KeyError:
+            if expected_incarnation is not None:
+                raise
+            raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.") from None
         if not committed:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
     return main_config
@@ -622,13 +640,39 @@ async def _set_model_bound_decision(
                     session_id=session_id,
                     status="waiting_approval",
                     expected_workflow=expected_workflow,
+                    principal_id=principal_id,
+                    expected_incarnation=expected_incarnation,
                 )
         else:
             if isinstance(decision, dict) and decision.get("blocking") is True:
                 await _set_current_plan_step_status(
-                    hub=hub, session_id=session_id, status="waiting_approval"
+                    hub=hub,
+                    session_id=session_id,
+                    status="waiting_approval",
+                    principal_id=principal_id,
+                    expected_incarnation=expected_incarnation,
                 )
-            await hub.set_session_decision(session_id, decision)
+            try:
+                await hub.set_session_decision(
+                    session_id,
+                    decision,
+                    principal_id=principal_id,
+                    expected_incarnation=expected_incarnation,
+                )
+            except SessionReplacedError:
+                return _error_response(
+                    status=409,
+                    message="Session was replaced by a newer incarnation.",
+                    error_type="invalid_request_error",
+                    code="session_replaced",
+                )
+            except KeyError:
+                return _error_response(
+                    status=404,
+                    message="Session not found.",
+                    error_type="invalid_request_error",
+                    code="session_not_found",
+                )
     return None
 
 

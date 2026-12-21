@@ -741,7 +741,7 @@ merge-overwrite chat-подписчиков сохраняет. Терминал
 run locks не вытесняются: они выдаются caller'ам, которые могут
 await до acquire, и вытеснение гонялось бы с держателем ссылки).
 Claim
-`identity.principal_isolation` v28 (partial — остаток ниже
+`identity.principal_isolation` v29 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
@@ -865,13 +865,36 @@ workflow successor в ответе) и сохраняет decision, план,
 задачу и workflow — раньше stale plan-execute answer
 запускал идентичный approved план foreign successor и
 резолвил его decision. Тесты —
-`tests/test_incarnation_decision_answer.py`. Честный остаток
-класса: прочие id-адресованные мутации вне перечисленных
-(title/folder/delete-last/delete/model/policy/
+`tests/test_incarnation_decision_answer.py`. Тот же класс
+закрыт для chat send admission: handler захватывает
+owned-инкарнацию до await тела запроса (decision send-resume
+делегат получает инкарнацию, захваченную при ownership decision,
+successor внутри делегата после recheck тоже отказывается),
+recheck вокруг idempotency begin (отказ abort-ит свою запись и
+не отвечает replay/in-progress/conflict сигналом
+предшественника), каждая hub-мутация/публикация пути send
+(claim run_stop, status, workflow/auto, append user/assistant,
+decision, output/files/artifacts/computer events,
+stream/activity/canvas/auto-progress publish, generation
+snapshot) проверяет principal+incarnation атомарно под hub lock,
+регистрация генерации — атомарно под shared hub/registry lock,
+внешние эффекты (end-session, root-gate decision, durable run
+admission, agent respond) перепроверяют её при admission:
+successor в окне получает typed отказ (409 session_replaced
+своему, 404 session_not_found чужому/отсутствующему, без
+successor-состояния в ответе), сохраняет сообщения, decision и
+status, agent для него не запускается, absent id не
+пересоздаётся — раньше stale send запускал agent и писал
+user/assistant сообщения на foreign successor с идентичной
+копией модели/workflow. Эффект, закоммиченный на захваченной
+инкарнации, докладывается own successor без successor-состояния
+и без приглашения дубля, foreign/absent на финальной записи —
+404. Тесты — `tests/test_incarnation_chat_send.py`. Честный
+остаток класса: прочие id-адресованные мутации вне
+перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
-decision-answer) и stale chat send/project run admission к
-successor (включая successor внутри resume-делегата после
-decision admission) отдельным аудитом.
+decision-answer/chat-send) и stale project command admission и
+approval-continue делегат к successor отдельным аудитом.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым
