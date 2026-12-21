@@ -120,7 +120,7 @@ SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверк
 и слота; `reconcile(caller)` ограничен парой `(principal_id, run_id)`; backend
 вызовы не держат SQLite lock.
 
-**Второй срез (ветка `pr-execution-e04-t05-process-tools`, база `058a8551`).**
+**Второй срез (ветка `pr-execution-e04-t05-process-tools`, база `1349d347`).**
 `core/workspace_process_service.py` (`WorkspaceProcessService`,
 `stop_workspace_processes`), `tools/workspace_process_tools.py`
 (`workspace_poll`/`workspace_log`/`workspace_kill`), detached-режим
