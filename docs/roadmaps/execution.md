@@ -120,7 +120,7 @@ SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверк
 и слота; `reconcile(caller)` ограничен парой `(principal_id, run_id)`; backend
 вызовы не держат SQLite lock.
 
-**Второй срез (ветка `pr-execution-e04-t05-process-tools`, база `4c3f301a`).**
+**Второй срез (ветка `pr-execution-e04-t05-process-tools`, база `d9b81c7a`).**
 `core/workspace_process_service.py` (`WorkspaceProcessService`,
 `stop_workspace_processes`), `tools/workspace_process_tools.py`
 (`workspace_poll`/`workspace_log`/`workspace_kill`), detached-режим
@@ -132,9 +132,11 @@ SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверк
 четырёх инструментов через `ToolRequest.capture`. Тесты:
 `tests/test_workspace_process_tools.py`. Статус E04-T05 остаётся `partial`.
 
-**Остаток.** Реальный backend E04-T03/workspace execution (Podman
-PID/start ticks/cgroup, ротация логов на engine), серверная проводка
-`RunStopCaller`/Interaction к STOP-адаптеру, удержание staging slot на lifetime,
+**Остаток.** Создание реестра процессов и передача его в `Agent`/фабрику
+сервера не входят в срез, поэтому в production все четыре инструмента пока
+отвечают «реестр недоступен»; реальный backend E04-T03/workspace execution
+(Podman PID/start ticks/cgroup, ротация логов на engine), серверная проводка
+`RunStopCaller`/Interaction и worker к STOP, удержание staging slot на lifetime,
 timeout/reaper/orphan cleanup и полная приёмка E04-T05; реальный Podman restart
 не проверялся.
 

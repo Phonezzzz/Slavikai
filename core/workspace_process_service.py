@@ -35,6 +35,7 @@ from core.workspace_process_registry import (
     ProcessPoll,
     ProcessRecord,
     ProcessRegistryError,
+    ProcessSpawnUnconfirmed,
     WorkspaceProcessRegistry,
 )
 from shared.task_run import RunProcessRef, RunScope, TaskRun
@@ -48,8 +49,19 @@ _CONFIRMED_STOP_STATES = frozenset({"killed", "exited", "timed_out"})
 _SAFE_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
-class ProcessRunBindingError(ProcessRegistryError):
-    """The process started, but its RunProcessRef was not recorded."""
+class ProcessReferenceStoreUnsupported(ProcessRegistryError):
+    """The run store cannot record a process reference; nothing was launched."""
+
+    code = "process_reference_store_unsupported"
+
+
+class ProcessRunBindingError(ProcessSpawnUnconfirmed):
+    """The process started, but its RunProcessRef was not recorded.
+
+    Subclassing ``ProcessSpawnUnconfirmed`` keeps the tool result meta honest:
+    the execution outcome is unknown (``execution_started`` is omitted), never
+    a false "not started", because the process is already in the registry.
+    """
 
     code = "process_run_binding_failed"
 
@@ -105,7 +117,10 @@ class WorkspaceProcessService:
         ):
             raise ProcessInvalidRequest("workspace binding does not match trusted run")
         if not isinstance(store, ProcessReferenceStore):
-            raise ProcessRunBindingError("run store cannot record process references")
+            # Pre-launch refusal: no process exists, so execution_started=False
+            # stays true. This is a separate code from the post-launch binding
+            # failure, where the process is already running in the registry.
+            raise ProcessReferenceStoreUnsupported("run store cannot record process references")
         caller = self.caller_for_run(run)
         record = self.registry.launch(
             binding=binding,
@@ -188,6 +203,40 @@ def _stop_evidence(state: str, code: str | None = None) -> str:
     return base
 
 
+def _kill_process_report(
+    registry: WorkspaceProcessRegistry,
+    caller: ProcessCaller,
+    record: ProcessRecord,
+    reason: str,
+) -> StopTargetReport:
+    """Kill one registry process and report confirmed or unconfirmed."""
+
+    target = workspace_process_stop_target(record.process_id)
+    try:
+        killed = registry.kill(caller, record.process_id, reason=reason)
+    except ProcessRegistryError as exc:
+        return StopTargetReport(
+            target,
+            StopTargetState.UNCONFIRMED,
+            _stop_evidence("unconfirmed", exc.code),
+        )
+    except Exception:  # noqa: BLE001 - unexpected kill fault is never a confirmed stop
+        logger.warning("workspace process STOP kill failed unexpectedly", exc_info=True)
+        return StopTargetReport(
+            target,
+            StopTargetState.UNCONFIRMED,
+            _stop_evidence("unconfirmed", "process_kill_error"),
+        )
+    confirmed = killed.state in _CONFIRMED_STOP_STATES
+    state = StopTargetState.CONFIRMED if confirmed else StopTargetState.UNCONFIRMED
+    evidence = (
+        _stop_evidence(killed.state, killed.reason_code)
+        if confirmed
+        else _stop_evidence("unconfirmed", f"state_{killed.state}")
+    )
+    return StopTargetReport(target, state, evidence)
+
+
 def stop_workspace_processes(
     stop: UnifiedStop,
     registry: WorkspaceProcessRegistry,
@@ -199,13 +248,13 @@ def stop_workspace_processes(
 ) -> RunStopResult:
     """Kill one run's workspace processes and record each STOP target outcome.
 
-    The durable STOP request is written before any kill, with the run's
-    workspace process targets added to ``expected_targets`` (the rest of the
-    authoritative census). Every process is then killed through the registry
-    with the trusted caller pair. Only a confirmed terminal registry state
-    (``killed``/``exited``/``timed_out``) is recorded as confirmed; an
-    unavailable backend, an unconfirmed kill, a lost process or a missing
-    record is recorded as unconfirmed with a stable reason code.
+    The durable STOP fence opens first, before any enumeration or kill, so an
+    enumeration failure still closes dispatch admission. The census is taken
+    after the fence, then taken again after the kills: a process admitted
+    before the fence that appeared after the first snapshot is handled too.
+    If either census cannot be read, or a kill cannot be confirmed, the result
+    stays unconfirmed and never reports ``stopped=True``. Only a confirmed
+    terminal registry state (``killed``/``exited``/``timed_out``) is confirmed.
     """
 
     if not isinstance(stop, UnifiedStop):
@@ -213,42 +262,54 @@ def stop_workspace_processes(
     if not isinstance(registry, WorkspaceProcessRegistry):
         raise TypeError("WorkspaceProcessRegistry is required")
     caller = ProcessCaller(principal_id, run_id)
-    records = registry.list_for_run(caller, refresh=False)
-    workspace_targets = {workspace_process_stop_target(record.process_id) for record in records}
     extra = {validate_stop_target(target) for target in expected_targets}
-    census = tuple(sorted(workspace_targets | extra))
-    # Close new dispatch admission first; no kill happens while tools can start.
-    stop.stop(principal_id, run_id, expected_targets=census)
-    reports: list[StopTargetReport] = []
+    # Durable dispatch fence first: no enumeration or kill happens while new
+    # dispatch is still admitted. An empty census here leaves room to set the
+    # real census once the process records are known.
+    stop.stop(principal_id, run_id, expected_targets=())
+    try:
+        records = registry.list_for_run(caller, refresh=False)
+    except Exception:  # noqa: BLE001 - a failed census must not leave admission open
+        logger.warning("workspace process census failed after STOP fence", exc_info=True)
+        return stop.stop(principal_id, run_id, expected_targets=())
+
+    handled: set[str] = set()
+    workspace_targets: set[str] = set()
+    reports_by_target: dict[str, StopTargetReport] = {}
     for record in records:
+        handled.add(record.process_id)
         target = workspace_process_stop_target(record.process_id)
-        try:
-            killed = registry.kill(caller, record.process_id, reason=reason)
-        except ProcessRegistryError as exc:
-            reports.append(
-                StopTargetReport(
-                    target,
-                    StopTargetState.UNCONFIRMED,
-                    _stop_evidence("unconfirmed", exc.code),
-                )
-            )
+        workspace_targets.add(target)
+        reports_by_target[target] = _kill_process_report(registry, caller, record, reason)
+
+    # Repeat census after the fence and the kills: a process admitted before
+    # the fence can be inserted after the first snapshot. It is killed too, or
+    # stays UNCONFIRMED; an incomplete second census never settles as stopped.
+    census_complete = True
+    try:
+        later = registry.list_for_run(caller, refresh=False)
+    except Exception:  # noqa: BLE001 - an unread census is never a full stop
+        logger.warning("workspace process second census failed after STOP fence", exc_info=True)
+        census_complete = False
+        later = ()
+    for record in later:
+        if record.process_id in handled:
             continue
-        except Exception:  # noqa: BLE001 - unexpected kill fault is never a confirmed stop
-            logger.warning("workspace process STOP kill failed unexpectedly", exc_info=True)
-            reports.append(
-                StopTargetReport(
-                    target,
-                    StopTargetState.UNCONFIRMED,
-                    _stop_evidence("unconfirmed", "process_kill_error"),
-                )
+        handled.add(record.process_id)
+        target = workspace_process_stop_target(record.process_id)
+        workspace_targets.add(target)
+        reports_by_target[target] = _kill_process_report(registry, caller, record, reason)
+
+    census = tuple(sorted(workspace_targets | extra))
+    if census_complete:
+        reports = [reports_by_target[target] for target in sorted(reports_by_target)]
+    else:
+        reports = [
+            StopTargetReport(
+                target,
+                StopTargetState.UNCONFIRMED,
+                _stop_evidence("unconfirmed", "census_incomplete"),
             )
-            continue
-        confirmed = killed.state in _CONFIRMED_STOP_STATES
-        state = StopTargetState.CONFIRMED if confirmed else StopTargetState.UNCONFIRMED
-        evidence = (
-            _stop_evidence(killed.state, killed.reason_code)
-            if confirmed
-            else _stop_evidence("unconfirmed", f"state_{killed.state}")
-        )
-        reports.append(StopTargetReport(target, state, evidence))
+            for target in sorted(reports_by_target)
+        ]
     return stop.stop(principal_id, run_id, reports, expected_targets=census)
