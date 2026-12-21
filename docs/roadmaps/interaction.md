@@ -741,7 +741,7 @@ merge-overwrite chat-подписчиков сохраняет. Терминал
 run locks не вытесняются: они выдаются caller'ам, которые могут
 await до acquire, и вытеснение гонялось бы с держателем ссылки).
 Claim
-`identity.principal_isolation` v23 (partial — остаток ниже
+`identity.principal_isolation` v24 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
 rename/delete — `tests/test_folder_rename_delete.py`,
@@ -779,10 +779,28 @@ successor в окне раньше получал stale-мутацию (title м
 у successor не мутирует, а messages в ответе delete-last —
 snapshot из той же lock-секции, что удаление, не refetch по id.
 Тесты — `tests/test_incarnation_mutations.py`.
-Честный остаток класса: model/policy switch по-прежнему
-адресуется id после ownership-проверки внутри agent lock
-(import lock не берёт, runtime override вне hub) — stale-запрос
-может примениться к successor; отдельным аудитом.
+Тот же класс закрыт для model/policy switch: handler
+захватывает owned-инкарнацию до catalog/body await, проверка
+principal+incarnation атомарна в точке мутации под hub lock
+(runtime override коммитится синхронно в той же lock-секции,
+agent qualification чистится только после commit) — successor
+в окне раньше получал stale-модель и override (foreign-сессия
+тоже, отсутствующий id пересоздавался legacy-сессией); теперь
+typed отказ `409 session_replaced` для своего successor и
+`404 session_not_found` для чужого/отсутствующего, отказ ничего
+у successor не мутирует (модель, policy, override, существование),
+policy-отказ не отдаёт workspace root successor в details, а
+ответ policy switch не refetch-ит root по id после CAS. Тот же
+atomic commit у runtime-override потребителя
+`_sync_session_runtime_override` и first-model persistence
+/v1 chat. Incarnation identity стабильна через security/workflow
+commit той же инкарнации (replace-копия состояния её сохраняет),
+новый id — только successor. Тесты —
+`tests/test_incarnation_model_policy.py`. Честный остаток
+класса: прочие id-адресованные мутации вне перечисленных
+(title/folder/delete-last/delete/model/policy) отдельным
+аудитом; stale chat/project run admission к successor этим
+срезом не закрывается.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым

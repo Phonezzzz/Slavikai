@@ -66,7 +66,7 @@ from server.http_api import (
 )
 from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
-from server.ui_hub import SessionSecuritySnapshot, UIHub
+from server.ui_hub import SessionReplacedError, SessionSecuritySnapshot, UIHub
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.workspace_binding import WorkspaceUnavailable
 from tools.workspace_tools import (
@@ -1576,6 +1576,18 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
     principal_id = _request_principal_id(request)
     if principal_id is None:
         return _session_not_found_response()
+    # Bind the policy/tools switch to the incarnation whose
+    # ownership was verified, before the body await and the agent
+    # lock: import replace/merge-overwrite takes no agent lock
+    # and can install a successor under the same id in either
+    # window. The security-revision CAS already refused a
+    # successor mutation, but as a revision conflict; the
+    # incarnation binding makes a same-principal successor read
+    # typed session_replaced and a foreign/absent one 404, like
+    # the other incarnation-bound mutations.
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return _session_not_found_response()
     payload, payload_error = await json_object_or_error(request)
     if payload_error is not None:
         return payload_error
@@ -1591,7 +1603,27 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
 
+    async def incarnation_refusal() -> web.Response | None:
+        current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+        if current is None:
+            return _session_not_found_response()
+        if current != incarnation:
+            return error_response(
+                status=409,
+                message="Session was replaced by a newer incarnation.",
+                error_type="invalid_request_error",
+                code="session_replaced",
+            )
+        return None
+
     async with api._agent_lock_for_request(request, session_id):
+        # Refuse before reading session state by id: a successor
+        # installed during the body await must not lend its
+        # workspace root or policy to this request's validation
+        # or error details. The CAS below stays the atomic gate
+        # for a successor installed after this recheck.
+        if (refusal := await incarnation_refusal()) is not None:
+            return refusal
         profile: str | None = None
         normalized_tools: dict[str, bool] | None = None
         if "policy" in payload:
@@ -1672,6 +1704,11 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
                     policy_profile=target_profile,
                 )
             except ValueError as exc:
+                # The root was read by id; if a successor landed
+                # during that read, its root must not leave in
+                # this error's details.
+                if (refusal := await incarnation_refusal()) is not None:
+                    return refusal
                 return error_response(
                     status=409,
                     message=str(exc),
@@ -1734,6 +1771,10 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
                     code="invalid_request_error",
                 )
         # Все части payload проверены до единой CAS-записи.
+        # The root is read before the CAS, not refetched by id
+        # after it: a successor installed after the commit must
+        # not lend its workspace root to this response.
+        workspace_root = await _workspace_root_for_session(hub, session_id)
         try:
             snapshot = await hub.compare_and_set_session_security(
                 session_id,
@@ -1741,9 +1782,17 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
                 expected_revision=expected_etag[1:-1],
                 profile=profile,
                 tools_state=normalized_tools,
+                expected_incarnation=incarnation,
             )
         except PermissionError:
             return _session_not_found_response()
+        except SessionReplacedError:
+            return error_response(
+                status=409,
+                message="Session was replaced by a newer incarnation.",
+                error_type="invalid_request_error",
+                code="session_replaced",
+            )
         except ValueError:
             return error_response(
                 status=409,
@@ -1751,5 +1800,4 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="session_security_revision_conflict",
             )
-        workspace_root = await _workspace_root_for_session(hub, session_id)
         return _session_security_response(session_id, snapshot, workspace_root)

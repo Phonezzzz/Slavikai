@@ -511,6 +511,18 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
     if session_error is not None or session_id is None:
         return session_error or _session_not_found_response()
+    # Bind the switch to the incarnation whose ownership was just
+    # verified. The catalog fetch below and the awaits inside the
+    # agent lock are windows in which import replace/merge-
+    # overwrite (which takes no agent lock) can install a
+    # successor under the same id -- including a foreign
+    # principal's session. An id-only switch applied the stale
+    # model and runtime override to that successor, and recreated
+    # a legacy session for an absent id.
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     model_lock = _agent_lock_for_request(request, session_id)
     generations = cast(ChatCancellationRegistry, request.app["chat_cancellation_registry"])
     plans = cast(PlanCancellationRegistry, request.app["plan_cancellation_registry"])
@@ -609,9 +621,11 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             code="model_change_busy",
         )
     async with model_lock:
-        ownership_error = await _ensure_session_owned(request, hub, session_id)
-        if ownership_error is not None:
-            return ownership_error
+        current_incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+        if current_incarnation is None:
+            return _session_not_found_response()
+        if current_incarnation != incarnation:
+            return _session_replaced_response()
         if await runtime_model_state.get_session_revision(session_id) != expected_revision:
             return error_response(
                 status=409,
@@ -650,25 +664,46 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             )
         agents = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
         selected = await _resolve_runtime_main_for_session(request, session_id)
+        existing = None
         if not agents.is_static and selected != model_config:
             existing = await agents.get_existing_for_current_task(_agent_scope(request, session_id))
-            if existing is not None:
-                if existing.last_approval_request is not None:
-                    return error_response(
-                        status=409,
-                        message="Сначала завершите ожидающее подтверждение.",
-                        error_type="conflict_error",
-                        code="model_change_pending_approval",
-                    )
-                existing.set_native_tool_qualification(None)
+            if existing is not None and existing.last_approval_request is not None:
+                return error_response(
+                    status=409,
+                    message="Сначала завершите ожидающее подтверждение.",
+                    error_type="conflict_error",
+                    code="model_change_pending_approval",
+                )
         if plan_context is not None:
             plan, principal = plan_context
             try:
                 await asyncio.to_thread(plan.validate_grant, principal, provider)
             except ChatGPTPlanError as exc:
                 return chatgpt_plan_error(exc)
-        await runtime_model_state.set_session_override(session_id, model_config)
-        await hub.set_session_model(session_id, provider, model_raw)
+        # Atomic point of the switch: the incarnation check, the
+        # hub model write and the runtime override commit are one
+        # hub-lock section, so a successor installed in any await
+        # above refuses typed and keeps its model, override and
+        # agent state; an absent id is not recreated. The agent
+        # qualification is cleared only after the commit, on the
+        # agent object captured for this incarnation.
+        try:
+            committed = await hub.set_session_model(
+                session_id,
+                provider,
+                model_raw,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+                on_commit=lambda: runtime_model_state.set_session_override_now(
+                    session_id, model_config
+                ),
+            )
+        except SessionReplacedError:
+            return _session_replaced_response()
+        if not committed:
+            return _session_not_found_response()
+        if existing is not None:
+            existing.set_native_tool_qualification(None)
     response = json_response(
         {"session_id": session_id, "selected_model": {"provider": provider, "model": model_raw}}
     )
@@ -999,7 +1034,7 @@ async def _capture_owned_incarnation(
     request: web.Request,
     hub: UIHub,
     session_id: str,
-) -> tuple[str, object] | web.Response:
+) -> tuple[str, str] | web.Response:
     """Bind a mutation to the incarnation verified as owned.
 
     Ownership alone names no incarnation: the handler awaits

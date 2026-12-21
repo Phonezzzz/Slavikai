@@ -60,12 +60,31 @@ class RuntimeModelStateStore:
         if normalized is None:
             return
         async with self._lock:
-            if self._session_overrides.get(normalized) != main:
-                self._bump_revision_locked(normalized)
-            if main is None:
-                self._session_overrides.pop(normalized, None)
-            else:
-                self._session_overrides[normalized] = main
+            self._set_session_override_locked(normalized, main)
+
+    def set_session_override_now(self, session_id: str, main: ModelConfig | None) -> None:
+        """Synchronous override commit for a caller's lock section.
+
+        The model switch binds its hub mutation to the verified
+        incarnation under the hub lock and commits the runtime
+        override inside that same section, so a successor cannot
+        be installed between the incarnation check and the
+        override write. Async methods mutate without an await
+        inside the store lock, so this cannot interleave inside
+        one -- the same reasoning as ``drop_session_now``.
+        """
+        normalized = _normalize_session_id(session_id)
+        if normalized is None:
+            return
+        self._set_session_override_locked(normalized, main)
+
+    def _set_session_override_locked(self, normalized: str, main: ModelConfig | None) -> None:
+        if self._session_overrides.get(normalized) != main:
+            self._bump_revision_locked(normalized)
+        if main is None:
+            self._session_overrides.pop(normalized, None)
+        else:
+            self._session_overrides[normalized] = main
 
     async def clear_session_override(self, session_id: str) -> None:
         normalized = _normalize_session_id(session_id)

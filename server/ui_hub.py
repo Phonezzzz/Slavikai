@@ -348,6 +348,15 @@ class SessionSecuritySnapshot:
 @dataclass
 class _SessionState:
     principal_id: str = DEFAULT_LEGACY_PRINCIPAL_ID
+    # Stable identity of this incarnation of the session id.
+    # Import replace/merge-overwrite, prune and recreate install a
+    # successor state with a fresh id under the same session id;
+    # in-place transitions (security/workflow commits build a
+    # ``replace()`` copy) preserve it, so a captured incarnation
+    # does not read as replaced after a policy or workflow commit
+    # of the same incarnation. In-memory only: after a restart no
+    # stale request is in flight to bind.
+    incarnation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     messages: list[dict[str, JSONValue]] = field(default_factory=list)
     output_text: str | None = None
     output_updated_at: str | None = None
@@ -1012,17 +1021,18 @@ class UIHub:
         self,
         session_id: str,
         principal_id: str,
-    ) -> object | None:
+    ) -> str | None:
         """Opaque identity of the incarnation currently owned.
 
         A session id alone does not name an incarnation: import
         replace/merge-overwrite, prune and recreate install a
-        successor under the same id. A destructive operation that
-        verified ownership and then awaited (terminal cleanup)
-        must bind to the incarnation it verified, or the stale
-        operation deletes the successor. The returned token is
-        the state object itself; callers only pass it back to
-        :meth:`delete_owned_session_incarnation`.
+        successor under the same id. An operation that verified
+        ownership and then awaited (request body, catalog fetch,
+        terminal cleanup) must bind to the incarnation it
+        verified, or the stale operation mutates the successor.
+        Callers only pass the token back to incarnation-bound
+        mutations; missing and foreign sessions capture ``None``
+        identically (no existence oracle).
         """
         normalized_session = session_id.strip()
         normalized_principal = self._normalize_principal_id(principal_id)
@@ -1032,13 +1042,13 @@ class UIHub:
             state = self._sessions.get(normalized_session)
             if state is None or state.principal_id != normalized_principal:
                 return None
-            return state
+            return state.incarnation_id
 
     async def delete_owned_session_incarnation(
         self,
         session_id: str,
         principal_id: str,
-        expected_incarnation: object,
+        expected_incarnation: str,
     ) -> Literal["deleted", "missing", "replaced"]:
         """Drop the session only if it is still the captured one.
 
@@ -1057,7 +1067,7 @@ class UIHub:
             state = self._sessions.get(normalized_session)
             if state is None or state.principal_id != normalized_principal:
                 return "missing"
-            if state is not expected_incarnation:
+            if state.incarnation_id != expected_incarnation:
                 return "replaced"
             self._drop_sessions_locked([normalized_session])
             return "deleted"
@@ -1066,7 +1076,7 @@ class UIHub:
         self,
         state: _SessionState | None,
         principal_id: str | None,
-        expected_incarnation: object | None,
+        expected_incarnation: str | None,
     ) -> _SessionState | None:
         """Resolve a mutation target under the hub lock.
 
@@ -1084,7 +1094,7 @@ class UIHub:
         normalized_principal = self._normalize_principal_id(principal_id or "")
         if state.principal_id != normalized_principal:
             return None
-        if state is not expected_incarnation:
+        if state.incarnation_id != expected_incarnation:
             raise SessionReplacedError("session replaced by a newer incarnation")
         return state
 
@@ -1607,7 +1617,7 @@ class UIHub:
         title: str,
         *,
         principal_id: str | None = None,
-        expected_incarnation: object | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
         normalized = title.strip()
         if not normalized:
@@ -1633,7 +1643,7 @@ class UIHub:
         folder_id: str | None,
         *,
         principal_id: str | None = None,
-        expected_incarnation: object | None = None,
+        expected_incarnation: str | None = None,
     ) -> dict[str, JSONValue]:
         async with self._lock:
             state = self._check_incarnation_locked(
@@ -1990,6 +2000,7 @@ class UIHub:
         expected_revision: str,
         profile: str | None = None,
         tools_state: dict[str, bool] | None = None,
+        expected_incarnation: str | None = None,
     ) -> SessionSecuritySnapshot:
         if profile is not None and profile not in {"sandbox", "index", "yolo"}:
             raise ValueError("Invalid session policy")
@@ -2003,6 +2014,15 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None or state.principal_id != self._normalize_principal_id(principal_id):
                 raise PermissionError("Session security principal conflict")
+            if expected_incarnation is not None and state.incarnation_id != expected_incarnation:
+                # The revision CAS alone would refuse a successor
+                # too (import mints a fresh revision), but as a
+                # revision conflict; binding the incarnation makes
+                # a same-principal successor read typed
+                # session_replaced, exactly like the other
+                # incarnation-bound mutations. Foreign/absent
+                # already refused above as missing (no oracle).
+                raise SessionReplacedError("session replaced by a newer incarnation")
             if expected_revision != state.security_revision:
                 raise ValueError("Session security revision conflict")
             merged = dict(state.tools_state or {})
@@ -2119,18 +2139,54 @@ class UIHub:
             self._prune_sessions_locked(keep_session_id=session_id)
             return self._normalize_tools_state(state.tools_state)
 
-    async def set_session_model(self, session_id: str, provider: str, model_id: str) -> None:
+    async def set_session_model(
+        self,
+        session_id: str,
+        provider: str,
+        model_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> bool:
+        """Set the session model, optionally bound to an incarnation.
+
+        With ``expected_incarnation`` the check and the mutation
+        are one hub-lock section: a same-principal successor
+        raises :class:`SessionReplacedError`, a foreign or absent
+        successor returns ``False`` (missing, no oracle) and --
+        unlike the legacy id-only path -- no session is created
+        for the absent id. ``on_commit`` runs synchronously
+        inside the same lock section after the write lands, so a
+        companion mutation keyed by session id outside the hub
+        (the runtime model override) cannot land on a successor
+        installed between the check and the companion write:
+        import needs this lock to install one. A refused or
+        failed write never runs ``on_commit``.
+        """
         event: dict[str, JSONValue] | None = None
         subscribers: list[_SubscriberState] = []
         cancelled = False
+        state: _SessionState | None
         async with self._lock:
-            state = self._sessions.get(session_id)
-            if state is None:
-                state = _SessionState()
-                self._sessions[session_id] = state
+            if expected_incarnation is not None:
+                checked = self._check_incarnation_locked(
+                    self._sessions.get(session_id), principal_id, expected_incarnation
+                )
+                if checked is None:
+                    return False
+                state = checked
+            else:
+                state = self._sessions.get(session_id)
+                if state is None:
+                    state = _SessionState()
+                    self._sessions[session_id] = state
+            assert state is not None
             changed = state.model_provider != provider or state.model_id != model_id
             if not changed:
-                return
+                if on_commit is not None:
+                    on_commit()
+                return True
             previous = (state.model_provider, state.model_id, state.updated_at)
             state.model_provider = provider
             state.model_id = model_id
@@ -2143,6 +2199,8 @@ class UIHub:
                 state.model_provider, state.model_id, state.updated_at = previous
                 raise
             self._prune_sessions_locked(keep_session_id=session_id)
+            if on_commit is not None:
+                on_commit()
             selected_model: dict[str, JSONValue] = {"provider": provider, "model": model_id}
             payload: dict[str, JSONValue] = {
                 "session_id": session_id,
@@ -2152,12 +2210,13 @@ class UIHub:
             event = self._build_event("session.model", payload)
             self._append_event_record_locked(state, event)
         if event is None:
-            return
+            return True
         self._publish_to_subscribers(subscribers, event)
         if cancelled:
             # The write landed and the event is delivered; only now
             # propagate the cancellation that raced the write.
             raise asyncio.CancelledError()
+        return True
 
     async def get_session_model(self, session_id: str) -> dict[str, str] | None:
         async with self._lock:
@@ -3119,7 +3178,7 @@ class UIHub:
         lane: MessageLane = "chat",
         expected_assistant_message_id: str | None = None,
         principal_id: str | None = None,
-        expected_incarnation: object | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[list[dict[str, JSONValue]] | None, list[dict[str, JSONValue]]]:
         """Remove the last pair; return (removed, remaining lane).
 

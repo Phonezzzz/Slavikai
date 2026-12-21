@@ -50,7 +50,7 @@ from server.http_api import (
     _resolve_provider_api_key,
     _workspace_root_for_session,
 )
-from server.ui_hub import SessionCapacityError
+from server.ui_hub import SessionCapacityError, SessionReplacedError
 from shared.models import JSONValue
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -229,6 +229,16 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="session_not_found",
             )
+    # Bind the first-model persistence below to this incarnation:
+    # import takes no agent lock and can install a successor
+    # under the same id during the awaits inside it.
+    session_incarnation = (
+        await hub.capture_owned_session_incarnation(
+            explicit_session_id, _request_principal_id(request) or ""
+        )
+        if explicit_session_id is not None
+        else None
+    )
 
     agent_lock = _agent_lock_for_request(request, explicit_session_id)
 
@@ -296,11 +306,39 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 embedded_api_key=execution_config.api_key,
             )
             if explicit_session_id is not None and await hub.get_session_model(session_id) is None:
-                await hub.set_session_model(
-                    session_id, execution_config.provider, execution_config.model
-                )
+                if session_incarnation is None:
+                    return error_response(
+                        status=404,
+                        message="Session not found.",
+                        error_type="invalid_request_error",
+                        code="session_not_found",
+                    )
                 model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
-                await model_state.set_session_override(session_id, execution_config)
+                try:
+                    committed = await hub.set_session_model(
+                        session_id,
+                        execution_config.provider,
+                        execution_config.model,
+                        principal_id=_request_principal_id(request),
+                        expected_incarnation=session_incarnation,
+                        on_commit=lambda: model_state.set_session_override_now(
+                            session_id, execution_config
+                        ),
+                    )
+                except SessionReplacedError:
+                    return error_response(
+                        status=409,
+                        message="Session was replaced by a newer incarnation.",
+                        error_type="invalid_request_error",
+                        code="session_replaced",
+                    )
+                if not committed:
+                    return error_response(
+                        status=404,
+                        message="Session not found.",
+                        error_type="invalid_request_error",
+                        code="session_not_found",
+                    )
 
             async def request_context() -> tuple[
                 tuple[dict[str, bool], dict[str, JSONValue]], Path

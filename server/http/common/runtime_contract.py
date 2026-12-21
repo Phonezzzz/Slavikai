@@ -34,7 +34,7 @@ from server.http.common.ui_settings import (
     _resolve_provider_api_key,
 )
 from server.http.handlers.chatgpt_plan import require_chatgpt_plan
-from server.ui_hub import UIHub, workflow_identity_matches
+from server.ui_hub import SessionReplacedError, UIHub, workflow_identity_matches
 from shared.memory_companion_models import FeedbackLabel, FeedbackRating
 from shared.models import JSONValue, LLMMessage, ToolResult
 from shared.task_run import TaskRun
@@ -307,6 +307,8 @@ class RuntimeModelStateProtocol(Protocol):
 
     async def set_session_override(self, session_id: str, main: ModelConfig | None) -> None: ...
 
+    def set_session_override_now(self, session_id: str, main: ModelConfig | None) -> None: ...
+
     async def get_session_revision(self, session_id: str) -> int: ...
 
     async def clear_session_override(self, session_id: str) -> None: ...
@@ -477,10 +479,37 @@ async def _sync_session_runtime_override(
     main_config = _build_model_config(provider, model_id)
     store = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
     hub = cast(UIHub, request.app["ui_hub"])
+    principal_id = _request_principal_id(request)
     async with _agent_lock_for_request(request, session_id):
         if await hub.get_session_model(session_id) != selected_model:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
-        await store.set_session_override(session_id, main_config)
+        # Commit the override bound to the incarnation that owns
+        # the selected model now: a foreign or absent successor
+        # (import takes no agent lock) must not receive an
+        # override keyed by the shared session id, and the check
+        # and the override write are one hub-lock section. The
+        # model write itself is a no-op -- equality was just
+        # verified -- it is the atomic incarnation gate.
+        incarnation = (
+            await hub.capture_owned_session_incarnation(session_id, principal_id)
+            if principal_id is not None
+            else None
+        )
+        if incarnation is None:
+            raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
+        try:
+            committed = await hub.set_session_model(
+                session_id,
+                provider,
+                model_id,
+                principal_id=principal_id,
+                expected_incarnation=incarnation,
+                on_commit=lambda: store.set_session_override_now(session_id, main_config),
+            )
+        except SessionReplacedError as exc:
+            raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.") from exc
+        if not committed:
+            raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
     return main_config
 
 
