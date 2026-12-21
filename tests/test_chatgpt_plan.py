@@ -434,7 +434,8 @@ def test_catalog_rejection_does_not_disclose_raw_upstream_details(monkeypatch):
     response = session.request.return_value
     response.status_code = 403
     response.headers = {"x-request-id": "req_42"}
-    response.json.return_value = {"detail": "redact-upstream-secret"}
+    response.content = b'{"detail": "redact-upstream-secret"}'
+    response.json.side_effect = lambda: json.loads(response.content)
     monkeypatch.setattr(plan_module.requests, "Session", session_factory)
     with pytest.raises(ChatGPTPlanError) as caught:
         plan_module._request("GET", f"{plan_module.RESOURCE}/models")
@@ -444,3 +445,81 @@ def test_catalog_rejection_does_not_disclose_raw_upstream_details(monkeypatch):
     assert "redact-upstream-secret" not in str(caught.value)
     assert not session.trust_env
     assert session.request.call_args.kwargs["allow_redirects"] is False
+
+
+def _mock_upstream(monkeypatch, status, content):
+    session_factory = MagicMock()
+    session = session_factory.return_value.__enter__.return_value
+    response = session.request.return_value
+    response.status_code = status
+    response.headers = {}
+    response.content = content
+    response.json.side_effect = lambda: json.loads(content)
+    monkeypatch.setattr(plan_module.requests, "Session", session_factory)
+
+
+def test_upstream_duplicate_keys_are_not_last_wins(monkeypatch):
+    _mock_upstream(
+        monkeypatch,
+        200,
+        b'{"access_token": "first", "access_token": "second"}',
+    )
+    with pytest.raises(ChatGPTPlanError) as caught:
+        plan_module._request("POST", plan_module.TOKEN_URL, data={})
+    assert caught.value.code == "chatgpt_plan_response"
+
+
+def test_upstream_error_duplicate_keys_keep_status_without_shape(monkeypatch):
+    _mock_upstream(
+        monkeypatch,
+        403,
+        b'{"detail": "first", "detail": "second"}',
+    )
+    with pytest.raises(ChatGPTPlanError) as caught:
+        plan_module._request("GET", f"{plan_module.RESOURCE}/models")
+    assert caught.value.status == caught.value.upstream_status == 403
+    assert caught.value.body_shape == "unknown"
+
+
+def test_signed_identity_duplicate_claim_is_rejected():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = key.public_key().public_numbers()
+    jwks = {
+        "keys": [
+            {
+                "kty": "RSA",
+                "kid": "test-key",
+                "e": _b64(public.e.to_bytes(3)),
+                "n": _b64(public.n.to_bytes(256)),
+            }
+        ]
+    }
+    now = int(time.time())
+    header = _b64(b'{"alg": "RS256", "kid": "test-key"}')
+    payload = _b64(
+        (
+            "{"
+            f'"iss": "{plan_module.ISSUER}", "aud": "client",'
+            f' "sub": "subject", "nonce": "nonce", "iat": {now},'
+            f' "exp": 1, "exp": {now + 3600}'
+            "}"
+        ).encode()
+    )
+    data = f"{header}.{payload}"
+    signature = key.sign(data.encode(), padding.PKCS1v15(), hashes.SHA256())
+    with pytest.raises(ChatGPTPlanError) as caught:
+        plan_module._verify_identity(f"{data}.{_b64(signature)}", jwks, "client", "nonce")
+    assert caught.value.code == "chatgpt_plan_identity"
+
+
+def test_storage_duplicate_keys_are_not_last_wins(simulated):
+    service, pages, _, _ = simulated
+    query = _authorization(service, pages)
+    assert _callback(query).status_code == 200
+    record = service.directory / (hashlib.sha256(PRINCIPAL.encode()).hexdigest() + ".json")
+    raw = record.read_text(encoding="utf-8")
+    assert raw.startswith("{")
+    record.write_text('{"selected": null,' + raw[1:], encoding="utf-8")
+    record.chmod(0o600)
+    with pytest.raises(ChatGPTPlanError, match="Хранилище"):
+        service.accounts(PRINCIPAL)

@@ -103,6 +103,23 @@ def _object(value: object) -> dict[str, object]:
     return value
 
 
+def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            # Duplicate keys must not silently replace the value actually
+            # used (last-wins): a duplicated exp/alg claim, credential
+            # field or upstream token field is ambiguous, not a choice.
+            # Name no key or value.
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _loads_object(raw: bytes | str) -> dict[str, object]:
+    return _object(json.loads(raw, object_pairs_hook=_object_without_duplicates))
+
+
 def _string(data: dict[str, object], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -119,8 +136,8 @@ def _verify_identity(
 ) -> dict[str, object]:
     try:
         header, payload, signature = token.split(".")
-        fields = _object(json.loads(_b64(header)))
-        claims = _object(json.loads(_b64(payload)))
+        fields = _loads_object(_b64(header))
+        claims = _loads_object(_b64(payload))
         kid = _string(fields, "kid")
         keys = jwks.get("keys")
         if fields.get("alg") != "RS256" or "crit" in fields or not isinstance(keys, list):
@@ -218,10 +235,10 @@ def _request(
                 method, url, timeout=(4, 8), allow_redirects=False, data=data, headers=headers
             )
             if response.status_code == 200:
-                return {} if empty else _object(response.json())
+                return {} if empty else _loads_object(response.content)
             body_shape = "unknown"
             try:
-                body = _object(response.json())
+                body = _loads_object(response.content)
                 error = body.get("error")
                 if isinstance(error, dict):
                     body_shape = "structured"
@@ -325,7 +342,7 @@ class _Storage:
             raw = handle.read(MAX_RECORD + 1)
         if len(raw) > MAX_RECORD:
             raise ValueError("credentials record too large")
-        return _object(json.loads(raw))
+        return _loads_object(raw)
 
     def save(self, record: dict[str, object]) -> None:
         raw = json.dumps(record, separators=(",", ":"))
