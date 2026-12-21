@@ -452,9 +452,16 @@ class WorkspaceProcessRegistry:
             raise ProcessRegistryCorrupt("process registry is unreadable") from exc
 
     def _prepare_path(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as exc:
+            raise ProcessRegistryError("process registry path is unavailable") from exc
+        self._verify_registry_path()
+
+    def _verify_registry_path(self) -> None:
+        """Symlink-safe check; also runs on every reopen of an existing database."""
         parent = self.path.parent
         try:
-            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             parent_info = parent.lstat()
             if (
                 stat.S_ISLNK(parent_info.st_mode)
@@ -465,7 +472,8 @@ class WorkspaceProcessRegistry:
                 raise ProcessRegistryError("process registry directory must be private and owned")
             # O_NOFOLLOW refuses both live and dangling symlinks before any
             # open/create side effect.  The mode argument and fchmod make the
-            # first creation 0600 regardless of umask.
+            # first creation 0600 regardless of umask, and re-check the mode
+            # and link count when the existing database is reopened.
             flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
             try:
                 fd = os.open(self.path, flags, 0o600)
@@ -494,6 +502,7 @@ class WorkspaceProcessRegistry:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        self._verify_registry_path()
         try:
             conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout = 30000")
@@ -850,6 +859,8 @@ class WorkspaceProcessRegistry:
             name=f"process-attempt-{process_id[:8]}",
         )
         heartbeat.start()
+        keep_spawn_attempt = False
+        spawned_identity: ProcessIdentity | None = None
         try:
             try:
                 spawned = self.backend.spawn(
@@ -862,8 +873,8 @@ class WorkspaceProcessRegistry:
                 )
                 if not isinstance(spawned, ProcessSpawned):
                     raise TypeError("backend spawn result is invalid")
-                identity = spawned.identity
-                self._validate_spawn_identity(record, identity)
+                self._validate_spawn_identity(record, spawned.identity)
+                spawned_identity = spawned.identity
             except ProcessBackendUnavailable as exc:
                 self._settle_spawn_failure(process_id, "lost", "process_unavailable")
                 raise ProcessBackendUnavailable(
@@ -881,18 +892,40 @@ class WorkspaceProcessRegistry:
                     "process spawn was not confirmed", process_id=process_id
                 ) from exc
             started = _now(self._clock).isoformat()
-            return self._confirm_spawn_running(record, identity, started)
+            return self._confirm_spawn_running(record, spawned_identity, started)
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                raise
+            # KeyboardInterrupt/SystemExit during spawn: the process may have
+            # been born already.  Keep the row unknown, hold the slot and keep
+            # the durable attempt marker (the heartbeat stops, so its lease
+            # expires) instead of clearing the marker and becoming lost.
+            logger.warning("workspace process spawn interrupted", exc_info=True)
+            self._settle_spawn_failure(
+                process_id,
+                "unknown",
+                "process_spawn_interrupted",
+                identity=spawned_identity,
+            )
+            keep_spawn_attempt = True
+            raise
         finally:
             stop_event.set()
             heartbeat.join(timeout=2.0)
-            self._clear_spawn_attempt(process_id, attempt_token)
+            if not keep_spawn_attempt:
+                self._clear_spawn_attempt(process_id, attempt_token)
 
     def _validate_spawn_identity(self, record: ProcessRecord, identity: ProcessIdentity) -> None:
         if not isinstance(identity, ProcessIdentity):
             raise ProcessSpawnUnconfirmed("spawn identity is invalid", process_id=record.process_id)
 
     def _settle_spawn_failure(
-        self, process_id: str, state: Literal["lost", "unknown"], reason_code: str
+        self,
+        process_id: str,
+        state: Literal["lost", "unknown"],
+        reason_code: str,
+        *,
+        identity: ProcessIdentity | None = None,
     ) -> None:
         now = _now(self._clock).isoformat()
         with self._connection() as conn:
@@ -907,7 +940,13 @@ class WorkspaceProcessRegistry:
                     return
                 self._save(
                     conn,
-                    replace(record, state=state, ended_at=now, reason_code=reason_code),
+                    replace(
+                        record,
+                        state=state,
+                        ended_at=now,
+                        reason_code=reason_code,
+                        identity=identity if identity is not None else record.identity,
+                    ),
                 )
 
     def _confirm_spawn_running(
@@ -1082,12 +1121,23 @@ class WorkspaceProcessRegistry:
     def _resolve_unknown(self, record: ProcessRecord) -> ProcessRecord:
         """Resolve unknown only from backend proof; never promote to running."""
 
+        now = _now(self._clock).isoformat()
         if record.backend != self.backend.name:
-            return record
-        if record.identity is None and record.reason_code == "process_spawn_attempt_expired":
-            # The expired attempt lost its lease without returning identity.
-            # A probe keyed only by process_id cannot prove that a still-live
-            # spawn stopped; keep unknown and the quota slot fail-closed.
+            updated = replace(
+                record,
+                state="lost",
+                ended_at=now,
+                reason_code="process_backend_mismatch",
+            )
+            return self._write_if_unchanged(record, updated)
+        if record.identity is None and record.reason_code in {
+            "process_spawn_attempt_expired",
+            "process_spawn_interrupted",
+        }:
+            # The attempt lost its lease or was interrupted without returning
+            # identity.  A probe keyed only by process_id cannot prove that a
+            # still-live spawn stopped; keep unknown and the quota slot
+            # fail-closed.
             return record
         if not self.backend.is_available():
             raise ProcessBackendUnavailable(
@@ -1102,7 +1152,6 @@ class WorkspaceProcessRegistry:
             return record
         if not isinstance(probe, ProcessProbe):
             return record
-        now = _now(self._clock).isoformat()
         if probe.state in _TERMINAL_STATES:
             reason = probe.reason_code or ("process_lost" if probe.state == "lost" else None)
             updated = replace(
@@ -1217,12 +1266,19 @@ class WorkspaceProcessRegistry:
             record = self._load_for_caller(conn, caller, process_id)
         return self._refresh_one(record, resolve_unknown=False)
 
-    def reconcile(self) -> tuple[ProcessRecord, ...]:
-        """Refresh active records without holding SQLite lock during backend calls."""
+    def reconcile(self, caller: ProcessCaller) -> tuple[ProcessRecord, ...]:
+        """Refresh active records in caller scope without holding write-lock."""
 
+        if not isinstance(caller, ProcessCaller):
+            raise ProcessInvalidRequest("caller is required")
         with self._connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM processes ORDER BY created_at, process_id"
+                """
+                SELECT * FROM processes
+                WHERE principal_id = ? AND run_id = ?
+                ORDER BY created_at, process_id
+                """,
+                (caller.principal_id, caller.run_id),
             ).fetchall()
         records = [self._row_to_record(row) for row in rows]
         active = [record for record in records if record.state in _ACTIVE_STATES]
@@ -1431,7 +1487,7 @@ class WorkspaceProcessRegistry:
                         )
                         refusal = "process identity was never proven"
                 elif record.backend != self.backend.name:
-                    if record.state == "running":
+                    if record.state in {"running", "unknown"}:
                         self._save(
                             conn,
                             replace(
@@ -1442,8 +1498,8 @@ class WorkspaceProcessRegistry:
                             ),
                         )
                         refusal = "process backend identity changed"
-                    else:
-                        refusal = "process backend does not match record; unknown state retained"
+                    else:  # pragma: no cover - terminal and starting handled above
+                        refusal = "process backend does not match record"
                 elif record.state == "unknown" and record.identity is None:
                     refusal = "process identity is unknown; kill is not confirmed"
                 elif record.state not in {"running", "unknown"} or record.identity is None:
@@ -1463,6 +1519,10 @@ class WorkspaceProcessRegistry:
         try:
             result = self.backend.kill(intent)
         except ProcessBackendUnavailable as exc:
+            # The kill intent is already durable.  Do not leave the row as a
+            # live-looking running record with kill_requested=True: mark it
+            # unknown with a reason code, keep the slot and the kill intent.
+            self._persist_kill_unconfirmed(intent, "process_kill_backend_unavailable")
             raise ProcessBackendUnavailable(
                 "process backend is unavailable", process_id=process_id
             ) from exc
