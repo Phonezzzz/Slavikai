@@ -860,18 +860,11 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         "started_at": _utc_now_iso(),
         "updated_at": _utc_now_iso(),
     }
-    if (
-        incarnation_refusal := await _incarnation_refusal(
-            hub, session_id, principal_id, incarnation
-        )
-    ) is not None:
-        await idempotency_store.abort(
-            endpoint="ui.plan.execute",
-            session_id=session_id,
-            key=idempotency_key,
-            fingerprint=act_fingerprint,
-        )
-        return incarnation_refusal
+    # No await since the _begin_refusal check above, so the
+    # incarnation cannot have changed; a successor installed
+    # during the root/categories reads below is refused typed
+    # at the atomic task-start CAS and the compiled packet is
+    # discarded with the aborted idempotency entry.
     workspace_root = await _workspace_root_for_session(hub, session_id)
     session_store = request.app["session_store"]
     approved_categories = sorted(
