@@ -302,7 +302,7 @@ def test_expired_decision_transition_refuses_successors() -> None:
 
 def test_final_write_successor_keeps_committed_result_without_leak() -> None:
     async def run() -> None:
-        for scenario, _expected_status, _expected_code in SCENARIOS:
+        for scenario, expected_status, expected_code in SCENARIOS:
             app = _make_app()
             hub = app["ui_hub"]
             await hub.get_or_create_session("s1", PRINCIPAL)
@@ -321,10 +321,17 @@ def test_final_write_successor_keeps_committed_result_without_leak() -> None:
                 decision=deepcopy(decision),
             )
             status, payload = await _respond(app, decision["id"], "abort")
-            assert status == 200, payload
-            assert payload["status"] == "resolved"
-            assert payload["messages"] == []
-            assert payload["active_plan"] is None
+            if expected_status == 404:
+                # Foreign/absent successor: typed not-found, no
+                # successor signal; the requester cannot re-answer
+                # a foreign copy, so no duplicate is invited.
+                assert status == 404, payload
+                assert payload["error"]["code"] == expected_code
+            else:
+                assert status == 200, payload
+                assert payload["status"] == "resolved"
+                assert payload["messages"] == []
+                assert payload["active_plan"] is None
             state = hub._sessions.get("s1")
             if scenario is _absent:
                 assert state is None

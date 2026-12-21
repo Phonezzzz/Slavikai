@@ -2485,7 +2485,13 @@ async def _complete_ui_decision(
 
     normalized_resolved = _normalize_ui_decision(latest_resolved, session_id=session_id)
     if final_refusal is not None:
-        if resume.get("ok") is not True:
+        # A foreign/absent successor reads 404 even though the
+        # resume committed: the requester cannot re-answer a
+        # foreign copy, so no duplicate is invited, and the
+        # refusal carries no successor signal. An own successor
+        # copy could be re-answered, so its committed result is
+        # reported below instead of inviting that duplicate.
+        if resume.get("ok") is not True or final_refusal.status == 404:
             raise _IncarnationRefusal(final_refusal)
         return json_response(
             {
