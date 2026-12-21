@@ -14,7 +14,9 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class _DuplicateKeyError(ValueError):
-    pass
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
 
 
 class _NonFiniteNumberError(ValueError):
@@ -44,7 +46,7 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise _DuplicateKeyError
+            raise _DuplicateKeyError(key)
         result[key] = value
     return result
 
@@ -70,7 +72,12 @@ def _validate_strings_and_depth(value: Any) -> None:
             stack.extend((child, depth + 1) for child in current)
 
 
-def loads_strict(raw: str | bytes | bytearray) -> Any:
+def loads_strict(
+    raw: str | bytes | bytearray,
+    *,
+    duplicate_key_prefix: str | None = None,
+    allow_non_finite: bool = False,
+) -> Any:
     """Parse JSON rejecting ambiguous or unrepresentable values.
 
     Duplicate keys are ambiguous: plain ``json.loads`` silently keeps the
@@ -85,19 +92,27 @@ def loads_strict(raw: str | bytes | bytearray) -> Any:
     Nesting deeper than ``MAX_JSON_DEPTH`` is rejected instead of
     escaping as ``RecursionError``. The error is a ``JSONDecodeError``
     (existing typed error paths keep working) and carries neither the
-    key name nor the document.
+    key name nor the document. Operator-owned config files may pass
+    ``duplicate_key_prefix`` to name the duplicated key in the error
+    (their existing errors do, and the operator needs it to fix the
+    file); values are never named. ``allow_non_finite`` is only for
+    tolerant untrusted-output parsing whose downstream finite checks
+    already map NaN/Infinity to a default instead of persisting them.
     """
     try:
         parsed = json.loads(
             raw,
             object_pairs_hook=_object_without_duplicates,
-            parse_float=_finite_float,
-            parse_constant=_reject_constant,
+            parse_float=None if allow_non_finite else _finite_float,
+            parse_constant=None if allow_non_finite else _reject_constant,
         )
         _validate_strings_and_depth(parsed)
         return parsed
-    except _DuplicateKeyError:
-        raise json.JSONDecodeError("duplicate JSON key", "", 0) from None
+    except _DuplicateKeyError as exc:
+        message = (
+            f"{duplicate_key_prefix}: {exc.key}" if duplicate_key_prefix else "duplicate JSON key"
+        )
+        raise json.JSONDecodeError(message, "", 0) from None
     except _NonFiniteNumberError:
         raise json.JSONDecodeError("non-finite JSON number", "", 0) from None
     except _LoneSurrogateError:

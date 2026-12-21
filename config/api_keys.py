@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from config.private_json import write_private_json
+from llm.strict_json import loads_strict
 
 DEFAULT_API_KEYS_PATH = Path(__file__).resolve().parent / "api_keys.json"
 
@@ -12,24 +12,17 @@ class ApiKeyStoreError(RuntimeError):
     """Raised when the on-disk API key store cannot be read safely."""
 
 
-def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            # Duplicate provider entries must not silently replace the
-            # credential actually used (last-wins). Name no values.
-            raise ValueError(f"duplicate api_keys key: {key}")
-        result[key] = value
-    return result
-
-
 def load_api_keys(*, path: Path = DEFAULT_API_KEYS_PATH) -> dict[str, str]:
     if not path.exists():
         return {}
     try:
-        raw: object = json.loads(
+        # Strict: duplicate provider entries must not silently replace
+        # the credential actually used (last-wins), a lone-surrogate
+        # credential would crash UTF-8 use far from here, and deep
+        # nesting must stay inside ApiKeyStoreError, not RecursionError.
+        raw: object = loads_strict(
             path.read_text(encoding="utf-8-sig"),
-            object_pairs_hook=_object_without_duplicates,
+            duplicate_key_prefix="duplicate api_keys key",
         )
     except (OSError, ValueError) as exc:
         raise ApiKeyStoreError(f"Не удалось прочитать хранилище API-ключей: {exc}") from exc

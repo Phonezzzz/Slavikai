@@ -26,6 +26,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from llm.strict_json import loads_strict
 from shared.models import JSONValue
 
 ISSUER = "https://auth.openai.com"
@@ -103,21 +104,11 @@ def _object(value: object) -> dict[str, object]:
     return value
 
 
-def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            # Duplicate keys must not silently replace the value actually
-            # used (last-wins): a duplicated exp/alg claim, credential
-            # field or upstream token field is ambiguous, not a choice.
-            # Name no key or value.
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def _loads_object(raw: bytes | str) -> dict[str, object]:
-    return _object(json.loads(raw, object_pairs_hook=_object_without_duplicates))
+    # Strict: duplicate exp/alg/credential fields are ambiguous, NaN
+    # expiry is not a number, lone surrogates are not identity strings,
+    # and deep nesting must stay in typed error paths.
+    return _object(loads_strict(raw))
 
 
 def _string(data: dict[str, object], key: str) -> str:

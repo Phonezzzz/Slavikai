@@ -684,6 +684,18 @@ error-путей провайдеров и memory). Валидная surrogate p
 глубина ровно 100 принимаются; ошибка по-прежнему JSONDecodeError
 без ключа и документа. Остальные strict-парсеры Intelligence в
 этом срезе не менялись. AC-15 открыт за Owner.
+Slice 119 (2026-12-21): строгость Slice 117/118 доведена до
+оставшихся парсеров Intelligence — model config, api_keys, memory
+config, ChatGPT plan, skills manifest (runtime и drift-check) и LLM
+claim extraction теперь идут через тот же `loads_strict` вместо
+локальных duplicate-hook копий. Раньше surrogate-credential в
+api_keys и NaN/surrogate в ChatGPT identity принимались, а глубокая
+вложенность уходила голым RecursionError мимо типизированных
+error-путей (ApiKeyStoreError, SkillManifestError, degrade-to-None
+model config, ValueError-catch claim extraction). Именование
+duplicate-ключа в ошибках операторских конфигов сохранено
+(`duplicate_key_prefix`), значения не называются. AC-15 открыт за
+Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

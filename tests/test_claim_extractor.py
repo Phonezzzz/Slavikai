@@ -210,6 +210,21 @@ def test_llm_duplicate_json_keys_rejected() -> None:
     assert [claim.stable_key for claim in claims] == ["fact:i_use_neovim"]
 
 
+def test_llm_deep_and_surrogate_json_rejected() -> None:
+    # Slice 119: unbounded nesting must not escape as RecursionError
+    # past the ValueError catch, and a lone surrogate must not reach
+    # persisted claim text; only the deterministic fallback survives.
+    deep = "[" * 5000 + "]" * 5000
+    for raw in (
+        deep,
+        '[{"claim_type":"ENVIRONMENT","stable_key":"environment:editor",'
+        '"value_json":{"value":"neovim"},"summary_text":"ed\\ud800itor",'
+        '"confidence":0.8}]',
+    ):
+        claims = _llm_extractor(raw).extract(_payload("remember i use neovim"))
+        assert [claim.stable_key for claim in claims] == ["fact:i_use_neovim"]
+
+
 def test_extractor_config_rejects_negative_llm_cap() -> None:
     import pytest
 

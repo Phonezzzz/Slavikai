@@ -11,6 +11,7 @@ if __package__ is None:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
+from llm.strict_json import loads_strict
 from skills.tools.skill_utils import (
     SchemaData,
     SkillFrontMatter,
@@ -88,9 +89,9 @@ def manifest_drift(path: Path, manifest: dict[str, object]) -> list[str]:
     if not path.exists():
         return [f"manifest missing: {path}"]
     try:
-        existing = json.loads(
+        existing = loads_strict(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_object_without_duplicates,
+            duplicate_key_prefix="duplicate manifest key",
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return [f"manifest unreadable: {exc}"]
@@ -118,17 +119,6 @@ def manifest_drift(path: Path, manifest: dict[str, object]) -> list[str]:
         if changed:
             drift.append(f"skill changed: {skill_id} ({', '.join(changed)})")
     return drift
-
-
-def _object_without_duplicates(
-    pairs: list[tuple[str, object]],
-) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate manifest key: {key}")
-        result[key] = value
-    return result
 
 
 def _skills_by_id(raw: object) -> dict[str, dict[str, object]] | None:

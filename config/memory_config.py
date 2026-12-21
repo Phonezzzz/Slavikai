@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.private_json import write_private_json
+from llm.strict_json import loads_strict
 
 DEFAULT_PATH = Path("config/memory.json")
 DEFAULT_INBOX_MAX_ITEMS = 200
@@ -128,24 +128,15 @@ def load_memory_config(path: Path = DEFAULT_PATH) -> MemoryConfig:
     if not path.exists():
         return MemoryConfig()
     try:
-        data = json.loads(
+        data = loads_strict(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_object_without_duplicates,
+            duplicate_key_prefix="duplicate memory config key",
         )
         if not isinstance(data, dict):
             raise ValueError("memory.json должен содержать объект.")
         return MemoryConfig.from_dict(data)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Ошибка чтения конфигурации memory: {exc}") from exc
-
-
-def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate memory config key: {key}")
-        result[key] = value
-    return result
 
 
 def save_memory_config(config: MemoryConfig, path: Path = DEFAULT_PATH) -> None:

@@ -9,6 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from llm.brain_base import Brain
+from llm.strict_json import loads_strict
 from shared.canonical_atom_models import Claim, ClaimExtractionInput, ClaimType
 from shared.models import JSONValue, LLMMessage
 
@@ -174,10 +175,11 @@ class ClaimExtractor:
         payload: ClaimExtractionInput,
     ) -> list[Claim]:
         try:
-            parsed = json.loads(
-                _strip_json_code_fence(raw),
-                object_pairs_hook=_object_without_duplicates,
-            )
+            # Non-finite stays tolerant here: NaN confidence maps to
+            # the default and non-finite value_json is dropped
+            # downstream; duplicates, lone surrogates and deep nesting
+            # reject the payload instead of crashing extraction.
+            parsed = loads_strict(_strip_json_code_fence(raw), allow_non_finite=True)
         except ValueError as exc:
             _LOGGER.warning("llm_claim_json_invalid: %s", exc)
             return []
@@ -605,19 +607,6 @@ def _merge_claims(primary: list[Claim], enrichment: list[Claim]) -> list[Claim]:
             continue
         by_key[claim.stable_key] = claim
     return list(by_key.values())
-
-
-def _object_without_duplicates(
-    pairs: list[tuple[str, object]],
-) -> dict[str, object]:
-    # LLM output is untrusted: a duplicate "stable_key"/"confidence"/
-    # "value_json" must not silently replace the first value.
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate LLM claim key: {key}")
-        result[key] = value
-    return result
 
 
 def _strip_json_code_fence(raw: str) -> str:

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Any
 
 from config.private_json import write_private_json
+from llm.strict_json import loads_strict
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 
 MODEL_CONFIG_PATH = Path("config/model_config.json")
@@ -73,22 +73,13 @@ def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
     )
 
 
-def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate model config key: {key}")
-        result[key] = value
-    return result
-
-
 def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
     if not path.exists():
         return None
     try:
-        data = json.loads(
+        data = loads_strict(
             path.read_text(encoding="utf-8-sig"),
-            object_pairs_hook=_object_without_duplicates,
+            duplicate_key_prefix="duplicate model config key",
         )
         if not isinstance(data, dict):
             raise ValueError("model config file must contain an object")

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -9,6 +8,7 @@ import unicodedata
 from pathlib import Path
 
 from core.skills.models import SkillEntry, SkillManifest, SkillRisk
+from llm.strict_json import loads_strict
 
 DEFAULT_SKILLS_ROOT = Path(__file__).resolve().parents[2] / "skills"
 DEFAULT_MANIFEST_PATH = DEFAULT_SKILLS_ROOT / "_generated" / "skills.manifest.json"
@@ -65,9 +65,9 @@ def load_manifest(
     if not manifest_path.exists():
         raise SkillManifestError(f"Skills manifest not found: {manifest_path}")
     try:
-        data = json.loads(
+        data = loads_strict(
             manifest_path.read_text(encoding="utf-8"),
-            object_pairs_hook=_object_without_duplicates,
+            duplicate_key_prefix="duplicate manifest key",
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         # Duplicate keys are ambiguous: a second "instructions"/"risk"
@@ -75,17 +75,6 @@ def load_manifest(
         # Slice 107/110/112/113 strict-JSON boundaries).
         raise SkillManifestError(f"Skills manifest is not valid JSON: {exc}") from exc
     return _parse_manifest(data)
-
-
-def _object_without_duplicates(
-    pairs: list[tuple[str, object]],
-) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate manifest key: {key}")
-        result[key] = value
-    return result
 
 
 def _rebuild_manifest(manifest_path: Path) -> None:
