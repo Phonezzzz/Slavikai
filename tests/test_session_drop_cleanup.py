@@ -196,7 +196,15 @@ def test_terminal_scheduled_delete_is_identity_bound() -> None:
         manager._states["s1"] = new
         await asyncio.gather(*tuple(manager._cleanup_tasks))
         assert manager._states["s1"] is new
-        assert _drain(queue) == []
+        # The successor survives, but the old incarnation's
+        # subscribers get their final fact (reason=session_deleted)
+        # so their SSE stream ends instead of orphaning on
+        # keep-alives.
+        events = _drain(queue)
+        assert len(events) == 1
+        assert events[0]["type"] == "terminal.closed"
+        assert events[0]["payload"]["reason"] == "session_deleted"
+        assert events[0]["payload"]["terminal_id"] == "t-old"
 
         # Without a successor the scheduled cleanup drops the state
         # and force-delivers the closed fact.

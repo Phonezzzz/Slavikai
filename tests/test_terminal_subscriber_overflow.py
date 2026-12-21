@@ -183,6 +183,7 @@ def test_delete_session_force_delivers_closed_over_full_queue() -> None:
         # suppressed by the full queue, and the state is gone.
         assert types[-2:] == ["terminal.resync_required", "terminal.closed"]
         assert events[-1]["payload"]["status"] == "closed"
+        assert events[-1]["payload"]["reason"] == "session_deleted"
         assert "s1" not in manager._states
 
     asyncio.run(run())

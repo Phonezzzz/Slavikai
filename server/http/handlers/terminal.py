@@ -31,6 +31,15 @@ def _encode_sse_event(event: dict[str, JSONValue]) -> bytes:
     return encode_sse_event(event)
 
 
+def _is_session_deleted_event(event: dict[str, JSONValue]) -> bool:
+    payload = event.get("payload")
+    return (
+        event.get("type") == "terminal.closed"
+        and isinstance(payload, dict)
+        and payload.get("reason") == "session_deleted"
+    )
+
+
 async def _resolve_terminal_session_id(
     request: web.Request,
 ) -> tuple[str | None, web.Response | None]:
@@ -340,9 +349,22 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
                 session_id, last_event_id=last_event_id
             )
         except KeyError:
-            # Session deleted after subscribe; delete_session already
-            # queued terminal.closed for subscribers, and the state is
-            # gone, so the stream ends cleanly instead of erroring.
+            # Session deleted after subscribe: the state is gone and
+            # delete_session force-queued the final
+            # terminal.closed (reason=session_deleted) behind any
+            # undelivered events. Drain what is already queued up
+            # to that final fact, then end the stream -- returning
+            # here without draining would drop the final fact, and
+            # entering the live loop would hold an orphan stream
+            # on keep-alives forever.
+            while True:
+                try:
+                    queued = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                await response.write(_encode_sse_event(queued))
+                if _is_session_deleted_event(queued):
+                    break
             return response
         replayed_event_ids: set[str] = set()
         for replay_event in replay_events:
@@ -380,6 +402,19 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
                 if isinstance(event_id, str) and event_id in replayed_event_ids:
                     continue
                 await response.write(_encode_sse_event(event))
+                if _is_session_deleted_event(event):
+                    # The session (this terminal incarnation) is
+                    # gone; no event can ever follow. Close instead
+                    # of holding an orphan stream on keep-alives --
+                    # the client refetches (terminal_not_started)
+                    # and stops, or reopens after recreating. An
+                    # ordinary terminal.closed carries no such
+                    # reason and does not end the stream: a
+                    # successor terminal in the same session keeps
+                    # publishing to it. The finally below releases
+                    # the subscriber slot; the state (and its slot
+                    # accounting) is already gone with the session.
+                    return response
             except TimeoutError:
                 await response.write(b": keep-alive\n\n")
     except (asyncio.CancelledError, ConnectionResetError):

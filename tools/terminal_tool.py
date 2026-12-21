@@ -80,6 +80,11 @@ class _TerminalState:
     # close/delete callers wait on it instead of confirming a stop
     # that is still being killed.
     close_settled: asyncio.Event | None = None
+    # Set under the manager lock when the final session-deleted
+    # signal has been force-delivered to this incarnation's
+    # subscribers: concurrent delete paths (explicit delete plus
+    # the scheduled prune cleanup) must not deliver it twice.
+    session_deleted_notified: bool = False
 
 
 class TerminalTool:
@@ -310,11 +315,24 @@ class TerminalTool:
     async def _delete_session_state(self, session_id: str, expected: _TerminalState) -> None:
         await self._close_state(expected)
         async with self._lock:
-            if self._states.get(session_id) is not expected:
+            if expected.session_deleted_notified:
                 return
-            state = self._states.pop(session_id, None)
-            if state is None:
-                return
+            expected.session_deleted_notified = True
+            if self._states.get(session_id) is expected:
+                self._states.pop(session_id, None)
+            state = expected
+            # The final fact of this incarnation. The reason
+            # distinguishes session deletion (explicit delete,
+            # TTL/capacity prune, import replace/merge-overwrite --
+            # every path funnels here) from an ordinary terminal
+            # close, whose semantics do not change: the stream
+            # stays open for a successor terminal. With
+            # reason=session_deleted no event can ever follow for
+            # this incarnation, so the SSE handler ends the stream
+            # (EOF) instead of holding an orphan on keep-alives,
+            # exactly like the chat events stream. A successor
+            # already installed under the same id survives; only
+            # this incarnation's subscribers are notified.
             closed_event: dict[str, JSONValue] = {
                 "id": uuid.uuid4().hex,
                 "type": "terminal.closed",
@@ -323,6 +341,7 @@ class TerminalTool:
                     "session_id": session_id,
                     "terminal_id": state.terminal_id,
                     "status": state.status,
+                    "reason": "session_deleted",
                 },
             }
             for subscriber in list(state.subscribers.values()):

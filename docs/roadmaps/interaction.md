@@ -487,9 +487,18 @@ flush'ится следующим publish и handler'ом после drain;
 первым, gap от вытеснения всё равно должен resync), очередь из
 одних терминальных фактов держит resync pending до drain,
 удаление сессии flush'ит pending resync и force-доставляет closed
-поверх полной очереди. Тесты —
-`tests/test_terminal_subscriber_overflow.py`, claim
-`ui.result_delivery` v8, по-прежнему partial. Честный остаток:
+поверх полной очереди. Удаление сессии (явный delete, TTL/capacity
+prune, import replace/merge-overwrite — одна точка drop) завершает
+и терминальный стрим: финальный `terminal.closed` несёт
+`reason=session_deleted`, handler пишет его и возвращает EOF вместо
+orphan keep-alive, включая удаление в окне subscribe/replay
+(очередь drain'ится до финального факта) и successor, уже
+заменивший уроненную инкарнацию (successor живёт, старые
+подписчики получают ровно один финальный факт); обычное
+`terminal.closed`/`exited` без этого reason стрим не завершает.
+Тесты — `tests/test_terminal_subscriber_overflow.py`,
+`tests/test_terminal_sse_session_delete.py`, claim
+`ui.result_delivery` v9, по-прежнему partial. Честный остаток:
 UI-потребителя `terminal.resync_required` ещё нет (только серверный
 контракт, UI после интеграции #503), cursorless terminal connect
 ничего не replay'ит (refetch — snapshot output).
@@ -647,8 +656,11 @@ checkpoints, generation-snapshot cache, decision-expiry task);
 approvals (обход санитизации import) и model override предыдущей
 инкарнации. SSE-подписчики уроненной сессии force-получают
 `session.resync_required` (reason `session_deleted`, без id — не
-replay-позиция) и стрим закрывается вместо orphan keep-alive;
-merge-overwrite подписчиков сохраняет. Agent creation locks —
+replay-позиция) и chat-стрим закрывается вместо orphan keep-alive;
+merge-overwrite chat-подписчиков сохраняет. Терминальный стрим
+закрывается тем же классом: финальный `terminal.closed` с
+`reason=session_deleted` и EOF (merge-overwrite завершает
+терминальную инкарнацию, хотя chat-подписчиков сохраняет). Agent creation locks —
 фиксированный stripe pool, model revisions ограничены при churn
 сессий (ни одна запись lock не удаляется, гонки с waiter'ами нет;
 run locks не вытесняются: они выдаются caller'ам, которые могут
