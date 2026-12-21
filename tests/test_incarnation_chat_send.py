@@ -484,3 +484,54 @@ def test_current_incarnation_send_still_applies() -> None:
         assert payload["decision"]["status"] == "pending"
 
     asyncio.run(run())
+
+
+def test_plan_send_applies_fresh_security_snapshot() -> None:
+    # Modes without durable admission (plan/act) have no
+    # admission_context_current fence: a security change landing
+    # after execution_security was read must win over the stale
+    # snapshot at dispatch, as the pre-binding fresh load did.
+    async def run() -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from server.http.handlers import ui_chat
+
+        app, agent = _make_send_app()
+        hub = app["ui_hub"]
+        captured: dict[str, Any] = {}
+        original_apply = ui_chat._apply_agent_runtime_state
+        original_activity = ui_chat._publish_agent_activity
+
+        async def capture_apply(**kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return await original_apply(**kwargs)
+
+        async def disable_web(hub_arg: Any, *, session_id: str, phase: str, **kwargs: Any) -> None:
+            if phase == "context.prepared":
+                await hub.set_session_tools_state(session_id, tools_state={"web": False})
+            await original_activity(hub_arg, session_id=session_id, phase=phase, **kwargs)
+
+        ui_chat._apply_agent_runtime_state = capture_apply
+        ui_chat._publish_agent_activity = disable_web
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await hub.get_or_create_session("s1", PRINCIPAL)
+            selected = await client.post(
+                "/ui/api/session-model",
+                headers=HEADERS,
+                json={"provider": "local", "model": "local-default"},
+            )
+            assert selected.status == 200, await selected.text()
+            await hub.set_session_workflow("s1", mode="plan")
+            response = await client.post(
+                "/ui/api/chat/send", json={"content": "plan please"}, headers=HEADERS
+            )
+            assert response.status == 200, await response.text()
+        finally:
+            ui_chat._apply_agent_runtime_state = original_apply
+            ui_chat._publish_agent_activity = original_activity
+            await client.close()
+        assert captured["security_snapshot"][0]["web"] is False
+
+    asyncio.run(run())

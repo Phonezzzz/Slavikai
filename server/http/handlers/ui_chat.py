@@ -1536,14 +1536,31 @@ async def _handle_ui_send_impl(
                     error_type="configuration_error",
                     code="model_config_invalid",
                 )
+            # Durable-admitted modes fence the snapshots above via
+            # admission_context_current. Without admission (plan/
+            # act/desktop/command lane) nothing fences them: a
+            # security/workflow/root change serialized through the
+            # agent lock while this send was preparing must win
+            # over the stale snapshot, so reload bound-fresh under
+            # the lock -- the pre-binding behaviour loaded these
+            # inside _apply_agent_runtime_state at this point.
+            apply_security = execution_security
+            apply_root = session_root
+            apply_workflow = workflow
+            if admitted_run is None:
+                apply_security = await _sandwich(
+                    _load_effective_session_security(hub=hub, session_id=session_id)
+                )
+                apply_root = await _sandwich(_workspace_root_for_session(hub, session_id))
+                apply_workflow = await _sandwich(hub.get_session_workflow(session_id))
             try:
                 await _apply_agent_runtime_state(
                     agent=agent,
                     hub=hub,
                     session_id=session_id,
-                    security_snapshot=execution_security,
-                    workspace_root_snapshot=session_root,
-                    workflow_snapshot=workflow,
+                    security_snapshot=apply_security,
+                    workspace_root_snapshot=apply_root,
+                    workflow_snapshot=apply_workflow,
                 )
                 await _recheck()
                 agent.set_session_context(session_id, approved_categories)
