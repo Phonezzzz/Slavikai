@@ -99,6 +99,7 @@ from server.http.common.runtime_model_state import (
 from server.http.conditional_gate import conditional_request_middleware
 from server.http.content_encoding_gate import content_encoding_middleware
 from server.http.effects_gate import effects_disabled_middleware
+from server.http.handler_admission import HandlerAdmission, handler_admission_middleware
 from server.http.query_gate import unknown_query_parameter_middleware
 from server.http.router_errors import classification_path, router_error_middleware
 from server.metrics import increment_metric
@@ -1059,10 +1060,14 @@ def create_app(
             conditional_request_middleware,
             client_intent_middleware,
             content_encoding_middleware,
+            handler_admission_middleware,
             _static_agent_refusal_middleware,
         ],
     )
     app["effects_disabled"] = resolved_effects_disabled
+    # E08 slice 46: long-handler admission budgets (per-principal
+    # and instance-wide), one instance per serving application.
+    app["handler_admission"] = HandlerAdmission()
     if resolved_effects_disabled:
         log_event(
             logger,

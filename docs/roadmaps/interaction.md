@@ -2181,6 +2181,53 @@ instance (штатно один на приложение). Claim
 `deployment.health_readiness` v56 остаётся partial: судьба
 shim (TD) и внешний остаток полного восстановления.
 
+**Сорок шестой срез.** Bounded admission долгих handler-ов после
+полного тела классом — честный остаток срезов 43–45, вне `ui/`
+(#503 не в main). Аудит: concurrency bound для handler-ов не было
+нигде (только session 200/principal, folder и SSE subscriber
+caps), а генерация await-ится inline в `chat/send` и
+`/v1/chat/completions` и держит соединение весь Run; так же
+держат provider egress (TTS/STT, catalog/probe, qualify), tool/
+subprocess runs (workspace run/terminal-run/index, tools/project,
+git commit hooks) и download/export/import, читающие payload
+целиком в память. Один principal с 200 сессиями мог занять до
+200 из 256 connection-слотов среза 44 долгими handler-ами и
+уморить остальные поверхности; connection bound этот класс не
+закрывает. Теперь одна точка admission — middleware после auth и
+всех gate-ов (401/403, router 404/405, effects-disabled 503 и
+gate-400 сохраняют приоритет и коды), классификация маршрутов
+явная и закрытая по образцу effects gate (long vs other,
+route-inventory guard ломается на новом неклассифицированном
+маршруте): per-principal 16 (закрытая owner/member группа:
+браузер ~6 соединений на host, несколько вкладок параллельных
+генераций плюс TTS/STT/probe с запасом) и instance-wide 64
+(четверть 256 соединений; остальные 192 остаются SSE, дешёвым
+reads, health и статике даже при исчерпанном бюджете). Отказ —
+typed 503 `handler_capacity_exceeded` до handler-а, до
+генерации/egress/subprocess/чтения файла; живые handler-ы не
+вытесняются и не режутся по времени (bound на concurrency, не
+deadline генерации, семантика Run/Execution не тронута), слот
+освобождается в `finally` — завершение, исключение и
+дисконнект-отмена. Безусловные owner-only long маршруты
+сохраняют 403 `owner_required` до admission, как первый шаг их
+handler-а. Cancel/STOP (`chat/cancel`, `plan/cancel`) сознательно
+вне bound: отказ cancel при полном бюджете запирал бы сами
+генерации. SSE не дублируется (срез 45). Отказы считаются той же
+bounded метрикой `request_resource_denials_total` с новым reason
+`handler_limit`. Честный остаток: handler-level отказы
+(валидация, missing/foreign session) отвечают только при
+admission — при исчерпанном бюджете первым отвечает capacity
+503, ничего о ресурсе не раскрывая; слот download освобождается
+при возврате in-memory payload из handler-а (сам transfer
+ограничен connection cap, не этим бюджетом); фоновая работа,
+стартующая из handler-а (embeddings download task, plan runner),
+живёт дольше слота сознательно; bound на serving instance
+(штатно один); diagnostics/target-state вне класса сознательно
+(observability должна оставаться доступной, probe single-flight
+с кэшем, owner-only). Claim `deployment.health_readiness` v57
+остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
