@@ -524,6 +524,12 @@ async def _set_model_bound_decision(
 ) -> web.Response | None:
     """Публикует decision атомарно относительно scoped смены модели."""
     hub = cast(UIHub, request.app["ui_hub"])
+    if expected_incarnation is not None and principal_id is None:
+        # The incarnation token was captured for one principal;
+        # without it the check must not fall back to the legacy
+        # principal the hub normalizes "" to -- derive the
+        # request principal the ownership check below verifies.
+        principal_id = _request_principal_id(request) or ""
     async with _agent_lock_for_request(request, session_id):
         ownership_error = await _ensure_session_owned(request, hub, session_id)
         if ownership_error is not None:
