@@ -53,9 +53,10 @@ Acceptance: UI показывает процессы только из прое�
 
 ### 2.2 Локальные Desktop-процессы вне bridge scope
 
-Факт: `run_stop` settlement покрывает только процессы Host Bridge
-(`covers: host_bridge_processes`); локальные Desktop-процессы вне
-bridge-реестра фактом не покрыты, их cleanup не входит в settlement.
+Факт: `run_stop` settlement перечисляет свои области в `covers`
+(`host_bridge_processes` и/или `workspace_processes` с E04-T05 срез 3);
+локальные Desktop-процессы вне bridge-реестра фактом не покрыты, их
+cleanup не входит в settlement.
 Владелец: Execution/Host Bridge контракт K-12/K-5. UI формулировки
 обязаны сохранять scope-оговорку, пока факта нет.
 Acceptance: отдельный typed факт с явным scope и read_at за

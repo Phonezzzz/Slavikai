@@ -270,6 +270,39 @@ def _kill_process_report(
     return StopTargetReport(target, state, evidence)
 
 
+@dataclass(frozen=True)
+class WorkspaceStopResult(RunStopResult):
+    """Durable STOP result plus whether the workspace census was complete.
+
+    UnifiedStop keeps its invariant: an empty expected-target census is never
+    ``stopped`` without a fixed target list. The caller still needs to tell
+    a complete empty census (no workspace processes exist) from an unreadable
+    census; ``census_complete`` carries that fact without changing the durable
+    record or the UnifiedStop contract.
+    """
+
+    census_complete: bool = True
+
+    def to_payload(self) -> dict[str, object]:
+        payload = super().to_payload()
+        payload["census_complete"] = self.census_complete
+        return payload
+
+
+def _workspace_stop_result(result: RunStopResult, *, census_complete: bool) -> WorkspaceStopResult:
+    return WorkspaceStopResult(
+        principal_id=result.principal_id,
+        run_id=result.run_id,
+        requested=result.requested,
+        stopped=result.stopped,
+        unconfirmed=result.unconfirmed,
+        reason_code=result.reason_code,
+        expected_targets=result.expected_targets,
+        targets=result.targets,
+        census_complete=census_complete,
+    )
+
+
 def stop_workspace_processes(
     stop: UnifiedStop,
     registry: WorkspaceProcessRegistry,
@@ -278,7 +311,7 @@ def stop_workspace_processes(
     *,
     expected_targets: tuple[str, ...] = (),
     reason: str = "run_stop",
-) -> RunStopResult:
+) -> WorkspaceStopResult:
     """Kill one run's workspace processes and record each STOP target outcome.
 
     The durable STOP fence opens first, before any enumeration or kill, so an
@@ -304,7 +337,9 @@ def stop_workspace_processes(
         records = registry.list_for_run(caller, refresh=False)
     except Exception:  # noqa: BLE001 - a failed census must not leave admission open
         logger.warning("workspace process census failed after STOP fence", exc_info=True)
-        return stop.stop(principal_id, run_id, expected_targets=())
+        return _workspace_stop_result(
+            stop.stop(principal_id, run_id, expected_targets=()), census_complete=False
+        )
 
     handled: set[str] = set()
     workspace_targets: set[str] = set()
@@ -345,4 +380,7 @@ def stop_workspace_processes(
             )
             for target in sorted(reports_by_target)
         ]
-    return stop.stop(principal_id, run_id, reports, expected_targets=census)
+    return _workspace_stop_result(
+        stop.stop(principal_id, run_id, reports, expected_targets=census),
+        census_complete=census_complete,
+    )

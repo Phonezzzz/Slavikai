@@ -132,16 +132,21 @@ SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверк
 четырёх инструментов через `ToolRequest.capture`. Тесты:
 `tests/test_workspace_process_tools.py`. Статус E04-T05 остаётся `partial`.
 
-**Третий срез (ветка `pr-execution-e04-t05-registry-wiring`, база `527e3d81`).**
+**Третий срез (ветка `pr-execution-e04-t05-registry-wiring`, база `755cdb10`).**
 `create_app` создаёт один `WorkspaceProcessRegistry` в композиционном корне и
 передаёт его с `run_stop_store` в scoped `Agent`; `RunStopCaller` получает
 store и реестр через швы приложения и выполняет `stop_workspace_processes` в
 рабочем потоке (дублирующий durable fence, только свои процессы пары
 principal/run). Production backend по умолчанию — честно недоступный
-`UnavailableWorkspaceProcessBackend`: реестр есть, инструменты отвечают
-`process_unavailable`, а не `workspace_process_registry_unavailable`; статический
-Agent без реестра сохраняет `workspace_process_registry_unavailable`. Тесты:
-`tests/test_workspace_process_tools.py`. Статус E04-T05 остаётся `partial`.
+`UnavailableWorkspaceProcessBackend`: реестр есть, в списке модели инструменты
+скрыты как `UNAVAILABLE`, а прямой вызов handler'а даёт `process_unavailable`,
+не `workspace_process_registry_unavailable`; статический Agent без реестра
+сохраняет `workspace_process_registry_unavailable`. `covers` перечисляет
+области исхода (`host_bridge_processes` и/или `workspace_processes`); полный
+пустой census workspace-процессов не делает подтверждённый STOP
+`unconfirmed`, неподтверждённая цель или нечитаемый census — остаются
+`unconfirmed`. Тесты: `tests/test_workspace_process_tools.py`. Статус E04-T05
+остаётся `partial`.
 
 **Остаток.** Реальный backend E04-T03/workspace execution (Podman PID/start
 ticks/cgroup, ротация логов на engine), удержание staging slot на lifetime,

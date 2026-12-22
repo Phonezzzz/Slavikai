@@ -37,11 +37,17 @@ from core.workspace_process_service import (
     stop_workspace_processes,
     workspace_process_stop_target,
 )
+from host_bridge.daemon import BridgeConfigError
 from llm.brain_base import Brain
 from llm.types import LLMResult, ModelConfig
 from server.agent_provider import AgentScope
+from server.bridge_client import BridgeCallResult
 from server.http import app as http_app
-from server.http.common.run_stop import RunStopCaller
+from server.http.common.run_stop import (
+    REASON_SETTLED,
+    REASON_UNCONFIRMED,
+    RunStopCaller,
+)
 from server.ui_session_storage import InMemoryUISessionStorage
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from shared.task_run import RunProcessRef, RunScope, RunState, TransitionAuthority
@@ -965,3 +971,160 @@ def test_run_stop_caller_unconfirmed_workspace_stop_is_not_settled(tmp_path: Pat
     assert workspace["unconfirmed"] is True
     assert backend.processes[pid].state == "running"
     assert store.run_stop_requested(SCOPE.principal_id, run.task_run_id) is True
+
+
+class _StopBridge:
+    """Minimal BridgeClient stand-in returning a fixed host STOP result."""
+
+    def __init__(self, *, stopped: bool, unconfirmed: bool) -> None:
+        self.stopped = stopped
+        self.unconfirmed = unconfirmed
+
+    async def acall(
+        self,
+        capability: str,
+        *,
+        principal_id: str | None = None,
+        run_id: str | None = None,
+        params: dict[str, object] | None = None,
+        **kwargs: Any,
+    ) -> BridgeCallResult:
+        del capability, principal_id, params, kwargs
+        return BridgeCallResult(
+            result={
+                "run_id": run_id,
+                "unconfirmed": self.unconfirmed,
+                "desktop": {"stopped": self.stopped, "unconfirmed": self.unconfirmed},
+            },
+            record_seq=7,
+            outcome="effect",
+        )
+
+
+def _empty_census_caller(
+    tmp_path: Path, *, bridge: _StopBridge | None
+) -> tuple[TaskRunStore, Any, RunStopCaller]:
+    store = _store(tmp_path)
+    run = _running_run(store)
+    registry = WorkspaceProcessRegistry(
+        tmp_path / "processes.sqlite3", backend=FakeProcessBackend()
+    )
+    caller = RunStopCaller(
+        bridge,  # type: ignore[arg-type]
+        task_run_store=store,
+        process_registry=registry,
+    )
+    return store, run, caller
+
+
+def test_run_stop_caller_empty_workspace_census_with_bridge_settles(tmp_path: Path) -> None:
+    store, run, caller = _empty_census_caller(
+        tmp_path, bridge=_StopBridge(stopped=True, unconfirmed=False)
+    )
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is True
+    assert outcome.unconfirmed is False
+    assert outcome.reason == REASON_SETTLED
+    assert outcome.covers == ("host_bridge_processes", "workspace_processes")
+    payload = outcome.to_payload()
+    assert payload["covers"] == ["host_bridge_processes", "workspace_processes"]
+    assert payload["desktop"] == {"stopped": True, "unconfirmed": False}
+    workspace = payload["workspace_processes"]
+    assert isinstance(workspace, dict)
+    assert workspace["reason_code"] == "no_targets"
+    assert workspace["census_complete"] is True
+    assert workspace["expected_targets"] == []
+    assert store.run_stop_requested(SCOPE.principal_id, run.task_run_id) is True
+
+
+def test_run_stop_caller_empty_workspace_census_without_bridge_settles(tmp_path: Path) -> None:
+    _store_obj, run, caller = _empty_census_caller(tmp_path, bridge=None)
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is True
+    assert outcome.unconfirmed is False
+    assert outcome.reason == REASON_SETTLED
+    assert outcome.covers == ("workspace_processes",)
+    assert outcome.to_payload()["covers"] == ["workspace_processes"]
+    assert outcome.desktop is None
+
+
+def test_production_caller_empty_registry_settles_cancel(tmp_path: Path, monkeypatch: Any) -> None:
+    _app_factory_stub(monkeypatch)
+
+    def no_socket() -> Path:
+        raise BridgeConfigError("no socket")
+
+    monkeypatch.setattr(http_app, "resolve_socket_path", no_socket)
+    store = TaskRunStore(tmp_path / "runs.db")
+    run = _running_run(store)
+    app = http_app.create_app(
+        task_run_store=store,
+        ui_storage=InMemoryUISessionStorage(),
+        auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+    )
+    caller = app["run_stop_caller"]
+    assert isinstance(caller, RunStopCaller)
+    assert caller.workspace_stop_configured is True
+    assert caller.bridge_configured is False
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is True
+    assert outcome.unconfirmed is False
+    assert outcome.reason == REASON_SETTLED
+    assert outcome.to_payload()["covers"] == ["workspace_processes"]
+    assert store.run_stop_requested(SCOPE.principal_id, run.task_run_id) is True
+
+
+def test_run_stop_caller_bridge_settled_workspace_unconfirmed_stays_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    backend = FakeProcessBackend()
+    store, run, registry, service, _backend, ws = _setup(tmp_path, backend=backend)
+    pid = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid, str)
+    backend.available = False
+    caller = RunStopCaller(
+        _StopBridge(stopped=True, unconfirmed=False),  # type: ignore[arg-type]
+        task_run_store=store,
+        process_registry=registry,
+    )
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    assert outcome.reason == REASON_UNCONFIRMED
+    assert outcome.covers == ("host_bridge_processes", "workspace_processes")
+    assert outcome.desktop == {"stopped": True, "unconfirmed": False}
+    workspace = outcome.to_payload()["workspace_processes"]
+    assert isinstance(workspace, dict)
+    assert workspace["unconfirmed"] is True
+    assert workspace["census_complete"] is True
+    assert workspace["expected_targets"] == [workspace_process_stop_target(pid)]
+    assert backend.processes[pid].state == "running"
+
+
+def test_run_stop_caller_bridge_unconfirmed_workspace_settled_stays_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    backend = FakeProcessBackend()
+    store, run, registry, service, _backend, ws = _setup(tmp_path, backend=backend)
+    pid = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid, str)
+    caller = RunStopCaller(
+        _StopBridge(stopped=False, unconfirmed=True),  # type: ignore[arg-type]
+        task_run_store=store,
+        process_registry=registry,
+    )
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    assert outcome.reason == REASON_UNCONFIRMED
+    assert outcome.desktop == {"stopped": False, "unconfirmed": True}
+    workspace = outcome.to_payload()["workspace_processes"]
+    assert isinstance(workspace, dict)
+    assert workspace["stopped"] is True
+    assert workspace["unconfirmed"] is False
+    assert backend.processes[pid].state == "killed"
