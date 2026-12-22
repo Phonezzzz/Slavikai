@@ -93,6 +93,7 @@ def test_filename_markers_escaped_newline_boundary() -> None:
     # Literal backslash-n between the name and a code fence: the
     # old regex stopped its extension match at the backslash.
     assert _extract_named_file_markers("app.py\\n```python") == ["app.py"]
-    assert _extract_named_file_markers("app.py\\nmore.py") == ["app.py", "more.py"]
+    # A probable whole token stays whole, as with the old regex.
+    assert _extract_named_file_markers("app.py\\nmore.py") == ["app.py\\nmore.py"]
     # A Windows path separator is not an escape boundary.
     assert _extract_named_file_markers(r"src\app.py") == [r"src\app.py"]
