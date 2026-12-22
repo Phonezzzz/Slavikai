@@ -15,6 +15,7 @@ from core.approval_policy import ApprovalRequired
 from core.auto_preset import reject_stored_pause
 from core.decision.session_end import is_session_end_decision
 from core.desktop_policy import (
+    DesktopApprovalCapacityError,
     DesktopApprovalRule,
     DesktopApprovalScope,
     DesktopPolicyStore,
@@ -33,7 +34,7 @@ from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
-from server.http.common.runtime_contract import AgentProtocol
+from server.http.common.runtime_contract import AgentProtocol, ApprovalStoreCapacityError
 from server.http.common.session_end import resolve_session_end
 from server.http.common.workflow_runtime import get_plan_loop_checkpoints
 from server.http.common.workspace_git import (
@@ -90,6 +91,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
+from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import SessionReplacedError, workflow_identity_fields
@@ -884,45 +886,59 @@ async def _complete_ui_decision(
                 "resume_started": started,
             }
 
-        if desktop_scope is not None and choice in {
-            "approve_once",
-            "approve_session",
-            "always_allow",
-            "edit_and_approve",
-        }:
-            await _recheck()
-            if choice == "always_allow":
-                persistent_store: DesktopPolicyStore = request.app["desktop_policy_store"]
-                rule_principal_id = _request_principal_id(request)
-                if rule_principal_id is None:
-                    return {
-                        "ok": False,
-                        "error": "request_principal_missing",
-                        "source_endpoint": source_endpoint,
-                    }
-                persistent_store.add_rule(
-                    DesktopApprovalRule.create(
-                        effect="allow",
-                        scope=desktop_scope,
-                        source="persistent",
-                        description="Approved from Desktop UI",
-                        subject_principal_id=rule_principal_id,
+        try:
+            if desktop_scope is not None and choice in {
+                "approve_once",
+                "approve_session",
+                "always_allow",
+                "edit_and_approve",
+            }:
+                await _recheck()
+                if choice == "always_allow":
+                    persistent_store: DesktopPolicyStore = request.app["desktop_policy_store"]
+                    rule_principal_id = _request_principal_id(request)
+                    if rule_principal_id is None:
+                        return {
+                            "ok": False,
+                            "error": "request_principal_missing",
+                            "source_endpoint": source_endpoint,
+                        }
+                    persistent_store.add_rule(
+                        DesktopApprovalRule.create(
+                            effect="allow",
+                            scope=desktop_scope,
+                            source="persistent",
+                            description="Approved from Desktop UI",
+                            subject_principal_id=rule_principal_id,
+                        )
                     )
-                )
-            else:
-                source: RuleSource = "session" if choice == "approve_session" else "once"
-                await session_store.add_desktop_rule(
-                    _agent_scope(request, session_id),
-                    DesktopApprovalRule.create(
-                        effect="allow",
-                        scope=desktop_scope,
-                        source=source,
-                        description="Approved from Desktop UI",
-                    ),
-                )
-        elif choice == "approve_session" and required_categories:
-            await _recheck()
-            await session_store.approve(_agent_scope(request, session_id), required_categories)
+                else:
+                    source: RuleSource = "session" if choice == "approve_session" else "once"
+                    await session_store.add_desktop_rule(
+                        _agent_scope(request, session_id),
+                        DesktopApprovalRule.create(
+                            effect="allow",
+                            scope=desktop_scope,
+                            source=source,
+                            description="Approved from Desktop UI",
+                        ),
+                    )
+            elif choice == "approve_session" and required_categories:
+                await _recheck()
+                await session_store.approve(_agent_scope(request, session_id), required_categories)
+        except (ApprovalStoreCapacityError, DesktopApprovalCapacityError):
+            increment_metric("request_resource_denials_total", reason="approval_limit")
+            return {
+                "ok": False,
+                "error": "approval_capacity_exceeded",
+                "source_endpoint": source_endpoint,
+            }
+        except ValueError:
+            return {
+                "ok": False,
+                "error": "invalid_desktop_approval_scope",
+                "source_endpoint": source_endpoint,
+            }
         if desktop_scope is not None:
             await _trace_desktop_approval_choice(
                 request,

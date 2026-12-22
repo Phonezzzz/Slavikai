@@ -17,6 +17,21 @@ from llm.capabilities import NativeToolQualification
 from llm.stream_model import StreamEvent
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.http.common.approval_store import (
+    MAX_APPROVAL_SCOPES as MAX_APPROVAL_SCOPES,
+)
+from server.http.common.approval_store import (
+    MAX_SESSION_DESKTOP_RULES_PER_SCOPE as MAX_SESSION_DESKTOP_RULES_PER_SCOPE,
+)
+from server.http.common.approval_store import (
+    MAX_TOTAL_SESSION_DESKTOP_RULES as MAX_TOTAL_SESSION_DESKTOP_RULES,
+)
+from server.http.common.approval_store import (
+    ApprovalStoreCapacityError as ApprovalStoreCapacityError,
+)
+from server.http.common.approval_store import (
+    SessionApprovalStore as SessionApprovalStore,
+)
 from server.http.common.auth import (
     _ensure_session_owned,
     _key_access_for_request,
@@ -40,89 +55,6 @@ from shared.models import JSONValue, LLMMessage, ToolResult
 from shared.task_run import TaskRun
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
-
-
-class SessionApprovalStore:
-    def __init__(self) -> None:
-        self._approved: dict[AgentScope, set[ApprovalCategory]] = {}
-        self._desktop_rules: dict[AgentScope, list[DesktopApprovalRule]] = {}
-        self._lock = asyncio.Lock()
-
-    async def approve(
-        self, scope: AgentScope, categories: set[ApprovalCategory]
-    ) -> set[ApprovalCategory]:
-        async with self._lock:
-            existing = self._approved.get(scope, set())
-            existing.update(categories)
-            self._approved[scope] = existing
-            return set(existing)
-
-    async def revoke(
-        self, scope: AgentScope, categories: set[ApprovalCategory]
-    ) -> set[ApprovalCategory]:
-        async with self._lock:
-            existing = self._approved.get(scope, set())
-            existing.difference_update(categories)
-            return set(existing)
-
-    async def is_approved(self, scope: AgentScope) -> bool:
-        async with self._lock:
-            return bool(self._approved.get(scope))
-
-    async def get_categories(self, scope: AgentScope) -> set[ApprovalCategory]:
-        async with self._lock:
-            return set(self._approved.get(scope, set()))
-
-    async def add_desktop_rule(
-        self,
-        scope: AgentScope,
-        rule: DesktopApprovalRule,
-    ) -> list[DesktopApprovalRule]:
-        if rule.source not in {"once", "session"}:
-            raise ValueError("SessionApprovalStore принимает once/session desktop rules")
-        async with self._lock:
-            rules = list(self._desktop_rules.get(scope, []))
-            rules.append(rule)
-            self._desktop_rules[scope] = rules
-            return list(rules)
-
-    async def get_desktop_rules(self, scope: AgentScope) -> list[DesktopApprovalRule]:
-        async with self._lock:
-            return list(self._desktop_rules.get(scope, []))
-
-    async def remove_desktop_rules(self, scope: AgentScope, rule_ids: set[str]) -> None:
-        if not rule_ids:
-            return
-        async with self._lock:
-            rules = self._desktop_rules.get(scope, [])
-            remaining = [rule for rule in rules if rule.rule_id not in rule_ids]
-            if remaining:
-                self._desktop_rules[scope] = remaining
-            else:
-                self._desktop_rules.pop(scope, None)
-
-    async def clear_desktop_rules(self, scope: AgentScope) -> None:
-        async with self._lock:
-            self._desktop_rules.pop(scope, None)
-
-    async def clear_session(self, scope: AgentScope) -> None:
-        async with self._lock:
-            self._approved.pop(scope, None)
-            self._desktop_rules.pop(scope, None)
-
-    def clear_session_now(self, scope: AgentScope) -> None:
-        """Synchronous drop for the session-prune callback.
-
-        The callback runs under the hub lock while the session is
-        being dropped; deferring the clear to a task would let a
-        session recreated under the same id inherit (or lose) the
-        previous incarnation's approvals depending on scheduling.
-        Every async method above mutates these dicts without an
-        await inside the lock, so a synchronous pop cannot
-        interleave inside one of those critical sections.
-        """
-        self._approved.pop(scope, None)
-        self._desktop_rules.pop(scope, None)
 
 
 class TracerProtocol(Protocol):

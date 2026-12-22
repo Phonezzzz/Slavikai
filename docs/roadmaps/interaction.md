@@ -2675,6 +2675,49 @@ admission — при исчерпанном бюджете первым отве
 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+**Сорок седьмой срез.** Bounded approval stores классом — продолжение
+bounded-класса срезов 43–46 вне `ui/` (#503 не в main). Сессии, folders,
+SSE-подписчики, долгие handler-ы, idempotency и model-revisions были
+ограничены, а хранилища грантов — нет: `SessionApprovalStore` держал
+`_approved` по произвольным scope (admin `approve-session` — pre-grant
+без hub-сессии, drop-callback её никогда не чистит), список session
+desktop rules на scope рос без лимита и дедупа, пустые записи
+approve/revoke оставались; persistent `DesktopPolicyStore` принимал
+правила без лимита и дедупа, description и строки scope без длины,
+файл загружался `read_text` целиком без границы размера и числа
+правил, каждая мутация переписывала файл O(n). Probe до фикса:
+5000 approve-scope удержаны все, 2000 идентичных session rules на
+одном scope, 600 идентичных persistent rules с description 5000 —
+файл 3,28 MB, planted файл 20,25 MB / 2000 правил загружался целиком.
+Теперь гранты — security state с явным отказом без вытеснения живых:
+approval scopes — 4096 (hub-сессии ограничены 1000 суммарно, запас
+на automation pre-grants), session desktop rules — 128 на scope и
+4096 суммарно, точные дубли session-грантов дедуплицируются (once
+остаются различными — single-use), пустые записи не удерживаются и
+revoke до пустоты освобождает слот; persistent rules — 512 суммарно
+и 256 на subject, точный дубль возвращает существующее правило,
+legacy over-cap store читается/обновляется/удаляется, новые гранты
+отказывают до удаления под cap (как folders); текст новых правил
+ограничен (description 500, поля scope 4096, command 8192, actions
+64), загрузка файла ограничена размером 16 MiB и числом правил 4096
+fail-closed как invalid store, не частичная загрузка. Отказы typed:
+`503 approval_capacity_exceeded` (approve-session) и
+`503 desktop_approval_capacity_exceeded` (desktop CRUD), на
+decision/continue/plan-resume путях грант-отказ не продолжает эффект
+молча (typed not-started / continuation unavailable, checkpoint и
+decision сохраняются), невалидный по длине scope — typed
+`invalid_desktop_approval_scope` вместо 500; отказы считаются той же
+bounded метрикой `request_resource_denials_total` с новым reason
+`approval_limit`. `SessionApprovalStore` вынесен в
+`server/http/common/approval_store.py` (re-export из runtime_contract
+сохранён), иначе workflow_runtime ловил цикл импортов. Честный
+остаток: cap на serving instance / один файл store (штатно один),
+legacy правила с длинным текстом живут до редактирования, run locks
+agent provider по-прежнему одна запись на distinct scope за жизнь
+процесса (сознательно, см. agent_provider), workspace-класс среза 66
+заморожен. Claim `deployment.health_readiness` v58 остаётся partial:
+судьба shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

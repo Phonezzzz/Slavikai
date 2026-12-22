@@ -3,6 +3,7 @@ from __future__ import annotations
 from aiohttp import web
 
 from core.desktop_policy import (
+    DesktopApprovalCapacityError,
     DesktopApprovalRule,
     DesktopApprovalScope,
     DesktopPolicyStore,
@@ -13,6 +14,7 @@ from server.http.common.desktop_approval_read_view import project_saved_desktop_
 from server.http.common.json_body import json_object_or_error
 from server.http.common.query_params import parse_enum_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
+from server.metrics import increment_metric
 from shared.identity import principal_subject
 
 
@@ -127,7 +129,15 @@ async def handle_desktop_approval_rule_create(request: web.Request) -> web.Respo
             subject_principal_id=principal_id,
         )
         store: DesktopPolicyStore = request.app["desktop_policy_store"]
-        store.add_rule(rule)
+        rule = store.add_rule(rule)
+    except DesktopApprovalCapacityError:
+        increment_metric("request_resource_denials_total", reason="approval_limit")
+        return error_response(
+            status=503,
+            message="Desktop approval rule capacity exceeded.",
+            error_type="server_error",
+            code="desktop_approval_capacity_exceeded",
+        )
     except (OSError, ValueError) as exc:
         return error_response(
             status=400,

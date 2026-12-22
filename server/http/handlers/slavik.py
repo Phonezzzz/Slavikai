@@ -15,6 +15,7 @@ from server.http.common.auth import (
 )
 from server.http.common.json_body import json_object_or_error
 from server.http.common.responses import error_response, json_response
+from server.http.common.runtime_contract import ApprovalStoreCapacityError
 from server.http_api import (
     _CATEGORY_MAP,
     TraceGroup,
@@ -30,6 +31,7 @@ from server.http_api import (
     _trace_group_owner,
     _trace_log_path,
 )
+from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.ui_hub import UIHub
 from shared.memory_companion_models import FeedbackLabel, FeedbackRating
@@ -358,7 +360,16 @@ async def handle_approve_session(request: web.Request) -> web.Response:
             principal_id=_automation_principal_id(auth_config),
             session_id=session_id.strip(),
         )
-        approved_categories = await session_store.approve(approval_scope, categories)
+        try:
+            approved_categories = await session_store.approve(approval_scope, categories)
+        except ApprovalStoreCapacityError:
+            increment_metric("request_resource_denials_total", reason="approval_limit")
+            return error_response(
+                status=503,
+                message="Approval capacity exceeded.",
+                error_type="server_error",
+                code="approval_capacity_exceeded",
+            )
         # principal_id and the approved categories never enter the
         # log; the session correlation id is the only identifier.
         log_event(

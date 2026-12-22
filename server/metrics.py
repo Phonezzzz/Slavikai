@@ -137,6 +137,7 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
                 "connection_limit",
                 "subscriber_limit",
                 "handler_limit",
+                "approval_limit",
             }
         ),
     },

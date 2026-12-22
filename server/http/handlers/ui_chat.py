@@ -15,7 +15,12 @@ from aiohttp import web
 from core.agent_response import AgentResponse, ResponseFailure, ResponseProduced
 from core.agent_tools import ChatApprovalUnavailable
 from core.approval_policy import ApprovalCategory
-from core.desktop_policy import DesktopApprovalRule, DesktopApprovalScope, DesktopPolicyStore
+from core.desktop_policy import (
+    DesktopApprovalCapacityError,
+    DesktopApprovalRule,
+    DesktopApprovalScope,
+    DesktopPolicyStore,
+)
 from core.response_preferences import ResponsePreferences
 from core.skills.index import SkillIndex
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
@@ -65,6 +70,7 @@ from server.http.common.run_stop import (
 )
 from server.http.common.runtime_contract import (
     AgentProtocol,
+    ApprovalStoreCapacityError,
     RuntimeModelResolverProtocol,
     SessionModelChangedError,
     _require_scoped_provider_access,
@@ -121,6 +127,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
+from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PreferencesStore
 from server.ui_hub import (
@@ -3664,51 +3671,58 @@ async def _handle_ui_approval_continue_impl(
                 if user_auth_choice is None:
                     if desktop_scope is None:
                         return not_started("approval_continuation_unavailable")
-                    created_rule = DesktopApprovalRule.create(
-                        effect="allow",
-                        scope=desktop_scope,
-                        source="persistent"
-                        if choice == "always_allow"
-                        else "session"
-                        if choice == "approve_session"
-                        else "once",
-                        subject_principal_id=principal_id,
-                        description="Approved from Desktop UI",
-                    )
-                    # Rule creation is a grant effect of the
-                    # answered decision: the synchronous stores
-                    # commit atomically with the incarnation
-                    # check under the hub lock, the async session
-                    # store is rechecked around and cleaned up by
-                    # the outer finally on refusal.
-                    if choice == "always_allow":
-                        if expected_incarnation is None:
-                            persistent_store.add_rule(created_rule)
-                        else:
-                            await _bound(
-                                hub.run_if_incarnation_current(
-                                    session_id,
-                                    bound_principal_id,
-                                    expected_incarnation,
-                                    lambda: persistent_store.add_rule(created_rule),
+                    try:
+                        created_rule = DesktopApprovalRule.create(
+                            effect="allow",
+                            scope=desktop_scope,
+                            source="persistent"
+                            if choice == "always_allow"
+                            else "session"
+                            if choice == "approve_session"
+                            else "once",
+                            subject_principal_id=principal_id,
+                            description="Approved from Desktop UI",
+                        )
+                        # Rule creation is a grant effect of the
+                        # answered decision: the synchronous stores
+                        # commit atomically with the incarnation
+                        # check under the hub lock, the async session
+                        # store is rechecked around and cleaned up by
+                        # the outer finally on refusal.
+                        if choice == "always_allow":
+                            if expected_incarnation is None:
+                                persistent_store.add_rule(created_rule)
+                            else:
+                                await _bound(
+                                    hub.run_if_incarnation_current(
+                                        session_id,
+                                        bound_principal_id,
+                                        expected_incarnation,
+                                        lambda: persistent_store.add_rule(created_rule),
+                                    )
                                 )
-                            )
-                    elif choice == "approve_once":
-                        if expected_incarnation is None:
-                            agent.add_chat_approval_rule(identity, created_rule)
-                        else:
-                            await _bound(
-                                hub.run_if_incarnation_current(
-                                    session_id,
-                                    bound_principal_id,
-                                    expected_incarnation,
-                                    lambda: agent.add_chat_approval_rule(identity, created_rule),
+                        elif choice == "approve_once":
+                            if expected_incarnation is None:
+                                agent.add_chat_approval_rule(identity, created_rule)
+                            else:
+                                await _bound(
+                                    hub.run_if_incarnation_current(
+                                        session_id,
+                                        bound_principal_id,
+                                        expected_incarnation,
+                                        lambda: agent.add_chat_approval_rule(
+                                            identity, created_rule
+                                        ),
+                                    )
                                 )
-                            )
-                    else:
-                        await _recheck()
-                        await session_store.add_desktop_rule(scope, created_rule)
-                        await _recheck()
+                        else:
+                            await _recheck()
+                            await session_store.add_desktop_rule(scope, created_rule)
+                            await _recheck()
+                    except (ApprovalStoreCapacityError, DesktopApprovalCapacityError):
+                        raise
+                    except ValueError:
+                        return not_started("invalid_desktop_approval_scope")
                 # E02-T04 rework: актуальные Desktop rules перечитываются перед
                 # любым продолжением, включая «Готово»/retry ручного входа:
                 # явные ask/deny, добавленные во время паузы, действуют.
@@ -3984,6 +3998,9 @@ async def _handle_ui_approval_continue_impl(
                 if added_categories and not started:
                     categories = await session_store.revoke(scope, added_categories)
                     agent.set_session_context(session_id, categories)
+    except (ApprovalStoreCapacityError, DesktopApprovalCapacityError):
+        increment_metric("request_resource_denials_total", reason="approval_limit")
+        return not_started("approval_capacity_exceeded")
     finally:
         try:
             if created_rule is not None and not started:

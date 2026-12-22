@@ -45,6 +45,7 @@ from llm.brain_base import Brain
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.http.common.approval_store import ApprovalStoreCapacityError
 from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
@@ -53,6 +54,7 @@ from server.http.common.key_delegation import (
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.ui_settings import _provider_key_handle, _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
+from server.metrics import increment_metric
 from server.observability import log_event
 from server.principal_storage import (
     is_foreign_principal_workspace,
@@ -1307,6 +1309,9 @@ async def run_plan_runner(
                         # Новая пауза создала новый чекпоинт; старый consumed.
                         loop_checkpoints.take(resume_checkpoint_id)
                         raise
+                    except ApprovalStoreCapacityError:
+                        increment_metric("request_resource_denials_total", reason="approval_limit")
+                        return False
                     except PlanLoopContinuationUnavailable:
                         # Валидация не прошла до любого эффекта: чекпоинт
                         # остаётся, decision остаётся pending — отменить

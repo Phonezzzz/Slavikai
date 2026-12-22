@@ -20,6 +20,81 @@ RuleSource = Literal["builtin", "once", "session", "persistent"]
 DEFAULT_DESKTOP_POLICY_PATH = Path(".run/desktop_approvals.json")
 logger = logging.getLogger("SlavikAI.DesktopPolicy")
 
+# Bounded approval stores (E08 slice 72): grants are security
+# state, so capacity refusal is explicit and never evicts a live
+# grant. The caps are generous for a closed owner/member group
+# (folder/session caps are 200/1000); a legacy store above the
+# add cap still lists, updates and deletes, and only new grants
+# refuse until deletions bring it back under the cap. The load
+# bounds are a separate sanity ceiling: a planted or corrupt
+# oversized file is an invalid store, never a partial load.
+MAX_PERSISTENT_DESKTOP_RULES = 512
+MAX_PERSISTENT_DESKTOP_RULES_PER_SUBJECT = 256
+MAX_DESKTOP_POLICY_LOAD_RULES = 4096
+MAX_DESKTOP_POLICY_LOAD_BYTES = 16 * 1024 * 1024
+MAX_DESKTOP_RULE_DESCRIPTION_CHARS = 500
+MAX_DESKTOP_SCOPE_FIELD_CHARS = 4096
+MAX_DESKTOP_SCOPE_COMMAND_CHARS = 8192
+MAX_DESKTOP_SCOPE_ACTIONS = 64
+
+
+class DesktopApprovalCapacityError(ValueError):
+    """A new persistent desktop grant would exceed its budget."""
+
+
+def _validate_rule_text(rule: DesktopApprovalRule) -> None:
+    """Bound the free-text fields of a newly written rule.
+
+    Load deliberately does not apply this: a legacy rule with a
+    longer description keeps working (the load size/count bounds
+    cap the total), it just cannot be newly created or edited
+    into that shape.
+    """
+    if len(rule.description) > MAX_DESKTOP_RULE_DESCRIPTION_CHARS:
+        raise ValueError(
+            f"description должен быть не длиннее {MAX_DESKTOP_RULE_DESCRIPTION_CHARS} символов"
+        )
+    scope = rule.scope
+    fields = (
+        scope.tool,
+        scope.action,
+        scope.target_pattern,
+        scope.command_class,
+        scope.risk_class,
+        scope.execution_target,
+        scope.origin_pattern,
+        scope.run_id,
+        rule.subject_principal_id,
+    )
+    if any(value is not None and len(value) > MAX_DESKTOP_SCOPE_FIELD_CHARS for value in fields):
+        raise ValueError(
+            f"scope fields должны быть не длиннее {MAX_DESKTOP_SCOPE_FIELD_CHARS} символов"
+        )
+    if (
+        scope.command_exact is not None
+        and len(scope.command_exact) > MAX_DESKTOP_SCOPE_COMMAND_CHARS
+    ):
+        raise ValueError(
+            f"scope.command_exact должен быть не длиннее {MAX_DESKTOP_SCOPE_COMMAND_CHARS} символов"
+        )
+    if scope.actions is not None and (
+        len(scope.actions) > MAX_DESKTOP_SCOPE_ACTIONS
+        or any(len(item) > MAX_DESKTOP_SCOPE_FIELD_CHARS for item in scope.actions)
+    ):
+        raise ValueError(
+            f"scope.actions должен содержать не более {MAX_DESKTOP_SCOPE_ACTIONS} операций"
+        )
+
+
+def same_desktop_grant(left: DesktopApprovalRule, right: DesktopApprovalRule) -> bool:
+    return (
+        left.effect == right.effect
+        and left.scope == right.scope
+        and left.source == right.source
+        and left.description == right.description
+        and left.subject_principal_id == right.subject_principal_id
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class DesktopAction:
@@ -212,7 +287,7 @@ class DesktopApprovalRule:
         description: str = "",
         subject_principal_id: str = "legacy",
     ) -> DesktopApprovalRule:
-        return cls(
+        rule = cls(
             rule_id=f"desktop-rule-{uuid.uuid4().hex}",
             effect=effect,
             scope=scope,
@@ -221,6 +296,8 @@ class DesktopApprovalRule:
             description=description.strip(),
             subject_principal_id=subject_principal_id.strip() or "legacy",
         )
+        _validate_rule_text(rule)
+        return rule
 
     @classmethod
     def from_dict(cls, raw: object) -> DesktopApprovalRule:
@@ -388,6 +465,10 @@ class DesktopPolicyStore:
         *,
         legacy_subject_principal_id: str = "legacy",
         read_only: bool = False,
+        max_rules: int = MAX_PERSISTENT_DESKTOP_RULES,
+        max_rules_per_subject: int = MAX_PERSISTENT_DESKTOP_RULES_PER_SUBJECT,
+        max_load_bytes: int = MAX_DESKTOP_POLICY_LOAD_BYTES,
+        max_load_rules: int = MAX_DESKTOP_POLICY_LOAD_RULES,
     ) -> None:
         self.path = (path or DEFAULT_DESKTOP_POLICY_PATH).expanduser().resolve()
         normalized_subject = legacy_subject_principal_id.strip()
@@ -396,6 +477,18 @@ class DesktopPolicyStore:
         # subjects in memory only and never rewrite the restored
         # approvals file; writes fail closed.
         self._read_only = read_only
+        self._max_rules = max_rules if max_rules > 0 else MAX_PERSISTENT_DESKTOP_RULES
+        self._max_rules_per_subject = (
+            max_rules_per_subject
+            if max_rules_per_subject > 0
+            else MAX_PERSISTENT_DESKTOP_RULES_PER_SUBJECT
+        )
+        self._max_load_bytes = (
+            max_load_bytes if max_load_bytes > 0 else MAX_DESKTOP_POLICY_LOAD_BYTES
+        )
+        self._max_load_rules = (
+            max_load_rules if max_load_rules > 0 else MAX_DESKTOP_POLICY_LOAD_RULES
+        )
         self._lock = threading.Lock()
         self._load_errors: list[str] = []
 
@@ -433,10 +526,19 @@ class DesktopPolicyStore:
         if rule.source != "persistent":
             raise ValueError("DesktopPolicyStore принимает только persistent rules")
         _validate_persistent_rule(rule)
+        _validate_rule_text(rule)
         with self._lock:
             rules = self._load_locked()
             if any(item.rule_id == rule.rule_id for item in rules):
                 raise ValueError("rule_id уже существует")
+            for item in rules:
+                if same_desktop_grant(item, rule):
+                    return item
+            subject_rules = sum(
+                1 for item in rules if item.subject_principal_id == rule.subject_principal_id
+            )
+            if len(rules) >= self._max_rules or subject_rules >= self._max_rules_per_subject:
+                raise DesktopApprovalCapacityError("desktop approval rule capacity exceeded")
             rules.append(rule)
             self._write_locked(rules)
         return rule
@@ -466,6 +568,8 @@ class DesktopPolicyStore:
                     ),
                 )
                 _validate_persistent_rule(updated)
+                if description is not None or scope is not None:
+                    _validate_rule_text(updated)
                 next_rules.append(updated)
             if updated is not None:
                 self._write_locked(next_rules)
@@ -498,6 +602,9 @@ class DesktopPolicyStore:
         if not self.path.exists():
             return []
         try:
+            if self.path.stat().st_size > self._max_load_bytes:
+                self._load_errors.append("store invalid: file too large")
+                raise ValueError("Desktop approval store file too large")
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             self._load_errors.append(f"store invalid: {exc}")
@@ -505,6 +612,9 @@ class DesktopPolicyStore:
         if not isinstance(raw, list):
             self._load_errors.append("store invalid: expected JSON array")
             raise ValueError("Desktop approval store должен содержать JSON-массив")
+        if len(raw) > self._max_load_rules:
+            self._load_errors.append("store invalid: too many rules")
+            raise ValueError("Desktop approval store contains too many rules")
         rules: list[DesktopApprovalRule] = []
         migrated = False
         for index, item in enumerate(raw):
