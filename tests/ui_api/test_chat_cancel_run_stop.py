@@ -707,12 +707,12 @@ def test_stop_payload_is_scoped_to_bridge_resources() -> None:
     payload = interpret_stop_result(
         DESKTOP_RUN_ID, _stop_result(stopped=True, unconfirmed=False)
     ).to_payload()
-    assert payload["covers"] == "host_bridge_processes"
+    assert payload["covers"] == ["host_bridge_processes"]
     assert payload["settled"] is True
     assert "run_settled" not in payload
 
     idle = not_attempted(None, REASON_NO_BOUND_RUN).to_payload()
-    assert idle["covers"] == "host_bridge_processes"
+    assert idle["covers"] == ["host_bridge_processes"]
 
 
 def test_cancel_outcome_helpers_are_consistent() -> None:

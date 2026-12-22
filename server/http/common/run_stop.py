@@ -11,10 +11,15 @@ This module adds the caller. It keeps the daemon's own fields
 verbatim and never turns a timeout, a refusal or an absent record
 into a success:
 
-- ``settled`` is True only for a CONFIRMED stop (``desktop.stopped``
-  is True and no ``unconfirmed`` flag) — the same rule the daemon
-  applies, and TD 2026-12-12 variant B: TTL expiry is retention, not
-  proof of death.
+- ``covers`` names every scope the settlement speaks about:
+  ``host_bridge_processes`` for the Host Bridge trees and
+  ``workspace_processes`` for the durable workspace-process registry.
+- ``settled`` is True only when every configured scope is confirmed:
+  the bridge part (when a bridge is configured) must be a CONFIRMED
+  stop (``desktop.stopped`` is True and no ``unconfirmed`` flag) and
+  the workspace part must have every census target confirmed. A
+  complete empty workspace census (no workspace processes exist) has
+  nothing to stop and does not make the outcome unconfirmed.
 - a refusal, an unknown outcome (lost answer) and a malformed result
   are all unconfirmed; ``reason`` says which one it was.
 - when no bridge is configured, or the run has no desktop identity,
@@ -59,8 +64,11 @@ REASON_NOT_CONFIGURED = "bridge_not_configured"
 # DesktopRuntime reports their cleanup separately
 # (DesktopRunOutcome.cleanup_failure). A bridge-scoped confirmation
 # is therefore never a Run-level one: never announce ``true`` for the
-# whole Run.
-STOP_SCOPE = "host_bridge_processes"
+# whole Run. Since E04-T05 slice 3 the caller also settles durable
+# workspace processes; ``covers`` lists every scope of the outcome.
+BRIDGE_STOP_SCOPE = "host_bridge_processes"
+WORKSPACE_STOP_SCOPE = "workspace_processes"
+STOP_SCOPE = BRIDGE_STOP_SCOPE
 
 # Machine-only transport error code: the exception text (socket
 # path, daemon message) is neither published nor logged -- only
@@ -100,14 +108,19 @@ _UNKNOWN_OUTCOME_CODES = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class RunStopOutcome:
-    """Typed settlement of the bridge part of one Run STOP.
+    """Typed settlement of one Run STOP across its configured scopes.
 
-    ``settled`` is scoped to ``host_bridge_processes``: it says the
-    Host Bridge confirmed every process tree IT owns for this run is
-    gone. It is not proof that the whole Run stopped — locally
-    launched Desktop processes are out of the bridge's sight, and
-    their cleanup is reported by ``DesktopRunOutcome.cleanup_failure``
-    in the run's own response, not here.
+    ``covers`` lists the scopes this outcome speaks about:
+    ``host_bridge_processes`` (Host Bridge trees) and/or
+    ``workspace_processes`` (durable workspace-process registry).
+    ``settled`` is True only when every configured scope is confirmed:
+    the bridge confirmed every tree it owns (when configured) and every
+    workspace-process census target is confirmed. A complete empty
+    workspace census has no targets to stop and never turns a confirmed
+    bridge result unconfirmed. It is still not proof that the whole Run
+    stopped — locally launched Desktop processes are out of the
+    bridge's sight, and their cleanup is reported by
+    ``DesktopRunOutcome.cleanup_failure`` in the run's own response.
     """
 
     run_id: str | None
@@ -122,11 +135,12 @@ class RunStopOutcome:
     # Durable workspace-process STOP settlement (UnifiedStop over TaskRunStore
     # and WorkspaceProcessRegistry); None when no registry/store is wired.
     workspace_processes: dict[str, JSONValue] | None = None
+    covers: tuple[str, ...] = (BRIDGE_STOP_SCOPE,)
 
     def to_payload(self) -> dict[str, JSONValue]:
         return {
             "run_id": self.run_id,
-            "covers": STOP_SCOPE,
+            "covers": list(self.covers),
             "attempted": self.attempted,
             "settled": self.settled,
             "unconfirmed": self.unconfirmed,
@@ -141,7 +155,12 @@ class RunStopOutcome:
         }
 
 
-def not_attempted(run_id: str | None, reason: str) -> RunStopOutcome:
+def not_attempted(
+    run_id: str | None,
+    reason: str,
+    *,
+    covers: tuple[str, ...] = (BRIDGE_STOP_SCOPE,),
+) -> RunStopOutcome:
     """No STOP was sent: nothing is claimed about the run's trees."""
     return RunStopOutcome(
         run_id=run_id,
@@ -149,6 +168,7 @@ def not_attempted(run_id: str | None, reason: str) -> RunStopOutcome:
         settled=False,
         unconfirmed=False,
         reason=reason,
+        covers=covers,
     )
 
 
@@ -195,6 +215,7 @@ def interpret_stop_result(
         desktop=desktop,
         effect_seq=effect_seq,
         effect_outcome=effect_outcome,
+        covers=(BRIDGE_STOP_SCOPE,),
     )
 
 
@@ -279,10 +300,19 @@ class RunStopCaller:
     def workspace_stop_configured(self) -> bool:
         return self._task_run_store is not None and self._process_registry is not None
 
+    def _configured_covers(self) -> tuple[str, ...]:
+        scopes: list[str] = []
+        if self._bridge is not None:
+            scopes.append(BRIDGE_STOP_SCOPE)
+        if self.workspace_stop_configured:
+            scopes.append(WORKSPACE_STOP_SCOPE)
+        return tuple(scopes)
+
     async def stop(self, *, principal_id: str | None, run_id: str | None) -> RunStopOutcome:
         """Stop the run's host and workspace processes; never raises."""
+        covers = self._configured_covers()
         if not isinstance(run_id, str) or not run_id:
-            return not_attempted(None, REASON_NO_BOUND_RUN)
+            return not_attempted(None, REASON_NO_BOUND_RUN, covers=covers)
         workspace_payload, workspace_settled, workspace_unconfirmed = await self._stop_workspace(
             principal_id, run_id
         )
@@ -291,7 +321,7 @@ class RunStopCaller:
             bridge_outcome = await self._stop_bridge(principal_id, run_id)
         if bridge_outcome is None:
             if workspace_payload is None:
-                return not_attempted(run_id, REASON_NOT_CONFIGURED)
+                return not_attempted(run_id, REASON_NOT_CONFIGURED, covers=covers)
             return RunStopOutcome(
                 run_id=run_id,
                 attempted=True,
@@ -299,6 +329,7 @@ class RunStopCaller:
                 unconfirmed=workspace_unconfirmed,
                 reason=REASON_SETTLED if workspace_settled else REASON_UNCONFIRMED,
                 workspace_processes=workspace_payload,
+                covers=covers,
             )
         if workspace_payload is None:
             return bridge_outcome
@@ -321,6 +352,7 @@ class RunStopCaller:
             effect_seq=bridge_outcome.effect_seq,
             effect_outcome=bridge_outcome.effect_outcome,
             workspace_processes=workspace_payload,
+            covers=covers,
         )
 
     async def _stop_workspace(
@@ -337,6 +369,7 @@ class RunStopCaller:
                     "reason_code": "principal_missing",
                     "expected_targets": [],
                     "targets": [],
+                    "census_complete": False,
                 },
                 False,
                 True,
@@ -368,11 +401,23 @@ class RunStopCaller:
                     "error_type": type(exc).__name__,
                     "expected_targets": [],
                     "targets": [],
+                    "census_complete": False,
                 }
             payload = result.to_payload()
             return cast(dict[str, JSONValue], payload)
 
         payload = await asyncio.to_thread(_run)
+        # A complete census with no targets has no workspace process to stop:
+        # the durable fence is written, and it must not turn a confirmed STOP
+        # unconfirmed. An unread census or a real pending target stays
+        # unconfirmed (census_complete is False or a target is not confirmed).
+        empty_complete_census = (
+            payload.get("census_complete") is True
+            and payload.get("expected_targets") == []
+            and payload.get("targets") == []
+        )
+        if empty_complete_census:
+            return payload, True, False
         settled = payload.get("stopped") is True and payload.get("unconfirmed") is False
         return payload, settled, not settled
 

@@ -278,7 +278,9 @@ decision-ветка cancel отдаёт typed `attempted: false` и прежни
 fail-closed (absent/not_attempted/settled/unconfirmed/unknown): при
 unconfirmed/unknown генерация считается остановленной, но статус прямо
 говорит, что остановка процессов на компьютере не подтверждена. Scope
-факта — только процессы Host Bridge (`covers: host_bridge_processes`).
+факта перечисляет области в `covers`: процессы Host Bridge
+(`host_bridge_processes`) и/или workspace-процессы (`workspace_processes`);
+локальные Desktop-процессы вне bridge по-прежнему не покрыты.
 Факт несёт `stream_id` остановленной генерации, и локальное
 предупреждение привязано к нему: наблюдение действительно следующего
 стрима (в том числе plain Ask из другой вкладки, когда claim не
