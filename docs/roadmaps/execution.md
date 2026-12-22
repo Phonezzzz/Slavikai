@@ -132,13 +132,22 @@ SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверк
 четырёх инструментов через `ToolRequest.capture`. Тесты:
 `tests/test_workspace_process_tools.py`. Статус E04-T05 остаётся `partial`.
 
-**Остаток.** Создание реестра процессов и передача его в `Agent`/фабрику
-сервера не входят в срез, поэтому в production все четыре инструмента пока
-отвечают «реестр недоступен»; реальный backend E04-T03/workspace execution
-(Podman PID/start ticks/cgroup, ротация логов на engine), серверная проводка
-`RunStopCaller`/Interaction и worker к STOP, удержание staging slot на lifetime,
-timeout/reaper/orphan cleanup и полная приёмка E04-T05; реальный Podman restart
-не проверялся.
+**Третий срез (ветка `pr-execution-e04-t05-registry-wiring`, база `527e3d81`).**
+`create_app` создаёт один `WorkspaceProcessRegistry` в композиционном корне и
+передаёт его с `run_stop_store` в scoped `Agent`; `RunStopCaller` получает
+store и реестр через швы приложения и выполняет `stop_workspace_processes` в
+рабочем потоке (дублирующий durable fence, только свои процессы пары
+principal/run). Production backend по умолчанию — честно недоступный
+`UnavailableWorkspaceProcessBackend`: реестр есть, инструменты отвечают
+`process_unavailable`, а не `workspace_process_registry_unavailable`; статический
+Agent без реестра сохраняет `workspace_process_registry_unavailable`. Тесты:
+`tests/test_workspace_process_tools.py`. Статус E04-T05 остаётся `partial`.
+
+**Остаток.** Реальный backend E04-T03/workspace execution (Podman PID/start
+ticks/cgroup, ротация логов на engine), удержание staging slot на lifetime,
+timeout/reaper/orphan cleanup, проводка не-desktop captured Run к STOP-fence и
+полная приёмка E04-T05; реальный Podman restart не проверялся и live не
+заявляется.
 
 **Пакет.** `docs/refinement/E04-T05.md`.
 

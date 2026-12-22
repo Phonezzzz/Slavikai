@@ -29,12 +29,18 @@ from core.run_state_stop import (
 )
 from core.workspace_process_registry import (
     LogStream,
+    ProcessBackendUnavailable,
     ProcessCaller,
     ProcessInvalidRequest,
+    ProcessKillResult,
     ProcessLogFragment,
+    ProcessLogTail,
     ProcessPoll,
+    ProcessProbe,
     ProcessRecord,
     ProcessRegistryError,
+    ProcessSpawned,
+    ProcessSpawnRequest,
     ProcessSpawnUnconfirmed,
     WorkspaceProcessRegistry,
 )
@@ -64,6 +70,33 @@ class ProcessRunBindingError(ProcessSpawnUnconfirmed):
     """
 
     code = "process_run_binding_failed"
+
+
+class UnavailableWorkspaceProcessBackend:
+    """Fail-closed backend used until a qualified rootless adapter exists.
+
+    The production registry is wired in the server composition root, but no
+    real Podman/workspace process backend adapter exists yet. This backend
+    reports unavailable and refuses every call with a typed error, so the
+    registry is present while no process can be launched or changed.
+    """
+
+    name = "unavailable"
+
+    def is_available(self) -> bool:
+        return False
+
+    def spawn(self, request: ProcessSpawnRequest) -> ProcessSpawned:
+        raise ProcessBackendUnavailable("process backend is unavailable")
+
+    def probe(self, record: ProcessRecord) -> ProcessProbe:
+        raise ProcessBackendUnavailable("process backend is unavailable")
+
+    def kill(self, record: ProcessRecord) -> ProcessKillResult:
+        raise ProcessBackendUnavailable("process backend is unavailable")
+
+    def log_tail(self, record: ProcessRecord, stream: LogStream) -> ProcessLogTail:
+        raise ProcessBackendUnavailable("process backend is unavailable")
 
 
 @runtime_checkable

@@ -97,7 +97,9 @@ EVENT_CODES = frozenset(
         "workflow.plan_publication_failed",
         "workflow.sync_drain_failed",
         "workspace.execution_unavailable",
+        "workspace.process_registry_unavailable",
         "workspace.tree_truncated",
+        "workspace_process.stop_failed",
     }
 )
 

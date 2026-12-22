@@ -28,11 +28,15 @@ mutation (E03-T08) and a lost answer is recorded as ``unknown``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import cast
 
 from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN
+from core.run_state_stop import RunStopError, stop_fence_for
+from core.workspace_process_registry import WorkspaceProcessRegistry
+from core.workspace_process_service import stop_workspace_processes
 from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_PROCESS_STOP, ERROR_BRIDGE_ERROR
 from server.bridge_client import BridgeClient
@@ -115,6 +119,9 @@ class RunStopOutcome:
     error: str | None = None
     effect_seq: int | None = None
     effect_outcome: str | None = None
+    # Durable workspace-process STOP settlement (UnifiedStop over TaskRunStore
+    # and WorkspaceProcessRegistry); None when no registry/store is wired.
+    workspace_processes: dict[str, JSONValue] | None = None
 
     def to_payload(self) -> dict[str, JSONValue]:
         return {
@@ -128,6 +135,9 @@ class RunStopOutcome:
             "error": self.error,
             "effect_seq": self.effect_seq,
             "effect_outcome": self.effect_outcome,
+            "workspace_processes": (
+                dict(self.workspace_processes) if self.workspace_processes is not None else None
+            ),
         }
 
 
@@ -237,17 +247,140 @@ def _log_stop_failed(run_id: str | None, *, reason_code: str) -> None:
 
 
 class RunStopCaller:
-    """Calls ``host.process.stop`` for one ``(principal, run)`` pair."""
+    """Stops one ``(principal, run)`` pair: host bridge and workspace processes.
 
-    def __init__(self, bridge: BridgeClient) -> None:
+    The durable TaskRunStore and the single server WorkspaceProcessRegistry
+    are passed from the application seams (``app["task_run_store"]`` and
+    ``app["workspace_process_registry"]``), never from module-level state.
+    Queue-free workspace enumeration and kill run in a worker thread, so the
+    HTTP event loop is not blocked.
+    """
+
+    def __init__(
+        self,
+        bridge: BridgeClient | None,
+        *,
+        task_run_store: object | None = None,
+        process_registry: WorkspaceProcessRegistry | None = None,
+    ) -> None:
+        if process_registry is not None and not isinstance(
+            process_registry, WorkspaceProcessRegistry
+        ):
+            raise TypeError("process_registry must be a WorkspaceProcessRegistry")
         self._bridge = bridge
+        self._task_run_store = task_run_store
+        self._process_registry = process_registry
+
+    @property
+    def bridge_configured(self) -> bool:
+        return self._bridge is not None
+
+    @property
+    def workspace_stop_configured(self) -> bool:
+        return self._task_run_store is not None and self._process_registry is not None
 
     async def stop(self, *, principal_id: str | None, run_id: str | None) -> RunStopOutcome:
-        """Stop the run's host processes; never raises."""
+        """Stop the run's host and workspace processes; never raises."""
         if not isinstance(run_id, str) or not run_id:
             return not_attempted(None, REASON_NO_BOUND_RUN)
+        workspace_payload, workspace_settled, workspace_unconfirmed = await self._stop_workspace(
+            principal_id, run_id
+        )
+        bridge_outcome: RunStopOutcome | None = None
+        if self._bridge is not None:
+            bridge_outcome = await self._stop_bridge(principal_id, run_id)
+        if bridge_outcome is None:
+            if workspace_payload is None:
+                return not_attempted(run_id, REASON_NOT_CONFIGURED)
+            return RunStopOutcome(
+                run_id=run_id,
+                attempted=True,
+                settled=workspace_settled,
+                unconfirmed=workspace_unconfirmed,
+                reason=REASON_SETTLED if workspace_settled else REASON_UNCONFIRMED,
+                workspace_processes=workspace_payload,
+            )
+        if workspace_payload is None:
+            return bridge_outcome
+        settled = bridge_outcome.settled and workspace_settled
+        unconfirmed = not settled
+        if bridge_outcome.unconfirmed:
+            reason = bridge_outcome.reason
+        elif not workspace_settled:
+            reason = REASON_UNCONFIRMED
+        else:
+            reason = REASON_SETTLED
+        return RunStopOutcome(
+            run_id=run_id,
+            attempted=True,
+            settled=settled,
+            unconfirmed=unconfirmed,
+            reason=reason,
+            desktop=bridge_outcome.desktop,
+            error=bridge_outcome.error,
+            effect_seq=bridge_outcome.effect_seq,
+            effect_outcome=bridge_outcome.effect_outcome,
+            workspace_processes=workspace_payload,
+        )
+
+    async def _stop_workspace(
+        self, principal_id: str | None, run_id: str
+    ) -> tuple[dict[str, JSONValue] | None, bool, bool]:
+        if not self.workspace_stop_configured:
+            return None, False, False
+        if not isinstance(principal_id, str) or not principal_id:
+            return (
+                {
+                    "requested": False,
+                    "stopped": False,
+                    "unconfirmed": True,
+                    "reason_code": "principal_missing",
+                    "expected_targets": [],
+                    "targets": [],
+                },
+                False,
+                True,
+            )
+        registry = cast(WorkspaceProcessRegistry, self._process_registry)
+
+        def _run() -> dict[str, JSONValue]:
+            try:
+                fence = stop_fence_for(self._task_run_store)
+                if fence is None:
+                    raise RunStopError("run_stop_store_missing")
+                result = stop_workspace_processes(fence, registry, principal_id, run_id)
+            except Exception as exc:  # noqa: BLE001 - an unreadable STOP is unconfirmed
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "workspace_process.stop_failed",
+                    "Workspace process STOP failed",
+                    component="run_stop",
+                    state="unconfirmed",
+                    reason_code="workspace_stop_failed",
+                    **correlation_fields(run_id=run_id),
+                )
+                return {
+                    "requested": False,
+                    "stopped": False,
+                    "unconfirmed": True,
+                    "reason_code": "workspace_stop_failed",
+                    "error_type": type(exc).__name__,
+                    "expected_targets": [],
+                    "targets": [],
+                }
+            payload = result.to_payload()
+            return cast(dict[str, JSONValue], payload)
+
+        payload = await asyncio.to_thread(_run)
+        settled = payload.get("stopped") is True and payload.get("unconfirmed") is False
+        return payload, settled, not settled
+
+    async def _stop_bridge(self, principal_id: str | None, run_id: str) -> RunStopOutcome:
+        bridge = self._bridge
+        assert bridge is not None
         try:
-            call = await self._bridge.acall(
+            call = await bridge.acall(
                 CAPABILITY_PROCESS_STOP,
                 principal_id=principal_id,
                 run_id=run_id,

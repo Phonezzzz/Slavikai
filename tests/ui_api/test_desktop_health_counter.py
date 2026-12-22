@@ -303,7 +303,11 @@ def test_server_starts_without_a_bridge_socket(monkeypatch) -> None:
         await client.start_server()
         try:
             assert app["desktop_health_reader"] is None
-            assert app["run_stop_caller"] is None
+            # Slice E04-T05/3: STOP caller exists for workspace processes
+            # even without a host-bridge socket, but the bridge is absent.
+            caller = app["run_stop_caller"]
+            assert caller is not None
+            assert caller.bridge_configured is False
             payload = await (await client.get("/healthz")).json()
             assert payload["status"] in {"ok", "degraded"}
         finally:
