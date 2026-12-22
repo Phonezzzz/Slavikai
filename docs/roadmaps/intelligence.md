@@ -804,6 +804,13 @@ xAI chat+Responses/local) в `ProviderRequestError`
 (`unknown_sent`, `retryable=False`, статус сохранён); parse/oversize
 `ValueError` проходит без изменений. Claims не повышены, AC-15
 открыт за Owner.
+Slice 130 (2026-12-22): остаток review Slice 129 тем же контрактом —
+пустое 200-тело больше не маскируется unknown outcome (requests
+`JSONDecodeError` одновременно `ValueError`, parse/oversize проходит
+раньше transport-обёртки), а unknown после admission-retry несёт
+реальный счётчик dispatch в `attempts` вместо заниженной единицы
+(`request_with_retry` несёт счётчик на response до parse-границы).
+Claims не повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

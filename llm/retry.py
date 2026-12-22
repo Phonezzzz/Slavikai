@@ -395,17 +395,28 @@ def response_json_or_unknown(response: requests.Response, *, provider: str) -> A
     is an unknown outcome, never a retryable network error — the
     raw exception alone would classify e.g. a mid-body SSLError as
     ``not_sent`` and invite a duplicate generation. Parse/oversize
-    ``ValueError`` passes through unchanged (typed at callers).
+    ``ValueError`` passes through unchanged (typed at callers),
+    including an empty body, whose requests ``JSONDecodeError``
+    is a ``ValueError`` as well as a ``RequestException``.
     """
     try:
         return response_json_strict(response)
+    except ValueError:
+        # Parse/oversize, including an empty body: requests'
+        # JSONDecodeError is both a RequestException and a
+        # ValueError, and a body that arrived whole but does not
+        # parse is a malformed payload, not an unknown outcome.
+        raise
     except requests.RequestException as exc:
+        attempts = getattr(response, "_dispatch_attempts", 1)
+        if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+            attempts = 1
         raise ProviderRequestError(
             provider=provider,
             kind="timeout" if isinstance(exc, requests.Timeout) else "network",
             status_code=getattr(response, "status_code", None),
             retryable=False,
-            attempts=1,
+            attempts=attempts,
             dispatch_state="unknown_sent",
         ) from exc
 
@@ -429,7 +440,11 @@ def request_with_retry(
     policy: RetryPolicy | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> requests.Response:
+    dispatches = 0
+
     def checked_request() -> requests.Response:
+        nonlocal dispatches
+        dispatches += 1
         response = operation()
         try:
             # Status classification precedes any body read: sync
@@ -441,6 +456,13 @@ def request_with_retry(
         except requests.HTTPError:
             response.close()
             raise
+        # Carry the real dispatch count to the body-parse boundary:
+        # an unknown outcome after admission retries must not
+        # report attempts=1.
+        try:
+            response._dispatch_attempts = dispatches  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
         return response
 
     return (policy or RetryPolicy()).run(

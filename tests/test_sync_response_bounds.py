@@ -262,3 +262,44 @@ def test_deepseek_mid_body_tls_failure_raises_provider_unknown(monkeypatch) -> N
     with pytest.raises(ProviderRequestError) as exc_info:
         brain.generate([LLMMessage(role="user", content="ping")])
     assert exc_info.value.outcome_unknown is True
+
+
+def test_empty_body_is_parse_error_not_unknown_outcome() -> None:
+    from llm.retry import ProviderRequestError, response_json_or_unknown
+
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b""
+    with pytest.raises(ValueError) as exc_info:
+        response_json_or_unknown(response, provider="deepseek")
+    assert not isinstance(exc_info.value, ProviderRequestError)
+
+
+def test_unknown_outcome_reports_real_dispatch_attempts() -> None:
+    from unittest.mock import Mock
+
+    from llm.retry import ProviderRequestError, response_json_or_unknown
+
+    calls = 0
+
+    def operation() -> requests.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            refused = requests.Response()
+            refused.status_code = 429
+            refused._content = b"{}"
+            refused.raw = Mock()
+            return refused
+        return TlsBrokenBodyResponse([])
+
+    response = request_with_retry(
+        operation,
+        provider="deepseek",
+        policy=RetryPolicy(base_delay_seconds=0, jitter_ratio=0),
+    )
+    assert calls == 3
+    with pytest.raises(ProviderRequestError) as exc_info:
+        response_json_or_unknown(response, provider="deepseek")
+    assert exc_info.value.attempts == 3
+    assert exc_info.value.outcome_unknown is True
