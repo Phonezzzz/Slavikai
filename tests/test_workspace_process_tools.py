@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from config.http_server_config import HttpAuthConfig
 from core.agent import Agent
 from core.run_state_stop import (
     RUN_STOP_FENCE_ACTIVE,
@@ -37,6 +39,10 @@ from core.workspace_process_service import (
 )
 from llm.brain_base import Brain
 from llm.types import LLMResult, ModelConfig
+from server.agent_provider import AgentScope
+from server.http import app as http_app
+from server.http.common.run_stop import RunStopCaller
+from server.ui_session_storage import InMemoryUISessionStorage
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from shared.task_run import RunProcessRef, RunScope, RunState, TransitionAuthority
 from shared.tool_capture import CaptureBinding, ToolCaptureContext
@@ -607,6 +613,7 @@ def test_agent_publishes_process_tools_only_with_registry(tmp_path: Path) -> Non
     assert isinstance(process_id, str)
     capture = _capture(store, run)
     for tool_name, args in (
+        ("workspace_run", {"path": "scripts/run.py", "detached": True}),
         ("workspace_poll", {"process_id": process_id}),
         ("workspace_log", {"process_id": process_id, "stream": "stdout"}),
         ("workspace_kill", {"process_id": process_id}),
@@ -773,3 +780,188 @@ def test_stop_enumeration_failure_still_writes_durable_fence(
     assert store.run_stop_requested(SCOPE.principal_id, run.task_run_id) is True
     assert backend.kill_calls == []
     assert backend.processes[pid].state == "running"
+
+
+class _CaptureAgentFactory:
+    """Captures Agent constructor kwargs from the server composition root."""
+
+    def __init__(self) -> None:
+        self.kwargs: dict[str, Any] | None = None
+
+    def __call__(self, **kwargs: Any) -> object:
+        self.kwargs = kwargs
+        return object()
+
+
+def _app_factory_stub(monkeypatch: Any) -> _CaptureAgentFactory:
+    monkeypatch.setattr(http_app, "_load_project_dotenv", lambda: None)
+    monkeypatch.setattr(http_app, "load_model_configs", lambda: None)
+    factory = _CaptureAgentFactory()
+
+    class _ModuleStub:
+        Agent = factory
+
+    monkeypatch.setattr(http_app.importlib, "import_module", lambda _name: _ModuleStub)
+    monkeypatch.setattr(
+        http_app.api,
+        "_load_embeddings_settings",
+        lambda: type(
+            "Embeddings",
+            (),
+            {
+                "provider": "local",
+                "local_model": "all-MiniLM-L6-v2",
+                "openai_model": "text-embedding-3-small",
+            },
+        )(),
+    )
+    return factory
+
+
+def test_app_factory_creates_one_registry_and_passes_it_to_agent(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    factory = _app_factory_stub(monkeypatch)
+    store = TaskRunStore(tmp_path / "runs.db")
+    backend = FakeProcessBackend()
+    app = http_app.create_app(
+        task_run_store=store,
+        process_backend=backend,
+        ui_storage=InMemoryUISessionStorage(),
+        auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+    )
+    registry = app["workspace_process_registry"]
+    assert isinstance(registry, WorkspaceProcessRegistry)
+    assert registry is not None
+    assert registry.backend is backend
+    assert registry.path == tmp_path / "processes" / "registry.sqlite3"
+    asyncio.run(
+        app["agent_provider"].get_for_current_task(
+            AgentScope(principal_id="local_unauth", session_id="s1"),
+            ModelConfig(provider="local", model="test-model", api_key="test-key"),
+        )
+    )
+    assert factory.kwargs is not None
+    assert factory.kwargs["process_registry"] is registry
+    assert factory.kwargs["run_stop_store"] is store
+    caller = app["run_stop_caller"]
+    assert isinstance(caller, RunStopCaller)
+    assert caller.workspace_stop_configured is True
+    # Explicit registry and backend together are refused: no second owner.
+    with pytest.raises(ValueError, match="not both"):
+        http_app.create_app(
+            task_run_store=store,
+            process_registry=registry,
+            process_backend=backend,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+        )
+
+
+def test_app_default_registry_is_present_but_backend_honestly_unavailable(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    class _StubAgent:
+        pass
+
+    app = http_app.create_app(
+        agent=_StubAgent(),  # type: ignore[arg-type]
+        task_run_store=TaskRunStore(tmp_path / "runs.db"),
+        ui_storage=InMemoryUISessionStorage(),
+        auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+    )
+    registry = app["workspace_process_registry"]
+    assert isinstance(registry, WorkspaceProcessRegistry)
+    assert registry.backend.name == "unavailable"
+    assert registry.is_available() is False
+    store, run, _registry, _service, _backend, _ws = _setup(tmp_path / "launch")
+    with pytest.raises(ProcessRegistryError) as excinfo:
+        WorkspaceProcessService(registry).launch_script(
+            run=run,
+            store=store,
+            binding=_binding(run.scope),
+            relative_path="scripts/run.py",
+        )
+    result = failure_from_registry(excinfo.value)
+    assert result.meta["reason_code"] == "process_unavailable"
+    assert result.meta["reason_code"] != "workspace_process_registry_unavailable"
+    assert result.meta["execution_started"] is False
+
+
+def test_process_tools_without_registry_report_unavailable(tmp_path: Path) -> None:
+    store, run, _registry, _service, _backend, ws = _setup(tmp_path)
+    capture = _capture(store, run)
+    for tool_name, handler, args in (
+        (
+            "workspace_poll",
+            WorkspaceProcessPollTool(None),
+            {"process_id": "missing"},
+        ),
+        (
+            "workspace_log",
+            WorkspaceProcessLogTool(None),
+            {"process_id": "missing", "stream": "stdout"},
+        ),
+        (
+            "workspace_kill",
+            WorkspaceProcessKillTool(None),
+            {"process_id": "missing"},
+        ),
+    ):
+        result = handler.handle(ToolRequest(tool_name, args, capture=capture))
+        assert not result.ok
+        assert result.meta["reason_code"] == "workspace_process_registry_unavailable"
+    request = ToolRequest(
+        "workspace_run",
+        {"path": "scripts/run.py", "detached": True},
+        workspace_binding=_binding(run.scope),
+        capture=capture,
+    )
+    with workspace_root_context(ws):
+        launched = RunCodeTool(process_service=None).handle(request)
+    assert not launched.ok
+    assert launched.meta["reason_code"] == "workspace_process_registry_unavailable"
+
+
+def test_run_stop_caller_stops_own_workspace_processes_and_not_foreign(tmp_path: Path) -> None:
+    backend = FakeProcessBackend()
+    store, run_a, registry, service, _backend, ws = _setup(tmp_path, backend=backend)
+    run_b = _running_run(store, key="req-2", scope=OTHER_SCOPE)
+    pid_a = _launch(store, run_a, service, ws).data["process_id"]
+    pid_b = _launch(store, run_b, service, ws).data["process_id"]
+    assert isinstance(pid_a, str) and isinstance(pid_b, str)
+    caller = RunStopCaller(None, task_run_store=store, process_registry=registry)
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run_a.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is True
+    assert outcome.unconfirmed is False
+    assert outcome.desktop is None
+    payload = outcome.to_payload()
+    workspace = payload["workspace_processes"]
+    assert isinstance(workspace, dict)
+    assert workspace["stopped"] is True
+    assert workspace["unconfirmed"] is False
+    assert workspace["expected_targets"] == [workspace_process_stop_target(pid_a)]
+    assert backend.kill_calls == [pid_a]
+    assert backend.processes[pid_a].state == "killed"
+    assert backend.processes[pid_b].state == "running"
+    assert store.run_stop_requested(SCOPE.principal_id, run_a.task_run_id) is True
+    assert store.run_stop_requested(OTHER_SCOPE.principal_id, run_b.task_run_id) is False
+    assert store.run_stop_records(OTHER_SCOPE.principal_id, run_b.task_run_id) == ()
+
+
+def test_run_stop_caller_unconfirmed_workspace_stop_is_not_settled(tmp_path: Path) -> None:
+    store, run, registry, service, backend, ws = _setup(tmp_path)
+    pid = _launch(store, run, service, ws).data["process_id"]
+    assert isinstance(pid, str)
+    backend.available = False
+    caller = RunStopCaller(None, task_run_store=store, process_registry=registry)
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted is True
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    workspace = outcome.to_payload()["workspace_processes"]
+    assert isinstance(workspace, dict)
+    assert workspace["unconfirmed"] is True
+    assert backend.processes[pid].state == "running"
+    assert store.run_stop_requested(SCOPE.principal_id, run.task_run_id) is True

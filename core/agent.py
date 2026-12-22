@@ -217,6 +217,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         workspace_access: WorkspaceAccess | None = None,
         workspace_pool: ManagedWorkspacePool | None = None,
         process_registry: WorkspaceProcessRegistry | None = None,
+        run_stop_store: object | None = None,
         chatgpt_plan: ChatGPTPlan | None = None,
         fallback_workspace_root: Path | str | None = None,
         fallback_sandbox_root: Path | str | None = None,
@@ -245,6 +246,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self._workspace_process_service = (
             WorkspaceProcessService(process_registry) if process_registry is not None else None
         )
+        # Durable STOP store supplied by the server composition root through
+        # the same seam as TaskRunStore (no module-level singleton).
+        self._run_stop_store: object | None = run_stop_store
         # Per-principal fallback sandbox root bound by the server
         # factory (owner: legacy sandbox/project; member: its
         # principals root; managed pool: the managed root). None
@@ -457,9 +461,6 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self.decision_handler = DecisionHandler()
         self._pending_chat_approval: PendingChatApproval | None = None
         self._active_desktop_run_id: str | None = None
-        # E05-T07 / K-12 seam: Interaction sets the durable TaskRunStore here
-        # so the ToolGateway STOP fence also covers non-captured runs.
-        self._run_stop_store: object | None = None
         self.last_approval_request: ApprovalRequest | None = None
         self.last_user_auth_request: UserAuthRequest | None = None
         self.last_approval_source_endpoint: str | None = None

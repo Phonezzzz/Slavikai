@@ -50,6 +50,12 @@ from core.plan_execute import PlanLoopCheckpoints
 from core.rootless_podman import QUALIFIED_PYTHON_IMAGE, RootlessPodmanProfile
 from core.rootless_staging import RootlessStagePool, StagingLimits
 from core.task_run_storage import TaskRunStore, open_task_run_server
+from core.workspace_process_registry import (
+    ProcessRegistryError,
+    WorkspaceProcessBackend,
+    WorkspaceProcessRegistry,
+)
+from core.workspace_process_service import UnavailableWorkspaceProcessBackend
 from core.workspace_python_execution import RootlessPythonExecutor
 from host_bridge.daemon import BridgeConfigError, resolve_socket_path
 from llm.chatgpt_plan import ChatGPTPlan
@@ -977,16 +983,25 @@ def _build_bridge_client(app: web.Application) -> BridgeClient | None:
 
 
 def _build_run_stop_caller(app: web.Application) -> RunStopCaller | None:
-    """Server-side ``host.process.stop`` caller (#358 seam item 4).
+    """Server-side STOP caller for host bridge and workspace processes.
 
-    None when the bridge has no configured socket (no XDG_RUNTIME_DIR):
-    no STOP is then attempted, and the cancel response reports
+    The durable STOP store and the single workspace process registry are
+    taken from the same application seams the rest of the server uses
+    (``app["task_run_store"]`` / ``app["workspace_process_registry"]``).
+    None only when neither a bridge socket nor a workspace registry is
+    configured: no STOP is then possible and the cancel response reports
     ``bridge_not_configured`` instead of claiming a stopped run.
     """
     bridge = _build_bridge_client(app)
-    if bridge is None:
+    store = cast("TaskRunStore | None", app.get("task_run_store"))
+    registry = cast("WorkspaceProcessRegistry | None", app.get("workspace_process_registry"))
+    if bridge is None and (store is None or registry is None):
         return None
-    return RunStopCaller(bridge)
+    return RunStopCaller(
+        bridge,
+        task_run_store=store,
+        process_registry=registry,
+    )
 
 
 def _build_desktop_health_reader(app: web.Application) -> DesktopHealthReader | None:
@@ -1031,6 +1046,8 @@ def create_app(
     max_request_bytes: int | None = None,
     ui_storage: UISessionStorage | None = None,
     task_run_store: TaskRunStore | None = None,
+    process_registry: WorkspaceProcessRegistry | None = None,
+    process_backend: WorkspaceProcessBackend | None = None,
     bridge_effect_store: BridgeEffectStore | None = None,
     auth_config: HttpAuthConfig | None = None,
     cloudflare_access_verifier: CloudflareAccessVerifier | None = None,
@@ -1401,6 +1418,12 @@ def create_app(
             }
             if chatgpt_plan is not None and scope.principal_id == owner_principal_id:
                 workspace_kwargs["chatgpt_plan"] = chatgpt_plan
+            scoped_process_registry = app.get("workspace_process_registry")
+            if isinstance(scoped_process_registry, WorkspaceProcessRegistry):
+                workspace_kwargs["process_registry"] = scoped_process_registry
+            scoped_stop_store = app.get("task_run_store")
+            if scoped_stop_store is not None:
+                workspace_kwargs["run_stop_store"] = scoped_stop_store
             if workspace_pool is not None:
                 workspace_kwargs["workspace_pool"] = workspace_pool
                 owner: ManagedWorkspace | None = None
@@ -1495,6 +1518,46 @@ def create_app(
     app["task_run_store"] = task_run_store or TaskRunStore(
         api.PROJECT_ROOT / ".run" / "task_runs.db"
     )
+    # E04-T05 slice 3: one WorkspaceProcessRegistry per server process.
+    # It is created once here, next to the other durable services, and is
+    # handed to every scoped Agent and to RunStopCaller. The registry
+    # tolerates several instances on one SQLite file (schema, per-call
+    # connections and durable spawn-attempt marker), but the server keeps
+    # exactly one and never opens a second one. A failed open degrades to
+    # None: the tools then honestly answer workspace_process_registry_unavailable
+    # instead of crashing the boot.
+    if resolved_effects_disabled:
+        resolved_process_registry: WorkspaceProcessRegistry | None = None
+    elif process_registry is not None:
+        if process_backend is not None:
+            raise ValueError("pass process_registry or process_backend, not both")
+        resolved_process_registry = process_registry
+    else:
+        store_path = getattr(app["task_run_store"], "path", None)
+        store_dir = (
+            Path(store_path).parent
+            if isinstance(store_path, (str, Path))
+            else api.PROJECT_ROOT / ".run"
+        )
+        registry_path = store_dir / "processes" / "registry.sqlite3"
+        try:
+            resolved_process_registry = WorkspaceProcessRegistry(
+                registry_path,
+                backend=process_backend or UnavailableWorkspaceProcessBackend(),
+            )
+        except ProcessRegistryError:
+            log_event(
+                logger,
+                logging.WARNING,
+                "workspace.process_registry_unavailable",
+                "Workspace process registry unavailable",
+                component="workspace_process",
+                state="unavailable",
+                reason_code="process_registry_unavailable",
+                exc_info=True,
+            )
+            resolved_process_registry = None
+    app["workspace_process_registry"] = resolved_process_registry
     # Effect journal (E03-T08): separate SQLite file, own
     # user_version from 1 — no migration-number collision with
     # TaskRunStore/ui_storage (C-F1).
