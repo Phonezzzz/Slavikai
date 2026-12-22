@@ -23,6 +23,7 @@ from server.http.common.auth import (
     _request_principal_id,
     _require_owner,
     _resolve_ui_session_id_for_principal,
+    _session_not_found_response,
 )
 from server.http.common.json_body import (
     BODY_READ_TIMEOUT_CODE,
@@ -283,6 +284,35 @@ def _tts_error_response(message: str) -> web.Response:
         error_type=error_type,
         code=code,
     )
+
+
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+async def _tts_incarnation_refusal(
+    hub: UIHub,
+    session_id: str,
+    principal_id: str,
+    incarnation: str,
+) -> web.Response | None:
+    """Typed refusal if the captured incarnation was replaced.
+
+    A same-principal successor reads as replaced; a foreign or
+    absent one reads as missing, so the refusal is not an
+    existence oracle across principals.
+    """
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_not_found_response()
+    if current != incarnation:
+        return _session_replaced_response()
+    return None
 
 
 def _settings_response(request: web.Request) -> web.Response:
@@ -1014,7 +1044,25 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="unauthorized",
         )
+    # Bind to the incarnation resolve just verified, before any
+    # further await. A session created by resolve for a
+    # client-supplied id binds the incarnation creation
+    # established; a foreign successor in this window captures
+    # None and reads as absent. Acting by session id alone would
+    # resolve the successor's model, install its approved
+    # categories as the agent session context and spend the
+    # provider TTS call for a session the caller no longer owns
+    # (or that no longer exists).
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return _session_not_found_response()
     agent = await _resolve_agent(request, session_id)
+    # The resolved agent/model may already be a successor's:
+    # refuse typed before a model_not_found answer can oracle it.
+    refusal = await _tts_incarnation_refusal(hub, session_id, principal_id, incarnation)
+    if refusal is not None:
+        return refusal
     if agent is None:
         return error_response(
             status=400,
@@ -1025,6 +1073,16 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
     approval_scope = _agent_scope(request, session_id)
     session_store = request.app["session_store"]
     approved_categories = await session_store.get_categories(approval_scope)
+    # Final gate immediately before the synchronous context
+    # install and tool call below: no await separates this
+    # recheck from the effect, so a successor cannot interleave
+    # on the event loop between them. A successor after the
+    # committed tool call is reported as the committed audio
+    # (the caller's own text, no successor data) rather than
+    # inviting a duplicate provider spend.
+    refusal = await _tts_incarnation_refusal(hub, session_id, principal_id, incarnation)
+    if refusal is not None:
+        return refusal
     agent.set_session_context(session_id, approved_categories)
 
     args: dict[str, JSONValue] = {"text": text_raw.strip()}

@@ -1026,12 +1026,32 @@ stale-подписчику, включая foreign successor предыдуще�
 владельцу. Уже подписанный stream сохраняет дизайн successor
 семантики: merge-overwrite carry с session_replaced resync,
 delete — session_deleted и закрытие. Тесты —
-`tests/test_incarnation_events.py`. Честный
+`tests/test_incarnation_events.py`. Тот же класс закрыт
+для UI TTS speak: handler захватывает owned-инкарнацию
+сразу после resolve (сессия, созданная по client-supplied
+id, привязывает инкарнацию создания, foreign successor в
+этом окне читается как absent) и sandwich-перепроверяет
+principal+incarnation после resolve агента (до
+model_not_found ответа по модели successor) и после чтения
+approved categories, непосредственно перед синхронными
+установкой session context и вызовом tts tool (между
+финальной перепроверкой и эффектом нет await): successor
+в окне получает typed отказ (409 session_replaced своему,
+404 session_not_found чужому/отсутствующему, без oracle),
+отказ не запускает tool и не ставит session context,
+absent id не пересоздаётся, а successor после
+закоммиченного вызова докладывается аудио вызывающего без
+приглашения дубля provider spend — раньше handler был
+единственным потребителем resolve без capture и действовал
+только по session_id, и stale TTS исполнял tool и ставил
+context для заменённой, чужой или удалённой сессии.
+Тесты — `tests/test_incarnation_tts.py`. Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
-approval-continue/v1-chat/terminal/qualification/events-stream)
+approval-continue/v1-chat/terminal/qualification/events-stream/
+tts-speak)
 отдельным
 аудитом — workspace file/git/run и root-select,
 approve-session, desktop approval rules, memory мутации;
