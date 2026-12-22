@@ -22,9 +22,12 @@ from llm.retry import (
     stream_events_or_unknown,
 )
 from llm.stream_model import (
+    MAX_PENDING_TOOL_CALLS,
     StreamEvent,
+    SyncResultTooLarge,
     iter_bounded_stream_lines,
     iter_openai_sse_events,
+    validate_sync_result,
 )
 from llm.strict_json import loads_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
@@ -56,6 +59,8 @@ def _parse_tool_calls(message: dict[str, JSONValue]) -> list[ToolCall]:
         return []
     if not isinstance(calls_raw, list):
         raise RuntimeError("invalid tool_calls")
+    if len(calls_raw) > MAX_PENDING_TOOL_CALLS:
+        raise RuntimeError("provider result tool calls exceed limit")
     calls: list[ToolCall] = []
     for index, item in enumerate(calls_raw):
         if not isinstance(item, dict):
@@ -248,6 +253,10 @@ class DeepSeekBrain(Brain):
         )
 
         usage = parse_reported_usage(data.get("usage"), provider="deepseek")
+        try:
+            validate_sync_result(content, reasoning, tool_calls)
+        except SyncResultTooLarge as exc:
+            raise RuntimeError(str(exc)) from exc
 
         return LLMResult(
             text=content,

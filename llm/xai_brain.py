@@ -28,9 +28,11 @@ from llm.retry import (
 )
 from llm.stream_model import (
     StreamEvent,
+    SyncResultTooLarge,
     iter_bounded_stream_lines,
     iter_openai_sse_events,
     stream_events_from_result,
+    validate_sync_result,
 )
 from llm.types import LLMResult, LLMUsage, ModelConfig, ToolSpec, WebSearchEvidence
 from llm.usage import parse_reported_usage
@@ -397,6 +399,10 @@ class XAiBrain(Brain):
         )
 
         usage = _extract_usage(data)
+        try:
+            validate_sync_result(content, reasoning, [])
+        except SyncResultTooLarge as exc:
+            raise RuntimeError(str(exc)) from exc
 
         return LLMResult(text=content, reasoning=reasoning, usage=usage, raw=data)
 
@@ -465,6 +471,10 @@ class XAiBrain(Brain):
         content = _extract_responses_text(data)
         if not content:
             raise RuntimeError("Пустой или некорректный ответ xAI Responses API.")
+        try:
+            validate_sync_result(content, None, [])
+        except SyncResultTooLarge as exc:
+            raise RuntimeError(str(exc)) from exc
         citations = _extract_citations(data)
         evidence_citations = _extract_xai_citation_urls(data)
         citations_count = len(evidence_citations)

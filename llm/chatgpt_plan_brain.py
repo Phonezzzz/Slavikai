@@ -16,9 +16,11 @@ from llm.stream_model import (
     Error,
     StreamEvent,
     StreamLineTooLong,
+    SyncResultTooLarge,
     TextDelta,
     ToolCallCompleted,
     Usage,
+    validate_sync_result,
 )
 from llm.strict_json import loads_strict, response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec, is_chatgpt_plan_provider
@@ -315,6 +317,10 @@ def _completed(response: JSONValue, tools: list[ToolSpec] | None, provider: str)
         if "input_tokens_details" in raw_usage:
             normalized_usage["input_tokens_details"] = raw_usage["input_tokens_details"]
         usage = parse_reported_usage(normalized_usage, provider=provider)
+    try:
+        validate_sync_result("".join(texts), None, calls)
+    except SyncResultTooLarge:
+        raise _protocol_error() from None
     return LLMResult(
         text="".join(texts),
         usage=usage,

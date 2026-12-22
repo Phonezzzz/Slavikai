@@ -24,8 +24,10 @@ from llm.retry import (
 from llm.stream_model import (
     StreamEvent,
     StreamTextMode,
+    SyncResultTooLarge,
     iter_bounded_stream_lines,
     iter_openai_sse_events,
+    validate_sync_result,
 )
 from llm.types import (
     LLMResult,
@@ -181,6 +183,10 @@ class InceptionBrain(Brain):
         )
 
         usage = parse_reported_usage(data.get("usage"), provider="inception")
+        try:
+            validate_sync_result(content, reasoning, [])
+        except SyncResultTooLarge as exc:
+            raise RuntimeError(str(exc)) from exc
 
         return LLMResult(text=content, reasoning=reasoning, usage=usage, raw=data)
 

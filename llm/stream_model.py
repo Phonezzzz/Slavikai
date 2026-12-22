@@ -39,6 +39,39 @@ MAX_STREAM_TOTAL_CHARS = 64 * 1024 * 1024
 MAX_STREAM_LINE_CHARS = MAX_STREAM_EVENT_CHARS + 4096
 
 
+class SyncResultTooLarge(Exception):
+    """Sync-ответ провайдера превысил семантические границы stream."""
+
+
+def validate_sync_result(
+    text: str,
+    reasoning: str | None,
+    tool_calls: list[ToolCall],
+) -> None:
+    """Те же семантические границы, что у stream, для sync-ответа.
+
+    Тело sync-ответа ограничено транспортом (64 MiB), но без этой
+    проверки один ответ превращается в десятки тысяч ToolCall или
+    текст, который стримом был бы терминально отклонён: контракт не
+    должен зависеть от транспорта. Нарушение — ошибка, не обрезка.
+    """
+    if len(text) + len(reasoning or "") > MAX_TOTAL_TEXT_CHARS:
+        raise SyncResultTooLarge("provider result text exceeds limit")
+    if len(tool_calls) > MAX_PENDING_TOOL_CALLS:
+        raise SyncResultTooLarge("provider result tool calls exceed limit")
+    total_arguments = 0
+    for call in tool_calls:
+        if len(call.id) > MAX_TOOL_IDENTITY_CHARS or len(call.name) > MAX_TOOL_IDENTITY_CHARS:
+            raise SyncResultTooLarge("provider tool identity exceeds limit")
+        raw = call.raw_arguments
+        size = len(raw) if raw is not None else len(json.dumps(call.arguments))
+        if size > MAX_TOOL_ARGUMENTS_CHARS:
+            raise SyncResultTooLarge("provider tool arguments exceed limit")
+        total_arguments += size
+        if total_arguments > MAX_TOTAL_TOOL_ARGUMENTS_CHARS:
+            raise SyncResultTooLarge("provider tool arguments exceed limit")
+
+
 class StreamLineTooLong(Exception):
     """Строка потока провайдера превысила транспортную границу."""
 

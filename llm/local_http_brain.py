@@ -22,10 +22,13 @@ from llm.content_text import message_to_text
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
 from llm.retry import reject_redirect, request_with_retry, response_json_or_unknown
 from llm.stream_model import (
+    MAX_PENDING_TOOL_CALLS,
     Done,
     StreamEvent,
+    SyncResultTooLarge,
     iter_openai_sse_events,
     stream_events_from_result,
+    validate_sync_result,
 )
 from llm.strict_json import loads_strict, response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec, is_custom_provider_id
@@ -61,6 +64,8 @@ def _parse_tool_calls(message: dict[str, JSONValue]) -> list[ToolCall]:
         return []
     if not isinstance(calls_raw, list):
         raise ChatResponseError("invalid tool_calls")
+    if len(calls_raw) > MAX_PENDING_TOOL_CALLS:
+        raise ChatResponseError("provider result tool calls exceed limit")
     calls: list[ToolCall] = []
     for index, item in enumerate(calls_raw):
         if not isinstance(item, dict):
@@ -125,6 +130,10 @@ def _parse_chat_result(data_json: object) -> LLMResult:
     )
 
     usage = parse_reported_usage(data.get("usage"), provider="local")
+    try:
+        validate_sync_result(content, reasoning, tool_calls)
+    except SyncResultTooLarge as exc:
+        raise ChatResponseError(str(exc)) from exc
 
     return LLMResult(
         text=content,
