@@ -149,7 +149,10 @@ def _frame_admission(line: bytes) -> tuple[str, bool]:
         return "", False
     request_id = payload.get("request_id")
     capability = payload.get("capability")
-    priority = capability in _PRIORITY_CAPABILITIES
+    # A non-string capability (list/dict) is unhashable: it must
+    # reach validate_broker_request for its typed refusal, not
+    # crash the connection loop here (Codex P2 on slice 74).
+    priority = isinstance(capability, str) and capability in _PRIORITY_CAPABILITIES
     if capability == BrokerCapability.SYSTEMCTL.value:
         params = payload.get("params")
         priority = (
@@ -258,6 +261,11 @@ class BrokerServer:
         self._max_connections = max_connections
         self._max_inflight = max_inflight
         self._inflight_reserve = max(1, min(8, max_inflight // 8))
+        # Connections past the ordinary cap enter a bounded
+        # priority-only reserve, so a reconnecting worker can still
+        # deliver STOP/reconciliation frames while ordinary
+        # connections saturate the cap (same class as the daemon).
+        self._connection_reserve = max(1, min(4, max_connections // 4))
         self._live_connections = 0
         self._a11y_bus_address: str | None = None
         self._a11y_bus_address_at: float = 0.0
@@ -474,7 +482,8 @@ class BrokerServer:
             except OSError:
                 break
             with self._conn_cond:
-                admitted = self._live_connections < self._max_connections
+                admitted = self._live_connections < self._max_connections + self._connection_reserve
+                priority_only = self._live_connections >= self._max_connections
                 if admitted:
                     self._live_connections += 1
             if not admitted:
@@ -486,7 +495,9 @@ class BrokerServer:
                 continue
             try:
                 threading.Thread(
-                    target=self._handle_connection_admitted, args=(conn,), daemon=True
+                    target=self._handle_connection_admitted,
+                    args=(conn, priority_only),
+                    daemon=True,
                 ).start()
             except RuntimeError:
                 # Thread creation failed (resource exhaustion): close
@@ -498,9 +509,9 @@ class BrokerServer:
                 conn.close()
                 continue
 
-    def _handle_connection_admitted(self, conn: socket.socket) -> None:
+    def _handle_connection_admitted(self, conn: socket.socket, priority_only: bool) -> None:
         try:
-            self._handle_connection(conn)
+            self._handle_connection(conn, priority_only=priority_only)
         finally:
             with self._conn_cond:
                 self._live_connections -= 1
@@ -534,7 +545,7 @@ class BrokerServer:
 
     # -- connection handling -------------------------------------------
 
-    def _handle_connection(self, conn: socket.socket) -> None:
+    def _handle_connection(self, conn: socket.socket, *, priority_only: bool = False) -> None:
         with self._conn_cond:
             self._next_conn_id += 1
             conn_id = self._next_conn_id
@@ -577,7 +588,7 @@ class BrokerServer:
                     limit = self._max_inflight
                     if not priority:
                         limit -= self._inflight_reserve
-                    admitted = total_inflight < limit
+                    admitted = total_inflight < limit and (priority or not priority_only)
                     if admitted:
                         state = self._connections[conn_id]
                         state.inflight += 1

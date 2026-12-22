@@ -64,7 +64,7 @@ def _start_daemon(daemon: HostBridgeDaemon) -> threading.Thread:
 
 def test_daemon_connection_cap_refuses_excess_and_recovers(tmp_path: Path) -> None:
     socket_path = tmp_path / "slavikai" / "host-bridge.sock"
-    daemon = HostBridgeDaemon(socket_path, max_connections=2)
+    daemon = HostBridgeDaemon(socket_path, max_connections=2, request_timeout_s=2.0)
     thread = _start_daemon(daemon)
     held: list[socket.socket] = []
     try:
@@ -73,10 +73,18 @@ def test_daemon_connection_cap_refuses_excess_and_recovers(tmp_path: Path) -> No
             conn.connect(str(socket_path))
             held.append(conn)
         _wait_for(lambda: daemon._live_connections == 2)
-        # Excess connection is refused before any protocol bytes.
+        # Ordinary work past the cap is refused typed on a
+        # priority-only reserve connection...
         with pytest.raises(client.BridgeClientError) as excinfo:
-            client.ping(socket_path, timeout=2.0)
-        assert excinfo.value.code == "connection_closed"
+            client.call(socket_path, "host.fs.stat", timeout=2.0, params={})
+        assert excinfo.value.code == "bridge_capacity_exceeded"
+        # ...while STOP and liveness still get through (Codex P1:
+        # one connection per call must not block STOP at the cap).
+        assert client.ping(socket_path, timeout=2.0)
+        with pytest.raises(client.BridgeClientError) as excinfo:
+            client.call(socket_path, "host.process.stop", timeout=2.0, params={})
+        assert excinfo.value.code != "bridge_capacity_exceeded"
+        assert excinfo.value.code != "connection_closed"
         # Live connections are never evicted: a held one still serves.
         held[0].settimeout(2.0)
         held[0].sendall(client.encode_request("bridge.ping", request_id="held", params={}))
@@ -85,7 +93,7 @@ def test_daemon_connection_cap_refuses_excess_and_recovers(tmp_path: Path) -> No
         assert json.loads(frame)["ok"] is True
         # Closing a held connection frees its slot for a new one.
         held[1].close()
-        _wait_for(lambda: daemon._live_connections == 1)
+        _wait_for(lambda: daemon._live_connections <= 1)
         assert client.ping(socket_path, timeout=2.0)
     finally:
         for conn in held:
@@ -206,11 +214,27 @@ def test_broker_connection_cap_refuses_excess_and_recovers(
     try:
         held.connect(str(socket_path))
         _wait_for(lambda: server._live_connections == 1)
+        # Past the cap, a priority-only reserve connection still
+        # serves hello/STOP-class frames and refuses ordinary ones
+        # typed instead of closing before the capability is read.
+        reserve = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        reserve.settimeout(2.0)
+        reserve.connect(str(socket_path))
+        reserve_reader = reserve.makefile("rb")
+        reserve.sendall(_broker_frame("x1", "broker.process_probe", {}))
+        refusal = json.loads(reserve_reader.readline())
+        assert refusal["error"]["code"] == "broker_capacity_exceeded"
+        reserve.sendall(_broker_frame("x2", "broker.hello", {}))
+        assert json.loads(reserve_reader.readline())["ok"] is True
+        # Reserve exhausted too: the next connection is closed
+        # before any protocol bytes.
         excess = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         excess.settimeout(2.0)
         excess.connect(str(socket_path))
         assert excess.recv(4096) == b""
         excess.close()
+        reserve_reader.close()
+        reserve.close()
         held.close()
         _wait_for(lambda: server._live_connections == 0)
         # Slot freed: a fresh connection is admitted and answered.
@@ -392,3 +416,69 @@ def test_broker_client_pending_cap_and_priority_reserve(
     first.join(timeout=5.0)
     stop.join(timeout=5.0)
     assert outcomes  # blocked callers were released typed, not hung
+
+
+def test_broker_non_string_capability_typed_refusal_connection_usable(
+    registry: RootsRegistry, tmp_path: Path
+) -> None:
+    # Codex P2: capability [] / {} is unhashable; admission must not
+    # crash the connection loop, the validator answers typed.
+    server = BrokerServer(registry, socket_dir=tmp_path / "sock")
+    left, right = socket.socketpair()
+    left.settimeout(5.0)
+    thread = threading.Thread(target=server._handle_connection, args=(right,), daemon=True)
+    thread.start()
+    reader = left.makefile("rb")
+    try:
+        for bad in ([], {}):
+            left.sendall(
+                (
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "request_id": "bad",
+                            "capability": bad,
+                            "params": {},
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            answer = json.loads(reader.readline())
+            assert answer["ok"] is False
+            assert answer["error"]["code"] == "unknown_capability"
+        left.sendall(_broker_frame("h1", "broker.hello", {}))
+        assert json.loads(reader.readline())["ok"] is True
+    finally:
+        left.close()
+        thread.join(timeout=2.0)
+
+
+def test_cul_capacity_refusal_does_not_kill_live_backend(tmp_path: Path) -> None:
+    # Codex P2: a capacity refusal never relayed the frame; the
+    # healthy CUL must not be killed for transient overload.
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import DesktopConfig, DesktopError
+
+    class _CapacityClient:
+        def request(self, capability, params, *, timeout_s):  # type: ignore[no-untyped-def]
+            raise BrokerRemoteError("broker_capacity_exceeded", "broker request capacity exceeded")
+
+    config = DesktopConfig(
+        backend="cul",
+        binary=tmp_path / "fake-cul",
+        sha256="a" * 64,
+        allowlist=(),
+        screenshots_dir=tmp_path,
+        screenshots_root_id="ws",
+    )
+    backend = CulMcpBackend(config, broker_client=_CapacityClient())  # type: ignore[arg-type]
+    backend._broker_handle_id = "h" * 32
+    backend._broker_generation = 1
+    kills: list[bool] = []
+    backend._kill_tree = lambda: kills.append(True)  # type: ignore[method-assign]
+    with pytest.raises(DesktopError) as excinfo:
+        backend._call_via_broker("tools/call", {}, token=None, default_timeout_s=5.0)
+    assert excinfo.value.code == "broker_capacity_exceeded"
+    assert kills == []
+    assert backend._broker_handle_id == "h" * 32

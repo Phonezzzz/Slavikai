@@ -1796,6 +1796,17 @@ class CulMcpBackend(DesktopBackend):
                 request_id=token.request_id if token is not None else None
             ) from None
         except BrokerRemoteError as exc:
+            if exc.code == "broker_capacity_exceeded":
+                # Admission refusal (slice 74): the frame was never
+                # relayed and the CUL is healthy. Killing the tree
+                # would turn transient overload into a destroyed
+                # backend; refuse this call typed and keep the
+                # backend usable for a retry.
+                raise DesktopError(
+                    "broker_capacity_exceeded",
+                    f"broker capacity exceeded during {method}; "
+                    "CUL backend left running, retry later",
+                ) from exc
             self._kill_tree()
             raise DesktopError(
                 "desktop_unavailable",
@@ -1864,7 +1875,17 @@ class CulMcpBackend(DesktopBackend):
                     },
                     timeout_s=_SPAWN_TIMEOUT_S,
                 )
-            except (BrokerUnavailable, BrokerRemoteError) as exc:
+            except BrokerRemoteError as exc:
+                if exc.code == "broker_capacity_exceeded":
+                    raise DesktopError(
+                        "broker_capacity_exceeded",
+                        "broker capacity exceeded writing to the CUL "
+                        "subprocess; backend left running, retry later",
+                    ) from exc
+                raise DesktopError(
+                    "desktop_unavailable", f"could not write to the CUL subprocess: {exc}"
+                ) from exc
+            except BrokerUnavailable as exc:
                 raise DesktopError(
                     "desktop_unavailable", f"could not write to the CUL subprocess: {exc}"
                 ) from exc

@@ -398,6 +398,14 @@ class HostBridgeDaemon:
         self._max_connections = max_connections
         self._max_dispatch_workers = max_dispatch_workers
         self._dispatch_reserve = max(1, min(16, max_dispatch_workers // 8))
+        # Connections past the ordinary cap are admitted into a
+        # bounded priority-only reserve: the client opens one
+        # connection per call, so a connection-level refusal would
+        # block STOP before its capability is ever read (Codex P1
+        # on slice 74). Reserve connections serve only priority
+        # capabilities; ordinary requests on them are refused typed
+        # and the connection closes, freeing the reserve slot.
+        self._connection_reserve = max(1, min(16, max_connections // 4))
         self._admission_lock = threading.Lock()
         self._live_connections = 0
         self._live_dispatch_workers = 0
@@ -637,7 +645,8 @@ class HostBridgeDaemon:
             except OSError:
                 break
             with self._admission_lock:
-                admitted = self._live_connections < self._max_connections
+                admitted = self._live_connections < self._max_connections + self._connection_reserve
+                priority_only = self._live_connections >= self._max_connections
                 if admitted:
                     self._live_connections += 1
             if not admitted:
@@ -648,7 +657,11 @@ class HostBridgeDaemon:
                 conn.close()
                 continue
             try:
-                threading.Thread(target=self._handle_admitted, args=(conn,), daemon=True).start()
+                threading.Thread(
+                    target=self._handle_admitted,
+                    args=(conn, priority_only),
+                    daemon=True,
+                ).start()
             except RuntimeError:
                 # Same class as the broker accept loop: close the
                 # accepted connection instead of leaking it, and keep
@@ -659,9 +672,9 @@ class HostBridgeDaemon:
                 conn.close()
                 continue
 
-    def _handle_admitted(self, conn: socket.socket) -> None:
+    def _handle_admitted(self, conn: socket.socket, priority_only: bool) -> None:
         try:
-            self._handle(conn)
+            self._handle(conn, priority_only=priority_only)
         finally:
             with self._admission_lock:
                 self._live_connections -= 1
@@ -726,7 +739,7 @@ class HostBridgeDaemon:
             return False
         return True
 
-    def _handle(self, conn: socket.socket) -> None:
+    def _handle(self, conn: socket.socket, *, priority_only: bool = False) -> None:
         with conn:
             try:
                 peer = self._peer_cred_fn(conn)
@@ -784,6 +797,21 @@ class HostBridgeDaemon:
                     # The traceback stays on stderr: an unexpected
                     # error must stay visible, not silently converted.
                     traceback.print_exc()
+                    return
+                if priority_only and request.capability not in _PRIORITY_CAPABILITIES:
+                    # Reserve connection (slice 74): ordinary work
+                    # is refused typed and the connection closes so
+                    # the reserve slot returns to STOP/liveness.
+                    self._send(
+                        conn,
+                        encode_error(
+                            BridgeProtocolError(
+                                "bridge_capacity_exceeded",
+                                "host bridge connection capacity exceeded; retry later",
+                                request_id=request.request_id,
+                            )
+                        ),
+                    )
                     return
                 try:
                     result = self._dispatch_with_deadline(request)
