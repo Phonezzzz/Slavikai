@@ -823,6 +823,16 @@ OpenRouter/xAI) в `ProviderRequestError` (`unknown_sent`,
 проходит без изменений. Local/ChatGPT plan идут через
 `provider_http` с уже помеченной фазой и не тронуты. Claims не
 повышены, AC-15 открыт за Owner.
+Slice 132 (2026-12-22): embeddings-граница того же класса —
+`memory/vector_index.py::_encode_openai` был единственным provider
+POST без `allow_redirects=False`: 307/308 переотправил бы POST с
+текстами на redirect-target, а 3xx-тело с `data[]` парсилось как
+успешные векторы (probe на базе: 302 принят). Теперь redirect не
+следуется, 3xx — явная ошибка статуса с bounded error body, обрыв
+чтения success-тела после принятого запроса — outcome unknown, а не
+«JSON parse failed» (parse/oversize `ValueError` по-прежнему parse),
+response закрывается на всех путях. Claims не повышены, AC-15 открыт
+за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

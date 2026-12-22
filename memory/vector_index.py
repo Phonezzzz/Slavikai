@@ -478,11 +478,15 @@ class VectorIndex:
                 json={"model": self.openai_model, "input": texts},
                 timeout=self.openai_timeout_seconds,
                 stream=True,
+                # Redirect не следует ни один provider-вызывающий: 307/308
+                # переотправил бы POST с текстами на redirect-target, а
+                # 3xx-тело не должно парситься как успешные векторы.
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise RuntimeError(f"OpenAI embeddings request failed: {exc}") from exc
 
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             # Error body is bounded like the success body; an oversize
             # body or a transport drop while reading it must not mask
             # the HTTP status itself.
@@ -511,8 +515,21 @@ class VectorIndex:
 
         try:
             payload = response_json_strict(response)
-        except Exception as exc:  # noqa: BLE001
+        except ValueError as exc:
+            # Тело дошло целиком, но не парсится (включая пустое и
+            # oversize): requests JSONDecodeError — ValueError и
+            # RequestException одновременно, порядок важен.
             raise RuntimeError(f"OpenAI embeddings JSON parse failed: {exc}") from exc
+        except requests.RequestException as exc:
+            # Обрыв чтения тела после принятого запроса: исход неизвестен
+            # (embeddings могли выполниться и оплатиться), это не parse
+            # error и не повод молча повторять как сетевую ошибку.
+            raise RuntimeError(
+                "OpenAI embeddings request failed: transport error reading "
+                f"response body, outcome unknown: {exc}"
+            ) from exc
+        finally:
+            response.close()
 
         if not isinstance(payload, dict):
             raise RuntimeError("OpenAI embeddings returned unexpected payload type")

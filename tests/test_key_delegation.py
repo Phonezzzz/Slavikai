@@ -424,6 +424,9 @@ def test_bounded_handle_stops_brain_and_embeddings_after_revocation(
         def json(self):
             return {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
 
+        def close(self):
+            pass
+
     def _post(url, **kwargs):
         posts.append(kwargs)
         return _Response()

@@ -303,3 +303,63 @@ def test_unknown_outcome_reports_real_dispatch_attempts() -> None:
         response_json_or_unknown(response, provider="deepseek")
     assert exc_info.value.attempts == 3
     assert exc_info.value.outcome_unknown is True
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 307, 308])
+def test_embeddings_redirect_is_error_not_vectors(monkeypatch, tmp_path, status_code) -> None:
+    from memory.vector_index import VectorIndex
+
+    seen: dict[str, object] = {}
+    response = StreamingResponse(
+        [b'{"data": [{"index": 0, "embedding": [0.1, 0.2]}]}'],
+        status_code=status_code,
+    )
+
+    def fake_post(url, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        del url
+        seen.update(kwargs)
+        return response
+
+    monkeypatch.setattr("memory.vector_index.requests.post", fake_post)
+    index = VectorIndex(str(tmp_path / "vectors.db"), provider="openai", openai_api_key="test-key")
+    try:
+        with pytest.raises(RuntimeError, match=rf"\({status_code}\)"):
+            index._encode_openai(["hello"])
+    finally:
+        index.close()
+    # No provider caller follows redirects: a 307/308 would resend the
+    # texts to the redirect target, and a 3xx body is not embeddings.
+    assert seen["allow_redirects"] is False
+    assert response.closed
+
+
+def test_embeddings_mid_body_transport_drop_is_unknown_not_parse(monkeypatch, tmp_path) -> None:
+    from memory.vector_index import VectorIndex
+
+    response = TlsBrokenBodyResponse([])
+    monkeypatch.setattr(
+        "memory.vector_index.requests.post",
+        lambda url, **kwargs: response,  # noqa: ARG005
+    )
+    index = VectorIndex(str(tmp_path / "vectors.db"), provider="openai", openai_api_key="test-key")
+    try:
+        with pytest.raises(RuntimeError, match="outcome unknown"):
+            index._encode_openai(["hello"])
+    finally:
+        index.close()
+    assert response.closed
+
+
+def test_embeddings_malformed_body_stays_parse_error(monkeypatch, tmp_path) -> None:
+    from memory.vector_index import VectorIndex
+
+    monkeypatch.setattr(
+        "memory.vector_index.requests.post",
+        lambda url, **kwargs: StreamingResponse([b"not json"]),  # noqa: ARG005
+    )
+    index = VectorIndex(str(tmp_path / "vectors.db"), provider="openai", openai_api_key="test-key")
+    try:
+        with pytest.raises(RuntimeError, match="JSON parse failed"):
+            index._encode_openai(["hello"])
+    finally:
+        index.close()
