@@ -27,19 +27,21 @@ def _draft(title: str) -> CandidateDraft:
 
 
 def test_candidate_cap_is_exact_not_max_plus_one(tmp_path: Path) -> None:
-    now = datetime(2026, 12, 12, tzinfo=UTC)
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    clock = {"now": start}
     writer = SkillCandidateWriter(
         tmp_path,
-        now=lambda: now,
+        now=lambda: clock["now"],
         max_candidates=2,
         ttl_days=30,
         cooldown_seconds=1,
     )
     for index in range(5):
+        clock["now"] = start + timedelta(seconds=index * 10)
         path = writer.write_once(f"key-{index}", _draft(f"candidate {index}"))
         assert path is not None
         # Age each file so cleanup ordering is deterministic.
-        stamp = (now + timedelta(seconds=index)).timestamp()
+        stamp = clock["now"].timestamp()
         os.utime(path, (stamp, stamp))
 
     assert len(list(tmp_path.glob("*.md"))) == 2
@@ -89,18 +91,22 @@ def test_sanitize_text_negative_max_length() -> None:
 
 
 def test_archive_is_bounded_not_unbounded_retention(tmp_path: Path) -> None:
-    now = datetime(2026, 12, 12, tzinfo=UTC)
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    clock = {"now": start}
     writer = SkillCandidateWriter(
         tmp_path,
-        now=lambda: now,
+        now=lambda: clock["now"],
         max_candidates=3,
         ttl_days=30,
         cooldown_seconds=1,
     )
     for index in range(30):
+        # Advance past the cooldown each write so archived drafts are
+        # expired evidence and count pruning applies.
+        clock["now"] = start + timedelta(seconds=index * 10)
         path = writer.write_once(f"key-{index}", _draft(f"candidate {index}"))
         assert path is not None
-        stamp = (now + timedelta(seconds=index)).timestamp()
+        stamp = clock["now"].timestamp()
         os.utime(path, (stamp, stamp))
 
     assert len(list(tmp_path.glob("*.md"))) == 3
@@ -122,9 +128,14 @@ def test_writer_registries_are_bounded_retention_window(tmp_path: Path) -> None:
         assert writer.write_once(f"key-{index}", _draft(f"candidate {index}")) is not None
 
     assert len(writer._created_keys) == 3
-    assert len(writer._recent_fingerprints) == 3
+    # Fingerprints are bounded by the cooldown window, not by count:
+    # evicting an active one would disable its cooldown.
+    assert len(writer._recent_fingerprints) == 30
     # The newest key is still remembered inside the window.
     assert writer.write_once("key-29", _draft("candidate 29")) is None
+    # An evicted key is still blocked by the active fingerprint
+    # cooldown even though its file already left the live directory.
+    assert writer.write_once("key-0", _draft("candidate 0")) is None
 
 
 def test_expired_fingerprints_are_pruned(tmp_path: Path) -> None:
@@ -145,3 +156,29 @@ def test_expired_fingerprints_are_pruned(tmp_path: Path) -> None:
     # Only the fresh fingerprint remains; the expired one was pruned
     # instead of being retained for the life of the process.
     assert len(writer._recent_fingerprints) == 1
+
+
+def test_cooldown_survives_overflow_and_restart_via_archive(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    writer = SkillCandidateWriter(
+        tmp_path,
+        now=lambda: start,
+        max_candidates=1,
+        ttl_days=30,
+        cooldown_seconds=3600,
+    )
+    first = writer.write_once("a", _draft("candidate a"))
+    assert first is not None
+    os.utime(first, (start.timestamp(), start.timestamp()))
+    assert writer.write_once("b", _draft("candidate b")) is not None
+    # candidate a was archived by overflow; its cooldown still holds
+    # in-process and, via the archived file, after a restart.
+    assert writer.write_once("a-again", _draft("candidate a")) is None
+    restarted = SkillCandidateWriter(
+        tmp_path,
+        now=lambda: start,
+        max_candidates=1,
+        ttl_days=30,
+        cooldown_seconds=3600,
+    )
+    assert restarted.write_once("a-restart", _draft("candidate a")) is None

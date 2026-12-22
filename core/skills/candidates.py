@@ -58,13 +58,15 @@ class SkillCandidateWriter:
             override = os.getenv(ENV_CANDIDATES_DIR, "")
             candidates_dir = Path(override) if override else DEFAULT_CANDIDATES_DIR
         self._candidates_dir = candidates_dir
-        # Retention window, not process-lifetime registries: the writer
-        # lives as long as the Agent, so an unbounded key/fingerprint
-        # set grows with every distinct candidate ever suggested even
-        # though the files themselves are capped. Both registries keep
-        # at most max_candidates entries (FIFO); an evicted key may be
-        # suggested again, still subject to the fingerprint cooldown
-        # and the on-disk check.
+        # Retention windows, not process-lifetime registries: the
+        # writer lives as long as the Agent, so unbounded registries
+        # grow with every distinct candidate ever suggested even
+        # though the files themselves are capped. Keys keep at most
+        # max_candidates entries (FIFO); an evicted key may be
+        # suggested again, still subject to the fingerprint cooldown.
+        # Fingerprints are bounded by time instead of count: evicting
+        # a still-active fingerprint by count would silently disable
+        # the cooldown once its file left the live directory.
         self._created_keys: OrderedDict[str, None] = OrderedDict()
         self._recent_fingerprints: OrderedDict[str, datetime] = OrderedDict()
         self._now = now or _utc_now
@@ -96,9 +98,11 @@ class SkillCandidateWriter:
             registry.popitem(last=False)
 
     def _remember_fingerprint(self, fingerprint: str, when: datetime) -> None:
+        # No count cap here: entries expire with the cooldown window
+        # in _is_in_cooldown, and a count eviction of an active entry
+        # would break the cooldown guarantee.
         self._recent_fingerprints[fingerprint] = when
         self._recent_fingerprints.move_to_end(fingerprint)
-        self._trim_registry(self._recent_fingerprints)
 
     def _write(self, draft: CandidateDraft, fingerprint: str) -> Path:
         self._candidates_dir.mkdir(parents=True, exist_ok=True)
@@ -129,23 +133,30 @@ class SkillCandidateWriter:
             overflow = len(candidates) - keep
             for path in candidates[:overflow]:
                 _archive_candidate(path, archive_dir)
-        self._prune_archive(archive_dir)
+        self._prune_archive(archive_dir, now)
 
-    def _prune_archive(self, archive_dir: Path) -> None:
+    def _prune_archive(self, archive_dir: Path, now: datetime) -> None:
         # The archive is retention, not a second unbounded store:
         # overflow/TTL moves used to accumulate there forever, so the
         # max_candidates cap limited the live directory while disk use
         # grew without bound. Keep the newest max_candidates archived
-        # drafts; total retained files stay within twice the cap.
+        # drafts, but never delete a draft still inside its cooldown
+        # window: the archived file is the on-disk cooldown evidence
+        # after a restart, so those expire by time before count.
         archived = sorted(archive_dir.glob("*.md"), key=lambda path: (_file_mtime(path), path.name))
         excess = len(archived) - self._max_candidates
         if excess <= 0:
             return
-        for path in archived[:excess]:
+        for path in archived:
+            if excess <= 0:
+                break
+            if (now - _file_datetime(path)).total_seconds() < self._cooldown_seconds:
+                continue
             try:
                 path.unlink()
             except OSError:
                 continue
+            excess -= 1
 
     def _is_in_cooldown(self, fingerprint: str) -> bool:
         now = self._now()
@@ -162,7 +173,14 @@ class SkillCandidateWriter:
         recent = self._recent_fingerprints.get(fingerprint)
         if recent and (now - recent).total_seconds() < self._cooldown_seconds:
             return True
-        for path in self._candidates_dir.glob("*.md"):
+        # Live and archived drafts both carry cooldown evidence: a
+        # candidate archived by overflow is still in cooldown, and
+        # after a restart the archive may be the only record of it.
+        evidence = [
+            *self._candidates_dir.glob("*.md"),
+            *(self._candidates_dir / _ARCHIVE_DIR_NAME).glob("*.md"),
+        ]
+        for path in evidence:
             if _read_fingerprint(path) != fingerprint:
                 continue
             file_time = _file_datetime(path)
