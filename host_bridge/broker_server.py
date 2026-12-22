@@ -112,6 +112,52 @@ _GDBUS_TIMEOUT_S: Final[float] = 10.0
 _CUL_REPLY_WAIT_S: Final[float] = 330.0
 _KILL_GROUP_SETTLE_S: Final[float] = 1.0
 
+# Admission bounds (slice 74): thread-per-connection and
+# thread-per-frame were unbounded -- 60 idle connections held 60
+# threads and one connection flooded 100 inflight request threads.
+# Live connections/requests are never evicted; excess connections
+# are closed before any protocol bytes and excess frames are
+# answered typed broker_capacity_exceeded on a connection that
+# stays usable. A priority reserve inside the inflight cap keeps
+# STOP-class frames (handle_stop, cgroup_kill, systemctl
+# kill_scope) and reconciliation/liveness (live_handles, hello)
+# admissible while ordinary frames saturate the rest (K-12).
+MAX_CONCURRENT_CONNECTIONS: Final[int] = 16
+MAX_INFLIGHT_REQUESTS: Final[int] = 64
+_PRIORITY_CAPABILITIES: Final[frozenset[str]] = frozenset(
+    {
+        BrokerCapability.HANDLE_STOP.value,
+        BrokerCapability.CGROUP_KILL.value,
+        BrokerCapability.LIVE_HANDLES.value,
+        BrokerCapability.HELLO.value,
+    }
+)
+
+
+def _frame_admission(line: bytes) -> tuple[str, bool]:
+    """Best-effort (request_id, is_priority) for admission only.
+
+    The authoritative validation still runs in _serve_frame_inner;
+    a malformed frame is ordinary class with no id to answer to,
+    exactly as the malformed arm there answers request_id "".
+    """
+    try:
+        payload = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return "", False
+    if not isinstance(payload, dict):
+        return "", False
+    request_id = payload.get("request_id")
+    capability = payload.get("capability")
+    priority = capability in _PRIORITY_CAPABILITIES
+    if capability == BrokerCapability.SYSTEMCTL.value:
+        params = payload.get("params")
+        priority = (
+            isinstance(params, dict)
+            and params.get("operation") == SystemctlOperation.KILL_SCOPE.value
+        )
+    return (request_id if isinstance(request_id, str) else ""), priority
+
 
 class _CulChild:
     """One CUL subprocess owned by the broker + its stdio queues."""
@@ -169,6 +215,8 @@ class BrokerServer:
         *,
         socket_dir: Path,
         desktop_config: DesktopConfig | None = None,
+        max_connections: int = MAX_CONCURRENT_CONNECTIONS,
+        max_inflight: int = MAX_INFLIGHT_REQUESTS,
     ) -> None:
         self._registry = registry
         self._socket_dir = socket_dir
@@ -202,6 +250,15 @@ class BrokerServer:
         self._conn_cond = threading.Condition()
         self._connections: dict[int, _ConnectionState] = {}
         self._next_conn_id = 0
+        if max_connections < 1 or max_inflight < 2:
+            raise BridgeConfigError(
+                "admission caps must allow at least one connection and "
+                "two inflight requests (ordinary + priority reserve)"
+            )
+        self._max_connections = max_connections
+        self._max_inflight = max_inflight
+        self._inflight_reserve = max(1, min(8, max_inflight // 8))
+        self._live_connections = 0
         self._a11y_bus_address: str | None = None
         self._a11y_bus_address_at: float = 0.0
         self._a11y_lock = threading.Lock()
@@ -416,15 +473,37 @@ class BrokerServer:
                 continue
             except OSError:
                 break
+            with self._conn_cond:
+                admitted = self._live_connections < self._max_connections
+                if admitted:
+                    self._live_connections += 1
+            if not admitted:
+                # Admission bound (slice 74): refuse before any
+                # protocol bytes; live connections (the worker's
+                # one multiplexed connection above all) are never
+                # evicted to make room.
+                conn.close()
+                continue
             try:
-                threading.Thread(target=self._handle_connection, args=(conn,), daemon=True).start()
+                threading.Thread(
+                    target=self._handle_connection_admitted, args=(conn,), daemon=True
+                ).start()
             except RuntimeError:
                 # Thread creation failed (resource exhaustion): close
                 # the accepted connection instead of leaking it, and
                 # keep accepting — one failed start must not kill the
                 # broker's only accept loop.
+                with self._conn_cond:
+                    self._live_connections -= 1
                 conn.close()
                 continue
+
+    def _handle_connection_admitted(self, conn: socket.socket) -> None:
+        try:
+            self._handle_connection(conn)
+        finally:
+            with self._conn_cond:
+                self._live_connections -= 1
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -471,7 +550,14 @@ class BrokerServer:
             def respond(payload: dict[str, object]) -> None:
                 data = (json.dumps(payload) + "\n").encode("utf-8")
                 with write_lock:
-                    conn.sendall(data)
+                    try:
+                        conn.sendall(data)
+                    except (OSError, ValueError):
+                        # Peer already gone: the answer has nowhere
+                        # to go; an unhandled BrokenPipe in the
+                        # request thread proves nothing and only
+                        # spams stderr (slice 74 sweep).
+                        pass
 
             while not self._stop.is_set():
                 line = reader.readline(MAX_BROKER_FRAME_BYTES + 1)
@@ -480,11 +566,35 @@ class BrokerServer:
                 # Each request runs on its own thread: a long CUL
                 # stdio relay must not block a STOP for the same run
                 # (K-12: STOP is never queued behind a control call).
-                # Count it before starting: the reconciliation
-                # barrier must see accepted-but-unregistered spawns.
+                # Admission (slice 74) bounds those threads: count
+                # before starting (the reconciliation barrier must
+                # see accepted-but-unregistered spawns), refuse
+                # excess typed without closing the connection, and
+                # keep a priority reserve for STOP-class frames.
+                request_id, priority = _frame_admission(line)
                 with self._conn_cond:
-                    state = self._connections[conn_id]
-                    state.inflight += 1
+                    total_inflight = sum(s.inflight for s in self._connections.values())
+                    limit = self._max_inflight
+                    if not priority:
+                        limit -= self._inflight_reserve
+                    admitted = total_inflight < limit
+                    if admitted:
+                        state = self._connections[conn_id]
+                        state.inflight += 1
+                if not admitted:
+                    refusal = BrokerError(
+                        "broker_capacity_exceeded",
+                        "broker request capacity exceeded; retry later",
+                    )
+                    respond(
+                        {
+                            "version": BROKER_PROTOCOL_VERSION,
+                            "request_id": request_id,
+                            "ok": False,
+                            "error": {"code": refusal.code, "message": str(refusal)},
+                        }
+                    )
+                    continue
                 try:
                     threading.Thread(
                         target=self._serve_frame,

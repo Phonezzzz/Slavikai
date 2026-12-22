@@ -313,6 +313,8 @@ REGISTERED_BRIDGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "ambiguous_focus",
         "backend_error",
         "binary_file",
+        "bridge_capacity_exceeded",
+        "broker_capacity_exceeded",
         "binding_mismatch",
         "broker_outcome_unknown",
         "broker_timeout",

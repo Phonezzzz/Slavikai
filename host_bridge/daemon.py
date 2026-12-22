@@ -77,6 +77,7 @@ from host_bridge.protocol import (
     CAPABILITY_CAPABILITIES,
     CAPABILITY_DESKTOP_HEALTH,
     CAPABILITY_PING,
+    CAPABILITY_PROCESS_KILL,
     CAPABILITY_PROCESS_STOP,
     CAPABILITY_VERSION,
     DESKTOP_CAPABILITIES,
@@ -114,6 +115,28 @@ _PROBE_TIMEOUT_S: Final[float] = 2.0
 # Per-request deadline (E03-T03): dispatch must finish within this bound
 # or the request fails with request_timeout and the connection closes.
 DEFAULT_REQUEST_TIMEOUT_S: Final[float] = 5.0
+
+# Admission bounds (slice 74): thread-per-connection and
+# thread-per-dispatch were unbounded -- 150 idle connections held
+# 150 handler threads, and dispatch workers abandoned at their
+# deadline accumulated without limit. Live connections/requests are
+# never evicted; excess is refused (connection closed before any
+# protocol bytes, dispatch answered typed bridge_capacity_exceeded
+# on a connection that stays usable). A priority reserve inside the
+# dispatch cap keeps process kill/STOP and liveness answerable while
+# ordinary work saturates the rest (K-12: STOP is never queued
+# behind, or refused because of, ordinary control work).
+MAX_CONCURRENT_CONNECTIONS: Final[int] = 64
+MAX_DISPATCH_WORKERS: Final[int] = 128
+_PRIORITY_CAPABILITIES: Final[frozenset[str]] = frozenset(
+    {
+        CAPABILITY_PING,
+        CAPABILITY_VERSION,
+        CAPABILITY_CAPABILITIES,
+        CAPABILITY_PROCESS_KILL,
+        CAPABILITY_PROCESS_STOP,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -261,6 +284,8 @@ class HostBridgeDaemon:
         diag_service: HostDiagService | None = None,
         desktop_service: HostDesktopService | None = None,
         capability_deadlines: Mapping[str, float] | None = None,
+        max_connections: int = MAX_CONCURRENT_CONNECTIONS,
+        max_dispatch_workers: int = MAX_DISPATCH_WORKERS,
         worker_confinement: bool = False,
         confinement_apply_fn: Callable[..., ConfinementState] | None = None,
         broker_client: BrokerClient | None = None,
@@ -365,6 +390,17 @@ class HostBridgeDaemon:
         # until shutdown(); never unlinked (see start()).
         self._lock_file: IO[Any] | None = None
         self._stop = threading.Event()
+        if max_connections < 1 or max_dispatch_workers < 2:
+            raise BridgeConfigError(
+                "admission caps must allow at least one connection and "
+                "two dispatch workers (ordinary + priority reserve)"
+            )
+        self._max_connections = max_connections
+        self._max_dispatch_workers = max_dispatch_workers
+        self._dispatch_reserve = max(1, min(16, max_dispatch_workers // 8))
+        self._admission_lock = threading.Lock()
+        self._live_connections = 0
+        self._live_dispatch_workers = 0
 
     @property
     def socket_path(self) -> Path:
@@ -600,15 +636,35 @@ class HostBridgeDaemon:
                 continue
             except OSError:
                 break
+            with self._admission_lock:
+                admitted = self._live_connections < self._max_connections
+                if admitted:
+                    self._live_connections += 1
+            if not admitted:
+                # Admission bound (slice 74): refuse before any
+                # protocol bytes, the same deterministic close as
+                # the wrong-UID refusal; live connections are never
+                # evicted to make room.
+                conn.close()
+                continue
             try:
-                threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+                threading.Thread(target=self._handle_admitted, args=(conn,), daemon=True).start()
             except RuntimeError:
                 # Same class as the broker accept loop: close the
                 # accepted connection instead of leaking it, and keep
                 # accepting — one failed thread start must not kill
                 # the daemon's only accept loop.
+                with self._admission_lock:
+                    self._live_connections -= 1
                 conn.close()
                 continue
+
+    def _handle_admitted(self, conn: socket.socket) -> None:
+        try:
+            self._handle(conn)
+        finally:
+            with self._admission_lock:
+                self._live_connections -= 1
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -806,6 +862,29 @@ class HostBridgeDaemon:
         FS handlers check it immediately before any publish syscall,
         so a timed-out mutation never commits late (E03-T04).
         """
+        with self._admission_lock:
+            limit = self._max_dispatch_workers
+            if request.capability not in _PRIORITY_CAPABILITIES:
+                limit -= self._dispatch_reserve
+            admitted = self._live_dispatch_workers < limit
+            if admitted:
+                self._live_dispatch_workers += 1
+        if not admitted:
+            # Typed refusal before any effect; the connection stays
+            # usable (semantic-rejection arm in _handle). Workers
+            # abandoned at their deadline hold their slot until
+            # they actually exit, so stuck handlers cannot
+            # accumulate past the cap.
+            raise BridgeProtocolError(
+                "bridge_capacity_exceeded",
+                "host bridge dispatch capacity exceeded; retry later",
+                request_id=request.request_id,
+            )
+        # Slot ownership transfers to the worker thread, which
+        # releases it on exit (including after abandonment).
+        return self._dispatch_admitted(request)
+
+    def _dispatch_admitted(self, request: BridgeRequest) -> dict[str, object]:
         deadline = self._deadline_for(request.capability)
         token = CancelToken(deadline=time.monotonic() + deadline, request_id=request.request_id)
         outcome: dict[str, object] = {}
@@ -819,9 +898,17 @@ class HostBridgeDaemon:
                     outcome["result"] = self._dispatch(request, token)
             except BaseException as exc:  # re-raised in the connection thread
                 outcome["error"] = exc
+            finally:
+                with self._admission_lock:
+                    self._live_dispatch_workers -= 1
 
         worker = threading.Thread(target=run, daemon=True)
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError:
+            with self._admission_lock:
+                self._live_dispatch_workers -= 1
+            raise
         worker.join(deadline)
         if worker.is_alive():
             token.cancel()

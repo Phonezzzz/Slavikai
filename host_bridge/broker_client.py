@@ -50,6 +50,21 @@ MAX_BROKER_FRAME_BYTES: Final[int] = 160 * 1024 * 1024
 _CONNECT_TIMEOUT_S: Final[float] = 5.0
 _DEFAULT_TIMEOUT_S: Final[float] = 30.0
 
+# Pending-request admission (slice 74): the multiplexed pending map
+# was unbounded. The cap mirrors the broker's inflight cap, with
+# the same priority reserve for STOP-class capabilities; refusal is
+# before anything is sent, so no effect can have happened.
+MAX_PENDING_REQUESTS: Final[int] = 64
+_PENDING_RESERVE: Final[int] = 8
+_PRIORITY_CAPABILITIES: Final[frozenset[BrokerCapability]] = frozenset(
+    {
+        BrokerCapability.HANDLE_STOP,
+        BrokerCapability.CGROUP_KILL,
+        BrokerCapability.LIVE_HANDLES,
+        BrokerCapability.HELLO,
+    }
+)
+
 
 def parse_broker_env(env: Mapping[str, str]) -> bool:
     """Parse the broker flag; invalid values are config errors.
@@ -229,6 +244,17 @@ class BrokerClient:
         with self._pending_lock:
             if self._dead.is_set():
                 raise BrokerUnavailable("broker connection is not available")
+            priority = capability in _PRIORITY_CAPABILITIES or (
+                capability is BrokerCapability.SYSTEMCTL and params.get("operation") == "kill_scope"
+            )
+            limit = MAX_PENDING_REQUESTS
+            if not priority:
+                limit -= _PENDING_RESERVE
+            if len(self._pending) >= limit:
+                raise BrokerRemoteError(
+                    "broker_capacity_exceeded",
+                    "broker request capacity exceeded; retry later",
+                )
             self._pending[request_id] = pending
         try:
             self._send(payload, timeout_s=max(0.0, deadline - time.monotonic()))
