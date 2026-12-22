@@ -2866,12 +2866,11 @@ digest/file семантика), суммарный бюджет 8M символ
 delivery hub и normalize state (eviction публикует
 `artifacts.removed`), import attachments — те же лимиты, что
 живой chat ingress, import/restore messages — retention newest
-`max_messages_per_session`. Честный остаток: lock-реестры 80/#642 и provider
-instances 81 ещё в работе по разрешению Owner 2026-12-22;
-UI-срезы после merge #503. Claim
+`max_messages_per_session`. Честный остаток: lock-реестры 80/#642 и provider instances
+81 ещё в работе по разрешению Owner 2026-12-22; UI-срезы
+после merge #503. Claim
 `ui.result_delivery` v14 остаётся partial: end-to-end replay по
 delivery ID из RunState и UI-потребители не доказаны.
->>>>>>> d3c4c8c0 (fix(interaction): bound session-ingress record sizes (slice 78))
 
 ### Поддержание E02
 
