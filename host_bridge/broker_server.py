@@ -155,9 +155,13 @@ def _frame_admission(line: bytes) -> tuple[str, bool]:
     priority = isinstance(capability, str) and capability in _PRIORITY_CAPABILITIES
     if capability == BrokerCapability.SYSTEMCTL.value:
         params = payload.get("params")
-        priority = (
-            isinstance(params, dict)
-            and params.get("operation") == SystemctlOperation.KILL_SCOPE.value
+        # kill_scope is the STOP itself; show_load_active is its
+        # settlement probe (unit-gone confirmation) -- a STOP that
+        # can kill but cannot confirm settlement reports unconfirmed
+        # over an empty scope (Codex P2 on slice 74).
+        priority = isinstance(params, dict) and params.get("operation") in (
+            SystemctlOperation.KILL_SCOPE.value,
+            SystemctlOperation.SHOW_LOAD_ACTIVE.value,
         )
     return (request_id if isinstance(request_id, str) else ""), priority
 

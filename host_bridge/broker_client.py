@@ -245,7 +245,8 @@ class BrokerClient:
             if self._dead.is_set():
                 raise BrokerUnavailable("broker connection is not available")
             priority = capability in _PRIORITY_CAPABILITIES or (
-                capability is BrokerCapability.SYSTEMCTL and params.get("operation") == "kill_scope"
+                capability is BrokerCapability.SYSTEMCTL
+                and params.get("operation") in ("kill_scope", "show_load_active")
             )
             limit = MAX_PENDING_REQUESTS
             if not priority:

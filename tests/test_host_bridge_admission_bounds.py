@@ -482,3 +482,19 @@ def test_cul_capacity_refusal_does_not_kill_live_backend(tmp_path: Path) -> None
     assert excinfo.value.code == "broker_capacity_exceeded"
     assert kills == []
     assert backend._broker_handle_id == "h" * 32
+
+
+def test_systemctl_settlement_probe_is_priority() -> None:
+    # Codex P2: STOP must be able to confirm settlement, not only
+    # kill: show_load_active shares the priority reserve with
+    # kill_scope in server frame admission (client mirrors it).
+    from host_bridge.broker_server import _frame_admission
+
+    for operation, expected in (
+        ("kill_scope", True),
+        ("show_load_active", True),
+        ("list_bridge_scopes", False),
+        ("show_control_group", False),
+    ):
+        line = _broker_frame("r", "broker.systemctl", {"operation": operation})
+        assert _frame_admission(line) == ("r", expected)
