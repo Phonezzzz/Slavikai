@@ -390,6 +390,15 @@ class RootlessStagePool:
         """
         with self._lock:
             bounded = self._allocations.get(operation_root)
+            if bounded is None and self._view is not None:
+                # Container mounts name the host pool path; allocations are
+                # keyed by the helper-namespace view path.
+                try:
+                    relative = operation_root.relative_to(self.root)
+                except ValueError:
+                    relative = None
+                if relative is not None:
+                    bounded = self._allocations.get(self._view / relative)
             if bounded is None:
                 return False
         if bounded.stage._state == "running":

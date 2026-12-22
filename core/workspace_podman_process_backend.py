@@ -544,15 +544,22 @@ class RootlessPodmanWorkspaceProcessBackend:
                 )
             if binding is not None:
                 release_reconciled = getattr(self.staging_pool, "release_reconciled", None)
-                if callable(release_reconciled):
-                    try:
-                        release_reconciled(Path(binding.operation_root))
-                    except (OSError, WorkspaceUnavailable):
-                        logger.warning(
-                            "workspace process reconciled staging slot release failed",
-                            exc_info=True,
-                        )
-                        return False
+                if not callable(release_reconciled):
+                    logger.warning(
+                        "workspace process reconciled staging slot release is unavailable"
+                    )
+                    return False
+                try:
+                    released = release_reconciled(Path(binding.operation_root))
+                except (OSError, WorkspaceUnavailable):
+                    logger.warning(
+                        "workspace process reconciled staging slot release failed",
+                        exc_info=True,
+                    )
+                    return False
+                if not released:
+                    logger.warning("workspace process reconciled staging slot was not released")
+                    return False
             return (
                 self._remove_stage_binding(process_id) or self._stage_ledger.get(process_id) is None
             )
@@ -871,7 +878,11 @@ class RootlessPodmanWorkspaceProcessBackend:
                 path.relative_to(root)
             except ValueError:
                 return None
-        return _slot_from_path(path), source
+        # The container mounts the stage root (operation-*/stage-*); the pool
+        # allocation and release_reconciled use the parent operation directory.
+        if not path.name.startswith("stage-") or not path.parent.name.startswith("operation-"):
+            return None
+        return _slot_from_path(path), str(path.parent)
 
     def _reap_verified_container(
         self, process_id: str, container_id: str, record: dict[str, Any]
@@ -894,6 +905,21 @@ class RootlessPodmanWorkspaceProcessBackend:
     def _release_reconciled(self, binding: StageBinding) -> bool:
         if binding.process_id in self._stages:
             return self._release_stage(binding.process_id)
+        release_reconciled = getattr(self.staging_pool, "release_reconciled", None)
+        if not callable(release_reconciled):
+            logger.warning("workspace process reconciled staging slot release is unavailable")
+            return False
+        try:
+            released = release_reconciled(Path(binding.operation_root))
+        except (OSError, WorkspaceUnavailable):
+            logger.warning(
+                "workspace process reconciled staging slot release failed",
+                exc_info=True,
+            )
+            return False
+        if not released:
+            logger.warning("workspace process reconciled staging slot was not released")
+            return False
         return self._remove_stage_binding(binding.process_id) or (
             self._stage_ledger.get(binding.process_id) is None
         )
@@ -984,17 +1010,48 @@ class RootlessPodmanWorkspaceProcessBackend:
         binding_by_process = {binding.process_id: binding for binding in bindings}
         for binding in bindings:
             process_id = binding.process_id
-            record = records.get(process_id)
-            active = (
-                record is not None
-                and record.state in _ACTIVE_STATES
-                and record.backend == self.name
-            )
             candidates = [
                 container_id
                 for container_id, listed_process_id in listed
                 if listed_process_id == process_id
             ]
+            if binding.container_id in candidates:
+                # One binding owns its own listed container; never report the
+                # same container twice, even when inspect fails.
+                handled_container_ids.add(binding.container_id)
+            if binding.backend != self.name:
+                results.append(
+                    StageReconcileEntry(
+                        process_id,
+                        "unconfirmed",
+                        "stage_backend_mismatch",
+                        binding.container_id,
+                    )
+                )
+                continue
+            record = records.get(process_id)
+            if record is None:
+                # A missing registry record proves nothing: fail closed.
+                results.append(
+                    StageReconcileEntry(
+                        process_id,
+                        "unconfirmed",
+                        "process_record_unconfirmed",
+                        binding.container_id,
+                    )
+                )
+                continue
+            if record.backend != self.name:
+                results.append(
+                    StageReconcileEntry(
+                        process_id,
+                        "unconfirmed",
+                        "process_backend_mismatch",
+                        binding.container_id,
+                    )
+                )
+                continue
+            active = record.state in _ACTIVE_STATES
             verified_container: dict[str, Any] | None = None
             verified_id: str | None = None
             if binding.container_id in candidates:
@@ -1006,9 +1063,7 @@ class RootlessPodmanWorkspaceProcessBackend:
                     verified_container = None
             if verified_container is not None:
                 verified_id = binding.container_id
-                handled_container_ids.add(verified_id)
             if active:
-                assert record is not None
                 if verified_id is None:
                     results.append(
                         StageReconcileEntry(
@@ -1105,13 +1160,28 @@ class RootlessPodmanWorkspaceProcessBackend:
                 )
                 continue
             record = records.get(listed_process_id)
-            active = (
-                record is not None
-                and record.state in _ACTIVE_STATES
-                and record.backend == self.name
-            )
+            if record is None:
+                results.append(
+                    StageReconcileEntry(
+                        listed_process_id,
+                        "unconfirmed",
+                        "process_record_unconfirmed",
+                        listed_container_id,
+                    )
+                )
+                continue
+            if record.backend != self.name:
+                results.append(
+                    StageReconcileEntry(
+                        listed_process_id,
+                        "unconfirmed",
+                        "process_backend_mismatch",
+                        listed_container_id,
+                    )
+                )
+                continue
+            active = record.state in _ACTIVE_STATES
             if active:
-                assert record is not None
                 proven, reason = self._probe_live_identity(
                     listed_process_id, listed_container_id, record
                 )
@@ -1164,6 +1234,22 @@ class RootlessPodmanWorkspaceProcessBackend:
             outcome, reason = self._reap_verified_container(
                 listed_process_id, listed_container_id, verified
             )
+            if outcome == "released":
+                derived = self._derive_stage_from_container(verified)
+                if derived is None:
+                    outcome, reason = "unconfirmed", "stage_release_unconfirmed"
+                else:
+                    slot, operation_root = derived
+                    orphan_binding = StageBinding(
+                        process_id=listed_process_id,
+                        slot=slot,
+                        operation_root=operation_root,
+                        container_id=listed_container_id,
+                        container_name=f"{WORKSPACE_PROCESS_CONTAINER_PREFIX}{listed_process_id}",
+                        backend=self.name,
+                    )
+                    if not self._release_reconciled(orphan_binding):
+                        outcome, reason = "unconfirmed", "stage_release_failed"
             results.append(
                 StageReconcileEntry(listed_process_id, outcome, reason, listed_container_id)
             )

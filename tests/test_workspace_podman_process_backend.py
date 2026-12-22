@@ -257,12 +257,15 @@ def main():
         return 1
     if cmd == "inspect":
         cid = args[-1]
-        if cid not in data:
-            sys.stderr.write("Error: no such container\n")
+        if (STATE / "fail_inspect").exists() or cid not in data:
+            sys.stderr.write("Error: inspect unavailable\n")
             return 125
         sys.stdout.write(json.dumps([data[cid]]))
         return 0
     if cmd == "container" and len(args) >= 3 and args[1] == "exists":
+        if (STATE / "fail_exists").exists():
+            sys.stderr.write("Error: engine unavailable\n")
+            return 125
         return 0 if args[2] in data else 1
     if cmd == "ps":
         names = [record["Name"] for record in data.values()]
@@ -296,6 +299,9 @@ class _RecordingPool:
         self.prepared = 0
         self.released_unstarted: list[BoundedStage] = []
         self.released_unpublished: list[BoundedStage] = []
+        self.released_reconciled: list[BoundedStage] = []
+        self.allocations: dict[Path, BoundedStage] = {}
+        self.refuse_reconcile = False
 
     def check_current(self) -> None:
         if not self.available:
@@ -322,7 +328,9 @@ class _RecordingPool:
             operation.mkdir(mode=0o700)
             stage = workspace.stage(snapshot, storage=operation)
             info = stage.root.stat()
-            return BoundedStage(stage, self, stage.root, operation, (info.st_dev, info.st_ino))
+            bounded = BoundedStage(stage, self, stage.root, operation, (info.st_dev, info.st_ino))
+            self.allocations[operation] = bounded
+            return bounded
         raise WorkspaceUnavailable("bounded staging slots exhausted")
 
     @staticmethod
@@ -331,11 +339,23 @@ class _RecordingPool:
 
     def release_unstarted(self, bounded: BoundedStage) -> None:
         self.released_unstarted.append(bounded)
+        self.allocations.pop(bounded.operation_root, None)
         self._discard(bounded)
 
     def release_unpublished(self, bounded: BoundedStage) -> None:
         self.released_unpublished.append(bounded)
+        self.allocations.pop(bounded.operation_root, None)
         self._discard(bounded)
+
+    def release_reconciled(self, operation_root: Path) -> bool:
+        if self.refuse_reconcile:
+            return False
+        bounded = self.allocations.pop(operation_root, None)
+        if bounded is None:
+            return False
+        self.released_reconciled.append(bounded)
+        self._discard(bounded)
+        return True
 
 
 class _Harness:
@@ -916,6 +936,9 @@ def test_orphan_container_reaped_releases_slot_only_after_confirmed_rm(
     assert h.backend._stage_ledger.get(process_id) is None
     assert len(h.pool.released_unpublished) == 1
     assert all(rec["Name"] != f"slavikai-workspace-{process_id}" for rec in h.containers().values())
+    repeat = h.backend.reap_orphans(h.registry)
+    assert repeat.entries == ()
+    assert len(h.pool.released_unpublished) == 1
 
     # A labelled container without any ledger entry is discovered by listing
     # and removed after a confirmed rm; no slot remains held.
@@ -927,6 +950,8 @@ def test_orphan_container_reaped_releases_slot_only_after_confirmed_rm(
     orphan_entry = orphan.for_process(second_id)
     assert orphan_entry is not None and orphan_entry.outcome == "released"
     assert all(rec["Name"] != f"slavikai-workspace-{second_id}" for rec in h.containers().values())
+    assert len(h.pool.released_unpublished) == 2
+    assert h.pool.allocations == {}
 
 
 def test_identity_mismatch_keeps_slot_held_and_outcome_unconfirmed(
@@ -979,6 +1004,203 @@ def test_unavailable_podman_reconcile_degrades_without_releasing_slots(
     with pytest.raises(ProcessBackendUnavailable):
         h.registry.poll(h.caller, process_id)
     assert f"slavikai-workspace-{process_id}" in {rec["Name"] for rec in h.containers().values()}
+
+
+def test_lost_ledger_entry_never_kills_live_owner_or_releases_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    original_binding = h.backend._stage_ledger.get(process_id)
+    assert original_binding is not None
+    assert h.backend._stage_ledger.remove(process_id) is True
+
+    # The process is still live: listing finds it, identity is proven from the
+    # registry record and the mount derives the operation directory (not the
+    # stage directory); the container is adopted and its slot stays held.
+    report = h.backend.reconcile_staging(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "adopted"
+    adopted_binding = h.backend._stage_ledger.get(process_id)
+    assert adopted_binding is not None
+    assert adopted_binding.operation_root == original_binding.operation_root
+    assert adopted_binding.container_id == original_binding.container_id
+    assert h.commands("stop") == [] and h.commands("rm") == []
+    assert h.container(process_id)[0] == original_binding.container_id
+
+    # Without an authoritative registry record nothing proves orphanhood.
+    no_registry = tmp_path / "no-registry"
+    no_registry.mkdir(mode=0o700)
+    h2 = _Harness(no_registry, monkeypatch)
+    record2 = h2.launch()
+    pid2 = record2.process_id
+    report2 = h2.backend.reap_orphans(None)
+    entry2 = report2.for_process(pid2)
+    assert entry2 is not None and entry2.outcome == "unconfirmed"
+    assert entry2.reason_code == "process_record_unconfirmed"
+    assert h2.commands("stop") == [] and h2.commands("rm") == []
+    assert h2.backend._stage_ledger.get(pid2) is not None
+    assert h2.container(pid2)[0] == record2.identity.container_id
+
+    # Missing ledger entry plus missing registry record is also fail-closed.
+    both_missing = tmp_path / "both-missing"
+    both_missing.mkdir(mode=0o700)
+    h3 = _Harness(both_missing, monkeypatch)
+    record3 = h3.launch()
+    assert h3.backend._stage_ledger.remove(record3.process_id) is True
+    report3 = h3.backend.reap_orphans(None)
+    entry3 = report3.for_process(record3.process_id)
+    assert entry3 is not None and entry3.outcome == "unconfirmed"
+    assert entry3.reason_code == "process_record_unconfirmed"
+    assert h3.commands("stop") == [] and h3.commands("rm") == []
+    assert h3.container(record3.process_id)[0] == record3.identity.container_id
+
+
+def test_other_backend_instance_releases_stage_through_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    binding = h.backend._stage_ledger.get(process_id)
+    assert binding is not None
+    other = RootlessPodmanWorkspaceProcessBackend(
+        h.profile,
+        limits=WorkspaceLimits(1024, 65536, 50, 8),
+        staging_pool=h.pool,  # type: ignore[arg-type]
+        workspace=h.workspace,
+        max_log_bytes=h.max_log_bytes,
+        log_state_root=h.tmp_path / "logs",
+        stage_state_root=h.profile_root / "workspace-process-stages",
+        identity_timeout_s=0.2,
+        poll_interval_s=0.01,
+    )
+    other_registry = WorkspaceProcessRegistry(h.tmp_path / "processes.sqlite3", backend=other)
+    h.mark_record(process_id, "lost")
+
+    report = other.reap_orphans(other_registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "released"
+    assert other._stage_ledger.get(process_id) is None
+    assert [b.operation_root for b in h.pool.released_reconciled] == [Path(binding.operation_root)]
+    assert h.pool.allocations == {}
+
+
+def test_release_reconciled_false_is_not_reported_as_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    h.restart()
+    h.pool.refuse_reconcile = True
+    assert h.backend._release_stage(process_id) is False
+    assert h.backend._stage_ledger.get(process_id) is not None
+
+    h.mark_record(process_id, "lost")
+    report = h.backend.reap_orphans(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "unconfirmed"
+    assert entry.reason_code == "stage_release_failed"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert all(rec["Name"] != f"slavikai-workspace-{process_id}" for rec in h.containers().values())
+
+
+def test_container_exists_engine_error_keeps_slot_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    container_id = record.identity.container_id
+    assert container_id is not None
+    h.mark_record(process_id, "lost")
+    data = h.containers()
+    data.pop(container_id)
+    h.containers_path.write_text(json.dumps(data))
+    (h.engine / "fail_exists").write_text("1")
+
+    with pytest.raises(WorkspaceUnavailable):
+        h.profile.process_container_exists(container_id)
+
+    report = h.backend.reap_orphans(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "unconfirmed"
+    assert entry.reason_code == "stage_container_unconfirmed"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.pool.released_unpublished == []
+
+
+def test_orphan_without_ledger_requires_actual_stage_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    assert h.backend._stage_ledger.remove(process_id) is True
+    h.restart()
+    h.mark_record(process_id, "lost")
+
+    report = h.backend.reap_orphans(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "unconfirmed"
+    assert entry.reason_code == "stage_release_failed"
+    assert h.pool.released_reconciled == []
+    assert all(rec["Name"] != f"slavikai-workspace-{process_id}" for rec in h.containers().values())
+
+
+def test_active_inspect_failure_reports_one_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    (h.engine / "fail_inspect").write_text("1")
+
+    report = h.backend.reconcile_staging(h.registry)
+    entries = [entry for entry in report.entries if entry.process_id == process_id]
+    assert len(entries) == 1
+    assert entries[0].outcome == "unconfirmed"
+    assert entries[0].reason_code == "stage_container_unconfirmed"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.commands("stop") == [] and h.commands("rm") == []
+
+
+def test_binding_backend_mismatch_is_not_reconciled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    binding = h.backend._stage_ledger.get(process_id)
+    assert binding is not None
+    h.backend._stage_ledger.bind(replace(binding, backend="other-backend"))
+
+    report = h.backend.reconcile_staging(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "unconfirmed"
+    assert entry.reason_code == "stage_backend_mismatch"
+    assert h.commands("stop") == [] and h.commands("rm") == []
+    assert h.container(process_id)[0] == record.identity.container_id
+    assert h.backend._stage_ledger.get(process_id).backend == "other-backend"  # type: ignore[union-attr]
+
+    # A record owned by another backend is also left untouched.
+    h.backend._stage_ledger.bind(binding)
+    conn = sqlite3.connect(h.tmp_path / "processes.sqlite3")
+    try:
+        conn.execute(
+            "UPDATE processes SET backend = 'other-backend' WHERE process_id = ?",
+            (process_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    report2 = h.backend.reconcile_staging(h.registry)
+    entry2 = report2.for_process(process_id)
+    assert entry2 is not None and entry2.outcome == "unconfirmed"
+    assert entry2.reason_code == "process_backend_mismatch"
+    assert h.commands("stop") == [] and h.commands("rm") == []
 
 
 # --- opt-in real rootless Podman E2E ----------------------------------------

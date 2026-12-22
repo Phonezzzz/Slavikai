@@ -166,7 +166,7 @@ opt-in live E2E `SLAVIK_RUN_WORKSPACE_PROCESS_E2E=1`). Live E2E выполнен
 rootless Podman 5.7.0: spawn → poll → log → kill → повторный kill → пустой
 census. Статус E04-T05 остаётся `partial`.
 
-**Пятый срез (ветка `pr-execution-e04-t05-s5`, база `75a720f3`).**
+**Пятый срез (ветка `pr-execution-e04-t05-s5`, база `37240b05`).**
 `core/workspace_process_staging.py` — приватный durable ledger
 `process_id ↔ slot/operation_root/container_id`; запись пишется до старта
 контейнера и снимается только после подтверждённого удаления контейнера и
@@ -177,15 +177,21 @@ census. Статус E04-T05 остаётся `partial`.
 `slavikai.process.id`, проверяют identity (PID/start ticks/cgroup): живой
 контейнер `adopted` без освобождения слота и без повторного захвата,
 недоказуемая identity — `unconfirmed` со удержанием слота (реестр `lost`/
-`unknown`, не `running`), брошенный `slavikai-workspace-*` удаляется только
-после подтверждённого `rm` (`remove_process_container` проверяет отсутствие
-контейнера), неподтверждённый `rm` слот удерживает, недоступный Podman даёт
-`degraded=true` без освобождения слотов. Тесты:
-`tests/test_workspace_podman_process_backend.py` — 4 unit с fake podman CLI
-(живой рестарт-adoption, reaper, identity mismatch, unavailable) плюс
-opt-in live E2E `test_live_rootless_podman_staging_reconcile_and_orphan_reap`
-(выполнен на rootless Podman 5.7.0: adoption живого контейнера, удержание
-`slot-0`, `slot-1` для другого principal, подтверждённый kill/reap).
+`unknown`, не `running`), отсутствие записи реестра или чужой `backend` —
+fail-closed `unconfirmed` без `stop`/`rm`; брошенный `slavikai-workspace-*`
+(терминальная запись своего backend) удаляется только после подтверждённого
+`rm` (`remove_process_container` проверяет отсутствие контейнера, ошибка
+запроса существования — не «нет контейнера»), неподтверждённый `rm` слот
+удерживает, stage освобождается по operation-каталогу из mount и только при
+подтверждённом `release_reconciled`, недоступный Podman даёт `degraded=true`
+без освобождения слотов. Тесты: `tests/test_workspace_podman_process_backend.py`
+— 11 unit с fake podman CLI (живой рестарт-adoption, reaper и повторная
+очистка, identity mismatch, unavailable, живой владелец без ledger/реестра,
+чужой экземпляр backend, `release_reconciled` = False, ошибка exists, сбой
+inspect без дубля, чужой backend, orphan без ledger) плюс opt-in live E2E
+`test_live_rootless_podman_staging_reconcile_and_orphan_reap` (выполнен на
+rootless Podman 5.7.0: adoption живого контейнера, удержание `slot-0`, `slot-1`
+для другого principal, подтверждённый kill/reap).
 Статус E04-T05 остаётся `partial`.
 
 **Остаток.** Полный рестарт процесса сервера с новым staging helper/pool:

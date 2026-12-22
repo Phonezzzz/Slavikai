@@ -1366,7 +1366,13 @@ class RootlessPodmanProfile:
             result = self.control(["container", "exists", container_id])
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise WorkspaceUnavailable("container existence unavailable") from exc
-        return result.returncode == 0
+        # Podman documents 0 = exists and 1 = does not exist; any other code
+        # (for example 125) is an engine error and proves nothing.
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        raise WorkspaceUnavailable("container existence unavailable")
 
     def start_process_container(self, container_id: str, process_id: str) -> None:
         record = self.inspect_workspace_process_container(container_id, process_id)
