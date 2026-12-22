@@ -244,13 +244,16 @@ CUL_STOP_WAIT_S: Final[float] = 4.0
 # yields stopped: true and never re-admits the run.
 STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
 # Retention bound (slice 73): inside the TTL window the number of
-# distinct stopped (principal, run) marks was unbounded. Marks
-# with no run-bound resource are capped per principal (oldest
-# evicted first, so one principal's flood evicts only its own
-# marks); a mark with a live backend, pending spawn or retained
-# unconfirmed kill is never evicted -- its count is already
-# bounded by MAX_LIVE_BACKENDS admission.
+# distinct stopped (principal, run) marks was unbounded. K-12
+# forbids evicting a live STOP prohibition, so at the per-principal
+# cap admission fails closed instead: further STOPs of unbound
+# runs set a principal-wide dispatch block for a full TTL (a
+# superset of the individual marks, refreshed by each such STOP)
+# and no existing mark is dropped. Marks with a run-bound
+# resource are always recorded individually -- their count is
+# already bounded by MAX_LIVE_BACKENDS admission.
 MAX_STOPPED_MARKS_PER_PRINCIPAL: Final[int] = 1024
+MAX_STOPPED_OVERFLOW_PRINCIPALS: Final[int] = 4096
 # Doctor availability cache: a doctor run is a subprocess spawn; the
 # cached result is refreshed by health() and by probe().
 DOCTOR_CACHE_TTL_S: Final[float] = 30.0
@@ -1979,6 +1982,11 @@ class HostDesktopService:
         self._snapshots: dict[str, tuple[str | None, int | None, float, dict[int, str | None]]] = {}
         # run_key -> expiry_mono for runs stopped by UNVERIFIED/window change
         self._stopped_runs: dict[tuple[str | None, str | None], float] = {}
+        # principal_id -> expiry_mono of the fail-closed dispatch
+        # block set when the principal's stopped-mark capacity is
+        # exhausted (slice 73, K-12). The None key is the global
+        # fallback when the overflow table itself is full.
+        self._stopped_overflow: dict[str | None, float] = {}
         # Doctor availability cache (probe()).
         self._doctor_cache: dict[str, object] | None = None
         self._doctor_cache_at: float = 0.0
@@ -2704,10 +2712,9 @@ class HostDesktopService:
             # when there is no live backend — a run with a pending
             # spawn, an already stopped run, or a never-spawned run
             # still refuses further control.
-            self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
             if backend is not None:
                 self._register_stopping_locked(run_key, backend)
-            self._bound_stopped_marks_locked(run_key)
+            self._record_stopped_mark_locked(run_key)
             pending_spawn = self._pending_spawns.get(run_key, 0) > 0
             entry = self._stopping_backends.get(run_key)
             if entry is None:
@@ -2977,10 +2984,16 @@ class HostDesktopService:
         Once the kill confirms, _stop_one refreshes the mark by a
         full TTL from the confirmation.
         """
+        now = time.monotonic()
+        overflow_expiry = self._stopped_overflow.get(run_key[0], 0.0)
+        if run_key[0] is not None:
+            overflow_expiry = max(overflow_expiry, self._stopped_overflow.get(None, 0.0))
+        if now <= overflow_expiry:
+            return True
         expiry = self._stopped_runs.get(run_key)
         if expiry is None:
             return False
-        if time.monotonic() > expiry:
+        if now > expiry:
             if (
                 run_key in self._backends
                 or run_key in self._pending_spawns
@@ -3014,36 +3027,45 @@ class HostDesktopService:
                 and now_mono > expiry
             ):
                 del self._stopped_runs[run_key]
+        for principal_id, expiry in list(self._stopped_overflow.items()):
+            if now_mono > expiry:
+                del self._stopped_overflow[principal_id]
 
-    def _bound_stopped_marks_locked(self, protected: tuple[str | None, str | None]) -> None:
-        """Cap unbound stopped marks per principal (slice 73).
+    def _record_stopped_mark_locked(self, run_key: tuple[str | None, str | None]) -> None:
+        """Record a STOP prohibition, fail-closed at capacity.
 
-        Caller must hold ``self._lock`` and must have just inserted
-        or refreshed ``protected``. Only marks of the same principal
-        with no run-bound resource (no backend, pending spawn or
-        retained unconfirmed kill) are evictable, oldest expiry
-        first; ``protected`` itself is never evicted by its own
-        admission.
+        Caller must hold ``self._lock``; any backend of the run must
+        already be registered as stopping so bound-ness is visible.
+        An existing mark refreshes, and a mark with a run-bound
+        resource (backend, pending spawn, retained unconfirmed
+        kill) is always recorded individually. A new unbound mark
+        is recorded while the principal is under
+        MAX_STOPPED_MARKS_PER_PRINCIPAL; at capacity no existing
+        mark is evicted (K-12) -- instead the principal-wide
+        dispatch block is set/refreshed for a full TTL, which
+        refuses control for this run and every other run of the
+        principal until it expires.
         """
-        if len(self._stopped_runs) <= MAX_STOPPED_MARKS_PER_PRINCIPAL:
+        now = time.monotonic()
+        bound = (
+            run_key in self._backends
+            or run_key in self._pending_spawns
+            or run_key in self._stopping_backends
+        )
+        if bound or run_key in self._stopped_runs:
+            self._stopped_runs[run_key] = now + STOPPED_RUN_MARK_TTL_S
             return
-        principal_id = protected[0]
-        evictable = [
-            (expiry, run_key)
-            for run_key, expiry in self._stopped_runs.items()
-            if run_key[0] == principal_id
-            and run_key != protected
-            and run_key not in self._backends
-            and run_key not in self._pending_spawns
-            and run_key not in self._stopping_backends
-        ]
-        same_principal = sum(1 for run_key in self._stopped_runs if run_key[0] == principal_id)
-        excess = same_principal - MAX_STOPPED_MARKS_PER_PRINCIPAL
-        if excess <= 0:
+        same_principal = sum(1 for key in self._stopped_runs if key[0] == run_key[0])
+        if same_principal < MAX_STOPPED_MARKS_PER_PRINCIPAL:
+            self._stopped_runs[run_key] = now + STOPPED_RUN_MARK_TTL_S
             return
-        evictable.sort(key=lambda item: item[0])
-        for _expiry, run_key in evictable[:excess]:
-            del self._stopped_runs[run_key]
+        principal_id = run_key[0]
+        if (
+            principal_id not in self._stopped_overflow
+            and len(self._stopped_overflow) >= MAX_STOPPED_OVERFLOW_PRINCIPALS
+        ):
+            principal_id = None
+        self._stopped_overflow[principal_id] = now + STOPPED_RUN_MARK_TTL_S
 
     def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
         run_key = (principal_id, run_id)
@@ -3051,12 +3073,11 @@ class HostDesktopService:
             # Codex #213 wave 11, P2 4787993801: same prune as
             # stop_run — this is the other insert site.
             self._prune_stopped_marks_locked(time.monotonic())
-            self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
             backend = self._backends.pop(run_key, None)
             self._backend_last_used.pop(run_key, None)
             if backend is not None:
                 self._register_stopping_locked(run_key, backend)
-            self._bound_stopped_marks_locked(run_key)
+            self._record_stopped_mark_locked(run_key)
         if backend is not None:
             # Slice S: the internal stop's outcome is recorded like
             # any STOP — an unconfirmed kill is retained for a repeat

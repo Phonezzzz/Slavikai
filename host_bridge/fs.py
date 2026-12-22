@@ -1639,23 +1639,27 @@ class HostFsService:
         now = self._clock()
         with self._sessions_lock:
             expired = [
-                wid
-                for wid, session in self._sessions.items()
+                session
+                for session in self._sessions.values()
                 if now - session.last_touch > WRITE_SESSION_TTL_S
             ]
-            sessions = [self._sessions.pop(wid) for wid in expired]
-        for session in sessions:
+        for session in expired:
             # Never discard a staging file out from under an
             # in-flight chunk/commit; a busy session stays
-            # registered and is retried on the next sweep.
+            # registered and is retried on the next sweep. The
+            # session also stays registered -- its slot and
+            # staged-bytes reserve counted -- until the discard
+            # completes, so a concurrent admission cannot reuse
+            # the quota while the staging bytes still exist.
             if not session.lock.acquire(blocking=False):
-                with self._sessions_lock:
-                    self._sessions.setdefault(session.write_id, session)
                 continue
             try:
-                if not session.finished:
+                if not session.finished and now - session.last_touch > WRITE_SESSION_TTL_S:
                     session.finished = True
                     self._discard_session_temp(session)
+                    with self._sessions_lock:
+                        if self._sessions.get(session.write_id) is session:
+                            del self._sessions[session.write_id]
             finally:
                 session.lock.release()
 
@@ -1892,17 +1896,24 @@ class HostFsService:
             if write_id is None:
                 raise _invalid_params("params.write_id is required to abort")
             with self._sessions_lock:
-                session = self._sessions.pop(write_id, None)
+                session = self._sessions.get(write_id)
             if session is None:
                 raise _invalid_params("unknown write_id")
             # Serialize with any in-flight chunk/commit on this
             # session: the staging file is discarded only once no
-            # other request can still write or publish it.
+            # other request can still write or publish it. The
+            # session stays registered -- its slot and staged-bytes
+            # reserve counted -- until the discard completes, so a
+            # concurrent admission cannot reuse the quota while
+            # the staging bytes still exist.
             with session.lock:
                 if session.finished:
                     raise _invalid_params("write_id already finished")
                 session.finished = True
                 self._discard_session_temp(session)
+                with self._sessions_lock:
+                    if self._sessions.get(write_id) is session:
+                        del self._sessions[write_id]
             return {
                 "root_id": target.root.id,
                 "path": target.display,

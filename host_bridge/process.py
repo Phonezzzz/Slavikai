@@ -112,12 +112,16 @@ SPAWN_START_TIMEOUT_S = 10.0
 # retention instead of living forever.
 STOPPED_RUN_MARK_TTL_S = 600.0
 # Retention bound (slice 73): inside the TTL window the number of
-# distinct stopped (principal, run) marks was unbounded. Marks
-# with no bound record are capped per principal (oldest evicted
-# first, so one principal's flood evicts only its own marks); a
-# mark with a bound record is never evicted -- record count is
+# distinct stopped (principal, run) marks was unbounded. K-12
+# forbids evicting a live STOP prohibition, so at the per-principal
+# cap admission fails closed instead: further STOPs of runs with
+# no bound record set a principal-wide spawn block for a full TTL
+# (a superset of the individual marks, refreshed by each such
+# STOP) and no existing mark is dropped. Marks with a bound
+# record are always recorded individually -- record count is
 # already bounded by MAX_RUNNING_PROCESSES + MAX_FINISHED_RECORDS.
 MAX_STOPPED_MARKS_PER_PRINCIPAL = 1024
+MAX_STOPPED_OVERFLOW_PRINCIPALS = 4096
 # The single shared deadline bound for host.process.stop (E03-T06):
 # one deadline governs the whole STOP, not one per process.
 STOP_WAIT_MAX_S = 4.0
@@ -2372,6 +2376,11 @@ class HostProcessService:
         # when the last record bound to the run is swept, or when
         # it expires (STOPPED_RUN_MARK_TTL_S) with no records left.
         self._stopped_runs: dict[tuple[str | None, str | None], float] = {}
+        # principal_id -> expiry_mono of the fail-closed spawn
+        # block set when the principal's stopped-mark capacity is
+        # exhausted (slice 73, K-12). The None key is the global
+        # fallback when the overflow table itself is full.
+        self._stopped_overflow: dict[str | None, float] = {}
         self._lock = threading.Lock()
         self._probe: ProbeResult | None = None
         self._probe_lock = threading.Lock()
@@ -2672,7 +2681,7 @@ class HostProcessService:
             if existing_id is not None:
                 existing = self._records.get(existing_id)
             if existing is None:
-                if binding in self._stopped_runs:
+                if self._is_stopped_locked(binding):
                     # The run was stopped before this commit: fail
                     # fast with a typed error instead of creating a
                     # process that then has to be killed (I7).
@@ -3135,7 +3144,7 @@ class HostProcessService:
                 # active-process accounting and without daemon
                 # timeout enforcement — or after shutdown.
                 late = True
-            elif (record.principal_id, record.run_id) in self._stopped_runs:
+            elif self._is_stopped_locked((record.principal_id, record.run_id)):
                 # The run was stopped while the spawn was in flight:
                 # the tree exists now and must be destroyed before
                 # promotion, or the run would gain a "running"
@@ -3740,8 +3749,7 @@ class HostProcessService:
             raise ProcessError(EFFECT_BUILD_FAILED, "effect does not fit the response frame budget")
         now = time.monotonic()
         with self._lock:
-            self._stopped_runs[pair] = now
-            self._bound_stopped_marks_locked(pair)
+            self._record_stopped_mark_locked(pair)
             targets = [
                 record
                 for record in self._records.values()
@@ -4071,31 +4079,51 @@ class HostProcessService:
         for pair, stopped_mono in list(self._stopped_runs.items()):
             if pair not in live_pairs and now_mono - stopped_mono > STOPPED_RUN_MARK_TTL_S:
                 del self._stopped_runs[pair]
+        for principal_id, expiry in list(self._stopped_overflow.items()):
+            if now_mono > expiry:
+                del self._stopped_overflow[principal_id]
 
-    def _bound_stopped_marks_locked(self, protected: tuple[str | None, str | None]) -> None:
-        """Cap unbound stopped marks per principal (slice 73).
+    def _record_stopped_mark_locked(self, pair: tuple[str | None, str | None]) -> None:
+        """Record a STOP prohibition, fail-closed at capacity.
 
-        Caller must hold ``self._lock`` and must have just inserted
-        or refreshed ``protected``. Only marks of the same principal
-        with no bound record are evictable, oldest first;
-        ``protected`` itself is never evicted by its own admission.
+        Caller must hold ``self._lock``. An existing mark
+        refreshes, and a mark with a bound record is always
+        recorded individually. A new unbound mark is recorded
+        while the principal is under
+        MAX_STOPPED_MARKS_PER_PRINCIPAL; at capacity no existing
+        mark is evicted (K-12) -- instead the principal-wide spawn
+        block is set/refreshed for a full TTL, which refuses new
+        processes for this run and every other run of the
+        principal until it expires.
         """
-        if len(self._stopped_runs) <= MAX_STOPPED_MARKS_PER_PRINCIPAL:
+        now = time.monotonic()
+        bound = any(
+            (record.principal_id, record.run_id) == pair for record in self._records.values()
+        )
+        if bound or pair in self._stopped_runs:
+            self._stopped_runs[pair] = now
             return
-        principal_id = protected[0]
-        live_pairs = {(record.principal_id, record.run_id) for record in self._records.values()}
-        evictable = [
-            (stopped_mono, pair)
-            for pair, stopped_mono in self._stopped_runs.items()
-            if pair[0] == principal_id and pair != protected and pair not in live_pairs
-        ]
-        same_principal = sum(1 for pair in self._stopped_runs if pair[0] == principal_id)
-        excess = same_principal - MAX_STOPPED_MARKS_PER_PRINCIPAL
-        if excess <= 0:
+        same_principal = sum(1 for key in self._stopped_runs if key[0] == pair[0])
+        if same_principal < MAX_STOPPED_MARKS_PER_PRINCIPAL:
+            self._stopped_runs[pair] = now
             return
-        evictable.sort(key=lambda item: item[0])
-        for _stopped_mono, pair in evictable[:excess]:
-            del self._stopped_runs[pair]
+        principal_id = pair[0]
+        if (
+            principal_id not in self._stopped_overflow
+            and len(self._stopped_overflow) >= MAX_STOPPED_OVERFLOW_PRINCIPALS
+        ):
+            principal_id = None
+        self._stopped_overflow[principal_id] = now + STOPPED_RUN_MARK_TTL_S
+
+    def _is_stopped_locked(self, pair: tuple[str | None, str | None]) -> bool:
+        """STOP prohibition check; caller must hold ``self._lock``."""
+        if pair in self._stopped_runs:
+            return True
+        now = time.monotonic()
+        overflow_expiry = self._stopped_overflow.get(pair[0], 0.0)
+        if pair[0] is not None:
+            overflow_expiry = max(overflow_expiry, self._stopped_overflow.get(None, 0.0))
+        return now <= overflow_expiry
 
     def _sweep_finished(self) -> None:
         now = time.time()

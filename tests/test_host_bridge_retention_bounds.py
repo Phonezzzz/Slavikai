@@ -173,6 +173,47 @@ def test_staged_bytes_aggregate_cap_refuses_growth_not_rewrite(
     assert (root.path / "a.txt").read_text(encoding="utf-8") == "ABCDEFwxyz"
 
 
+def test_abort_holds_reserve_until_discard_completes(
+    service: HostFsService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fs_module, "MAX_WRITE_SESSIONS", 1)
+    monkeypatch.setattr(fs_module, "MAX_STAGED_WRITE_BYTES", 10)
+    first = _write(service, root_id="work", path="a.txt", content="1234567890")
+    session = service._sessions[str(first["write_id"])]
+    # Hold the session lock as an in-flight chunk would: the abort
+    # blocks on it, and the slot/reserve must stay counted while
+    # the staging bytes still exist.
+    session.lock.acquire()
+    abort_result: dict[str, object] = {}
+
+    def run_abort() -> None:
+        abort_result.update(
+            _write(
+                service,
+                root_id="work",
+                path="a.txt",
+                content="",
+                write_id=first["write_id"],
+                abort=True,
+            )
+        )
+
+    thread = threading.Thread(target=run_abort)
+    thread.start()
+    try:
+        threading.Event().wait(0.2)
+        assert (
+            _write_error(service, root_id="work", path="b.txt", content="1234567890")
+            == "write_capacity_exceeded"
+        )
+    finally:
+        session.lock.release()
+    thread.join(timeout=5)
+    assert abort_result.get("aborted") is True
+    # After the discard completes the quota is reusable.
+    _write(service, root_id="work", path="b.txt", content="1234567890")
+
+
 def test_checkout_cache_evicts_oldest_and_rechecks(
     service: HostFsService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -250,10 +291,11 @@ def _desktop_service() -> HostDesktopService:
     service._pending_spawns = {}
     service._stopping_backends = {}
     service._stopped_runs = {}
+    service._stopped_overflow = {}
     return service
 
 
-def test_desktop_stopped_marks_capped_per_principal(
+def test_desktop_stopped_marks_overflow_fails_closed_without_eviction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(desktop_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 3)
@@ -266,12 +308,21 @@ def test_desktop_stopped_marks_capped_per_principal(
     for index in range(6):
         assert service.stop_run("me", f"run-{index}") is None
     mine = {key for key in service._stopped_runs if key[0] == "me"}
-    # Cap counts bound marks too: bound + newest two unbound.
-    assert mine == {("me", "bound"), ("me", "run-4"), ("me", "run-5")}
+    # No mark is evicted (K-12): bound + first two unbound fill
+    # the cap, later STOPs set the principal-wide dispatch block
+    # instead of dropping an existing prohibition.
+    assert mine == {("me", "bound"), ("me", "run-0"), ("me", "run-1")}
     assert ("other", "run-x") in service._stopped_runs
+    # Every stopped run -- and any new run of the principal --
+    # stays refused while the overflow block is live; the other
+    # principal is unaffected.
+    for index in range(6):
+        assert service._is_run_stopped("me", f"run-{index}") is True
+    assert service._is_run_stopped("me", "brand-new") is True
+    assert service._is_run_stopped("other", "brand-new") is False
 
 
-def test_process_stopped_marks_capped_per_principal(
+def test_process_stopped_marks_overflow_fails_closed_without_eviction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(process_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 3)
@@ -284,11 +335,16 @@ def test_process_stopped_marks_capped_per_principal(
         ("other", "run-x"): 1.0,
         ("me", "bound"): 2.0,
     }
+    service._stopped_overflow = {}
     for index in range(6):
         pair = ("me", f"run-{index}")
         with service._lock:
-            service._stopped_runs[pair] = 10.0 + index
-            service._bound_stopped_marks_locked(pair)
+            service._record_stopped_mark_locked(pair)
     mine = {key for key in service._stopped_runs if key[0] == "me"}
-    assert mine == {("me", "bound"), ("me", "run-4"), ("me", "run-5")}
+    assert mine == {("me", "bound"), ("me", "run-0"), ("me", "run-1")}
     assert ("other", "run-x") in service._stopped_runs
+    with service._lock:
+        for index in range(6):
+            assert service._is_stopped_locked(("me", f"run-{index}")) is True
+        assert service._is_stopped_locked(("me", "brand-new")) is True
+        assert service._is_stopped_locked(("other", "brand-new")) is False
