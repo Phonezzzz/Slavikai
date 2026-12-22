@@ -35,8 +35,17 @@ class _StubHub:
     def __init__(self, files: list[str]) -> None:
         self._files = files
 
-    async def get_session_files(self, session_id: str) -> list[str]:
+    async def get_session_files(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> list[str]:
         return self._files
+
+    async def capture_owned_session_incarnation(self, session_id: str, principal_id: str) -> str:
+        return "incarnation-1"
 
     async def get_session_access(self, session_id: str, principal_id: str) -> str:
         return "owned"
