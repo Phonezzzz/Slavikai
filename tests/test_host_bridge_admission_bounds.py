@@ -571,3 +571,47 @@ def test_daemon_reserve_connection_promoted_when_slot_frees(
         reserve.close()
         daemon.shutdown()
         thread.join(timeout=2.0)
+
+
+def test_broker_pathological_json_typed_answer_connection_usable(
+    registry: RootsRegistry, tmp_path: Path
+) -> None:
+    # Codex P2: 4400-digit int (ValueError) and deep nesting
+    # (RecursionError) in admission pre-parse must not close the
+    # multiplexed connection; the frame handler answers typed.
+    server = BrokerServer(registry, socket_dir=tmp_path / "sock")
+    left, right = socket.socketpair()
+    left.settimeout(5.0)
+    thread = threading.Thread(target=server._handle_connection, args=(right,), daemon=True)
+    thread.start()
+    reader = left.makefile("rb")
+    try:
+        left.sendall(b'{"version":1,"request_id":"n","capability":"broker.hello","params":{"x":')
+        left.sendall(b"9" * 4400 + b"}}\n")
+        answer = json.loads(reader.readline())
+        assert answer["ok"] is False
+        left.sendall(b"[" * 10000 + b"]" * 10000 + b"\n")
+        answer = json.loads(reader.readline())
+        assert answer["ok"] is False
+        left.sendall(_broker_frame("h1", "broker.hello", {}))
+        assert json.loads(reader.readline())["ok"] is True
+    finally:
+        left.close()
+        thread.join(timeout=2.0)
+
+
+def test_capacity_refusals_classify_no_effect() -> None:
+    # Codex P2: admission refusals precede any mutation; the effect
+    # journal must record no_effect (stop_refused), not unknown.
+    from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, BridgeEffectRecorder
+
+    for code in (
+        "bridge_capacity_exceeded",
+        "broker_capacity_exceeded",
+        "write_capacity_exceeded",
+    ):
+        outcome, reason = BridgeEffectRecorder._classify_error(
+            code, "capacity exceeded", capability="host.process.stop", is_retry=False
+        )
+        assert outcome == OUTCOME_NO_EFFECT
+        assert reason is None

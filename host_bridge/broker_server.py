@@ -143,7 +143,13 @@ def _frame_admission(line: bytes) -> tuple[str, bool]:
     """
     try:
         payload = json.loads(line)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # JSONDecodeError is a ValueError; a 4400-digit integer is a
+        # plain ValueError and ~10000-deep nesting RecursionError
+        # (Codex P2 on slice 74). Admission must not crash the
+        # connection loop: the frame handler answers typed
+        # (malformed_request / broker_internal) and the multiplexed
+        # connection stays usable for other pending requests.
         return "", False
     if not isinstance(payload, dict):
         return "", False
@@ -519,13 +525,16 @@ class BrokerServer:
                 continue
 
     def _handle_connection_admitted(self, conn: socket.socket, priority_only: bool) -> None:
-        final_priority_only = priority_only
+        # The holder tracks the connection's current class even if
+        # the handler raises after promotion, so the ordinary slot
+        # is never leaked by an escaping exception.
+        class_holder = [priority_only]
         try:
-            final_priority_only = self._handle_connection(conn, priority_only=priority_only)
+            self._handle_connection(conn, priority_only=priority_only, _class_holder=class_holder)
         finally:
             with self._conn_cond:
                 self._live_connections -= 1
-                if not final_priority_only:
+                if not class_holder[0]:
                     self._ordinary_connections -= 1
 
     def shutdown(self) -> None:
@@ -557,7 +566,13 @@ class BrokerServer:
 
     # -- connection handling -------------------------------------------
 
-    def _handle_connection(self, conn: socket.socket, *, priority_only: bool = False) -> bool:
+    def _handle_connection(
+        self,
+        conn: socket.socket,
+        *,
+        priority_only: bool = False,
+        _class_holder: list[bool] | None = None,
+    ) -> bool:
         with self._conn_cond:
             self._next_conn_id += 1
             conn_id = self._next_conn_id
@@ -604,6 +619,8 @@ class BrokerServer:
                     if priority_only and self._ordinary_connections < self._max_connections:
                         self._ordinary_connections += 1
                         priority_only = False
+                        if _class_holder is not None:
+                            _class_holder[0] = False
                     total_inflight = sum(s.inflight for s in self._connections.values())
                     limit = self._max_inflight
                     if not priority:

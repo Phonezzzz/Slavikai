@@ -678,13 +678,16 @@ class HostBridgeDaemon:
                 continue
 
     def _handle_admitted(self, conn: socket.socket, priority_only: bool) -> None:
-        final_priority_only = priority_only
+        # The holder tracks the connection's current class even if
+        # the handler raises after promotion, so the ordinary slot
+        # is never leaked by an escaping exception.
+        class_holder = [priority_only]
         try:
-            final_priority_only = self._handle(conn, priority_only=priority_only)
+            self._handle(conn, priority_only=priority_only, _class_holder=class_holder)
         finally:
             with self._admission_lock:
                 self._live_connections -= 1
-                if not final_priority_only:
+                if not class_holder[0]:
                     self._ordinary_connections -= 1
 
     def _try_promote_connection(self, priority_only: bool) -> bool:
@@ -765,7 +768,13 @@ class HostBridgeDaemon:
             return False
         return True
 
-    def _handle(self, conn: socket.socket, *, priority_only: bool = False) -> bool:
+    def _handle(
+        self,
+        conn: socket.socket,
+        *,
+        priority_only: bool = False,
+        _class_holder: list[bool] | None = None,
+    ) -> bool:
         with conn:
             try:
                 peer = self._peer_cred_fn(conn)
@@ -825,6 +834,10 @@ class HostBridgeDaemon:
                     traceback.print_exc()
                     return priority_only
                 priority_only = self._try_promote_connection(priority_only)
+                if _class_holder is not None:
+                    _class_holder[0] = priority_only
+                if _class_holder is not None:
+                    _class_holder[0] = priority_only
                 if priority_only and request.capability not in _PRIORITY_CAPABILITIES:
                     # Reserve connection (slice 74): ordinary work
                     # is refused typed and the connection closes so

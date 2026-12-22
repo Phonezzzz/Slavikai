@@ -144,6 +144,16 @@ _NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         "malformed_request",
         "frame_too_large",
         "invalid_request_id",
+        # Admission refusals (slices 73-74): issued before any
+        # handler/dispatch/relay runs -- daemon dispatch capacity,
+        # broker inflight/pending capacity (frame never relayed),
+        # fs write-session capacity (nothing staged or published).
+        # The refusal proves the call mutated nothing; without this
+        # a saturated STOP journaled unknown_outcome instead of
+        # stop_refused (Codex P2 on slice 74).
+        "bridge_capacity_exceeded",
+        "broker_capacity_exceeded",
+        "write_capacity_exceeded",
     }
 )
 
