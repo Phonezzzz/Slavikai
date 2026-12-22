@@ -148,11 +148,35 @@ principal/run). Production backend по умолчанию — честно не
 `unconfirmed`. Тесты: `tests/test_workspace_process_tools.py`. Статус E04-T05
 остаётся `partial`.
 
-**Остаток.** Реальный backend E04-T03/workspace execution (Podman PID/start
-ticks/cgroup, ротация логов на engine), удержание staging slot на lifetime,
-timeout/reaper/orphan cleanup, проводка не-desktop captured Run к STOP-fence и
-полная приёмка E04-T05; реальный Podman restart не проверялся и live не
-заявляется.
+**Четвёртый срез (ветка `pr-execution-e04-t05-podman-backend`, база `9d48c22a`).**
+`core/workspace_podman_process_backend.py` — реальный backend за швом
+`WorkspaceProcessBackend` поверх квалифицированного rootless Podman из
+E04-T03: spawn `python3 <script>` в контейнере `slavikai-workspace-<process_id>`
+с тем же confinement и `k8s-file` `max-size` (ротация лога на engine),
+identity container id/PID/start ticks/cgroup scope `libpod-<id>.scope`,
+probe/kill с ownership- и identity-проверкой до сигнала (mismatch → `lost`,
+fail-closed), идемпотентный подтверждённый kill (неподтверждённый остаётся
+`unknown`), bounded spool логов после terminal, честный `census_complete` через
+реестр. Backend присутствует в `core/` и по умолчанию неактивен: HTTP-композиция
+(`server/http/app.py`) в этот PR не входит и остаётся на
+`UnavailableWorkspaceProcessBackend`. Регистрацию backend в HTTP-композиции делает
+Interaction (Muse 1) отдельным PR от свежего main. Тесты:
+`tests/test_workspace_podman_process_backend.py` (unit с fake podman CLI +
+opt-in live E2E `SLAVIK_RUN_WORKSPACE_PROCESS_E2E=1`). Live E2E выполнен на
+rootless Podman 5.7.0: spawn → poll → log → kill → повторный kill → пустой
+census. Статус E04-T05 остаётся `partial`.
+
+**Остаток.** Durable удержание staging slot на lifetime через рестарт и его
+reconciliation, timeout/reaper/orphan cleanup брошенных процессов, проводка
+не-desktop captured Run к STOP-fence в `ToolGateway` и полная приёмка
+E04-T05; реальный Podman restart не проверялся и live не заявляется.
+Осознанно не исправлены в этом срезе: эвристика `_appended_bytes` (сужена
+до монотонности), spool-лог при недоступном движке, отсутствие нижней
+границы `max_log_bytes`, `lost` по identity mismatch оставляет контейнер и
+слот, неподтверждённый `rm` удерживает слот, оборванная последняя запись при
+чтении во время записи conmon принимается как полная и восстанавливается на
+следующем чтении. Backend в `core/`, в
+HTTP-композицию не подключён; регистрация — зона Interaction.
 
 **Пакет.** `docs/refinement/E04-T05.md`.
 

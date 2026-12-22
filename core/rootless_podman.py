@@ -99,6 +99,51 @@ def _signature(path: Path, *, directory: bool = False) -> tuple[int, ...]:
     )
 
 
+def _proc_process_identity(uid: int, pid: int, container_id: str) -> tuple[int, str]:
+    """Прочитать PID/start ticks/cgroup и проверить cgroup-scope контейнера."""
+    try:
+        proc = _PROC_ROOT / str(pid)
+        info = proc.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            raise WorkspaceUnavailable("container process identity mismatch")
+        stat_fd = os.open(proc / "stat", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            raw_stat = os.read(stat_fd, 4096)
+        finally:
+            os.close(stat_fd)
+        if len(raw_stat) >= 4096 or b")" not in raw_stat:
+            raise WorkspaceUnavailable("container process identity unavailable")
+        fields = raw_stat.rpartition(b")")[2].split()
+        if len(fields) <= 19:
+            raise WorkspaceUnavailable("container process identity unavailable")
+        start_ticks = int(fields[19])
+        if start_ticks <= 0:
+            raise WorkspaceUnavailable("container process identity unavailable")
+        cgroup_fd = os.open(proc / "cgroup", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            raw_cgroup = os.read(cgroup_fd, 4096)
+        finally:
+            os.close(cgroup_fd)
+        if len(raw_cgroup) >= 4096:
+            raise WorkspaceUnavailable("container process cgroup unavailable")
+        cgroup_path: str | None = None
+        for line in raw_cgroup.decode("utf-8").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0" and parts[1] == "" and parts[2].startswith("/"):
+                cgroup_path = parts[2]
+                break
+        if cgroup_path is None:
+            raise WorkspaceUnavailable("container process cgroup unavailable")
+        expected_scope = f"libpod-{container_id}.scope"
+        if expected_scope not in cgroup_path.split("/"):
+            raise WorkspaceUnavailable("container process cgroup mismatch")
+    except (OSError, ValueError, UnicodeError) as exc:
+        if isinstance(exc, WorkspaceUnavailable):
+            raise
+        raise WorkspaceUnavailable("container process identity unavailable") from exc
+    return start_ticks, cgroup_path
+
+
 def _required_field(value: object, *path: str) -> object:
     for name in path:
         if not isinstance(value, dict) or name not in value:
@@ -255,7 +300,31 @@ class PreparedProcessContainer:
         return self.bounded.stage
 
 
-PreparedContainer = PreparedPythonContainer | PreparedCommandContainer | PreparedProcessContainer
+@dataclass(frozen=True)
+class PreparedWorkspaceProcessContainer:
+    """Долгоживущий workspace-процесс: один контейнер, один process_id, bounded log."""
+
+    container_id: str
+    name: str
+    bounded: BoundedStage
+    process_id: str
+    argv: tuple[str, ...]
+    cwd: str
+    working_dir: str
+    profile_revision: str
+    log_max_bytes: int
+
+    @property
+    def stage(self) -> WorkspaceStage:
+        return self.bounded.stage
+
+
+PreparedContainer = (
+    PreparedPythonContainer
+    | PreparedCommandContainer
+    | PreparedProcessContainer
+    | PreparedWorkspaceProcessContainer
+)
 
 
 @dataclass(frozen=True)
@@ -767,6 +836,140 @@ class RootlessPodmanProfile:
                 ) from None
             raise
 
+    def create_workspace_process_container(
+        self,
+        bounded: BoundedStage,
+        argv: list[str] | tuple[str, ...],
+        *,
+        cwd: str,
+        process_id: str,
+        log_max_bytes: int,
+    ) -> PreparedWorkspaceProcessContainer:
+        """Долгоживущий workspace-процесс: тот же confinement, engine log rotation.
+
+        Один контейнер на ``process_id`` с label ``slavikai.process.id``; образ
+        и confinement flags те же, что у qualified generic process (read-only
+        rootfs, network/pid/ipc/uts none/private, CapDrop, no-new-privileges,
+        memory/pids limits, rw bind только bounded stage). Логи пишет engine в
+        ``k8s-file`` с ``max-size``: размер файла ограничен движком, старые
+        строки вытесняются без неограниченного роста. Shell не используется.
+        """
+        if type(log_max_bytes) is not int or log_max_bytes <= 0:
+            raise WorkspaceUnavailable("workspace process log limit is invalid")
+        if len(process_id) != 32 or any(
+            character not in "0123456789abcdef" for character in process_id
+        ):
+            raise WorkspaceUnavailable("invalid workspace process identity")
+        if (
+            not isinstance(argv, (list, tuple))
+            or not argv
+            or len(argv) > _MAX_PROCESS_ARGV_ENTRIES
+            or not all(_process_arg_ok(arg) for arg in argv)
+            or sum(len(arg.encode("utf-8")) for arg in argv) > _MAX_PROCESS_ARGV_BYTES
+        ):
+            raise WorkspaceUnavailable("workspace process command is invalid")
+        executable = argv[0].rsplit("/", 1)[-1].lower()
+        if executable in _PROCESS_SHELL_EXECUTABLES:
+            raise WorkspaceUnavailable("shell executables are not allowed")
+        normalized_cwd = normalize_process_cwd(cwd)
+        if not isinstance(bounded, BoundedStage) or bounded.pool.profile is not self:
+            raise WorkspaceUnavailable("bounded workspace environment required")
+        bounded.pool.check_stage(bounded)
+        stage = bounded.stage
+        if stage.binding.environment_revision != bounded.pool.execution_revision:
+            raise WorkspaceUnavailable("workspace environment binding changed")
+        if any(character in str(stage.root) for character in (",", ":", "\n", "\r", "\x00")):
+            raise WorkspaceUnavailable("invalid isolated workspace path")
+        stage_signature = _signature(stage.root, directory=True)
+        if stage_signature[:2] != stage.identity:
+            raise WorkspaceUnavailable("workspace stage identity changed")
+        command = [str(arg) for arg in argv]
+        working_dir = "/workspace" if normalized_cwd == "." else f"/workspace/{normalized_cwd}"
+        name = f"slavikai-workspace-{process_id}"
+        result = self._admit(
+            [
+                "create",
+                "--name",
+                name,
+                "--label",
+                f"slavikai.workspace.operation={name}",
+                "--label",
+                f"slavikai.process.id={process_id}",
+                "--pull=never",
+                "--log-driver=k8s-file",
+                "--log-opt",
+                f"max-size={log_max_bytes}b",
+                "--network=none",
+                "--pid=private",
+                "--ipc=private",
+                "--uts=private",
+                "--userns=keep-id",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,noexec,size=32m",
+                "--pids-limit=64",
+                "--memory=256m",
+                f"--workdir={working_dir}",
+                "--env=HOME=/tmp/home",
+                "--http-proxy=false",
+                "--image-volume=ignore",
+                "--mount",
+                f"type=bind,src={bounded.engine_root},dst=/workspace,rw,nosuid,nodev",
+                QUALIFIED_PYTHON_IMAGE,
+                *command,
+            ],
+            operation=name,
+        )
+        if result.returncode != 0:
+            raise WorkspaceUnavailable("isolated container creation failed; execution not started")
+        try:
+            container_id = result.stdout.strip().decode("ascii")
+        except UnicodeError:
+            container_id = ""
+        if len(container_id) != 64 or any(
+            character not in "0123456789abcdef" for character in container_id
+        ):
+            if not self._discard_admitted(name):
+                raise WorkspaceAdmissionUnconfirmed(
+                    "isolated container removal after admission is unconfirmed",
+                    operation=name,
+                ) from None
+            raise WorkspaceUnavailable("container identity unavailable; execution not started")
+        prepared = PreparedWorkspaceProcessContainer(
+            container_id,
+            name,
+            bounded,
+            process_id,
+            tuple(command),
+            normalized_cwd,
+            working_dir,
+            self.revision,
+            log_max_bytes,
+        )
+        try:
+            self._verify_created(
+                prepared,
+                profile_revision=self.revision,
+                image=QUALIFIED_PYTHON_IMAGE,
+                command=list(command),
+                working_dir=working_dir,
+                process_id=process_id,
+                log_driver="k8s-file",
+            )
+            if result.stderr:
+                raise WorkspaceUnavailable("unexpected isolated container creation diagnostic")
+            return prepared
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if not self._discard_admitted(container_id):
+                raise WorkspaceAdmissionUnconfirmed(
+                    "isolated container removal after admission is unconfirmed",
+                    operation=name,
+                    container_id=container_id,
+                ) from None
+            raise
+
     def create_command_container(
         self, bounded: BoundedStage, argv: list[str]
     ) -> PreparedCommandContainer:
@@ -904,6 +1107,7 @@ class RootlessPodmanProfile:
         command: list[str],
         working_dir: str = "/workspace",
         process_id: str | None = None,
+        log_driver: str = "none",
     ) -> None:
         prepared.bounded.pool.check_stage(prepared.bounded)
         if (
@@ -957,7 +1161,7 @@ class RootlessPodmanProfile:
             ("HostConfig", "SecurityOpt"): ["no-new-privileges"],
             ("HostConfig", "RestartPolicy"): {"Name": "no", "MaximumRetryCount": 0},
             ("HostConfig", "AutoRemove"): False,
-            ("HostConfig", "LogConfig", "Type"): "none",
+            ("HostConfig", "LogConfig", "Type"): log_driver,
             ("HostConfig", "Tmpfs"): {"/tmp": "rw,nosuid,nodev,noexec,size=32m,rprivate,tmpcopyup"},
             ("EffectiveCaps",): None,
             ("BoundingCaps",): None,
@@ -1064,65 +1268,26 @@ class RootlessPodmanProfile:
         pid = _required_field(record, "State", "Pid")
         if status != "running" or running is not True or type(pid) is not int or pid <= 0:
             raise WorkspaceUnavailable("container process is not running")
+        start_ticks, cgroup_path = _proc_process_identity(self.uid, pid, prepared.container_id)
+        # Re-inspect after reading /proc: the container must still be
+        # running with the same PID, otherwise the PID could have been
+        # reused by another same-UID process after container exit.
         try:
-            proc = _PROC_ROOT / str(pid)
-            info = proc.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.uid:
-                raise WorkspaceUnavailable("container process identity mismatch")
-            stat_fd = os.open(proc / "stat", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                raw_stat = os.read(stat_fd, 4096)
-            finally:
-                os.close(stat_fd)
-            if len(raw_stat) >= 4096 or b")" not in raw_stat:
-                raise WorkspaceUnavailable("container process identity unavailable")
-            fields = raw_stat.rpartition(b")")[2].split()
-            if len(fields) <= 19:
-                raise WorkspaceUnavailable("container process identity unavailable")
-            start_ticks = int(fields[19])
-            if start_ticks <= 0:
-                raise WorkspaceUnavailable("container process identity unavailable")
-            cgroup_fd = os.open(proc / "cgroup", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                raw_cgroup = os.read(cgroup_fd, 4096)
-            finally:
-                os.close(cgroup_fd)
-            if len(raw_cgroup) >= 4096:
-                raise WorkspaceUnavailable("container process cgroup unavailable")
-            cgroup_path: str | None = None
-            for line in raw_cgroup.decode("utf-8").splitlines():
-                parts = line.split(":", 2)
-                if (
-                    len(parts) == 3
-                    and parts[0] == "0"
-                    and parts[1] == ""
-                    and parts[2].startswith("/")
-                ):
-                    cgroup_path = parts[2]
-                    break
-            if cgroup_path is None:
-                raise WorkspaceUnavailable("container process cgroup unavailable")
-            expected_scope = f"libpod-{prepared.container_id}.scope"
-            if expected_scope not in cgroup_path.split("/"):
-                raise WorkspaceUnavailable("container process cgroup mismatch")
-            # Re-inspect after reading /proc: the container must still be
-            # running with the same PID, otherwise the PID could have been
-            # reused by another same-UID process after container exit.
             current = self._owned_record(prepared)
             current_status = _required_field(current, "State", "Status")
             current_running = _required_field(current, "State", "Running")
             current_pid = _required_field(current, "State", "Pid")
-            if (
-                current_status != "running"
-                or current_running is not True
-                or type(current_pid) is not int
-                or current_pid != pid
-            ):
-                raise WorkspaceUnavailable("container process identity changed")
         except (OSError, ValueError, UnicodeError) as exc:
             if isinstance(exc, WorkspaceUnavailable):
                 raise
             raise WorkspaceUnavailable("container process identity unavailable") from exc
+        if (
+            current_status != "running"
+            or current_running is not True
+            or type(current_pid) is not int
+            or current_pid != pid
+        ):
+            raise WorkspaceUnavailable("container process identity changed")
         return EngineProcessIdentity(
             prepared.container_id,
             prepared.name,
@@ -1154,4 +1319,135 @@ class RootlessPodmanProfile:
     def remove_owned(self, prepared: PreparedContainer) -> bool:
         self._owned_record(prepared)
         result = self.control(["rm", "--force", "--time=1", "--ignore", prepared.container_id])
+        return result.returncode == 0 and not result.stderr
+
+    @staticmethod
+    def _valid_workspace_process_ids(container_id: str, process_id: str) -> None:
+        if len(container_id) != 64 or any(
+            character not in "0123456789abcdef" for character in container_id
+        ):
+            raise WorkspaceUnavailable("invalid workspace process container id")
+        if len(process_id) != 32 or any(
+            character not in "0123456789abcdef" for character in process_id
+        ):
+            raise WorkspaceUnavailable("invalid workspace process identity")
+
+    def inspect_workspace_process_container(
+        self, container_id: str, process_id: str
+    ) -> dict[str, object]:
+        """Inspect и ownership-проверка контейнера по process_id."""
+        self._valid_workspace_process_ids(container_id, process_id)
+        try:
+            records = self.json_control(["inspect", container_id])
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, WorkspaceUnavailable):
+                raise
+            raise WorkspaceUnavailable("owned container metadata unavailable") from exc
+        if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+            raise WorkspaceUnavailable("owned container metadata unavailable")
+        record = records[0]
+        name = f"slavikai-workspace-{process_id}"
+        for path, expected in {
+            ("Id",): container_id,
+            ("Name",): name,
+            ("Config", "Labels", "slavikai.workspace.operation"): name,
+            ("Config", "Labels", "slavikai.process.id"): process_id,
+        }.items():
+            if _required_field(record, *path) != expected:
+                raise WorkspaceUnavailable("container ownership mismatch")
+        return record
+
+    def process_container_exists(self, container_id: str) -> bool:
+        if len(container_id) != 64 or any(
+            character not in "0123456789abcdef" for character in container_id
+        ):
+            raise WorkspaceUnavailable("invalid workspace process container id")
+        try:
+            result = self.control(["container", "exists", container_id])
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise WorkspaceUnavailable("container existence unavailable") from exc
+        return result.returncode == 0
+
+    def start_process_container(self, container_id: str, process_id: str) -> None:
+        record = self.inspect_workspace_process_container(container_id, process_id)
+        for path, expected in {
+            ("State", "Status"): "created",
+            ("State", "Running"): False,
+            ("State", "Pid"): 0,
+        }.items():
+            actual = _required_field(record, *path)
+            if type(actual) is not type(expected) or actual != expected:
+                raise WorkspaceUnavailable("workspace process container is not startable")
+        try:
+            result = self.control(["start", container_id])
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise WorkspaceUnavailable("workspace process start unavailable") from exc
+        if result.returncode != 0:
+            raise WorkspaceUnavailable("workspace process start failed")
+
+    def running_process_identity(self, container_id: str, process_id: str) -> EngineProcessIdentity:
+        """Live identity долгоживущего процесса с повторной ownership-проверкой."""
+        record = self.inspect_workspace_process_container(container_id, process_id)
+        status = _required_field(record, "State", "Status")
+        running = _required_field(record, "State", "Running")
+        pid = _required_field(record, "State", "Pid")
+        if status != "running" or running is not True or type(pid) is not int or pid <= 0:
+            raise WorkspaceUnavailable("container process is not running")
+        start_ticks, cgroup_path = _proc_process_identity(self.uid, pid, container_id)
+        try:
+            current = self.inspect_workspace_process_container(container_id, process_id)
+            current_status = _required_field(current, "State", "Status")
+            current_running = _required_field(current, "State", "Running")
+            current_pid = _required_field(current, "State", "Pid")
+        except (OSError, ValueError, UnicodeError) as exc:
+            if isinstance(exc, WorkspaceUnavailable):
+                raise
+            raise WorkspaceUnavailable("container process identity unavailable") from exc
+        if (
+            current_status != "running"
+            or current_running is not True
+            or type(current_pid) is not int
+            or current_pid != pid
+        ):
+            raise WorkspaceUnavailable("container process identity changed")
+        return EngineProcessIdentity(
+            container_id,
+            f"slavikai-workspace-{process_id}",
+            self.revision,
+            host_pid=pid,
+            start_ticks=start_ticks,
+            cgroup_path=cgroup_path,
+        )
+
+    def stop_process_container(self, container_id: str, process_id: str) -> bool:
+        """STOP своего долгоживущего контейнера с подтверждением stopped/exited."""
+        try:
+            record = self.inspect_workspace_process_container(container_id, process_id)
+            status = _required_field(record, "State", "Status")
+            running = _required_field(record, "State", "Running")
+            pid = _required_field(record, "State", "Pid")
+            if status in ("exited", "stopped"):
+                return running is False and type(pid) is int and pid == 0
+            if status != "running" or running is not True or type(pid) is not int or pid <= 0:
+                return False
+            result = self.control(["stop", "--time", "1", container_id])
+            if result.returncode != 0:
+                return False
+            current = self.inspect_workspace_process_container(container_id, process_id)
+            current_status = _required_field(current, "State", "Status")
+            current_running = _required_field(current, "State", "Running")
+            current_pid = _required_field(current, "State", "Pid")
+            if current_status not in ("exited", "stopped"):
+                return False
+            return current_running is False and type(current_pid) is int and current_pid == 0
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            return False
+
+    def remove_process_container(self, container_id: str, process_id: str) -> bool:
+        """Удалить только свой контейнер, предварительно проверив ownership."""
+        try:
+            self.inspect_workspace_process_container(container_id, process_id)
+            result = self.control(["rm", "--force", "--time=1", "--ignore", container_id])
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            return False
         return result.returncode == 0 and not result.stderr
