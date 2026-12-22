@@ -26,6 +26,10 @@ MAX_TOOL_ARGUMENTS_CHARS = 4 * 1024 * 1024
 MAX_TOTAL_TOOL_ARGUMENTS_CHARS = 16 * 1024 * 1024
 MAX_TOTAL_TEXT_CHARS = 16 * 1024 * 1024
 MAX_TOOL_IDENTITY_CHARS = 1024
+# Суммарный объём сырого потока: без него бесконечные keepalive/
+# пустые события никогда не завершают поток (read timeout
+# сбрасывается каждым байтом), хотя текст и аргументы ограничены.
+MAX_STREAM_TOTAL_CHARS = 64 * 1024 * 1024
 
 
 class _StreamLimitExceeded(Exception):
@@ -286,10 +290,19 @@ def iter_openai_sse_events(
     provider: str | None = None,
 ) -> Iterator[StreamEvent]:
     adapter = OpenAIStreamEventAdapter(text_mode=text_mode, provider=provider)
+    total_chars = 0
     for raw_line in raw_lines:
         line = (
             raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         )
+        total_chars += len(line)
+        if total_chars > MAX_STREAM_TOTAL_CHARS:
+            yield Error(
+                message="Поток провайдера превысил границу суммарного объёма.",
+                code="stream_limit_exceeded",
+            )
+            yield Done(finish_reason="error")
+            return
         normalized = line.strip()
         if len(normalized) > MAX_STREAM_EVENT_CHARS + 64:
             yield Error(

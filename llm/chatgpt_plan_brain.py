@@ -20,6 +20,12 @@ from shared.models import JSONValue, LLMMessage
 _NAMESPACE = "slavikai"
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 _MAX_EVENT_SIZE = 4 * 1024 * 1024
+# Суммарные границы потока тем же классом, что Slice 124:
+# одно событие ограничено, но число событий и накопленные
+# deltas без суммарной границы наращивают память без предела
+# (финальный completed-текст при этом ограничен одним событием).
+_MAX_STREAM_TOTAL_CHARS = 64 * 1024 * 1024
+_MAX_TOTAL_DELTA_CHARS = 16 * 1024 * 1024
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
 _ERRORS: dict[str, tuple[int, str]] = {
@@ -180,7 +186,11 @@ def _http_error(response: requests.Response | None) -> ChatGPTPlanError:
 def _response_events(lines: Iterator[str]) -> Iterator[dict[str, JSONValue]]:
     data: list[str] = []
     size = 0
+    total = 0
     for line in lines:
+        total += len(line)
+        if total > _MAX_STREAM_TOTAL_CHARS:
+            raise _protocol_error()
         line = line.rstrip("\r\n")
         if line.startswith("data:"):
             value = line.removeprefix("data:").removeprefix(" ")
@@ -414,6 +424,7 @@ class ChatGPTPlanBrain(Brain):
                     include_error_body=True,
                 )
             ) as lines:
+                total_delta_chars = 0
                 for event in _response_events(lines):
                     started = True
                     kind = event.get("type")
@@ -426,6 +437,9 @@ class ChatGPTPlanBrain(Brain):
                     if kind in {"response.output_text.delta", "response.refusal.delta"}:
                         delta = event.get("delta")
                         if not isinstance(delta, str):
+                            raise _protocol_error()
+                        total_delta_chars += len(delta)
+                        if total_delta_chars > _MAX_TOTAL_DELTA_CHARS:
                             raise _protocol_error()
                         yield delta
                     elif kind == "response.completed":

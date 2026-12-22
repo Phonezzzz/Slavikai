@@ -434,3 +434,45 @@ def test_stream_framing_requires_complete_multiline_sse_record(monkeypatch):
     monkeypatch.setattr(aiohttp.ClientSession, "_request", request)
     brain = ChatGPTPlanBrain(cast(ChatGPTPlan, FakePlan()), PRINCIPAL, CONFIG)
     assert brain.generate(MESSAGES).text == "строка\u2028продолжение"
+
+
+def test_stream_total_delta_over_cap_is_terminal_error(monkeypatch):
+    # One event is capped, but accumulated deltas were not: a stream
+    # of individually legal deltas grew the visible-text list without
+    # bound while the completed text stays event-capped.
+    monkeypatch.setattr("llm.chatgpt_plan_brain._MAX_TOTAL_DELTA_CHARS", 10)
+
+    def post(**kwargs):
+        yield from sse(
+            {"type": "response.output_text.delta", "delta": "123456"},
+            {"type": "response.output_text.delta", "delta": "789012"},
+            completed(assistant("123456789012")),
+        )
+
+    monkeypatch.setattr("llm.chatgpt_plan_brain.post_stream_lines", post)
+    brain = ChatGPTPlanBrain(cast(ChatGPTPlan, FakePlan()), PRINCIPAL, CONFIG)
+    events = list(brain.generate_stream_events(MESSAGES, config=CONFIG))
+    errors = [event for event in events if isinstance(event, Error)]
+    assert len(errors) == 1
+    assert isinstance(events[-1], Done) and events[-1].finish_reason == "error"
+    visible = "".join(event.text for event in events if isinstance(event, TextDelta))
+    assert visible == "123456"
+
+
+def test_stream_total_raw_volume_over_cap_is_terminal_error(monkeypatch):
+    # Keepalive/comment lines never produce an event; only the total
+    # raw volume bound terminates such a stream.
+    monkeypatch.setattr("llm.chatgpt_plan_brain._MAX_STREAM_TOTAL_CHARS", 200)
+
+    def post(**kwargs):
+        for _ in range(100):
+            yield ": keepalive\n"
+        yield from sse(completed(assistant("Done")))
+
+    monkeypatch.setattr("llm.chatgpt_plan_brain.post_stream_lines", post)
+    brain = ChatGPTPlanBrain(cast(ChatGPTPlan, FakePlan()), PRINCIPAL, CONFIG)
+    events = list(brain.generate_stream_events(MESSAGES, config=CONFIG))
+    errors = [event for event in events if isinstance(event, Error)]
+    assert len(errors) == 1
+    assert isinstance(events[-1], Done) and events[-1].finish_reason == "error"
+    assert not any(isinstance(event, TextDelta) for event in events)

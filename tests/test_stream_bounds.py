@@ -173,3 +173,27 @@ def test_tool_id_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     events = adapter.feed(payload)
     errors = [event for event in events if isinstance(event, Error)]
     assert len(errors) == 1 and errors[0].code == "stream_limit_exceeded"
+
+
+def test_total_stream_volume_over_cap_is_terminal_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Keepalive/empty events carry no text or arguments, so the
+    # per-event and accumulation caps never fire; only the total
+    # raw volume bound terminates such a stream.
+    monkeypatch.setattr(stream_model, "MAX_STREAM_TOTAL_CHARS", 200)
+    lines = [": keepalive"] * 100 + ["data: [DONE]"]
+    events = list(iter_openai_sse_events(lines))
+    assert [type(event) for event in events] == [Error, Done]
+    assert isinstance(events[0], Error) and events[0].code == "stream_limit_exceeded"
+    assert isinstance(events[1], Done) and events[1].finish_reason == "error"
+
+
+def test_total_stream_volume_under_cap_still_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(stream_model, "MAX_STREAM_TOTAL_CHARS", 100_000)
+    line = "data: " + json.dumps({"choices": [{"delta": {"content": "hi"}}]})
+    events = list(iter_openai_sse_events([line, "data: [DONE]"]))
+    assert any(isinstance(event, TextDelta) and event.text == "hi" for event in events)
+    assert isinstance(events[-1], Done) and events[-1].finish_reason != "error"
