@@ -16,7 +16,12 @@ from llm.cancellation import (
 )
 from llm.content_text import message_to_text
 from llm.retry import reject_redirect, request_with_retry
-from llm.stream_model import StreamEvent, StreamTextMode, iter_openai_sse_events
+from llm.stream_model import (
+    StreamEvent,
+    StreamTextMode,
+    iter_bounded_stream_lines,
+    iter_openai_sse_events,
+)
 from llm.strict_json import response_json_strict
 from llm.types import (
     LLMResult,
@@ -201,10 +206,9 @@ class InceptionBrain(Brain):
         with bind_cancellation_resource(cancellation_token, response):
             response.raise_for_status()
             reject_redirect(response)
-            response.encoding = "utf-8"
             yield from iter_cancellable(
                 iter_openai_sse_events(
-                    response.iter_lines(decode_unicode=True),
+                    iter_bounded_stream_lines(response.iter_content(chunk_size=65536)),
                     text_mode=stream_mode,
                     provider="inception",
                 ),

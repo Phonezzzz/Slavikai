@@ -37,11 +37,16 @@ class _StreamResponse:
     def raise_for_status(self) -> None:
         return None
 
-    def iter_lines(self, decode_unicode: bool = True):  # noqa: ANN201
-        del decode_unicode
-        yield 'data: {"choices":[{"delta":{"content":"A"}}]}'
-        yield 'data: {"choices":[{"delta":{"content":"B"}}]}'
-        yield "data: [DONE]"
+    lines = [
+        'data: {"choices":[{"delta":{"content":"A"}}]}',
+        'data: {"choices":[{"delta":{"content":"B"}}]}',
+        "data: [DONE]",
+    ]
+
+    def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201
+        del chunk_size
+        for line in self.lines:
+            yield (line + "\n").encode("utf-8")
 
 
 def test_stream_events_text_delta_ordering() -> None:
@@ -96,7 +101,7 @@ def test_all_providers_emit_stream_events(provider: str, monkeypatch) -> None:
 
         class SSE(FakeHttpResponse):
             async def _lines(self):
-                for line in _StreamResponse().iter_lines():
+                for line in _StreamResponse.lines:
                     yield (line + "\n").encode("utf-8")
 
         async def request(session, method, url, **kwargs):

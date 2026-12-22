@@ -15,6 +15,7 @@ from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 
 from llm.cancellation import GenerationCancelled, bind_cancellation_resource, cancellation_requested
 from llm.retry import ProviderRequestError, RetryPolicy
+from llm.stream_model import MAX_STREAM_LINE_CHARS, StreamLineTooLong
 from shared.models import JSONValue
 
 
@@ -229,8 +230,18 @@ async def _stream_post(
             lines = incoming.replace("\r\n", "\n").replace("\r", "\n").split("\n")
             pending = lines.pop() + suffix
             for line in lines:
+                if len(line) > MAX_STREAM_LINE_CHARS:
+                    raise StreamLineTooLong
                 yield line + "\n"
+            # Незавершённая строка не накапливается без предела:
+            # адаптер видит только завершённые строки, поэтому
+            # граница события сама по себе память не ограничивает.
+            # Отложенный CR на границе чанка — не содержимое строки.
+            if len(pending) - len(suffix) > MAX_STREAM_LINE_CHARS:
+                raise StreamLineTooLong
         pending += decoder.decode(b"", final=True)
+        if len(pending.removesuffix("\r")) > MAX_STREAM_LINE_CHARS:
+            raise StreamLineTooLong
         if pending:
             yield pending
 

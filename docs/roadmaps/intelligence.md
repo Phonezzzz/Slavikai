@@ -757,6 +757,16 @@ keepalive/пустые события и индивидуально легаль
 событие уже были ограничены Slice 124. Нарушение — терминальная
 типизированная ошибка без молчаливой обрезки. Claims не повышены,
 AC-15 открыт за Owner.
+Slice 126 (2026-12-22): транспортная граница одной строки потока —
+остаток Slice 124/125: адаптер отклонял событие после материализации
+строки, но requests `iter_lines` (DeepSeek/Inception/OpenRouter/xAI)
+и pending в `llm/provider_http.py` (local, ChatGPT plan) накапливали
+строку без newline без предела (probe на базе: одна строка 13.1M
+символов принята транспортом). Теперь `iter_bounded_stream_lines`
+поверх `iter_content` и cap pending в `_stream_post` дают терминальный
+`StreamLineTooLong` при накоплении, адаптер отображает его в
+`stream_limit_exceeded`, ChatGPT plan — в protocol error; молчаливой
+обрезки нет. Claims не повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

@@ -20,9 +20,9 @@ class _BlockingStreamResponse:
     def raise_for_status(self) -> None:
         return
 
-    def iter_lines(self, decode_unicode: bool = True):  # noqa: ANN201, ARG002
+    def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201, ARG002
         self.started.set()
-        yield 'data: {"choices":[{"delta":{"content":"partial"}}]}'
+        yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
         if not self.closed.wait(timeout=2):
             raise TimeoutError("test response was not closed")
         raise OSError("response closed")

@@ -39,9 +39,10 @@ def _mock_stream_response(lines: list[str]):
         status_code = 200
         encoding = "utf-8"
 
-        def iter_lines(self, decode_unicode: bool = True):
-            del decode_unicode
-            yield from lines
+        def iter_content(self, chunk_size: int = 65536):
+            del chunk_size
+            for line in lines:
+                yield (line + "\n").encode("utf-8")
 
         def raise_for_status(self) -> None:
             return None

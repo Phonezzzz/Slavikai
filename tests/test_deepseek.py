@@ -210,8 +210,9 @@ def test_deepseek_streaming(monkeypatch) -> None:
         def raise_for_status(self) -> None:
             pass
 
-        def iter_lines(self, decode_unicode: bool = True):  # noqa: ARG002
-            yield from self._lines
+        def iter_content(self, chunk_size: int = 65536):  # noqa: ARG002
+            for line in self._lines:
+                yield line.encode("utf-8")
 
     monkeypatch.setattr(requests, "post", lambda *a, **kw: FakeStreamResponse())
     brain = DeepSeekBrain()
@@ -351,7 +352,7 @@ def test_deepseek_thinking_in_stream(monkeypatch) -> None:
             def raise_for_status(self) -> None:
                 pass
 
-            def iter_lines(self, decode_unicode: bool = True):  # noqa: ARG002
+            def iter_content(self, chunk_size: int = 65536):  # noqa: ARG002
                 return iter([])
 
         return FakeStreamResponse()

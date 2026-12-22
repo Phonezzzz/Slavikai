@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -9,9 +11,11 @@ from llm.stream_model import (
     Done,
     Error,
     OpenAIStreamEventAdapter,
+    StreamLineTooLong,
     TextDelta,
     ToolCallCompleted,
     ToolCallStarted,
+    iter_bounded_stream_lines,
     iter_openai_sse_events,
 )
 
@@ -197,3 +201,110 @@ def test_total_stream_volume_under_cap_still_completes(
     events = list(iter_openai_sse_events([line, "data: [DONE]"]))
     assert any(isinstance(event, TextDelta) and event.text == "hi" for event in events)
     assert isinstance(events[-1], Done) and events[-1].finish_reason != "error"
+
+
+def test_bounded_lines_split_across_chunks_and_utf8() -> None:
+    payload = 'data: {"x": "привет"}\r\ndata: [DONE]\nrest'.encode()
+    chunks = [payload[i : i + 3] for i in range(0, len(payload), 3)]
+    assert list(iter_bounded_stream_lines(chunks)) == [
+        'data: {"x": "привет"}',
+        "data: [DONE]",
+        "rest",
+    ]
+
+
+def test_bounded_lines_endless_line_raises_before_exhausting_stream() -> None:
+    consumed = 0
+
+    def chunks():
+        nonlocal consumed
+        for _ in range(1000):
+            consumed += 1
+            yield b"x" * 64  # never a newline
+
+    with pytest.raises(StreamLineTooLong):
+        list(iter_bounded_stream_lines(chunks(), max_line_chars=128))
+    # The cap fires while accumulating, not after the whole
+    # endless line has been materialized.
+    assert consumed < 10
+
+
+def test_bounded_lines_oversized_complete_line_raises() -> None:
+    with pytest.raises(StreamLineTooLong):
+        list(iter_bounded_stream_lines([b"x" * 200 + b"\n"], max_line_chars=128))
+
+
+def test_adapter_maps_line_too_long_to_terminal_error() -> None:
+    def lines():
+        yield 'data: {"choices": [{"delta": {"content": "hi"}}]}'
+        raise StreamLineTooLong
+
+    events = list(iter_openai_sse_events(lines()))
+    assert [type(event) for event in events] == [TextDelta, Error, Done]
+    assert isinstance(events[1], Error) and events[1].code == "stream_limit_exceeded"
+    assert isinstance(events[2], Done) and events[2].finish_reason == "error"
+
+
+def test_provider_http_stream_post_caps_pending_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import llm.provider_http as provider_http
+
+    monkeypatch.setattr(provider_http, "MAX_STREAM_LINE_CHARS", 128)
+
+    class Content:
+        async def iter_any(self):
+            for _ in range(100):
+                yield b"x" * 64
+
+    class Upstream:
+        content = Content()
+
+    @asynccontextmanager
+    async def fake_open(*args, **kwargs):
+        yield Upstream()
+
+    monkeypatch.setattr(provider_http, "_open_post", fake_open)
+
+    async def collect() -> list[str]:
+        return [
+            line
+            async for line in provider_http._stream_post(
+                "http://provider.invalid",
+                {},
+                {},
+                5,
+                direct=True,
+                include_error_body=False,
+            )
+        ]
+
+    with pytest.raises(StreamLineTooLong):
+        asyncio.run(collect())
+
+
+def test_bounded_lines_cr_only_framing() -> None:
+    # SSE допускает одиночный CR как терминатор; прежний
+    # requests.iter_lines (splitlines) такой поток разбирал.
+    payload = b'data: {"a": 1}\r\rdata: [DONE]\r\r'
+    assert list(iter_bounded_stream_lines([payload])) == [
+        'data: {"a": 1}',
+        "",
+        "data: [DONE]",
+        "",
+    ]
+
+
+def test_bounded_lines_cr_at_chunk_boundary() -> None:
+    chunks = [b"data: a\r", b"\ndata: b\r", b"data: [DONE]\n"]
+    assert list(iter_bounded_stream_lines(chunks)) == [
+        "data: a",
+        "data: b",
+        "data: [DONE]",
+    ]
+
+
+def test_bounded_lines_cap_excludes_deferred_cr() -> None:
+    line = b"x" * 128
+    chunks = [line + b"\r", b"\n"]
+    assert list(iter_bounded_stream_lines(chunks, max_line_chars=128)) == ["x" * 128]

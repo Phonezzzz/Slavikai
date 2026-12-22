@@ -11,7 +11,15 @@ from llm.brain_base import Brain
 from llm.cancellation import GenerationCancelled, cancellation_requested, outcome_unknown
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.provider_http import post_stream_lines
-from llm.stream_model import Done, Error, StreamEvent, TextDelta, ToolCallCompleted, Usage
+from llm.stream_model import (
+    Done,
+    Error,
+    StreamEvent,
+    StreamLineTooLong,
+    TextDelta,
+    ToolCallCompleted,
+    Usage,
+)
 from llm.strict_json import loads_strict, response_json_strict
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec, is_chatgpt_plan_provider
 from llm.usage import parse_reported_usage
@@ -184,6 +192,15 @@ def _http_error(response: requests.Response | None) -> ChatGPTPlanError:
 
 
 def _response_events(lines: Iterator[str]) -> Iterator[dict[str, JSONValue]]:
+    try:
+        yield from _response_events_inner(lines)
+    except StreamLineTooLong:
+        raise _protocol_error() from None
+
+
+def _response_events_inner(
+    lines: Iterator[str],
+) -> Iterator[dict[str, JSONValue]]:
     data: list[str] = []
     size = 0
     total = 0

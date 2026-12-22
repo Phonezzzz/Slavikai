@@ -22,6 +22,7 @@ from llm.content_text import message_to_text
 from llm.retry import ProviderRequestError, reject_redirect, request_with_retry
 from llm.stream_model import (
     StreamEvent,
+    iter_bounded_stream_lines,
     iter_openai_sse_events,
     stream_events_from_result,
 )
@@ -551,9 +552,11 @@ class XAiBrain(Brain):
         with bind_cancellation_resource(cancellation_token, response):
             response.raise_for_status()
             reject_redirect(response)
-            response.encoding = "utf-8"
             yield from iter_cancellable(
-                iter_openai_sse_events(response.iter_lines(decode_unicode=True), provider="xai"),
+                iter_openai_sse_events(
+                    iter_bounded_stream_lines(response.iter_content(chunk_size=65536)),
+                    provider="xai",
+                ),
                 cancellation_token=cancellation_token,
             )
 

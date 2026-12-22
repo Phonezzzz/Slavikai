@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import json
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -30,6 +31,56 @@ MAX_TOOL_IDENTITY_CHARS = 1024
 # пустые события никогда не завершают поток (read timeout
 # сбрасывается каждым байтом), хотя текст и аргументы ограничены.
 MAX_STREAM_TOTAL_CHARS = 64 * 1024 * 1024
+# Транспортная граница одной строки: адаптер отклоняет событие
+# больше MAX_STREAM_EVENT_CHARS, но только после того, как строка
+# материализована. Без границы на накоплении строки провайдер,
+# не отправляющий newline, наращивает память до адаптера.
+# Запас покрывает префикс "data:" и пробелы вокруг события.
+MAX_STREAM_LINE_CHARS = MAX_STREAM_EVENT_CHARS + 4096
+
+
+class StreamLineTooLong(Exception):
+    """Строка потока провайдера превысила транспортную границу."""
+
+
+def iter_bounded_stream_lines(
+    chunks: Iterable[bytes],
+    *,
+    max_line_chars: int | None = None,
+) -> Iterator[str]:
+    """Строки из байтовых чанков с границей накопления одной строки.
+
+    В отличие от requests.iter_lines, незавершённая строка не
+    накапливается без предела: превышение границы — терминальный
+    StreamLineTooLong, а не молчаливая обрезка события.
+    """
+    cap = MAX_STREAM_LINE_CHARS if max_line_chars is None else max_line_chars
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending = ""
+    for chunk in chunks:
+        if not chunk:
+            continue
+        text = pending + decoder.decode(chunk)
+        # SSE framing: CRLF, LF и одиночный CR — терминаторы строки.
+        # CR на границе чанка откладывается: он может быть первой
+        # половиной CRLF, а cap не должен считать его содержимым.
+        suffix = "\r" if text.endswith("\r") else ""
+        if suffix:
+            text = text[:-1]
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        pending = lines.pop() + suffix
+        for line in lines:
+            if len(line) > cap:
+                raise StreamLineTooLong
+            yield line
+        if len(pending) - len(suffix) > cap:
+            raise StreamLineTooLong
+    pending += decoder.decode(b"", final=True)
+    if pending:
+        line = pending.removesuffix("\r")
+        if len(line) > cap:
+            raise StreamLineTooLong
+        yield line
 
 
 class _StreamLimitExceeded(Exception):
@@ -290,6 +341,20 @@ def iter_openai_sse_events(
     provider: str | None = None,
 ) -> Iterator[StreamEvent]:
     adapter = OpenAIStreamEventAdapter(text_mode=text_mode, provider=provider)
+    try:
+        yield from _iter_sse_events(adapter, raw_lines)
+    except StreamLineTooLong:
+        yield Error(
+            message="Строка потока провайдера превышает допустимый размер.",
+            code="stream_limit_exceeded",
+        )
+        yield Done(finish_reason="error")
+
+
+def _iter_sse_events(
+    adapter: OpenAIStreamEventAdapter,
+    raw_lines: Iterable[str | bytes],
+) -> Iterator[StreamEvent]:
     total_chars = 0
     for raw_line in raw_lines:
         line = (
