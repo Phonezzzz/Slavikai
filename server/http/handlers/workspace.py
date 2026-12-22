@@ -114,6 +114,67 @@ def _resolve_owned_root_candidate(
     )
 
 
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+async def _capture_workspace_incarnation(
+    request: web.Request, hub: UIHub, session_id: str
+) -> tuple[str, str] | web.Response:
+    """Capture the owned incarnation admission verified.
+
+    A session id alone does not name an incarnation: import
+    replace/merge-overwrite takes no agent lock and can install a
+    successor under the same id in any await window. Workspace
+    mutations bind to the incarnation captured here, right after
+    resolve and before snapshot reads or the body await; a
+    foreign/absent id captures nothing and reads 404 (no oracle).
+    """
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return _session_not_found_response()
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return _session_not_found_response()
+    return principal_id, incarnation
+
+
+async def _incarnation_refusal(
+    hub: UIHub, session_id: str, principal_id: str, incarnation: str
+) -> web.Response | None:
+    """Typed refusal when the captured incarnation moved on.
+
+    Same-principal successor: 409 session_replaced. Foreign or
+    absent successor: 404 session_not_found, identical to a
+    never-existing id, with no successor root/decision lent to
+    the answer.
+    """
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_not_found_response()
+    if current != incarnation:
+        return _session_replaced_response()
+    return None
+
+
+async def _committed_refusal(
+    hub: UIHub, session_id: str, principal_id: str, incarnation: str
+) -> web.Response | None:
+    """Final-write check after an effect committed on the
+    captured incarnation: an own successor is told the committed
+    result from predecessor snapshots (no duplicate invitation),
+    a foreign/absent successor answers 404."""
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_not_found_response()
+    return None
+
+
 async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_store = request.app["session_store"]
@@ -122,8 +183,14 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    captured = await _capture_workspace_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     expected_model = await _resolve_runtime_main_for_session(request, session_id)
     workflow = await hub.get_session_workflow(session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     if _normalize_mode_value(workflow.get("mode"), default="ask") == "plan":
         return error_response(
             status=409,
@@ -144,6 +211,8 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     _, effective_policy = await _load_effective_session_security(hub=hub, session_id=session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     profile_raw = effective_policy.get("profile")
     profile = _normalize_policy_profile(profile_raw)
     try:
@@ -168,6 +237,8 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     current_root = await _workspace_root_for_session(hub, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     if current_root == target_root:
         response = json_response(
             {
@@ -182,9 +253,21 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
     require_approval = profile == "yolo"
     required_category = "FS_OUTSIDE_WORKSPACE"
     approved = await session_store.get_categories(_agent_scope(request, session_id))
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     if not require_approval or required_category in approved:
         async with api._agent_lock_for_request(request, session_id):
-            await hub.set_workspace_root(session_id, str(target_root))
+            try:
+                await hub.set_workspace_root(
+                    session_id,
+                    str(target_root),
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
+            except SessionReplacedError:
+                return _session_replaced_response()
+            except KeyError:
+                return _session_not_found_response()
         response = json_response(
             {
                 "session_id": session_id,
@@ -211,6 +294,8 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
         },
     }
     workflow = await hub.get_session_workflow(session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     active_plan = _normalize_plan_payload(workflow.get("active_plan"))
     active_task = _normalize_task_payload(workflow.get("active_task"))
@@ -228,9 +313,18 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
             active_task=active_task,
         ),
     )
-    decision_error = await _set_model_bound_decision(request, session_id, decision, expected_model)
+    decision_error = await _set_model_bound_decision(
+        request,
+        session_id,
+        decision,
+        expected_model,
+        principal_id=principal_id,
+        expected_incarnation=incarnation,
+    )
     if decision_error is not None:
         return decision_error
+    if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
@@ -249,7 +343,13 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    captured = await _capture_workspace_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     workflow = await hub.get_session_workflow(session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     if _normalize_mode_value(workflow.get("mode"), default="ask") == "plan":
         return error_response(
             status=409,
@@ -258,6 +358,8 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
             code="PLAN_READ_ONLY_BLOCK",
         )
     root_path = await _workspace_root_for_session(hub, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     agent_scope = _agent_scope(request, session_id)
     storage = principal_storage_paths(
         principal_id=agent_scope.principal_id,
@@ -284,6 +386,8 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
             error_type="internal_error",
             code="workspace_index_failed",
         )
+    if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
@@ -389,12 +493,17 @@ async def _check_git_write_approval(
     session_id: str,
     operation: str,
     resume_payload: dict[str, JSONValue],
+    *,
+    principal_id: str,
+    incarnation: str,
 ) -> web.Response | None:
     from core.approval_policy import ApprovalPrompt, ApprovalRequest
 
     expected_model = await _resolve_runtime_main_for_session(request, session_id)
     session_store = request.app["session_store"]
     approved_categories = await session_store.get_categories(_agent_scope(request, session_id))
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     required: list[ApprovalCategory] = ["EXEC_ARBITRARY"]
     missing = [c for c in required if c not in approved_categories]
     if not missing:
@@ -421,9 +530,18 @@ async def _check_git_write_approval(
         source_endpoint="workspace.git",
         resume_payload=resume,
     )
-    decision_error = await _set_model_bound_decision(request, session_id, decision, expected_model)
+    decision_error = await _set_model_bound_decision(
+        request,
+        session_id,
+        decision,
+        expected_model,
+        principal_id=principal_id,
+        expected_incarnation=incarnation,
+    )
     if decision_error is not None:
         return decision_error
+    if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     return json_response(
         {
             "session_id": session_id,
@@ -441,6 +559,10 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    captured = await _capture_workspace_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     if request.can_read_body:
         payload, payload_error = await json_object_or_error(request)
         if payload_error is not None:
@@ -468,11 +590,17 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
             "paths": paths,
             "all": all_files,
         },
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if approval_response is not None:
         return approval_response
     root_path = await _workspace_root_for_session(hub, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     ok, msg = git_stage(root_path, paths, all_files=all_files)
+    if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
@@ -492,6 +620,10 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    captured = await _capture_workspace_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     if request.can_read_body:
         payload, payload_error = await json_object_or_error(request)
         if payload_error is not None:
@@ -519,11 +651,17 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
             "paths": paths,
             "all": all_files,
         },
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if approval_response is not None:
         return approval_response
     root_path = await _workspace_root_for_session(hub, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     ok, msg = git_unstage(root_path, paths, all_files=all_files)
+    if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
@@ -543,6 +681,10 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    captured = await _capture_workspace_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     if request.can_read_body:
         payload, payload_error = await json_object_or_error(request)
         if payload_error is not None:
@@ -559,12 +701,22 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     approval_response = await _check_git_write_approval(
-        request, hub, session_id, "commit", {"message": message.strip()}
+        request,
+        hub,
+        session_id,
+        "commit",
+        {"message": message.strip()},
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if approval_response is not None:
         return approval_response
     root_path = await _workspace_root_for_session(hub, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     ok, msg = git_commit(root_path, message.strip())
+    if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
@@ -579,17 +731,30 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
 
 async def _resolve_workspace_session(
     request: web.Request,
-) -> tuple[AgentProtocol | None, str | None, set[ApprovalCategory], web.Response | None]:
+) -> tuple[
+    AgentProtocol | None,
+    str | None,
+    set[ApprovalCategory],
+    str,
+    str,
+    web.Response | None,
+]:
     hub: UIHub = request.app["ui_hub"]
     session_store = request.app["session_store"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
     if session_error is not None:
-        return None, None, set(), session_error
+        return None, None, set(), "", "", session_error
     if session_id is None:
-        return None, None, set(), _session_not_found_response()
+        return None, None, set(), "", "", _session_not_found_response()
+    captured = await _capture_workspace_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return None, None, set(), "", "", captured
+    principal_id, incarnation = captured
     agent = await api._resolve_agent(request, session_id)
     approved_categories = await session_store.get_categories(_agent_scope(request, session_id))
-    return agent, session_id, approved_categories, None
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return None, None, set(), "", "", refusal
+    return agent, session_id, approved_categories, principal_id, incarnation, None
 
 
 async def _resolve_workspace_session_id(
@@ -623,15 +788,33 @@ async def _call_workspace_read_tool(
     session_id: str,
     tool_name: str,
     args: dict[str, JSONValue] | None = None,
-) -> ToolResult:
+    principal_id: str | None = None,
+    incarnation: str | None = None,
+) -> ToolResult | web.Response:
     hub: UIHub = request.app["ui_hub"]
+
+    async def refusal() -> web.Response | None:
+        if principal_id is None or incarnation is None:
+            return None
+        return await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+
+    if refused := await refusal():
+        return refused
     session_root = await _workspace_root_for_session(hub, session_id)
+    if refused := await refusal():
+        return refused
     set_runtime_workspace_root(session_root)
     try:
         tool = _workspace_read_tool(tool_name)
-        return tool.handle(ToolRequest(name=tool_name, args=args or {}))
+        result = tool.handle(ToolRequest(name=tool_name, args=args or {}))
     finally:
         set_runtime_workspace_root(None)
+    # The read fed a mutation decision (version check): a
+    # successor landing during it must not lend its file content
+    # or version to the refusal details.
+    if refused := await refusal():
+        return refused
+    return result
 
 
 async def _call_workspace_tool(
@@ -643,11 +826,26 @@ async def _call_workspace_tool(
     tool_name: str,
     args: dict[str, JSONValue] | None = None,
     raw_input: str,
-) -> ToolResult | web.Response:
+    principal_id: str,
+    incarnation: str,
+) -> tuple[ToolResult | web.Response, str]:
+    """Run a workspace mutation tool bound to the incarnation.
+
+    Returns the result (or refusal/approval response) and the
+    predecessor root snapshot the effect ran in, so callers never
+    re-read the root by id after the effect and lend a
+    successor's root to the answer.
+    """
     hub: UIHub = request.app["ui_hub"]
     agent_lock = api._agent_lock_for_request(request, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal, ""
     session_root = await _workspace_root_for_session(hub, session_id)
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal, ""
     async with agent_lock:
+        if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+            return refusal, ""
         set_runtime_workspace_root(session_root)
         try:
             try:
@@ -665,15 +863,31 @@ async def _call_workspace_tool(
                     exc_info=True,
                     **correlation_fields(session_id=session_id),
                 )
+            # Runtime state was read by id: a successor landing
+            # during that read must not lend its mode/plan/root
+            # to this dispatch.
+            if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+                return refusal, ""
             try:
-                return agent.call_tool(
+                result = agent.call_tool(
                     tool_name,
                     args=args or {},
                     raw_input=raw_input,
                 )
             except ApprovalRequired as exc:
+                # The tool did not execute; publishing the
+                # approval decision is the mutation, and it binds
+                # to the captured incarnation.
+                if refusal := await _incarnation_refusal(
+                    hub, session_id, principal_id, incarnation
+                ):
+                    return refusal, ""
                 approval_payload = api._serialize_approval_request(exc.request)
                 workflow = await hub.get_session_workflow(session_id)
+                if refusal := await _incarnation_refusal(
+                    hub, session_id, principal_id, incarnation
+                ):
+                    return refusal, ""
                 mode = _normalize_mode_value(workflow.get("mode"), default="ask")
                 active_plan = _normalize_plan_payload(workflow.get("active_plan"))
                 active_task = _normalize_task_payload(workflow.get("active_task"))
@@ -698,8 +912,22 @@ async def _call_workspace_tool(
                     hub=hub,
                     session_id=session_id,
                     status="waiting_approval",
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
                 )
-                await hub.set_session_decision(session_id, decision)
+                try:
+                    await hub.set_session_decision(
+                        session_id,
+                        decision,
+                        principal_id=principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                except SessionReplacedError:
+                    return _session_replaced_response(), ""
+                except KeyError:
+                    return _session_not_found_response(), ""
+                if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+                    return refusal, ""
                 normalized_decision = _normalize_ui_decision(decision, session_id=session_id)
                 response = json_response(
                     {
@@ -710,7 +938,10 @@ async def _call_workspace_tool(
                     status=202,
                 )
                 response.headers[UI_SESSION_HEADER] = session_id
-                return response
+                return response, str(session_root)
+            if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
+                return refusal, ""
+            return result, str(session_root)
         finally:
             set_runtime_workspace_root(None)
 
@@ -762,6 +993,8 @@ async def handle_ui_workspace_tree(request: web.Request) -> web.Response:
         tool_name="workspace_list",
         args=args,
     )
+    if isinstance(tool_result, web.Response):
+        return tool_result
     if not tool_result.ok:
         return error_response(
             status=400,
@@ -860,6 +1093,8 @@ async def handle_ui_workspace_file_get(request: web.Request) -> web.Response:
         tool_name="workspace_read",
         args={"path": path_value},
     )
+    if isinstance(tool_result, web.Response):
+        return tool_result
     if not tool_result.ok:
         return error_response(
             status=400,
@@ -885,10 +1120,14 @@ async def handle_ui_workspace_file_get(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
-    hub: UIHub = request.app["ui_hub"]
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -933,7 +1172,11 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
             session_id=session_id,
             tool_name="workspace_read",
             args={"path": path_value},
+            principal_id=principal_id,
+            incarnation=incarnation,
         )
+        if isinstance(current_read, web.Response):
+            return current_read
         if not current_read.ok:
             return error_response(
                 status=409,
@@ -957,7 +1200,7 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
                     "current_version": current_version,
                 },
             )
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -965,6 +1208,8 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
         tool_name="workspace_write",
         args={"path": path_value, "content": content_raw},
         raw_input=f"ui:workspace_write {path_value}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -982,7 +1227,7 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
             "path": path_value,
             "saved": True,
             "version": _workspace_content_version(content_raw),
-            "root_path": str(await _workspace_root_for_session(hub, session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -990,9 +1235,14 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1028,7 +1278,7 @@ async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     path_value = path_raw.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1036,6 +1286,8 @@ async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
         tool_name="workspace_create",
         args={"path": path_value, "content": content_raw, "overwrite": overwrite_raw},
         raw_input=f"ui:workspace_create {path_value}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1053,9 +1305,7 @@ async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
             "path": path_value,
             "created": True,
             "version": _workspace_content_version(content_raw),
-            "root_path": str(
-                await _workspace_root_for_session(hub=request.app["ui_hub"], session_id=session_id)
-            ),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -1063,9 +1313,14 @@ async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1094,7 +1349,7 @@ async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
         )
     old_path = old_path_raw.strip()
     new_path = new_path_raw.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1102,6 +1357,8 @@ async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
         tool_name="workspace_rename",
         args={"old_path": old_path, "new_path": new_path},
         raw_input=f"ui:workspace_rename {old_path} -> {new_path}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1119,7 +1376,7 @@ async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
             "old_path": old_path,
             "new_path": new_path,
             "renamed": True,
-            "root_path": str(await _workspace_root_for_session(request.app["ui_hub"], session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -1127,9 +1384,14 @@ async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1158,7 +1420,7 @@ async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
         )
     from_path = from_path_raw.strip()
     to_path = to_path_raw.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1166,6 +1428,8 @@ async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
         tool_name="workspace_move",
         args={"from_path": from_path, "to_path": to_path},
         raw_input=f"ui:workspace_move {from_path} -> {to_path}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1183,7 +1447,7 @@ async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
             "from_path": from_path,
             "to_path": to_path,
             "moved": True,
-            "root_path": str(await _workspace_root_for_session(request.app["ui_hub"], session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -1191,9 +1455,14 @@ async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1236,7 +1505,7 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     path_value = path_candidate.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1244,6 +1513,8 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
         tool_name="workspace_delete",
         args={"path": path_value, "recursive": recursive_raw},
         raw_input=f"ui:workspace_delete {path_value}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1260,7 +1531,7 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
             "session_id": session_id,
             "path": path_value,
             "deleted": True,
-            "root_path": str(await _workspace_root_for_session(request.app["ui_hub"], session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -1268,9 +1539,14 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1306,7 +1582,7 @@ async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     path_value = path_raw.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1314,6 +1590,8 @@ async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
         tool_name="workspace_patch",
         args={"path": path_value, "patch": patch_raw, "dry_run": dry_run_raw},
         raw_input=f"ui:workspace_patch {path_value}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1333,7 +1611,7 @@ async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
             "path": path_value,
             "dry_run": dry_run_raw,
             "output": output,
-            "root_path": str(await _workspace_root_for_session(request.app["ui_hub"], session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -1341,10 +1619,14 @@ async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_run(request: web.Request) -> web.Response:
-    hub: UIHub = request.app["ui_hub"]
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1364,7 +1646,7 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     path_value = path_raw.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1372,6 +1654,8 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
         tool_name="workspace_run",
         args={"path": path_value},
         raw_input=f"ui:workspace_run {path_value}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1398,7 +1682,7 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
             "stdout": stdout,
             "stderr": stderr,
             "exit_code": exit_code,
-            "root_path": str(await _workspace_root_for_session(hub, session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -1406,9 +1690,14 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
 
 
 async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response:
-    agent, session_id, approved_categories, session_error = await _resolve_workspace_session(
-        request
-    )
+    (
+        agent,
+        session_id,
+        approved_categories,
+        principal_id,
+        incarnation,
+        session_error,
+    ) = await _resolve_workspace_session(request)
     if session_error is not None:
         return session_error
     if session_id is None:
@@ -1437,7 +1726,7 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
         )
     command = command_raw.strip()
     cwd_mode = cwd_mode_raw.strip()
-    tool_result_or_error = await _call_workspace_tool(
+    tool_result_or_error, root_path = await _call_workspace_tool(
         request=request,
         agent=agent,
         session_id=session_id,
@@ -1445,6 +1734,8 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
         tool_name="workspace_terminal_run",
         args={"command": command, "cwd_mode": cwd_mode},
         raw_input=f"ui:workspace_terminal_run {command}",
+        principal_id=principal_id,
+        incarnation=incarnation,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
@@ -1471,7 +1762,7 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
             "exit_code": exit_code_raw if is_json_int(exit_code_raw) else 0,
             "cwd": cwd_raw if isinstance(cwd_raw, str) else "",
             "cwd_mode": mode_raw if isinstance(mode_raw, str) else cwd_mode,
-            "root_path": str(await _workspace_root_for_session(request.app["ui_hub"], session_id)),
+            "root_path": root_path,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id

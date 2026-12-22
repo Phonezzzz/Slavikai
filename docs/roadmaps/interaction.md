@@ -1073,16 +1073,38 @@ foreign successor, утекавший предыдущему владельцу 
 историей, output, списком файлов, байтами из своего workspace
 root и артефактами, а session get мог заэкспайрить его pending
 decision. Тесты — `tests/test_incarnation_session_reads.py`.
-Честный остаток класса: прочие id-адресованные мутации вне
-перечисленных (title/folder/delete-last/delete/model/policy/
-workflow/status-state/run-cancel/plan-execute/
+Тот же класс закрыт для workspace мутаций (срез 66,
+возобновлён по разрешению Owner 2026-12-22 после заморозки;
+root-select, index, git stage/unstage/commit, file
+put/create/rename/move/delete/patch и workspace/terminal run
+через tool lane): handler захватывает owned-инкарнацию после
+resolve до snapshot-чтений и body await, sandwich-перепроверяет
+principal+incarnation вокруг workflow/model/security/root/
+categories чтений и перед внешними эффектами (index, git, tool
+dispatch), а hub-мутации (запись root, approval decisions,
+plan-step projection) проверяют principal+incarnation атомарно
+под hub lock: successor в окне получает typed отказ (409
+session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без successor root/decision в ответе),
+root/decision successor не перезаписываются, его root не
+индексируется в vectors вызывающего и не становится целью
+git/file/run эффекта, absent id не пересоздаётся — раньше stale
+workspace запрос писал root и decision на successor,
+индексировал и мутировал его дерево и отвечал его root_path.
+Эффект, закоммиченный на захваченной инкарнации, докладывается
+own successor из predecessor root snapshot без приглашения
+дубля, foreign/absent на финальной записи — 404. Тесты —
+`tests/test_incarnation_workspace.py`. Claim
+`identity.principal_isolation` v40, по-прежнему partial.
+Честный остаток класса: прочие id-адресованные мутации и чтения
+вне перечисленных (title/folder/delete-last/delete/model/
+policy/workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
 approval-continue/v1-chat/terminal/qualification/events-stream/
-tts-speak/session-reads)
-отдельным
-аудитом — workspace file/git/run и root-select,
-approve-session, desktop approval rules, memory мутации;
-UI-срезы — после merge #503.
+tts-speak/session-reads/workspace-mutations) отдельным
+аудитом — workspace reads (tree/file-get/git-diff/status/
+browse/root-get), approve-session, desktop approval rules,
+memory мутации; UI-срезы — после merge #503.
 
 Хранилище личных настроек (`.run/preferences.db`, все principals в одном
 SQLite-файле с личными system prompt) квалифицируется перед каждым
