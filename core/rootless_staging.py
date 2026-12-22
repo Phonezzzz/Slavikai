@@ -308,9 +308,16 @@ class RootlessStagePool:
                 raise WorkspaceUnavailable("staging slots unreadable") from exc
         return False
 
-    def prepare(self, workspace: ManagedWorkspace, snapshot: WorkspaceSnapshot) -> BoundedStage:
+    def prepare(
+        self,
+        workspace: ManagedWorkspace,
+        snapshot: WorkspaceSnapshot,
+        *,
+        excluded_slots: Iterable[str] = (),
+    ) -> BoundedStage:
         principal = hashlib.sha256(snapshot.binding.principal_id.encode()).hexdigest()
         prefix = "operation-" + principal + "-"
+        excluded = frozenset(excluded_slots)
         with self._lock:
             if self._closed:
                 raise WorkspaceUnavailable("staging pool is closed")
@@ -319,6 +326,8 @@ class RootlessStagePool:
                 raise WorkspaceConflict("workspace staging environment binding changed")
             available: Path | None = None
             for slot, _ in self._slots:
+                if slot.name in excluded:
+                    continue
                 entries = list(slot.iterdir())
                 refusal = principal_stage_refusal((entry.name for entry in entries), prefix=prefix)
                 if refusal is not None:
@@ -371,6 +380,22 @@ class RootlessStagePool:
         никогда не пишутся обратно в workspace.
         """
         self._release(bounded, expected_states=("settled",))
+
+    def release_reconciled(self, operation_root: Path) -> bool:
+        """Освободить принадлежащий этому pool stage после подтверждённого terminal.
+
+        Нужен экземпляру backend, который не создавал stage (adoption после
+        рестарта серверного объекта на том же pool). Возвращает ``False``,
+        если такой allocation в pool отсутствует.
+        """
+        with self._lock:
+            bounded = self._allocations.get(operation_root)
+            if bounded is None:
+                return False
+        if bounded.stage._state == "running":
+            bounded.stage.mark_settled()
+        self.release_unpublished(bounded)
+        return True
 
     def release_unstarted(self, bounded: BoundedStage) -> None:
         """Освободить stage, в котором не начинался ни один процесс.
