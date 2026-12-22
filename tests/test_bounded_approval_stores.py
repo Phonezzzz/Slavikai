@@ -332,3 +332,24 @@ def test_capacity_refusal_restores_pending_decision() -> None:
         and "invalid_desktop_approval_scope" in codes
         for codes in code_sets
     )
+
+
+def test_legacy_migration_write_never_bricks_store(tmp_path) -> None:
+    path = tmp_path / "rules.json"
+    legacy = _rule(subject="legacy").to_dict()
+    legacy["description"] = "x" * 400
+    path.write_text(json.dumps([legacy]))
+    # The migrated subject is longer than "legacy": persisting
+    # the migration would cross this load ceiling, so the read
+    # must serve the migration in memory and keep the readable
+    # file instead of bricking the store by reading it.
+    store = DesktopPolicyStore(
+        path,
+        legacy_subject_principal_id="owner-with-a-much-longer-principal-id",
+        max_load_bytes=path.stat().st_size + 10,
+    )
+    rules = store.list_rules()
+    assert rules[0].subject_principal_id == "owner-with-a-much-longer-principal-id"
+    assert store.list_rules()[0].rule_id == rules[0].rule_id
+    assert store.remove_rule(rules[0].rule_id)
+    assert store.list_rules() == []

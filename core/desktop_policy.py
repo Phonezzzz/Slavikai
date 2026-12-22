@@ -541,7 +541,6 @@ class DesktopPolicyStore:
             if len(rules) >= self._max_rules or subject_rules >= self._max_rules_per_subject:
                 raise DesktopApprovalCapacityError("desktop approval rule capacity exceeded")
             rules.append(rule)
-            self._check_write_size_locked(rules)
             self._write_locked(rules)
         return rule
 
@@ -574,7 +573,6 @@ class DesktopPolicyStore:
                     _validate_rule_text(updated)
                 next_rules.append(updated)
             if updated is not None:
-                self._check_write_size_locked(next_rules)
                 self._write_locked(next_rules)
             return updated
 
@@ -661,32 +659,32 @@ class DesktopPolicyStore:
                 "Desktop approval store contains invalid rules: " + "; ".join(self._load_errors)
             )
         if migrated and not self._load_errors and persist_legacy_mapping:
-            self._write_locked(rules)
+            try:
+                self._write_locked(rules)
+            except DesktopApprovalCapacityError:
+                # The migrated form would cross the load ceiling:
+                # keep the previous readable file and serve the
+                # migration in memory on every load instead of
+                # bricking the store by reading it.
+                pass
         return rules
-
-    def _check_write_size_locked(self, rules: list[DesktopApprovalRule]) -> None:
-        """Refuse a write the load bound would then reject.
-
-        Without this, individually-valid rules could serialize
-        past the load ceiling and brick the store (even list and
-        remove would refuse) until an external reset.
-        """
-        payload = [rule.to_dict() for rule in rules]
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        if len(serialized.encode("utf-8")) > self._max_load_bytes:
-            raise DesktopApprovalCapacityError("desktop approval store capacity exceeded")
 
     def _write_locked(self, rules: list[DesktopApprovalRule]) -> None:
         if self._read_only:
             raise RuntimeError("Desktop approval store is read-only (effects disabled)")
+        payload = [rule.to_dict() for rule in rules]
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        # Every write path (add, update, remove, reset, legacy
+        # migration) refuses a result the load bound would then
+        # reject: individually-valid rules must not serialize
+        # past the ceiling and brick the store (even list and
+        # remove would refuse) until an external reset.
+        if len(serialized.encode("utf-8")) > self._max_load_bytes:
+            raise DesktopApprovalCapacityError("desktop approval store capacity exceeded")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-        payload = [rule.to_dict() for rule in rules]
         try:
-            temp_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
+            temp_path.write_text(serialized, encoding="utf-8")
             os.chmod(temp_path, 0o600)
             os.replace(temp_path, self.path)
         finally:
