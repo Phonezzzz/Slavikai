@@ -1183,9 +1183,17 @@ class UIHub:
         session_id: str,
         *,
         lane: MessageLane = "chat",
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> list[dict[str, JSONValue]] | None:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound read: a successor installed after ownership was
+            # verified refuses typed (same principal) or as missing
+            # (foreign/absent, no oracle) instead of serving its
+            # history to the stale caller.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 return None
             return self._messages_for_lane(state.messages, lane=lane)
@@ -1223,9 +1231,18 @@ class UIHub:
                 auto_state=dict(state.auto_state) if state.auto_state is not None else None,
             )
 
-    async def get_session_output(self, session_id: str) -> dict[str, str | None] | None:
+    async def get_session_output(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> dict[str, str | None] | None:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound read: see get_session_history.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 return None
             return {
@@ -1265,9 +1282,18 @@ class UIHub:
                 raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
 
-    async def get_session_files(self, session_id: str) -> list[str] | None:
+    async def get_session_files(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> list[str] | None:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound read: see get_session_history.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 return None
             return list(state.files)
@@ -1321,9 +1347,18 @@ class UIHub:
             self._prune_sessions_locked(keep_session_id=session_id)
             return list(state.files)
 
-    async def get_session_artifacts(self, session_id: str) -> list[dict[str, JSONValue]] | None:
+    async def get_session_artifacts(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> list[dict[str, JSONValue]] | None:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound read: see get_session_history.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 return None
             # Normalized at ingress (append/import/restore); copy only.
@@ -1925,9 +1960,20 @@ class UIHub:
             # Report what actually survived, not what was attempted.
             return sum(1 for session_id in admissible_ids if session_id in self._sessions)
 
-    async def get_session(self, session_id: str) -> dict[str, JSONValue] | None:
+    async def get_session(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> dict[str, JSONValue] | None:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound read: see get_session_history. The whole
+            # snapshot is built in this lock section, so it can
+            # never mix predecessor and successor state.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 return None
             decision = dict(state.decision_packet) if state.decision_packet is not None else None
@@ -1989,9 +2035,21 @@ class UIHub:
                 session_payload["generation_snapshot_epoch"] = generation_snapshot_epoch
             return session_payload
 
-    async def get_session_decision(self, session_id: str) -> dict[str, JSONValue] | None:
+    async def get_session_decision(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> dict[str, JSONValue] | None:
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Bound read: see get_session_history. ``None`` still
+            # means no decision on the bound incarnation (or a
+            # foreign/absent successor); callers that must tell
+            # those apart sandwich-recheck the incarnation.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None or state.decision_packet is None:
                 return None
             return dict(state.decision_packet)

@@ -1047,13 +1047,32 @@ absent id не пересоздаётся, а successor после
 единственным потребителем resolve без capture и действовал
 только по session_id, и stale TTS исполнял tool и ставил
 context для заменённой, чужой или удалённой сессии.
-Тесты — `tests/test_incarnation_tts.py`. Честный
-остаток класса: прочие id-адресованные мутации вне
+Тесты — `tests/test_incarnation_tts.py`. Тот же класс закрыт
+для session reads/downloads (get/history/output/files,
+file/artifact download, download-all, paused-model-request):
+handler-ы захватывают owned-инкарнацию вместо голого
+ownership-check, hub-чтения (snapshot/history/output/files/
+artifacts/decision) проверяют principal+incarnation атомарно
+под hub lock, а чтения workspace root в session get и file
+download sandwich-перепроверяются до expiry-transition
+decision и синхронного чтения байтов файла (между финальной
+перепроверкой и байтами нет await): successor в окне получает
+typed отказ (409 session_replaced своему, 404
+session_not_found чужому/отсутствующему, без successor-данных,
+root и decision в ответе), отказ не экспайрит successor
+decision, absent id не пересоздаётся — раньше handler-ы читали
+только по session_id после ownership-check, и successor,
+установленный до чтения, отдавался stale-вызывающему, включая
+foreign successor, утекавший предыдущему владельцу сессией,
+историей, output, списком файлов, байтами из своего workspace
+root и артефактами, а session get мог заэкспайрить его pending
+decision. Тесты — `tests/test_incarnation_session_reads.py`.
+Честный остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
 approval-continue/v1-chat/terminal/qualification/events-stream/
-tts-speak)
+tts-speak/session-reads)
 отдельным
 аудитом — workspace file/git/run и root-select,
 approve-session, desktop approval rules, memory мутации;

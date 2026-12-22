@@ -945,18 +945,26 @@ async def handle_ui_session_get(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
-    session = await hub.get_session(session_id)
-    if session is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        session = await hub.get_session(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if session is None:
+        return _session_not_found_response()
     session["workspace_root"] = str(await _workspace_root_for_session(hub, session_id))
+    # The root was read by id after the bound snapshot: a
+    # successor installed meanwhile must not lend its root (or
+    # have its decision expired below) to this stale read.
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     raw_decision = session.get("decision")
     if (
         isinstance(raw_decision, dict)
@@ -969,12 +977,21 @@ async def handle_ui_session_get(request: web.Request) -> web.Response:
         decision_id_raw = raw_decision.get("id")
         if isinstance(decision_id_raw, str) and decision_id_raw:
             expired = _decision_with_status(raw_decision, status="expired", resolved=True)
-            _, latest = await hub.transition_session_decision(
-                session_id,
-                expected_id=decision_id_raw,
-                expected_status="pending",
-                next_decision=expired,
-            )
+            try:
+                _, latest = await hub.transition_session_decision(
+                    session_id,
+                    expected_id=decision_id_raw,
+                    expected_status="pending",
+                    next_decision=expired,
+                    principal_id=principal_id,
+                    expected_incarnation=incarnation,
+                )
+            except SessionReplacedError:
+                return _session_replaced_response()
+            if latest is None:
+                # Foreign/absent successor: the bound transition
+                # wrote nothing and leaked no successor decision.
+                return _session_not_found_response()
             raw_decision = latest
     session["decision"] = _normalize_ui_decision(raw_decision, session_id=session_id)
     current_mode = api._normalize_mode_value(session.get("mode"), default="ask")
@@ -1002,9 +1019,10 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     try:
         lane = parse_enum_query_param(
             request.query, "lane", allowed=("chat", "workspace"), default="chat"
@@ -1017,16 +1035,17 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     assert lane is not None
-    messages = await hub.get_session_history(
-        session_id, lane=cast(Literal["chat", "workspace"], lane)
-    )
-    if messages is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    try:
+        messages = await hub.get_session_history(
+            session_id,
+            lane=cast(Literal["chat", "workspace"], lane),
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if messages is None:
+        return _session_not_found_response()
     return json_response({"session_id": session_id, "lane": lane, "messages": messages})
 
 
@@ -1068,6 +1087,24 @@ def _session_replaced_response() -> web.Response:
         error_type="invalid_request_error",
         code="session_replaced",
     )
+
+
+async def _incarnation_refusal(
+    hub: UIHub, session_id: str, principal_id: str, incarnation: str
+) -> web.Response | None:
+    """Sandwich recheck after an await that read by session id.
+
+    A successor installed during that await must not have its
+    state (workspace root, decision, file bytes) served or
+    mutated by the stale caller: own successor 409
+    session_replaced, foreign/absent 404 session_not_found.
+    """
+    current = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if current is None:
+        return _session_not_found_response()
+    if current != incarnation:
+        return _session_replaced_response()
+    return None
 
 
 async def handle_ui_session_messages_last_delete(request: web.Request) -> web.Response:
@@ -1144,17 +1181,18 @@ async def handle_ui_session_output_get(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
-    output = await hub.get_session_output(session_id)
-    if output is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        output = await hub.get_session_output(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if output is None:
+        return _session_not_found_response()
     return json_response({"session_id": session_id, "output": output})
 
 
@@ -1168,17 +1206,18 @@ async def handle_ui_session_files_get(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
-    files = await hub.get_session_files(session_id)
-    if files is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        files = await hub.get_session_files(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if files is None:
+        return _session_not_found_response()
     return json_response({"session_id": session_id, "files": files})
 
 
@@ -1192,17 +1231,18 @@ async def handle_ui_session_file_download(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
-    files = await hub.get_session_files(session_id)
-    if files is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        files = await hub.get_session_files(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if files is None:
+        return _session_not_found_response()
     try:
         path_raw = (single_query_value(request.query, "path") or "").strip()
     except ValueError:
@@ -1226,12 +1266,21 @@ async def handle_ui_session_file_download(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="session_file_not_found",
         )
+    workspace_root = await _workspace_root_for_session(hub, session_id)
+    # The root was read by id after the bound file list: a
+    # successor installed meanwhile must not lend its root, so
+    # bytes are never read from the successor's tree. No await
+    # separates this recheck from the synchronous read below.
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     try:
         # Session files live under the session principal's own
         # workspace root, not the shared legacy owner root.
         content = _read_workspace_file_bytes(
             path_raw,
-            workspace_root=await _workspace_root_for_session(hub, session_id),
+            workspace_root=workspace_root,
         )
     except FileNotFoundError:
         return error_response(
@@ -1267,17 +1316,18 @@ async def handle_ui_session_artifact_download(request: web.Request) -> web.Respo
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
-    artifacts = await hub.get_session_artifacts(session_id)
-    if artifacts is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        artifacts = await hub.get_session_artifacts(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if artifacts is None:
+        return _session_not_found_response()
     target = next(
         (
             artifact
@@ -1320,17 +1370,18 @@ async def handle_ui_session_artifacts_download_all(request: web.Request) -> web.
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    ownership_error = await _ensure_session_owned(request, hub, session_id)
-    if ownership_error is not None:
-        return ownership_error
-    artifacts = await hub.get_session_artifacts(session_id)
-    if artifacts is None:
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        artifacts = await hub.get_session_artifacts(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
         )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if artifacts is None:
+        return _session_not_found_response()
 
     file_items: list[tuple[str, str, str]] = []
     for artifact in artifacts:
@@ -1598,9 +1649,10 @@ async def handle_ui_paused_model_request(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="session_required",
         )
-    access_error = await _ensure_session_owned(request, hub, session_id)
-    if access_error is not None:
-        return access_error
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
     payload: dict[str, JSONValue] = {
         "session_id": session_id,
         "decision_id": None,
@@ -1610,7 +1662,12 @@ async def handle_ui_paused_model_request(request: web.Request) -> web.Response:
     async with _agent_lock_for_request(request, session_id):
         provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
         agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
-        decision = await hub.get_session_decision(session_id)
+        try:
+            decision = await hub.get_session_decision(
+                session_id, principal_id=principal_id, expected_incarnation=incarnation
+            )
+        except SessionReplacedError:
+            return _session_replaced_response()
         if agent is not None and decision is not None:
             context = decision.get("context")
             if (
@@ -1643,6 +1700,13 @@ async def handle_ui_paused_model_request(request: web.Request) -> web.Response:
                                 "unavailable_fields": snapshot["unavailable_fields"],
                             }
                         )
+    # A successor installed during the agent/decision reads must
+    # not be answered as the bound incarnation (bound decision
+    # ``None`` alone cannot tell absent from no-decision).
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     response = json_response(payload)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Cookie, Cf-Access-Jwt-Assertion, Authorization"
