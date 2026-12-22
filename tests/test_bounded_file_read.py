@@ -95,11 +95,10 @@ def test_config_loaders_oversize_stays_typed(tmp_path: Path, loader, name: str) 
 
 
 def test_ui_embeddings_oversize_degrades_to_local(tmp_path: Path) -> None:
-    path = _oversize_json(
-        tmp_path,
-        "ui_settings.json",
-        {"embeddings": {"provider": "openai"}, "pad": "x" * OVERSIZE},
-    )
+    blob = {"memory": {"embeddings": {"provider": "openai"}}}
+    small = _write(tmp_path, "ui_settings.json", json.dumps(blob))
+    assert load_ui_embeddings_settings(path=small).provider == "openai"
+    path = _oversize_json(tmp_path, "ui_settings_big.json", {**blob, "pad": "x" * OVERSIZE})
     assert load_ui_embeddings_settings(path=path).provider == "local"
 
 
