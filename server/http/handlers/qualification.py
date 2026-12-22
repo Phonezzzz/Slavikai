@@ -22,7 +22,9 @@ from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import (
     _ensure_session_owned,
     _key_access_for_request,
+    _request_principal_id,
     _require_owner,
+    _session_not_found_response,
 )
 from server.http.common.json_body import StrictJsonError, read_json_object
 from server.http.common.key_delegation import (
@@ -41,6 +43,88 @@ from server.ui_hub import UIHub
 from shared.models import JSONValue
 
 QUALIFICATION_TIMEOUT_SECONDS = 45.0
+
+
+class _IncarnationRefusal(Exception):
+    def __init__(self, response: web.Response) -> None:
+        super().__init__("session incarnation replaced")
+        self.response = response
+
+
+def _session_replaced_response() -> web.Response:
+    return error_response(
+        status=409,
+        message="Session was replaced by a newer incarnation.",
+        error_type="invalid_request_error",
+        code="session_replaced",
+    )
+
+
+class _QualificationBinding:
+    """The session incarnation whose ownership was verified.
+
+    A session id alone does not name an incarnation: import
+    replace/merge-overwrite and delete+recreate install a
+    successor under the same id without taking any handler lock,
+    so every await after the ownership check (request body,
+    config resolve, agent creation, the protocol probe itself)
+    is a window in which the successor -- including a foreign
+    principal's -- would otherwise receive the stale operation:
+    its model config would answer capabilities, and a stale
+    qualify would run the provider probe for the successor
+    config and install the qualification on the scope agent.
+    """
+
+    def __init__(
+        self,
+        *,
+        hub: UIHub,
+        session_id: str,
+        principal_id: str,
+        incarnation: str,
+    ) -> None:
+        self._hub = hub
+        self.session_id = session_id
+        self._principal_id = principal_id
+        self._incarnation = incarnation
+
+    async def recheck(self) -> None:
+        """Refuse typed if the captured incarnation was replaced."""
+        current = await self._hub.capture_owned_session_incarnation(
+            self.session_id,
+            self._principal_id,
+        )
+        if current is None:
+            raise _IncarnationRefusal(_session_not_found_response())
+        if current != self._incarnation:
+            raise _IncarnationRefusal(_session_replaced_response())
+
+
+async def _capture_binding(
+    request: web.Request,
+    session_id: str,
+) -> tuple[_QualificationBinding | None, web.Response | None]:
+    hub = cast(UIHub, request.app["ui_hub"])
+    denied = await _ensure_session_owned(request, hub, session_id)
+    if denied is not None:
+        return None, denied
+    # Bind to the incarnation ownership just verified, before any
+    # further await; a successor in this window captures None
+    # (foreign/absent) or a different incarnation (own, refused
+    # at the first recheck against the captured value only if it
+    # was already the successor at capture -- then it is the
+    # incarnation the caller addressed).
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
+        return None, _session_not_found_response()
+    binding = _QualificationBinding(
+        hub=hub,
+        session_id=session_id,
+        principal_id=principal_id,
+        incarnation=incarnation,
+    )
+    return binding, None
 
 
 def _revision(path: Path) -> tuple[int, int, int, int] | None:
@@ -99,11 +183,24 @@ async def handle_model_capabilities(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     session_id = request.match_info["session_id"]
-    hub = cast(UIHub, request.app["ui_hub"])
-    denied = await _ensure_session_owned(request, hub, session_id)
-    if denied is not None:
-        return denied
+    binding, denied = await _capture_binding(request, session_id)
+    if denied is not None or binding is None:
+        return denied or _session_not_found_response()
+    try:
+        return await _model_capabilities(request, session_id, binding)
+    except _IncarnationRefusal as refusal:
+        return refusal.response
+
+
+async def _model_capabilities(
+    request: web.Request,
+    session_id: str,
+    binding: _QualificationBinding,
+) -> web.Response:
     config = await _resolve_runtime_main_for_session(request, session_id)
+    # The resolved config may already be a successor's: refuse
+    # typed before it can answer the stale request.
+    await binding.recheck()
     if config is None or not is_custom_provider_id(config.provider):
         return json_response({"state": "unknown", "can_check": False})
     _require_scoped_provider_access(request, config.provider, config)
@@ -111,6 +208,7 @@ async def handle_model_capabilities(request: web.Request) -> web.Response:
     scope = _agent_scope(request, session_id)
     lock = provider.lock_for(scope)
     agent = await provider.get_existing_for_current_task(scope)
+    await binding.recheck()
     state = "unknown"
     source = "not_observed"
     if agent is not None and isinstance(agent.brain, LocalHttpBrain) and not lock.locked():
@@ -141,14 +239,26 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     session_id = request.match_info["session_id"]
-    denied = await _ensure_session_owned(request, cast(UIHub, request.app["ui_hub"]), session_id)
-    if denied is not None:
-        return denied
+    binding, denied = await _capture_binding(request, session_id)
+    if denied is not None or binding is None:
+        return denied or _session_not_found_response()
+    try:
+        return await _model_qualify(request, session_id, binding)
+    except _IncarnationRefusal as refusal:
+        return refusal.response
+
+
+async def _model_qualify(
+    request: web.Request,
+    session_id: str,
+    binding: _QualificationBinding,
+) -> web.Response:
     body: dict[str, JSONValue] | None
     try:
         body = await read_json_object(request)
     except StrictJsonError:
         body = None
+    await binding.recheck()
     if body is None or set(body) != {"confirm"} or body["confirm"] is not True:
         return error_response(
             status=400,
@@ -166,6 +276,7 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
             code="qualification_unavailable",
         )
     config = await _resolve_runtime_main_for_session(request, session_id)
+    await binding.recheck()
     if config is None or not is_custom_provider_id(config.provider):
         return error_response(
             status=400,
@@ -175,6 +286,7 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
         )
     _require_scoped_provider_access(request, config.provider, config)
     agent = await provider.get_for_current_task(_agent_scope(request, session_id), config)
+    await binding.recheck()
     if lock.locked() or agent.last_approval_request is not None:
         return error_response(
             status=409,
@@ -190,8 +302,11 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
                 error_type="conflict_error",
                 code="qualification_unavailable",
             )
+        await binding.recheck()
         agent.set_native_tool_qualification(None)
-        if await _resolve_runtime_main_for_session(request, session_id) != config:
+        resolved = await _resolve_runtime_main_for_session(request, session_id)
+        await binding.recheck()
+        if resolved != config:
             return error_response(
                 status=409,
                 message="Модель изменилась.",
@@ -212,6 +327,7 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
         key_handle = api._provider_key_handle(
             config.provider, access=key_access, purpose="qualification"
         )
+        await binding.recheck()
         agent.reconfigure_models(
             config, main_api_key=None, persist=False, main_api_key_provider=key_handle
         )
@@ -249,12 +365,17 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
                 state, message = "unknown", "Проверка отменена."
             except (ProviderRequestError, requests.RequestException):
                 state, message = "unknown", "Provider недоступен; protocol не подтверждён."
+            final_config = await _resolve_runtime_main_for_session(request, session_id)
+            # A successor installed during the probe (an identical
+            # model copy passes the config compare) must not
+            # receive the qualification or the result.
+            await binding.recheck()
             if (
                 (token.is_set() and not timed_out)
                 or request.transport is None
                 or request.transport.is_closing()
                 or not current()
-                or (await _resolve_runtime_main_for_session(request, session_id) != config)
+                or final_config != config
             ):
                 return error_response(
                     status=409,

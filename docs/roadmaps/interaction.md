@@ -990,13 +990,30 @@ foreign/absent на финальной записи — 404, successor snapshot
 установленного в этом окне, не заявляется: создание terminal
 остаётся за sandbox-fence, seam — владелец manager
 (Execution). Тесты — `tests/test_incarnation_terminal.py`.
-Честный
+Тот же класс закрыт для model qualification
+(capabilities/qualify): handler захватывает owned-инкарнацию
+после ownership-check и sandwich-перепроверяет
+principal+incarnation после тела запроса, config resolve,
+создания агента, внутри scope lock до очистки прежней
+квалификации, после повторного config resolve, перед
+reconfigure/probe и после probe перед установкой квалификации
+и ответом: successor в окне получает typed отказ (409
+session_replaced своему, 404 session_not_found
+чужому/отсутствующему, без successor model/state в ответе),
+отказ не запускает provider probe и не устанавливает
+квалификацию, absent id не пересоздаётся — раньше handler-ы
+действовали только по session_id после ownership-check, и
+stale qualify запускал probe по конфигу successor (идентичная
+копия модели проходила config compare) и устанавливал
+квалификацию на scope-агента, а capabilities отвечал по
+конфигу successor. Тесты —
+`tests/test_incarnation_qualification.py`. Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
-approval-continue/v1-chat/terminal) отдельным аудитом —
-model qualification, workspace file/git/run и root-select,
+approval-continue/v1-chat/terminal/qualification) отдельным
+аудитом — workspace file/git/run и root-select,
 approve-session, desktop approval rules, memory мутации;
 UI-срезы — после merge #503.
 
