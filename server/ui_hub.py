@@ -1904,14 +1904,13 @@ class UIHub:
                     # created_at (stable for equal/unreadable stamps)
                     # before trimming, or newer chat messages would
                     # be evicted in favour of older workspace ones.
-                    imported_messages = sorted(
-                        imported_messages,
-                        key=lambda message: (
-                            message.get("created_at")
-                            if isinstance(message.get("created_at"), str)
-                            else ""
-                        ),
-                    )[-self._max_messages_per_session :]
+                    def _created_at_key(message: dict[str, JSONValue]) -> str:
+                        created_at = message.get("created_at")
+                        return created_at if isinstance(created_at, str) else ""
+
+                    imported_messages = sorted(imported_messages, key=_created_at_key)[
+                        -self._max_messages_per_session :
+                    ]
                 next_state = _SessionState(
                     principal_id=normalized_principal,
                     messages=imported_messages,
