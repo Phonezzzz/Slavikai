@@ -11,6 +11,24 @@ from shared.sanitize import strip_principal_stamp
 
 _MESSAGE_LANES = {"chat", "workspace"}
 
+# Imported attachments obey exactly the live chat ingress bounds
+# (server/http/common/chat_payload.py MAX_ATTACHMENTS_PER_MESSAGE /
+# MAX_ATTACHMENT_CHARS / MAX_TOTAL_ATTACHMENTS_CHARS, name 255,
+# mime 128): an imported session must not smuggle past the bounds
+# every live message is held to, into the persisted snapshot, the
+# state payload and the LLM history serialization. Literals, not an
+# import: chat_payload pulls the handler layer into canonicalization.
+_MAX_IMPORTED_ATTACHMENTS = 8
+_MAX_IMPORTED_ATTACHMENT_CHARS = 80_000
+_MAX_IMPORTED_TOTAL_ATTACHMENT_CHARS = 160_000
+_MAX_IMPORTED_ATTACHMENT_NAME_CHARS = 255
+_MAX_IMPORTED_ATTACHMENT_MIME_CHARS = 128
+# Message identity/content bounds aligned with the live ingress
+# (request body bound) and the artifact record caps.
+_MAX_IMPORTED_MESSAGE_ID_CHARS = 256
+_MAX_IMPORTED_MESSAGE_CONTENT_CHARS = 1_000_000
+_MAX_IMPORTED_CREATED_AT_CHARS = 64
+
 
 def _serialize_trace_events(
     events: list[TraceRecord],
@@ -63,15 +81,27 @@ def _parse_imported_message(
     # trace that belongs to another principal.
     parent_raw = raw.get("parent_user_message_id")
     attachments_raw = raw.get("attachments")
-    if not isinstance(message_id_raw, str) or not message_id_raw.strip():
+    if (
+        not isinstance(message_id_raw, str)
+        or not message_id_raw.strip()
+        or len(message_id_raw.strip()) > _MAX_IMPORTED_MESSAGE_ID_CHARS
+    ):
         return None
     if not isinstance(role_raw, str) or role_raw not in {"user", "assistant", "system"}:
         return None
-    if not isinstance(content_raw, str):
+    if not isinstance(content_raw, str) or len(content_raw) > _MAX_IMPORTED_MESSAGE_CONTENT_CHARS:
         return None
-    if not isinstance(created_at_raw, str) or not created_at_raw.strip():
+    if (
+        not isinstance(created_at_raw, str)
+        or not created_at_raw.strip()
+        or len(created_at_raw.strip()) > _MAX_IMPORTED_CREATED_AT_CHARS
+    ):
         return None
-    if parent_raw is not None and (not isinstance(parent_raw, str) or not parent_raw.strip()):
+    if parent_raw is not None and (
+        not isinstance(parent_raw, str)
+        or not parent_raw.strip()
+        or len(parent_raw.strip()) > _MAX_IMPORTED_MESSAGE_ID_CHARS
+    ):
         return None
     trace_id: str | None = None
     parent_user_message_id: str | None = parent_raw.strip() if isinstance(parent_raw, str) else None
@@ -79,6 +109,9 @@ def _parse_imported_message(
     if attachments_raw is None:
         attachments = []
     elif isinstance(attachments_raw, list):
+        if len(attachments_raw) > _MAX_IMPORTED_ATTACHMENTS:
+            return None
+        total_attachment_chars = 0
         for item in attachments_raw:
             if not isinstance(item, dict):
                 return None
@@ -88,10 +121,16 @@ def _parse_imported_message(
             if (
                 not isinstance(name_raw, str)
                 or not name_raw.strip()
+                or len(name_raw.strip()) > _MAX_IMPORTED_ATTACHMENT_NAME_CHARS
                 or not isinstance(mime_raw, str)
                 or not mime_raw.strip()
+                or len(mime_raw.strip()) > _MAX_IMPORTED_ATTACHMENT_MIME_CHARS
                 or not isinstance(content_item_raw, str)
+                or len(content_item_raw) > _MAX_IMPORTED_ATTACHMENT_CHARS
             ):
+                return None
+            total_attachment_chars += len(content_item_raw)
+            if total_attachment_chars > _MAX_IMPORTED_TOTAL_ATTACHMENT_CHARS:
                 return None
             attachments.append(
                 {

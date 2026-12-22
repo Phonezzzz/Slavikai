@@ -2849,6 +2849,30 @@ lock-реестры 80/#642 и provider instances 81 заморожены и ж�
 Owner, UI-срезы после merge #503, судьба shim (TD), внешний остаток
 полного восстановления.
 
+**Пятьдесят второй срез.** Bounded размеры session-ingress записей
+классом — продолжение bounded-класса вне `ui/` (#503 не в main).
+Retention артефактов была только счётной: запись с id/title по
+100k символов и content+file_content по 5M принималась
+канонизацией, 100 удержанных записей по 1M+1M давали 200M
+символов в persisted snapshot, state payload, SSE и zip.
+Import-путь обходил живые chat-лимиты attachments (8 / 80k /
+160k, name 255, mime 128): импортированное сообщение принимало
+1000 attachments суммарно 500M символов; import/restore history
+не урезалась до `max_messages_per_session` до следующего append.
+Теперь одна точка канонизации: caps полей artifact-записи и
+tombstone id (oversize отказывает целиком, не truncate —
+digest/file семантика), суммарный бюджет 8M символов артефактов
+сессии с вытеснением старейших в tombstones тем же helper на
+delivery hub и normalize state (eviction публикует
+`artifacts.removed`), import attachments — те же лимиты, что
+живой chat ingress, import/restore messages — retention newest
+`max_messages_per_session`. Честный остаток: lock-реестры 80/#642 и provider
+instances 81 ещё в работе по разрешению Owner 2026-12-22;
+UI-срезы после merge #503. Claim
+`ui.result_delivery` v14 остаётся partial: end-to-end replay по
+delivery ID из RunState и UI-потребители не доказаны.
+>>>>>>> d3c4c8c0 (fix(interaction): bound session-ingress record sizes (slice 78))
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

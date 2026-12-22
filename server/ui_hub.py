@@ -14,12 +14,12 @@ from typing import Literal, TypedDict, TypeVar, cast
 from core.computer_activity_log import build_computer_activity_summary
 from core.decision.session_end import is_session_end_decision
 from server.artifact_records import (
-    MAX_ARTIFACTS_PER_SESSION,
     merge_against_tombstone,
     merge_artifact,
     merge_artifact_tombstones,
     normalize_artifact,
     normalize_artifact_state,
+    trim_artifact_retention,
 )
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.observability import correlation_fields, log_event
@@ -1442,10 +1442,9 @@ class UIHub:
                     delivered = incoming
                 next_artifacts = [*current, delivered]
             trimmed_ids: list[JSONValue] = []
-            if len(next_artifacts) > MAX_ARTIFACTS_PER_SESSION:
-                trimmed = next_artifacts[:-MAX_ARTIFACTS_PER_SESSION]
+            next_artifacts, trimmed = trim_artifact_retention(next_artifacts)
+            if trimmed:
                 trimmed_ids = [item["id"] for item in trimmed]
-                next_artifacts = next_artifacts[-MAX_ARTIFACTS_PER_SESSION:]
                 next_tombstones = merge_artifact_tombstones(next_tombstones, trimmed)
             state.artifacts = next_artifacts
             state.artifact_tombstones = next_tombstones
@@ -1890,9 +1889,19 @@ class UIHub:
                     item.artifacts,
                     item.artifact_tombstones,
                 )
+                imported_messages = [dict(message) for message in item.messages]
+                if (
+                    self._max_messages_per_session > 0
+                    and len(imported_messages) > self._max_messages_per_session
+                ):
+                    # Import ingress obeys the same retention as the
+                    # append path: newest messages win, an imported
+                    # history cannot exceed the session bound until
+                    # the next append happens to trim it.
+                    imported_messages = imported_messages[-self._max_messages_per_session :]
                 next_state = _SessionState(
                     principal_id=normalized_principal,
-                    messages=[dict(message) for message in item.messages],
+                    messages=imported_messages,
                     output_text=item.output_text,
                     output_updated_at=item.output_updated_at,
                     files=list(item.files),
@@ -4822,6 +4831,14 @@ class UIHub:
                 restored.artifacts,
                 restored.artifact_tombstones,
             )
+            if (
+                self._max_messages_per_session > 0
+                and len(messages) > self._max_messages_per_session
+            ):
+                # Restore obeys the same retention as append/import:
+                # a snapshot written under a larger (or no) bound
+                # cannot resurrect an over-bound history.
+                messages = messages[-self._max_messages_per_session :]
             restored_plan = dict(restored.active_plan) if restored.active_plan is not None else None
             restored_task = dict(restored.active_task) if restored.active_task is not None else None
             self._sessions[restored.session_id] = _SessionState(
