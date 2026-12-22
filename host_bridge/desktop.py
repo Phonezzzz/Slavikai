@@ -2385,6 +2385,8 @@ class HostDesktopService:
                     else:
                         backend = self._backends.get(run_key)
                         if backend is not None and not backend.stopped:
+                            if not for_control:
+                                self._materialize_overflow_mark_locked(run_key)
                             self._backend_last_used[run_key] = time.monotonic()
                             return backend
                         if backend is not None:
@@ -2455,6 +2457,8 @@ class HostDesktopService:
                                         f"too many live desktop backends ({MAX_LIVE_BACKENDS}); "
                                         "wait for a run to finish and retry",
                                     )
+                                if not for_control:
+                                    self._materialize_overflow_mark_locked(run_key)
                                 self._pending_spawns[run_key] = (
                                     self._pending_spawns.get(run_key, 0) + 1
                                 )
@@ -2544,9 +2548,13 @@ class HostDesktopService:
                 if existing is not None:
                     # A concurrent spawn published first: keep the winner.
                     settle_unpublished_locked(pending_already_discarded=True)
+                    if not for_control:
+                        self._materialize_overflow_mark_locked(run_key)
                     self._backend_last_used[run_key] = time.monotonic()
                     published = existing
                     return existing
+                if not for_control:
+                    self._materialize_overflow_mark_locked(run_key)
                 self._backends[run_key] = spawned
                 pending_settled = True
                 self._backend_last_used[run_key] = time.monotonic()
@@ -3066,6 +3074,25 @@ class HostDesktopService:
         ):
             principal_id = None
         self._stopped_overflow[principal_id] = now + STOPPED_RUN_MARK_TTL_S
+
+    def _materialize_overflow_mark_locked(self, run_key: tuple[str | None, str | None]) -> None:
+        """Pin the overflow fence to a run gaining a resource.
+
+        Caller must hold ``self._lock``. A read backend may be
+        admitted while the principal-wide overflow block is live
+        (final observation of a stopped run); without an individual
+        mark the fence would lapse with the overflow TTL while the
+        backend lives and a later control fetch would be admitted
+        (K-12). Materializing the mark at the overflow expiry keeps
+        the bound-mark retention rules in charge from here.
+        """
+        if run_key in self._stopped_runs:
+            return
+        overflow_expiry = self._stopped_overflow.get(run_key[0], 0.0)
+        if run_key[0] is not None:
+            overflow_expiry = max(overflow_expiry, self._stopped_overflow.get(None, 0.0))
+        if time.monotonic() <= overflow_expiry:
+            self._stopped_runs[run_key] = overflow_expiry
 
     def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
         run_key = (principal_id, run_id)

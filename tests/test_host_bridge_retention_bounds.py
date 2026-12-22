@@ -214,6 +214,33 @@ def test_abort_holds_reserve_until_discard_completes(
     _write(service, root_id="work", path="b.txt", content="1234567890")
 
 
+def test_failed_first_write_releases_slot(
+    service: HostFsService, registry: RootsRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fs_module, "MAX_WRITE_SESSIONS", 1)
+    root = registry.by_id("work")
+    assert root is not None
+    (root.path / "exists.txt").write_text("old", encoding="utf-8")
+    # Single-shot create against an existing target fails
+    # already_exists and its answer carries no write_id; the
+    # unreachable session must not pin the only slot until TTL.
+    for _ in range(3):
+        assert (
+            _write_error(
+                service,
+                root_id="work",
+                path="exists.txt",
+                content="new",
+                commit=True,
+            )
+            == "already_exists"
+        )
+    assert service._sessions == {}
+    committed = _write(service, root_id="work", path="fresh.txt", content="new", commit=True)
+    assert committed["committed"] is True
+    assert (root.path / "exists.txt").read_text(encoding="utf-8") == "old"
+
+
 def test_checkout_cache_evicts_oldest_and_rechecks(
     service: HostFsService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -348,3 +375,18 @@ def test_process_stopped_marks_overflow_fails_closed_without_eviction(
             assert service._is_stopped_locked(("me", f"run-{index}")) is True
         assert service._is_stopped_locked(("me", "brand-new")) is True
         assert service._is_stopped_locked(("other", "brand-new")) is False
+
+
+def test_desktop_overflow_mark_materializes_on_read_admission() -> None:
+    service = _desktop_service()
+    service._stopped_overflow["me"] = time.monotonic() + 600.0
+    # A read backend admitted during the overflow block pins an
+    # individual mark, so the fence survives overflow expiry
+    # while the resource lives.
+    service._materialize_overflow_mark_locked(("me", "run-1"))
+    assert ("me", "run-1") in service._stopped_runs
+    service._stopped_overflow["me"] = time.monotonic() - 1.0
+    service._backends[("me", "run-1")] = object()  # type: ignore[assignment]
+    assert service._is_run_stopped("me", "run-1") is True
+    # No overflow, no mark: a fresh run is not stopped.
+    assert service._is_run_stopped("me", "run-2") is False

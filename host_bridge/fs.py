@@ -1654,12 +1654,8 @@ class HostFsService:
             if not session.lock.acquire(blocking=False):
                 continue
             try:
-                if not session.finished and now - session.last_touch > WRITE_SESSION_TTL_S:
-                    session.finished = True
-                    self._discard_session_temp(session)
-                    with self._sessions_lock:
-                        if self._sessions.get(session.write_id) is session:
-                            del self._sessions[session.write_id]
+                if now - session.last_touch > WRITE_SESSION_TTL_S:
+                    self._discard_and_release_locked(session)
             finally:
                 session.lock.release()
 
@@ -1694,6 +1690,20 @@ class HostFsService:
             # orphan sweep can retry the unlink later.
             return
         self._forget_staging(session.temp_dev, session.temp_ino)
+
+    def _discard_and_release_locked(self, session: _WriteSession) -> None:
+        """Discard staging and free the slot/reserve. Caller holds
+        ``session.lock``. The session is unregistered only once the
+        staging identity is confirmed gone; if the discard could
+        not unlink it, the finished session stays registered (slot
+        and reserve counted) for the expiry sweep to retry.
+        """
+        session.finished = True
+        self._discard_session_temp(session)
+        with self._sessions_lock:
+            if (session.temp_dev, session.temp_ino) not in self._staging_identities:
+                if self._sessions.get(session.write_id) is session:
+                    del self._sessions[session.write_id]
 
     def _register_staging(self, dev: int, ino: int) -> None:
         with self._sessions_lock:
@@ -1909,11 +1919,7 @@ class HostFsService:
             with session.lock:
                 if session.finished:
                     raise _invalid_params("write_id already finished")
-                session.finished = True
-                self._discard_session_temp(session)
-                with self._sessions_lock:
-                    if self._sessions.get(write_id) is session:
-                        del self._sessions[write_id]
+                self._discard_and_release_locked(session)
             return {
                 "root_id": target.root.id,
                 "path": target.display,
@@ -1927,6 +1933,7 @@ class HostFsService:
         parents_projection: dict[str, object] | None = None
         parents_created: list[str] = []
 
+        is_new_session = write_id is None
         if write_id is None:
             if offset != 0:
                 raise _invalid_params("params.write_id is required when offset > 0")
@@ -2136,255 +2143,274 @@ class HostFsService:
             ):
                 raise _invalid_params("write_id does not match root_id/path")
 
-        # Serialize chunk/commit on this session: a delayed
-        # pwrite must never land after commit published the
-        # inode, and two commits must not race the same staging
-        # file. State is re-checked under the lock: an abort or
-        # expiry that won the race makes this request fail typed
-        # instead of touching a discarded staging file.
-        with session.lock:
-            if session.finished:
-                raise _invalid_params("unknown write_id")
-            fd = self._open_dirs(target.root, session.dir_parts)
-            try:
-                if data:
-                    if offset > session.size:
-                        raise _invalid_params("offset leaves a gap in the write session")
-                    if offset + len(data) > MAX_WRITE_BYTES:
-                        raise FsError("content_too_large", "write session exceeds size limit")
-                    new_reserved = max(session.reserved, offset + len(data))
-                    if new_reserved > session.reserved:
-                        with self._sessions_lock:
-                            staged = sum(s.reserved for s in self._sessions.values())
-                            if staged + (new_reserved - session.reserved) > MAX_STAGED_WRITE_BYTES:
-                                raise FsError(
-                                    "write_capacity_exceeded",
-                                    "aggregate staged write bytes exceed the limit",
-                                )
-                            session.reserved = new_reserved
-                    tfd = self._open_staging(fd, session, os.O_WRONLY)
-                    try:
-                        _pwrite_all(tfd, data, offset)
-                    except OSError:
-                        # The chunk may be partially on disk while the
-                        # client only sees io_error. Poison the range
-                        # so a later commit cannot publish bytes from
-                        # a chunk that never succeeded; the session
-                        # recovers only when a successful chunk write
-                        # fully covers the poisoned range.
-                        if session.dirty_start is None:
-                            session.dirty_start = offset
-                            session.dirty_end = offset + len(data)
-                        else:
-                            session.dirty_start = min(session.dirty_start, offset)
-                            session.dirty_end = max(session.dirty_end, offset + len(data))
+        try:
+            # Serialize chunk/commit on this session: a delayed
+            # pwrite must never land after commit published the
+            # inode, and two commits must not race the same staging
+            # file. State is re-checked under the lock: an abort or
+            # expiry that won the race makes this request fail typed
+            # instead of touching a discarded staging file.
+            with session.lock:
+                if session.finished:
+                    raise _invalid_params("unknown write_id")
+                fd = self._open_dirs(target.root, session.dir_parts)
+                try:
+                    if data:
+                        if offset > session.size:
+                            raise _invalid_params("offset leaves a gap in the write session")
+                        if offset + len(data) > MAX_WRITE_BYTES:
+                            raise FsError("content_too_large", "write session exceeds size limit")
+                        new_reserved = max(session.reserved, offset + len(data))
+                        if new_reserved > session.reserved:
+                            with self._sessions_lock:
+                                staged = sum(s.reserved for s in self._sessions.values())
+                                if (
+                                    staged + (new_reserved - session.reserved)
+                                    > MAX_STAGED_WRITE_BYTES
+                                ):
+                                    raise FsError(
+                                        "write_capacity_exceeded",
+                                        "aggregate staged write bytes exceed the limit",
+                                    )
+                                session.reserved = new_reserved
+                        tfd = self._open_staging(fd, session, os.O_WRONLY)
+                        try:
+                            _pwrite_all(tfd, data, offset)
+                        except OSError:
+                            # The chunk may be partially on disk while the
+                            # client only sees io_error. Poison the range
+                            # so a later commit cannot publish bytes from
+                            # a chunk that never succeeded; the session
+                            # recovers only when a successful chunk write
+                            # fully covers the poisoned range.
+                            if session.dirty_start is None:
+                                session.dirty_start = offset
+                                session.dirty_end = offset + len(data)
+                            else:
+                                session.dirty_start = min(session.dirty_start, offset)
+                                session.dirty_end = max(session.dirty_end, offset + len(data))
+                            session.last_touch = self._clock()
+                            raise
+                        finally:
+                            os.close(tfd)
+                        session.size = max(session.size, offset + len(data))
                         session.last_touch = self._clock()
-                        raise
+                        if (
+                            session.dirty_start is not None
+                            and offset <= session.dirty_start
+                            and offset + len(data) >= session.dirty_end
+                        ):
+                            session.dirty_start = None
+                            session.dirty_end = 0
+                    elif offset > session.size:
+                        raise _invalid_params("offset leaves a gap in the write session")
+                    if not commit:
+                        chunk_result: dict[str, object] = {
+                            "root_id": target.root.id,
+                            "path": target.display,
+                            "size": session.size,
+                            "bytes_written": len(data),
+                            "write_id": write_id,
+                        }
+                        if parents_projection is not None and parents_created:
+                            # This first chunk created parent directories:
+                            # attach the pre-checked effect, finalized with
+                            # the dirs this call actually created, so the
+                            # journal records the mutation instead of a
+                            # false no_effect (Codex round 2, finding 2).
+                            # A later chunk in this session creates nothing
+                            # and carries no effect.
+                            chunk_result["effect"] = self._effect_emitter.finalize(
+                                parents_projection,
+                                fields={"parents_created": list(parents_created)},
+                            )
+                        return chunk_result
+                    if session.dirty_start is not None:
+                        # A previous chunk failed partway and was never
+                        # fully rewritten: the staging file holds bytes
+                        # from a chunk the client saw fail. Refuse to
+                        # publish them; the client must rewrite the
+                        # failed range in full or abort the session.
+                        raise FsError(
+                            "write_incomplete",
+                            "a previous chunk failed partway; "
+                            "rewrite it in full or abort the write session",
+                        )
+                    # Commit: fsync the temp, then the cancellation gate, then
+                    # exactly one publish syscall. After the gate passes, a
+                    # lost response means outcome-unknown (documented); the
+                    # publish itself is atomic either way.
+                    tfd = self._open_staging(fd, session, os.O_RDONLY)
+                    try:
+                        os.fsync(tfd)
+                        # E03-T08: the effect hash covers exactly the bytes
+                        # the publish will expose; read them now, from the
+                        # identity-verified staging fd, before the publish.
+                        # A hashing failure is an effect_build_failed
+                        # (T-8.1): the file stays unpublished.
+                        try:
+                            content_sha256 = _sha256_file_fd(tfd, session.size)
+                        except OSError as exc:
+                            # The parents this call created are already
+                            # on disk, and the staging temp sits inside
+                            # them: effect_build_failed is read by the
+                            # journal as no_effect, so it may only be
+                            # raised when the call's whole footprint is
+                            # confirmed gone. Anything left behind keeps
+                            # the outcome unknown instead (Codex round
+                            # 5, finding 1).
+                            if parents_created and not self._undo_created_write(
+                                fd, session, target.root, parents_created
+                            ):
+                                raise FsError(
+                                    "io_error",
+                                    "cannot hash the staged content and "
+                                    "the created parents could not be "
+                                    f"removed: {exc}",
+                                ) from exc
+                            raise FsError(
+                                EFFECT_BUILD_FAILED,
+                                f"cannot hash the staged content: {exc}",
+                            ) from exc
                     finally:
                         os.close(tfd)
-                    session.size = max(session.size, offset + len(data))
-                    session.last_touch = self._clock()
-                    if (
-                        session.dirty_start is not None
-                        and offset <= session.dirty_start
-                        and offset + len(data) >= session.dirty_end
-                    ):
-                        session.dirty_start = None
-                        session.dirty_end = 0
-                elif offset > session.size:
-                    raise _invalid_params("offset leaves a gap in the write session")
-                if not commit:
-                    chunk_result: dict[str, object] = {
+                    # E03-T08 (owner condition 5): serialize the result +
+                    # effect and check the frame budget BEFORE any publish
+                    # syscall. An overflow fails here with
+                    # effect_build_failed, before the mutation — never as
+                    # a new post-commit failure. The projection consumes
+                    # no sequence number: a failed commit leaves no hole
+                    # in the daemon sequence.
+                    commit_fields: dict[str, object] = {
                         "root_id": target.root.id,
                         "path": target.display,
                         "size": session.size,
                         "bytes_written": len(data),
-                        "write_id": write_id,
+                        "committed": True,
+                        "content_sha256": content_sha256,
                     }
-                    if parents_projection is not None and parents_created:
-                        # This first chunk created parent directories:
-                        # attach the pre-checked effect, finalized with
-                        # the dirs this call actually created, so the
-                        # journal records the mutation instead of a
-                        # false no_effect (Codex round 2, finding 2).
-                        # A later chunk in this session creates nothing
-                        # and carries no effect.
-                        chunk_result["effect"] = self._effect_emitter.finalize(
-                            parents_projection,
-                            fields={"parents_created": list(parents_created)},
-                        )
-                    return chunk_result
-                if session.dirty_start is not None:
-                    # A previous chunk failed partway and was never
-                    # fully rewritten: the staging file holds bytes
-                    # from a chunk the client saw fail. Refuse to
-                    # publish them; the client must rewrite the
-                    # failed range in full or abort the session.
-                    raise FsError(
-                        "write_incomplete",
-                        "a previous chunk failed partway; "
-                        "rewrite it in full or abort the write session",
+                    if parents_created:
+                        # The first chunk of this session created parent
+                        # directories (Codex round 3, finding 3): the
+                        # commit effect must record them, or the journal
+                        # understates what the call changed (the file is
+                        # recorded, the directories are not). The list
+                        # is the actual created set, already bounded by
+                        # the pre-checked chunk projection above, so the
+                        # frame check below re-budgets it, not a new
+                        # worst case.
+                        commit_fields["parents_created"] = list(parents_created)
+                    projection = self._effect_emitter.build_projection(
+                        kind="fs.write",
+                        principal_id=principal_id,
+                        run_id=run_id,
+                        fields=commit_fields,
                     )
-                # Commit: fsync the temp, then the cancellation gate, then
-                # exactly one publish syscall. After the gate passes, a
-                # lost response means outcome-unknown (documented); the
-                # publish itself is atomic either way.
-                tfd = self._open_staging(fd, session, os.O_RDONLY)
-                try:
-                    os.fsync(tfd)
-                    # E03-T08: the effect hash covers exactly the bytes
-                    # the publish will expose; read them now, from the
-                    # identity-verified staging fd, before the publish.
-                    # A hashing failure is an effect_build_failed
-                    # (T-8.1): the file stays unpublished.
-                    try:
-                        content_sha256 = _sha256_file_fd(tfd, session.size)
-                    except OSError as exc:
-                        # The parents this call created are already
-                        # on disk, and the staging temp sits inside
-                        # them: effect_build_failed is read by the
-                        # journal as no_effect, so it may only be
-                        # raised when the call's whole footprint is
-                        # confirmed gone. Anything left behind keeps
-                        # the outcome unknown instead (Codex round
-                        # 5, finding 1).
-                        if parents_created and not self._undo_created_write(
-                            fd, session, target.root, parents_created
-                        ):
-                            raise FsError(
-                                "io_error",
-                                "cannot hash the staged content and "
-                                "the created parents could not be "
-                                f"removed: {exc}",
-                            ) from exc
+                    committed_result: dict[str, object] = {
+                        "root_id": target.root.id,
+                        "path": target.display,
+                        "size": session.size,
+                        "bytes_written": len(data),
+                        "committed": True,
+                        "effect": projection,
+                    }
+                    if not self._effect_emitter.frame_fits(committed_result, request_id):
                         raise FsError(
                             EFFECT_BUILD_FAILED,
-                            f"cannot hash the staged content: {exc}",
-                        ) from exc
-                finally:
-                    os.close(tfd)
-                # E03-T08 (owner condition 5): serialize the result +
-                # effect and check the frame budget BEFORE any publish
-                # syscall. An overflow fails here with
-                # effect_build_failed, before the mutation — never as
-                # a new post-commit failure. The projection consumes
-                # no sequence number: a failed commit leaves no hole
-                # in the daemon sequence.
-                commit_fields: dict[str, object] = {
-                    "root_id": target.root.id,
-                    "path": target.display,
-                    "size": session.size,
-                    "bytes_written": len(data),
-                    "committed": True,
-                    "content_sha256": content_sha256,
-                }
-                if parents_created:
-                    # The first chunk of this session created parent
-                    # directories (Codex round 3, finding 3): the
-                    # commit effect must record them, or the journal
-                    # understates what the call changed (the file is
-                    # recorded, the directories are not). The list
-                    # is the actual created set, already bounded by
-                    # the pre-checked chunk projection above, so the
-                    # frame check below re-budgets it, not a new
-                    # worst case.
-                    commit_fields["parents_created"] = list(parents_created)
-                projection = self._effect_emitter.build_projection(
-                    kind="fs.write",
-                    principal_id=principal_id,
-                    run_id=run_id,
-                    fields=commit_fields,
-                )
-                committed_result: dict[str, object] = {
-                    "root_id": target.root.id,
-                    "path": target.display,
-                    "size": session.size,
-                    "bytes_written": len(data),
-                    "committed": True,
-                    "effect": projection,
-                }
-                if not self._effect_emitter.frame_fits(committed_result, request_id):
-                    raise FsError(
-                        EFFECT_BUILD_FAILED,
-                        "effect does not fit the response frame budget",
-                    )
-                if self._commit_hook is not None:
-                    self._commit_hook()
-                # The publish syscalls address the staging file by name;
-                # re-verify its identity immediately before publishing so
-                # a swapped-in symlink/file is never published.
-                self._verify_staging_name(fd, session)
-                # Cancellation gate AFTER the identity verification: the
-                # stat inside it can block past the deadline, and a
-                # request_timeout already returned to the client must
-                # exclude the publish (cancel-before-commit).
-                token.check()
-                if session.mode == "create":
-                    # linkat fails with EEXIST if the target appeared:
-                    # absence is verified atomically, no exists()+replace race.
-                    try:
-                        os.link(
-                            session.temp_name,
-                            session.target_name,
-                            src_dir_fd=fd,
-                            dst_dir_fd=fd,
+                            "effect does not fit the response frame budget",
                         )
-                    except FileExistsError as exc:
-                        # E03-T08 (Codex round 9, finding 2): the
-                        # target appeared after this call created
-                        # its parents, so already_exists alone does
-                        # not prove no_effect -- the created
-                        # directories are still on disk. Roll the
-                        # call's whole footprint back (staging temp
-                        # + parents, round 5 discipline); a confirmed
-                        # rollback keeps already_exists, anything
-                        # left behind is io_error/unknown. A lost
-                        # race to the same target normally ends
-                        # unknown: the competitor's file inside the
-                        # parents makes the deepest rmdir fail.
-                        if parents_created and not self._undo_created_write(
-                            fd, session, target.root, parents_created
-                        ):
+                    if self._commit_hook is not None:
+                        self._commit_hook()
+                    # The publish syscalls address the staging file by name;
+                    # re-verify its identity immediately before publishing so
+                    # a swapped-in symlink/file is never published.
+                    self._verify_staging_name(fd, session)
+                    # Cancellation gate AFTER the identity verification: the
+                    # stat inside it can block past the deadline, and a
+                    # request_timeout already returned to the client must
+                    # exclude the publish (cancel-before-commit).
+                    token.check()
+                    if session.mode == "create":
+                        # linkat fails with EEXIST if the target appeared:
+                        # absence is verified atomically, no exists()+replace race.
+                        try:
+                            os.link(
+                                session.temp_name,
+                                session.target_name,
+                                src_dir_fd=fd,
+                                dst_dir_fd=fd,
+                            )
+                        except FileExistsError as exc:
+                            # E03-T08 (Codex round 9, finding 2): the
+                            # target appeared after this call created
+                            # its parents, so already_exists alone does
+                            # not prove no_effect -- the created
+                            # directories are still on disk. Roll the
+                            # call's whole footprint back (staging temp
+                            # + parents, round 5 discipline); a confirmed
+                            # rollback keeps already_exists, anything
+                            # left behind is io_error/unknown. A lost
+                            # race to the same target normally ends
+                            # unknown: the competitor's file inside the
+                            # parents makes the deepest rmdir fail.
+                            if parents_created and not self._undo_created_write(
+                                fd, session, target.root, parents_created
+                            ):
+                                raise FsError(
+                                    "io_error",
+                                    "target already exists and the created "
+                                    "parents could not be removed",
+                                ) from exc
                             raise FsError(
-                                "io_error",
-                                "target already exists and the created "
-                                "parents could not be removed",
+                                "already_exists", f"target already exists: {target.display}"
                             ) from exc
-                        raise FsError(
-                            "already_exists", f"target already exists: {target.display}"
-                        ) from exc
-                else:
-                    os.rename(session.temp_name, session.target_name, src_dir_fd=fd, dst_dir_fd=fd)
-                # The publish syscall has succeeded: finish the session
-                # irreversibly BEFORE any staging-name cleanup. After a
-                # link publish the staging name is a hardlink of the
-                # target, so a session kept alive by a failed cleanup
-                # unlink would let later chunks mutate the published
-                # file (atomic-publish contract).
-                session.finished = True
-                with self._sessions_lock:
-                    self._sessions.pop(write_id, None)
-                if session.mode == "create":
-                    try:
-                        os.unlink(session.temp_name, dir_fd=fd)
-                    except OSError:
-                        # Best-effort: the identity stays registered so
-                        # the orphan sweep removes the leftover staging
-                        # name later. The session is already finished.
-                        pass
+                    else:
+                        os.rename(
+                            session.temp_name, session.target_name, src_dir_fd=fd, dst_dir_fd=fd
+                        )
+                    # The publish syscall has succeeded: finish the session
+                    # irreversibly BEFORE any staging-name cleanup. After a
+                    # link publish the staging name is a hardlink of the
+                    # target, so a session kept alive by a failed cleanup
+                    # unlink would let later chunks mutate the published
+                    # file (atomic-publish contract).
+                    session.finished = True
+                    with self._sessions_lock:
+                        self._sessions.pop(write_id, None)
+                    if session.mode == "create":
+                        try:
+                            os.unlink(session.temp_name, dir_fd=fd)
+                        except OSError:
+                            # Best-effort: the identity stays registered so
+                            # the orphan sweep removes the leftover staging
+                            # name later. The session is already finished.
+                            pass
+                        else:
+                            with self._sessions_lock:
+                                self._staging_identities.discard(
+                                    (session.temp_dev, session.temp_ino)
+                                )
                     else:
                         with self._sessions_lock:
                             self._staging_identities.discard((session.temp_dev, session.temp_ino))
-                else:
-                    with self._sessions_lock:
-                        self._staging_identities.discard((session.temp_dev, session.temp_ino))
-                # The publish succeeded: assign the effect its real
-                # (boot_id, seq) now — the projection above was only a
-                # frame-budget placeholder.
-                committed_result["effect"] = self._effect_emitter.finalize(projection)
-                return committed_result
-            finally:
-                os.close(fd)
+                    # The publish succeeded: assign the effect its real
+                    # (boot_id, seq) now — the projection above was only a
+                    # frame-budget placeholder.
+                    committed_result["effect"] = self._effect_emitter.finalize(projection)
+                    return committed_result
+                finally:
+                    os.close(fd)
+        except BaseException:
+            if is_new_session and not session.finished:
+                # The first request failed and its answer carries
+                # no write_id: the client can never abort this
+                # session, so release its slot/reserve after a
+                # confirmed staging discard instead of pinning
+                # the quota until the TTL sweep.
+                with session.lock:
+                    if not session.finished:
+                        self._discard_and_release_locked(session)
+            raise
 
     # --- host.fs.patch ---
 
