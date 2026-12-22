@@ -213,22 +213,33 @@ def _marker_candidates(raw_name: str) -> list[str]:
         return [raw_name]
     candidates: list[str] = []
     rest = raw_name
-    while True:
+    while rest:
+        # An escape is a boundary only after a probable filename:
+        # in ``src\\new.py\\n`` the first ``\\n`` is a Windows
+        # path separator inside the name, the second is the
+        # escaped-newline boundary after it.
         cut = -1
-        for escape in ("\\n", "\\r", "\\t"):
-            index = rest.find(escape)
-            if index > 0 and (cut < 0 or index < cut):
-                cut = index
+        search_from = 0
+        while True:
+            found = -1
+            for escape in ("\\n", "\\r", "\\t"):
+                index = rest.find(escape, search_from)
+                if index > 0 and (found < 0 or index < found):
+                    found = index
+            if found < 0:
+                break
+            if _is_probable_named_file(rest[:found]):
+                cut = found
+                break
+            search_from = found + 2
         if cut < 0:
             return candidates
-        prefix, rest = rest[:cut], rest[cut + 2 :]
-        if _is_probable_named_file(prefix):
-            candidates.append(prefix)
+        candidates.append(rest[:cut])
+        rest = rest[cut + 2 :]
         if _is_probable_named_file(rest):
             candidates.append(rest)
             return candidates
-        if not rest:
-            return candidates
+    return candidates
 
 
 def _extract_named_file_markers(marker_chunk: str) -> list[str]:

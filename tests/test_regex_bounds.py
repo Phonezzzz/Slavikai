@@ -97,3 +97,5 @@ def test_filename_markers_escaped_newline_boundary() -> None:
     assert _extract_named_file_markers("app.py\\nmore.py") == ["app.py\\nmore.py"]
     # A Windows path separator is not an escape boundary.
     assert _extract_named_file_markers(r"src\app.py") == [r"src\app.py"]
+    # The \\n inside \\new.py is a path separator, not an escape.
+    assert _extract_named_file_markers("src\\new.py\\n```python") == ["src\\new.py"]
