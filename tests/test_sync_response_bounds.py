@@ -193,3 +193,72 @@ def test_synthetic_metadata_response_close_and_iterate_do_not_crash() -> None:
     response.close()  # before any body access
     assert list(response.iter_content(10)) == []
     assert response.content == b""
+
+
+class TlsBrokenBodyResponse(StreamingResponse):
+    """200 response whose body dies with a TLS record error."""
+
+    def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201, ARG002
+        yield b'{"choices":'
+        raise requests.exceptions.SSLError("TLS record failure mid-body")
+
+
+def test_mid_body_tls_failure_is_unknown_outcome_not_retryable_network() -> None:
+    from llm.cancellation import outcome_unknown
+    from llm.retry import (
+        ProviderRequestError,
+        response_json_or_unknown,
+        visible_provider_error,
+    )
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        response_json_or_unknown(TlsBrokenBodyResponse([]), provider="deepseek")
+    failure = exc_info.value
+    assert failure.provider == "deepseek"
+    assert failure.kind == "network"
+    assert failure.status_code == 200
+    assert failure.retryable is False
+    assert failure.dispatch_state == "unknown_sent"
+    assert failure.outcome_unknown is True
+    assert outcome_unknown(failure) is True
+    code, message, _ = visible_provider_error(failure)
+    assert code == "provider_network_error"
+    assert "неизвестен" in message
+
+
+def test_mid_body_read_timeout_is_unknown_timeout() -> None:
+    from llm.retry import ProviderRequestError, response_json_or_unknown
+
+    class TimeoutBody(StreamingResponse):
+        def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201, ARG002
+            yield b'{"choices":'
+            raise requests.ReadTimeout("read timed out mid-body")
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        response_json_or_unknown(TimeoutBody([]), provider="xai")
+    assert exc_info.value.kind == "timeout"
+    assert exc_info.value.outcome_unknown is True
+
+
+def test_body_parse_error_passes_through_unchanged() -> None:
+    from llm.retry import response_json_or_unknown
+
+    response = StreamingResponse([b"not json"])
+    with pytest.raises(ValueError):
+        response_json_or_unknown(response, provider="deepseek")
+
+
+def test_deepseek_mid_body_tls_failure_raises_provider_unknown(monkeypatch) -> None:
+    from llm.retry import ProviderRequestError
+
+    monkeypatch.setattr(
+        "llm.deepseek_brain.requests.post",
+        lambda url, **kwargs: TlsBrokenBodyResponse([]),  # noqa: ARG005
+    )
+    brain = DeepSeekBrain(
+        api_key="test-key",
+        default_config=ModelConfig(provider="deepseek", model="test-model"),
+    )
+    with pytest.raises(ProviderRequestError) as exc_info:
+        brain.generate([LLMMessage(role="user", content="ping")])
+    assert exc_info.value.outcome_unknown is True

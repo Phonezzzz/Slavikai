@@ -376,8 +376,12 @@ def test_xai_cancellation_does_not_mask_body_read_unknown(monkeypatch) -> None:
         api_key="test",
         default_config=ModelConfig(provider="xai", model="fixture", web_search_enabled=True),
     )
-    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+    # Slice 129: body-read transport failure is typed unknown, and
+    # cancellation still does not mask it.
+    with pytest.raises(ProviderRequestError) as raised:
         brain.generate_cancellable(_MESSAGES, cancellation_token=token)
+    assert raised.value.outcome_unknown is True
+    assert raised.value.dispatch_state == "unknown_sent"
 
 
 def test_chatgpt_plan_delta_cancel_is_interrupted_not_cancelled(

@@ -29,12 +29,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Literal
+from typing import Any, Literal
 
 import requests
 
 from llm.cancellation import GenerationCancelled
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.strict_json import response_json_strict
 
 ProviderErrorKind = Literal["network", "timeout", "model"]
 DispatchState = Literal["not_sent", "responded", "unknown_sent"]
@@ -383,6 +384,30 @@ def visible_provider_error(exc: Exception) -> tuple[str, str, ProviderErrorKind]
                 "model",
             )
     return "provider_model_error", f"Ошибка модели: {exc}", "model"
+
+
+def response_json_or_unknown(response: requests.Response, *, provider: str) -> Any:
+    """Parse a sync response body under the provider-error contract.
+
+    The status was already classified by ``request_with_retry`` and
+    the provider has processed the request: a transport failure
+    while reading the body (TLS record error, reset, read timeout)
+    is an unknown outcome, never a retryable network error — the
+    raw exception alone would classify e.g. a mid-body SSLError as
+    ``not_sent`` and invite a duplicate generation. Parse/oversize
+    ``ValueError`` passes through unchanged (typed at callers).
+    """
+    try:
+        return response_json_strict(response)
+    except requests.RequestException as exc:
+        raise ProviderRequestError(
+            provider=provider,
+            kind="timeout" if isinstance(exc, requests.Timeout) else "network",
+            status_code=getattr(response, "status_code", None),
+            retryable=False,
+            attempts=1,
+            dispatch_state="unknown_sent",
+        ) from exc
 
 
 def reject_redirect(response: requests.Response) -> None:

@@ -19,14 +19,18 @@ from llm.cancellation import (
     outcome_unknown,
 )
 from llm.content_text import message_to_text
-from llm.retry import ProviderRequestError, reject_redirect, request_with_retry
+from llm.retry import (
+    ProviderRequestError,
+    reject_redirect,
+    request_with_retry,
+    response_json_or_unknown,
+)
 from llm.stream_model import (
     StreamEvent,
     iter_bounded_stream_lines,
     iter_openai_sse_events,
     stream_events_from_result,
 )
-from llm.strict_json import response_json_strict
 from llm.types import LLMResult, LLMUsage, ModelConfig, ToolSpec, WebSearchEvidence
 from llm.usage import parse_reported_usage
 from shared.models import JSONValue, LLMMessage
@@ -370,7 +374,7 @@ class XAiBrain(Brain):
             ),
             provider="xai",
         )
-        data_json = response_json_strict(response)
+        data_json = response_json_or_unknown(response, provider="xai")
         if not isinstance(data_json, dict):
             raise RuntimeError("Некорректный ответ xAI.")
         data: dict[str, JSONValue] = data_json
@@ -443,7 +447,7 @@ class XAiBrain(Brain):
                     stop_requested=cancellation_token.is_set,
                 )
             with bind_cancellation_resource(cancellation_token, response):
-                data_json = response_json_strict(response)
+                data_json = response_json_or_unknown(response, provider="xai")
         except Exception as exc:
             if isinstance(exc, ProviderRequestError) and exc.outcome_unknown:
                 raise

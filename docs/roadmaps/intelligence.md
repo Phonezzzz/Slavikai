@@ -794,6 +794,16 @@ Slice 128 (2026-12-22): известный HTTP-статус ошибки не �
 из тела), embeddings сохраняет статус и закрывает ответ,
 `_content_consumed=True` делает синтетический ответ полностью
 requests-совместимым. Claims не повышены, AC-15 открыт за Owner.
+Slice 129 (2026-12-22): обрыв чтения sync-тела после известного
+статуса — unknown outcome, а не retryable network: сырой
+transport-exc вне `request_with_retry` классифицировал mid-body
+SSLError как `not_sent` («сетевая ошибка, повторите») при уже
+обработанной генерации. `response_json_or_unknown` в `llm/retry.py`
+оборачивает чтение тела sync brains (DeepSeek/Inception/OpenRouter/
+xAI chat+Responses/local) в `ProviderRequestError`
+(`unknown_sent`, `retryable=False`, статус сохранён); parse/oversize
+`ValueError` проходит без изменений. Claims не повышены, AC-15
+открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

@@ -20,7 +20,7 @@ from llm.cancellation import (
 from llm.capabilities import CapabilityEvidence, NativeToolCapability, NativeToolQualification
 from llm.content_text import message_to_text
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
-from llm.retry import reject_redirect, request_with_retry
+from llm.retry import reject_redirect, request_with_retry, response_json_or_unknown
 from llm.stream_model import (
     Done,
     StreamEvent,
@@ -241,7 +241,7 @@ class LocalHttpBrain(Brain):
             return response
 
         response = request_with_retry(send_request, provider=cfg.provider)
-        return _parse_chat_result(response_json_strict(response))
+        return _parse_chat_result(response_json_or_unknown(response, provider=cfg.provider))
 
     def _build_chat_payload(
         self,
