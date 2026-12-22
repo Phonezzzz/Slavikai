@@ -2728,6 +2728,34 @@ agent provider по-прежнему одна запись на distinct scope �
 заморожен. Claim `deployment.health_readiness` v58 остаётся partial:
 судьба shim (TD) и внешний остаток полного восстановления.
 
+**Сорок восьмой срез.** Bounded тела исходящих ответов классом —
+продолжение bounded-класса срезов 43–47 вне `ui/` (#503 не в main).
+Входящие границы были закрыты, а исходящие чтения Interaction
+оставались на дефолте `requests`: тело полностью буферизовалось до
+`.json()`, per-read timeout суммарный размер не ограничивает.
+Probe до фикса: каталог моделей принял 60000 моделей (dedup O(n²) —
+14,2 с CPU) и model id длиной 100000, JWKS-fetcher с 50000 ключей
+целиком закэшировался verifier-ом, validate API-ключа скачивал тело,
+которое никогда не читает. Custom provider `base_url`, local endpoint
+и скомпрометированный upstream — недоверенный источник ответа.
+Теперь одна точка `server/http/common/outbound_response.py`:
+`stream=True` + чтение с потолком декодированных байтов и закрытием
+ответа на всех сайтах класса — каталог моделей probe/fetch (4 MiB,
+10000 моделей, id до 512 символов, линейный dedup; over-cap каталог
+отказывает целиком в обоих режимах, огромный id пропускается в legacy
+и отказывает в discovery), validate — stream и закрытие без чтения
+тела, STT-ответ 4 MiB, его error body 64 KiB и сообщение наружу до
+500 символов, JWKS — 256 KiB / 32 ключа / kid до 256 символов, дубль
+kid отказывает, размер RSA modulus/exponent ограничен до кэша и
+верификации. Отказы сохраняют существующие исходы поверхностей
+(`models_unavailable`, `upstream_error`, JWT error), AST guard
+запрещает возврат к неограниченному `response.json()` на этих
+поверхностях. Честный остаток: исходящие чтения чужих двигателей
+(provider chat/embeddings транспорты) — их собственные границы;
+workspace-класс среза 66 заморожен. Claim
+`deployment.health_readiness` v59 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -43,6 +43,16 @@ class CloudflareAccessVerifier(Protocol):
 
 JWKSFetcher = Callable[[], Awaitable[object]]
 
+# The JWKS answer is remote input on the auth lane: bound its size,
+# key count and key material before anything is cached or verified.
+# Cloudflare publishes a handful of RSA-2048 keys; the ceilings keep
+# generous headroom for rotation and larger keys.
+JWKS_MAX_BYTES = 256 * 1024
+JWKS_MAX_KEYS = 32
+JWKS_MAX_KID_CHARS = 256
+JWKS_MAX_MODULUS_B64_CHARS = 2048
+JWKS_MAX_EXPONENT_B64_CHARS = 64
+
 
 class CloudflareAccessJWTVerifier:
     def __init__(
@@ -74,7 +84,7 @@ class CloudflareAccessJWTVerifier:
         if header.get("alg") != "RS256":
             raise CloudflareAccessTokenError("Cloudflare Access JWT must use RS256")
         kid = header.get("kid")
-        if not isinstance(kid, str) or not kid.strip():
+        if not isinstance(kid, str) or not kid.strip() or len(kid.strip()) > JWKS_MAX_KID_CHARS:
             raise CloudflareAccessTokenError("Cloudflare Access JWT kid is missing")
         jwk = await self._key_for_kid(kid.strip())
         public_key = _rsa_public_key(jwk)
@@ -129,25 +139,58 @@ class CloudflareAccessJWTVerifier:
 
     async def _fetch_keys(self) -> dict[str, Mapping[str, object]]:
         if self._jwks_fetcher is not None:
-            raw = await self._jwks_fetcher()
+            try:
+                raw = await self._jwks_fetcher()
+            except CloudflareAccessTokenError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise CloudflareAccessTokenError("Cloudflare Access JWKS request failed") from exc
         else:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(self.jwks_url) as response:
-                    if response.status != 200:
-                        raise CloudflareAccessTokenError(
-                            f"Cloudflare Access JWKS request failed: HTTP {response.status}"
-                        )
-                    raw = await response.json()
+            try:
+                timeout = aiohttp.ClientTimeout(total=10)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(self.jwks_url) as response:
+                        if response.status != 200:
+                            raise CloudflareAccessTokenError(
+                                f"Cloudflare Access JWKS request failed: HTTP {response.status}"
+                            )
+                        body = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            body.extend(chunk)
+                            if len(body) > JWKS_MAX_BYTES:
+                                raise CloudflareAccessTokenError(
+                                    "Cloudflare Access JWKS payload is too large"
+                                )
+                        try:
+                            raw = json.loads(bytes(body).decode("utf-8"))
+                        except Exception as exc:  # noqa: BLE001
+                            raise CloudflareAccessTokenError(
+                                "Cloudflare Access JWKS payload is invalid"
+                            ) from exc
+            except CloudflareAccessTokenError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # Transport failure or timeout mid-body is an auth
+                # failure, not a 500: fail closed with the typed error.
+                raise CloudflareAccessTokenError("Cloudflare Access JWKS request failed") from exc
         if not isinstance(raw, dict) or not isinstance(raw.get("keys"), list):
             raise CloudflareAccessTokenError("Cloudflare Access JWKS payload is invalid")
+        if len(raw["keys"]) > JWKS_MAX_KEYS:
+            raise CloudflareAccessTokenError("Cloudflare Access JWKS payload is too large")
         keys: dict[str, Mapping[str, object]] = {}
         for item in raw["keys"]:
             if not isinstance(item, dict):
                 continue
             kid = item.get("kid")
             if isinstance(kid, str) and kid.strip():
-                keys[kid.strip()] = item
+                normalized_kid = kid.strip()
+                if len(normalized_kid) > JWKS_MAX_KID_CHARS:
+                    raise CloudflareAccessTokenError("Cloudflare Access JWKS payload is invalid")
+                if normalized_kid in keys:
+                    # A duplicated kid is ambiguous key material; the
+                    # later entry must not silently replace the first.
+                    raise CloudflareAccessTokenError("Cloudflare Access JWKS payload is invalid")
+                keys[normalized_kid] = item
         if not keys:
             raise CloudflareAccessTokenError("Cloudflare Access JWKS contains no keys")
         return keys
@@ -205,6 +248,11 @@ def _rsa_public_key(jwk: Mapping[str, object]) -> rsa.RSAPublicKey:
     exponent_raw = jwk.get("e")
     modulus_raw = jwk.get("n")
     if not isinstance(exponent_raw, str) or not isinstance(modulus_raw, str):
+        raise CloudflareAccessTokenError("Cloudflare Access JWKS RSA key is invalid")
+    if (
+        len(modulus_raw) > JWKS_MAX_MODULUS_B64_CHARS
+        or len(exponent_raw) > JWKS_MAX_EXPONENT_B64_CHARS
+    ):
         raise CloudflareAccessTokenError("Cloudflare Access JWKS RSA key is invalid")
     exponent = int.from_bytes(_decode_base64url(exponent_raw), "big")
     modulus = int.from_bytes(_decode_base64url(modulus_raw), "big")

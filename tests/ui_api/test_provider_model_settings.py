@@ -185,8 +185,9 @@ def test_provider_api_key_validation_uses_authenticated_models_endpoint(
         *,
         headers: dict[str, str],
         timeout: int,
+        stream: bool = False,
     ) -> ValidResponse:
-        observed.update(url=url, headers=headers, timeout=timeout)
+        observed.update(url=url, headers=headers, timeout=timeout, stream=stream)
         return ValidResponse()
 
     monkeypatch.setattr("server.http.common.ui_settings.requests.get", get_valid)
@@ -198,6 +199,7 @@ def test_provider_api_key_validation_uses_authenticated_models_endpoint(
         "url": ui_settings.OPENAI_MODELS_ENDPOINT,
         "headers": {"Authorization": "Bearer valid-key"},
         "timeout": ui_settings.MODEL_FETCH_TIMEOUT,
+        "stream": True,
     }
 
     class RejectedResponse:

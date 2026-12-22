@@ -38,6 +38,14 @@ class FakeResponse:
     def json(self) -> object:
         return self.payload
 
+    def iter_content(self, chunk_size: int = 65536):
+        import json as _json
+
+        yield _json.dumps(self.payload).encode("utf-8")
+
+    def close(self) -> None:
+        pass
+
 
 class CompletionAgent(CaptureConfigAgent):
     def __init__(self) -> None:
@@ -110,7 +118,9 @@ def test_discovery_persistence_selection_and_completion(
         timeout: int,
         allow_redirects: bool,
         proxies: object = None,
+        stream: bool = False,
     ) -> FakeResponse:
+        assert stream is True
         assert timeout == ui_settings.MODEL_FETCH_TIMEOUT
         assert allow_redirects is False
         observed.append(("models", url, headers["Authorization"]))

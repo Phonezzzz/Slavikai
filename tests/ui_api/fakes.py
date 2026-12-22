@@ -942,6 +942,17 @@ class FakeSttResponse:
             raise self._payload
         return self._payload
 
+    def iter_content(self, chunk_size: int = 65536):
+        import json as _json
+
+        if isinstance(self._payload, Exception):
+            yield b"not-json"
+            return
+        yield _json.dumps(self._payload).encode("utf-8")
+
+    def close(self) -> None:
+        pass
+
 
 async def _create_client(
     agent: DummyAgent,

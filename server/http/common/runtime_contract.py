@@ -227,6 +227,7 @@ class RequestsModuleProtocol(Protocol):
         data: dict[str, str] | None = ...,
         files: dict[str, tuple[str, bytes, str]] | None = ...,
         timeout: int | float | None = ...,
+        stream: bool = ...,
     ) -> requests.Response: ...
 
 

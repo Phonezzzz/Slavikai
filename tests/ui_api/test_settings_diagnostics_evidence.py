@@ -66,6 +66,19 @@ def test_discovery_catalog_evidence_excludes_configured_fallback(
             if outcome == "auth":
                 raise requests.HTTPError("401 unauthorized")
 
+        def iter_content(self, chunk_size=65536):
+            import json as _json
+
+            try:
+                payload = self.json()
+            except ValueError:
+                yield b"not-json"
+                return
+            yield _json.dumps(payload).encode("utf-8")
+
+        def close(self):
+            pass
+
         def json(self):
             if outcome == "malformed":
                 raise ValueError("invalid catalog JSON")
@@ -183,6 +196,19 @@ def test_existing_consumers_keep_valid_ids_from_mixed_catalog(
         def raise_for_status(self) -> None:
             pass
 
+        def iter_content(self, chunk_size=65536):
+            import json as _json
+
+            try:
+                payload = self.json()
+            except ValueError:
+                yield b"not-json"
+                return
+            yield _json.dumps(payload).encode("utf-8")
+
+        def close(self):
+            pass
+
         def json(self):
             return {"data": [{"id": "valid-model"}, {"name": "missing-id"}, {"id": ""}]}
 
@@ -245,6 +271,19 @@ def test_custom_catalog_uses_the_same_discovery_validation(
         status_code = 401 if outcome == "auth" else 200
 
         def raise_for_status(self) -> None:
+            pass
+
+        def iter_content(self, chunk_size=65536):
+            import json as _json
+
+            try:
+                payload = self.json()
+            except ValueError:
+                yield b"not-json"
+                return
+            yield _json.dumps(payload).encode("utf-8")
+
+        def close(self):
             pass
 
         def json(self):

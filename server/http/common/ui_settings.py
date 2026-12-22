@@ -46,6 +46,10 @@ from server.http.common.key_delegation import (
     KeyPurpose,
     ProviderKeyDelegationRequired,
 )
+from server.http.common.outbound_response import (
+    close_response_quietly,
+    read_bounded_json,
+)
 from shared.models import JSONValue
 
 SUPPORTED_MODEL_PROVIDERS: Final[set[str]] = {"xai", "openrouter", "local", "inception", "deepseek"}
@@ -87,6 +91,14 @@ INCEPTION_DEFAULT_API_BASE: Final[str] = "https://api.inceptionlabs.ai/v1"
 OPENAI_STT_ENDPOINT: Final[str] = "https://api.openai.com/v1/audio/transcriptions"
 OPENAI_TTS_ENDPOINT: Final[str] = "https://api.openai.com/v1/audio/speech"
 MODEL_FETCH_TIMEOUT: Final[int] = 20
+
+# Outbound catalog bounds: a provider /models answer is untrusted input
+# (custom base_url, local endpoint, compromised upstream). Legitimate
+# catalogs are hundreds of models and well under a megabyte; the
+# ceilings keep generous headroom while bounding memory and parse CPU.
+MODELS_CATALOG_MAX_BYTES: Final[int] = 4 * 1024 * 1024
+MODELS_CATALOG_MAX_MODELS: Final[int] = 10000
+MODEL_ID_MAX_CHARS: Final[int] = 512
 UI_SETTINGS_PATH: Final[Path] = Path(__file__).resolve().parents[3] / ".run" / "ui_settings.json"
 API_KEYS_PATH: Final[Path] = DEFAULT_API_KEYS_PATH
 MODEL_CONFIG_PATH: Final[Path] = (
@@ -229,17 +241,27 @@ def _probe_openai_models(
             # Loopback providers must not go through a system proxy: the
             # Authorization key would leak to the proxy in cleartext.
             proxies=proxies_for_provider_url(base_url),
+            stream=True,
         )
         if response.status_code == 401:
+            close_response_quietly(response)
             return [], "invalid_api_key", "API-ключ отклонён провайдером."
         if response.status_code == 403:
+            close_response_quietly(response)
             return (
                 [],
                 "models_unavailable",
                 "Доступ к /models запрещён. Можно ввести model ID вручную.",
             )
-        response.raise_for_status()
-        models = _parse_models_payload(response.json(), discovery_only=discovery_only)
+        try:
+            response.raise_for_status()
+        except Exception:
+            close_response_quietly(response)
+            raise
+        models = _parse_models_payload(
+            read_bounded_json(response, max_bytes=MODELS_CATALOG_MAX_BYTES),
+            discovery_only=discovery_only,
+        )
         if models or discovery_only:
             return models, "ready", None
         return [], "models_unavailable", "Список моделей пуст. Можно ввести model ID вручную."
@@ -406,22 +428,31 @@ def _parse_models_payload(payload: object, *, discovery_only: bool = False) -> l
         if discovery_only:
             raise ValueError("Некорректный формат каталога моделей.")
         return []
+    if len(data) > MODELS_CATALOG_MAX_MODELS:
+        # An over-cap catalog is unusable as a whole, in both modes:
+        # silently truncating it would present a partial catalog as
+        # the provider's answer.
+        raise ValueError("Каталог моделей провайдера превышает допустимый размер.")
     models: list[str] = []
+    seen: set[str] = set()
     for item in data:
         if not isinstance(item, dict):
             if discovery_only:
                 raise ValueError("Некорректная запись каталога моделей.")
             continue
         model_id = item.get("id")
-        if isinstance(model_id, str) and model_id.strip():
-            models.append(model_id.strip())
+        if (
+            isinstance(model_id, str)
+            and model_id.strip()
+            and len(model_id.strip()) <= MODEL_ID_MAX_CHARS
+        ):
+            stripped = model_id.strip()
+            if stripped not in seen:
+                seen.add(stripped)
+                models.append(stripped)
         elif discovery_only:
             raise ValueError("Некорректная запись каталога моделей.")
-    unique: list[str] = []
-    for model_id in models:
-        if model_id not in unique:
-            unique.append(model_id)
-    return unique
+    return models
 
 
 def _fetch_provider_models(
@@ -464,8 +495,23 @@ def _fetch_provider_models(
     if auth_error:
         return [], auth_error
     try:
-        response = requests.get(url, headers=headers, timeout=MODEL_FETCH_TIMEOUT)
-        response.raise_for_status()
+        response = requests.get(url, headers=headers, timeout=MODEL_FETCH_TIMEOUT, stream=True)
+        try:
+            response.raise_for_status()
+        except Exception:
+            close_response_quietly(response)
+            raise
+        # The streaming read is part of the transport outcome: a
+        # connection dropped or timed out mid-body must land in the
+        # same catalog-error / local-fallback path as a failed get,
+        # not escape as an unhandled requests exception.
+        payload = read_bounded_json(response, max_bytes=MODELS_CATALOG_MAX_BYTES)
+    except ValueError:
+        # Malformed or oversize catalog body: same outcome the old
+        # response.json() ValueError had below.
+        if not discovery_only:
+            raise
+        return [], f"Некорректный каталог моделей провайдера {provider}."
     except Exception as exc:  # noqa: BLE001
         if provider == "local" and allow_local_fallback and not discovery_only:
             fallback = os.getenv("LOCAL_LLM_DEFAULT_MODEL", "local-default").strip()
@@ -473,7 +519,7 @@ def _fetch_provider_models(
                 return [fallback], None
         return [], f"Не удалось получить список моделей провайдера {provider}: {exc}"
     try:
-        models = _parse_models_payload(response.json(), discovery_only=discovery_only)
+        models = _parse_models_payload(payload, discovery_only=discovery_only)
     except ValueError:
         if not discovery_only:
             raise
@@ -840,12 +886,18 @@ def _validate_provider_api_key(provider: str, api_key: str) -> str | None:
         endpoint = (
             OPENAI_MODELS_ENDPOINT if provider == "openai" else _provider_models_endpoint(provider)
         )
+        # Only the status is judged; stream + close so an unbounded
+        # body is never downloaded for a check that reads none of it.
         response = requests.get(
             endpoint,
             headers={"Authorization": f"Bearer {normalized_key}"},
             timeout=MODEL_FETCH_TIMEOUT,
+            stream=True,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        finally:
+            close_response_quietly(response)
     except requests.HTTPError as exc:
         status_code = exc.response.status_code if exc.response is not None else None
         status_suffix = f" (HTTP {status_code})" if status_code is not None else ""

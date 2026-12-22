@@ -39,6 +39,7 @@ from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
 )
+from server.http.common.outbound_response import read_bounded_json
 from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
@@ -207,6 +208,14 @@ async def handle_ui_provider_create(request: web.Request) -> web.Response:
     )
 
 
+# STT upstream bounds: the transcript answer and the error body are
+# remote input; a legitimate transcript of a bounded audio upload is
+# far below the ceiling.
+STT_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+STT_ERROR_MAX_BYTES = 64 * 1024
+STT_ERROR_MESSAGE_MAX_CHARS = 500
+
+
 def _log_agent_apply_failures(
     operation: str,
     failures: tuple[AgentApplyFailure, ...],
@@ -233,10 +242,8 @@ def _log_agent_apply_failures(
 
 
 def _openai_error_message(response: object) -> str | None:
-    if not hasattr(response, "json"):
-        return None
     try:
-        payload = response.json()
+        payload = read_bounded_json(response, max_bytes=STT_ERROR_MAX_BYTES)
     except Exception:  # noqa: BLE001
         return None
     if not isinstance(payload, dict):
@@ -248,7 +255,7 @@ def _openai_error_message(response: object) -> str | None:
     if not isinstance(message_raw, str):
         return None
     normalized = message_raw.strip()
-    return normalized or None
+    return normalized[:STT_ERROR_MESSAGE_MAX_CHARS] or None
 
 
 def _tts_error_response(message: str) -> web.Response:
@@ -1353,6 +1360,7 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
             },
             files={"file": (audio_filename, audio_bytes, audio_content_type)},
             timeout=api.MODEL_FETCH_TIMEOUT,
+            stream=True,
         )
     except Exception:  # noqa: BLE001
         return error_response(
@@ -1379,7 +1387,7 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
         )
 
     try:
-        payload = response.json()
+        payload = read_bounded_json(response, max_bytes=STT_RESPONSE_MAX_BYTES)
     except Exception:  # noqa: BLE001
         payload = None
     if not isinstance(payload, dict):

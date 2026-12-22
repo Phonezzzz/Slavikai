@@ -116,6 +116,14 @@ class FakeResponse:
     def json(self) -> object:
         return self.payload
 
+    def iter_content(self, chunk_size: int = 65536):
+        import json as _json
+
+        yield _json.dumps(self.payload).encode("utf-8")
+
+    def close(self) -> None:
+        pass
+
 
 @pytest.fixture
 def proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
