@@ -232,6 +232,8 @@ typed отказ старта (fail-closed §8), worker unit тянет broker u
 
 **Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 
+Срез 73 (bounded host-bridge retention): fs write sessions ограничены 32 конкурентными сессиями и 256 MiB суммарных staged bytes (reservation до растущего pwrite, typed `write_capacity_exceeded`, живые сессии не вытесняются и всегда могут commit/abort); positive-only checkout cache ограничен 4096 записями с eviction старейших (evicted просто перепроверяется, fail-closed семантика та же); settled closed broker connection states удаляются, а не удерживаются и сканируются каждым reconciliation barrier всю жизнь broker-а (inflight состояния живут до settle последнего запроса); stopped-run marks desktop/process ограничены 1024 unbound marks на principal внутри TTL-окна (старейшие первыми; marks с live backend/pending spawn/retained unconfirmed kill или bound process record не вытесняются никогда, чужой principal не затрагивается). Claim `runtime.host_bridge.daemon` v44, по-прежнему partial. Честный остаток: workspace-класс среза 66 (заморожен, ждёт Owner), UI-срезы после merge #503, daemon/broker thread-per-connection admission, broker без OS FS-границы, T11 acceptance.
+
 ### E06 — modes, policy и UI
 
 **Дополнительная приёмка (target).** Повторно проверить права при dispatch сохранённого режима. Все операции выбранного Workspace используют K-4.

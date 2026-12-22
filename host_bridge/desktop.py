@@ -243,6 +243,14 @@ CUL_STOP_WAIT_S: Final[float] = 4.0
 # until a re-probe confirms the tree dead — expiry alone never
 # yields stopped: true and never re-admits the run.
 STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
+# Retention bound (slice 73): inside the TTL window the number of
+# distinct stopped (principal, run) marks was unbounded. Marks
+# with no run-bound resource are capped per principal (oldest
+# evicted first, so one principal's flood evicts only its own
+# marks); a mark with a live backend, pending spawn or retained
+# unconfirmed kill is never evicted -- its count is already
+# bounded by MAX_LIVE_BACKENDS admission.
+MAX_STOPPED_MARKS_PER_PRINCIPAL: Final[int] = 1024
 # Doctor availability cache: a doctor run is a subprocess spawn; the
 # cached result is refreshed by health() and by probe().
 DOCTOR_CACHE_TTL_S: Final[float] = 30.0
@@ -2699,6 +2707,7 @@ class HostDesktopService:
             self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
             if backend is not None:
                 self._register_stopping_locked(run_key, backend)
+            self._bound_stopped_marks_locked(run_key)
             pending_spawn = self._pending_spawns.get(run_key, 0) > 0
             entry = self._stopping_backends.get(run_key)
             if entry is None:
@@ -3006,6 +3015,36 @@ class HostDesktopService:
             ):
                 del self._stopped_runs[run_key]
 
+    def _bound_stopped_marks_locked(self, protected: tuple[str | None, str | None]) -> None:
+        """Cap unbound stopped marks per principal (slice 73).
+
+        Caller must hold ``self._lock`` and must have just inserted
+        or refreshed ``protected``. Only marks of the same principal
+        with no run-bound resource (no backend, pending spawn or
+        retained unconfirmed kill) are evictable, oldest expiry
+        first; ``protected`` itself is never evicted by its own
+        admission.
+        """
+        if len(self._stopped_runs) <= MAX_STOPPED_MARKS_PER_PRINCIPAL:
+            return
+        principal_id = protected[0]
+        evictable = [
+            (expiry, run_key)
+            for run_key, expiry in self._stopped_runs.items()
+            if run_key[0] == principal_id
+            and run_key != protected
+            and run_key not in self._backends
+            and run_key not in self._pending_spawns
+            and run_key not in self._stopping_backends
+        ]
+        same_principal = sum(1 for run_key in self._stopped_runs if run_key[0] == principal_id)
+        excess = same_principal - MAX_STOPPED_MARKS_PER_PRINCIPAL
+        if excess <= 0:
+            return
+        evictable.sort(key=lambda item: item[0])
+        for _expiry, run_key in evictable[:excess]:
+            del self._stopped_runs[run_key]
+
     def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
         run_key = (principal_id, run_id)
         with self._lock:
@@ -3017,6 +3056,7 @@ class HostDesktopService:
             self._backend_last_used.pop(run_key, None)
             if backend is not None:
                 self._register_stopping_locked(run_key, backend)
+            self._bound_stopped_marks_locked(run_key)
         if backend is not None:
             # Slice S: the internal stop's outcome is recorded like
             # any STOP — an unconfirmed kill is retained for a repeat

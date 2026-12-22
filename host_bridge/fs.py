@@ -121,6 +121,16 @@ MAX_PATCH_FILE_BYTES: Final[int] = 1_048_576
 # temp file past this size.
 MAX_WRITE_BYTES: Final[int] = 64 * 1024 * 1024
 WRITE_SESSION_TTL_S: Final[float] = 600.0
+# Retention bounds (slice 73): the TTL alone did not bound how many
+# write sessions -- or how many staged bytes across them -- one
+# caller could pin for the whole TTL window. New sessions / growth
+# past these caps are refused typed (write_capacity_exceeded);
+# live sessions are never evicted and can always commit or abort.
+MAX_WRITE_SESSIONS: Final[int] = 32
+MAX_STAGED_WRITE_BYTES: Final[int] = 256 * 1024 * 1024
+# Positive-only checkout cache bound: eviction only forces a
+# recheck, the fail-closed positive semantics are unchanged.
+MAX_CHECKOUT_CACHE_ENTRIES: Final[int] = 4096
 
 DEFAULT_LIST_LIMIT: Final[int] = 200
 MAX_LIST_LIMIT: Final[int] = 500
@@ -693,6 +703,11 @@ class _WriteSession:
     temp_name: str
     mode: str  # "create" | "overwrite"
     size: int = 0
+    # Bytes accounted against MAX_STAGED_WRITE_BYTES. Reserved
+    # before the pwrite that grows the session so concurrent
+    # chunks cannot overshoot the aggregate cap; a failed chunk
+    # keeps its reservation (bytes may be partially on disk).
+    reserved: int = 0
     last_touch: float = 0.0
     # Identity of the staging file recorded at creation. Every later
     # open re-verifies it (with O_NOFOLLOW), so replacing the staging
@@ -800,6 +815,7 @@ class HostFsService:
         # (trash-only semantics, ADR-0013 §11).
         self._staging_identities: set[tuple[int, int]] = set()
         self._checkout_cache: dict[Path, bool] = {}
+        self._checkout_cache_lock = threading.Lock()
         self._builtin_excluded = self._compute_builtin_exclusions()
         self._handlers: dict[
             str,
@@ -888,11 +904,15 @@ class HostFsService:
         # checkout at first check may become one later (clone/restore)
         # and must be write-excluded immediately, without a daemon
         # restart. A cached positive stays excluded (fail-closed).
-        if self._checkout_cache.get(directory):
-            return True
+        with self._checkout_cache_lock:
+            if self._checkout_cache.get(directory):
+                return True
         result = is_slavikai_checkout(directory)
         if result:
-            self._checkout_cache[directory] = True
+            with self._checkout_cache_lock:
+                self._checkout_cache[directory] = True
+                while len(self._checkout_cache) > MAX_CHECKOUT_CACHE_ENTRIES:
+                    self._checkout_cache.pop(next(iter(self._checkout_cache)))
         return result
 
     def _check_write_excluded(self, target: _Target) -> None:
@@ -1907,9 +1927,25 @@ class HostFsService:
                 target_name=target.parts[-1],
                 temp_name=_staging_name(),
                 mode=str(mode),
+                # Reserve the first chunk's bytes at admission:
+                # an aggregate-cap refusal here happens before
+                # any parent/staging mutation and cannot strand
+                # a session the client never learns the id of.
+                reserved=len(data),
                 last_touch=self._clock(),
             )
             with self._sessions_lock:
+                if len(self._sessions) >= MAX_WRITE_SESSIONS:
+                    raise FsError(
+                        "write_capacity_exceeded",
+                        "too many concurrent write sessions",
+                    )
+                staged = sum(s.reserved for s in self._sessions.values())
+                if staged + len(data) > MAX_STAGED_WRITE_BYTES:
+                    raise FsError(
+                        "write_capacity_exceeded",
+                        "aggregate staged write bytes exceed the limit",
+                    )
                 self._sessions[write_id] = session
             try:
                 # E03-T08 (Codex round 2, finding 2): a first chunk
@@ -2105,6 +2141,16 @@ class HostFsService:
                         raise _invalid_params("offset leaves a gap in the write session")
                     if offset + len(data) > MAX_WRITE_BYTES:
                         raise FsError("content_too_large", "write session exceeds size limit")
+                    new_reserved = max(session.reserved, offset + len(data))
+                    if new_reserved > session.reserved:
+                        with self._sessions_lock:
+                            staged = sum(s.reserved for s in self._sessions.values())
+                            if staged + (new_reserved - session.reserved) > MAX_STAGED_WRITE_BYTES:
+                                raise FsError(
+                                    "write_capacity_exceeded",
+                                    "aggregate staged write bytes exceed the limit",
+                                )
+                            session.reserved = new_reserved
                     tfd = self._open_staging(fd, session, os.O_WRONLY)
                     try:
                         _pwrite_all(tfd, data, offset)

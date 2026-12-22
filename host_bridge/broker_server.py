@@ -506,7 +506,19 @@ class BrokerServer:
             pass
         finally:
             with self._conn_cond:
-                self._connections[conn_id].closed = True
+                state = self._connections[conn_id]
+                state.closed = True
+                # Retention bound (slice 73): a closed connection
+                # with no accepted request threads left can no
+                # longer block the reconciliation barrier (it is
+                # exactly the settled state the barrier waits
+                # for), so its state is dropped instead of being
+                # retained -- and scanned by every barrier --
+                # for the broker's whole life. If request threads
+                # are still in flight, the last one drops it in
+                # _serve_frame.
+                if state.inflight <= 0:
+                    del self._connections[conn_id]
                 self._conn_cond.notify_all()
             if reader is not None:
                 try:
@@ -525,6 +537,8 @@ class BrokerServer:
             with self._conn_cond:
                 state = self._connections[conn_id]
                 state.inflight -= 1
+                if state.closed and state.inflight <= 0:
+                    del self._connections[conn_id]
                 self._conn_cond.notify_all()
 
     def _serve_frame_inner(self, conn_id: int, line: bytes, respond: Any) -> None:

@@ -111,6 +111,13 @@ SPAWN_START_TIMEOUT_S = 10.0
 # nothing pinning it, so it expires after the same bound as finished
 # retention instead of living forever.
 STOPPED_RUN_MARK_TTL_S = 600.0
+# Retention bound (slice 73): inside the TTL window the number of
+# distinct stopped (principal, run) marks was unbounded. Marks
+# with no bound record are capped per principal (oldest evicted
+# first, so one principal's flood evicts only its own marks); a
+# mark with a bound record is never evicted -- record count is
+# already bounded by MAX_RUNNING_PROCESSES + MAX_FINISHED_RECORDS.
+MAX_STOPPED_MARKS_PER_PRINCIPAL = 1024
 # The single shared deadline bound for host.process.stop (E03-T06):
 # one deadline governs the whole STOP, not one per process.
 STOP_WAIT_MAX_S = 4.0
@@ -3734,6 +3741,7 @@ class HostProcessService:
         now = time.monotonic()
         with self._lock:
             self._stopped_runs[pair] = now
+            self._bound_stopped_marks_locked(pair)
             targets = [
                 record
                 for record in self._records.values()
@@ -4063,6 +4071,31 @@ class HostProcessService:
         for pair, stopped_mono in list(self._stopped_runs.items()):
             if pair not in live_pairs and now_mono - stopped_mono > STOPPED_RUN_MARK_TTL_S:
                 del self._stopped_runs[pair]
+
+    def _bound_stopped_marks_locked(self, protected: tuple[str | None, str | None]) -> None:
+        """Cap unbound stopped marks per principal (slice 73).
+
+        Caller must hold ``self._lock`` and must have just inserted
+        or refreshed ``protected``. Only marks of the same principal
+        with no bound record are evictable, oldest first;
+        ``protected`` itself is never evicted by its own admission.
+        """
+        if len(self._stopped_runs) <= MAX_STOPPED_MARKS_PER_PRINCIPAL:
+            return
+        principal_id = protected[0]
+        live_pairs = {(record.principal_id, record.run_id) for record in self._records.values()}
+        evictable = [
+            (stopped_mono, pair)
+            for pair, stopped_mono in self._stopped_runs.items()
+            if pair[0] == principal_id and pair != protected and pair not in live_pairs
+        ]
+        same_principal = sum(1 for pair in self._stopped_runs if pair[0] == principal_id)
+        excess = same_principal - MAX_STOPPED_MARKS_PER_PRINCIPAL
+        if excess <= 0:
+            return
+        evictable.sort(key=lambda item: item[0])
+        for _stopped_mono, pair in evictable[:excess]:
+            del self._stopped_runs[pair]
 
     def _sweep_finished(self) -> None:
         now = time.time()
