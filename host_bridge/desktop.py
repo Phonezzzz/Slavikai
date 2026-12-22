@@ -253,7 +253,17 @@ STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
 # resource are always recorded individually -- their count is
 # already bounded by MAX_LIVE_BACKENDS admission.
 MAX_STOPPED_MARKS_PER_PRINCIPAL: Final[int] = 1024
-MAX_STOPPED_OVERFLOW_PRINCIPALS: Final[int] = 4096
+# Slice 75 (DOT finding on #626): the overflow block is strictly
+# principal-scoped -- there is no global sentinel, so one
+# principal exhausting its mark capacity never refuses another
+# principal (the None key is the unbound principal itself, not a
+# global fallback). Individual marks are additionally bounded in
+# total across principals; at either cap the principal's own
+# unbound marks collapse into its single overflow entry (expiry
+# no earlier than any collapsed mark), so retention is the total
+# mark budget plus one expiring entry per distinct authenticated
+# principal that overflowed. Bound marks stay individual.
+MAX_STOPPED_MARKS_TOTAL: Final[int] = 16384
 # Doctor availability cache: a doctor run is a subprocess spawn; the
 # cached result is refreshed by health() and by probe().
 DOCTOR_CACHE_TTL_S: Final[float] = 30.0
@@ -1984,8 +1994,9 @@ class HostDesktopService:
         self._stopped_runs: dict[tuple[str | None, str | None], float] = {}
         # principal_id -> expiry_mono of the fail-closed dispatch
         # block set when the principal's stopped-mark capacity is
-        # exhausted (slice 73, K-12). The None key is the global
-        # fallback when the overflow table itself is full.
+        # exhausted (slice 73, K-12). Strictly principal-scoped
+        # (slice 75): the None key is the unbound principal
+        # itself, never a global block for other principals.
         self._stopped_overflow: dict[str | None, float] = {}
         # Doctor availability cache (probe()).
         self._doctor_cache: dict[str, object] | None = None
@@ -2363,7 +2374,9 @@ class HostDesktopService:
                     if for_control and self._is_run_stopped_locked(run_key):
                         raise DesktopError(
                             "run_stopped",
-                            f"run {run_id!r} is stopped; no further desktop input is accepted",
+                            f"run {run_id!r} is stopped "
+                            f"({self._stopped_reason_locked(run_key)}); "
+                            "no further desktop input is accepted",
                         )
                     entry = self._stopping_backends.get(run_key)
                     if for_control and entry is not None and entry.backends:
@@ -2533,7 +2546,9 @@ class HostDesktopService:
                     settle_unpublished_locked(pending_already_discarded=True)
                     raise DesktopError(
                         "run_stopped",
-                        f"run {run_id!r} is stopped; no further desktop input is accepted",
+                        f"run {run_id!r} is stopped "
+                        f"({self._stopped_reason_locked(run_key)}); "
+                        "no further desktop input is accepted",
                     )
                 entry = self._stopping_backends.get(run_key)
                 if for_control and entry is not None and entry.backends:
@@ -2993,10 +3008,10 @@ class HostDesktopService:
         full TTL from the confirmation.
         """
         now = time.monotonic()
-        overflow_expiry = self._stopped_overflow.get(run_key[0], 0.0)
-        if run_key[0] is not None:
-            overflow_expiry = max(overflow_expiry, self._stopped_overflow.get(None, 0.0))
-        if now <= overflow_expiry:
+        # Strictly principal-scoped (slice 75): only the run's own
+        # principal overflow refuses; the None principal's
+        # overflow never refuses a named principal and vice versa.
+        if now <= self._stopped_overflow.get(run_key[0], 0.0):
             return True
         expiry = self._stopped_runs.get(run_key)
         if expiry is None:
@@ -3046,13 +3061,18 @@ class HostDesktopService:
         already be registered as stopping so bound-ness is visible.
         An existing mark refreshes, and a mark with a run-bound
         resource (backend, pending spawn, retained unconfirmed
-        kill) is always recorded individually. A new unbound mark
-        is recorded while the principal is under
-        MAX_STOPPED_MARKS_PER_PRINCIPAL; at capacity no existing
-        mark is evicted (K-12) -- instead the principal-wide
-        dispatch block is set/refreshed for a full TTL, which
-        refuses control for this run and every other run of the
-        principal until it expires.
+        kill) is always recorded individually. While the
+        principal's overflow block is live a new unbound STOP only
+        refreshes it. A new unbound mark is recorded while the
+        principal is under MAX_STOPPED_MARKS_PER_PRINCIPAL and
+        the total mark budget MAX_STOPPED_MARKS_TOTAL holds; at
+        either cap no existing prohibition is evicted (K-12) --
+        instead the principal's own unbound marks collapse into
+        its principal-wide dispatch block (expiry no earlier
+        than any collapsed mark), which refuses control for
+        this run and every other run of the same principal
+        until it expires. Another principal is never refused
+        by this principal's overflow (slice 75).
         """
         now = time.monotonic()
         bound = (
@@ -3063,17 +3083,43 @@ class HostDesktopService:
         if bound or run_key in self._stopped_runs:
             self._stopped_runs[run_key] = now + STOPPED_RUN_MARK_TTL_S
             return
+        if now <= self._stopped_overflow.get(run_key[0], 0.0):
+            self._stopped_overflow[run_key[0]] = now + STOPPED_RUN_MARK_TTL_S
+            return
         same_principal = sum(1 for key in self._stopped_runs if key[0] == run_key[0])
-        if same_principal < MAX_STOPPED_MARKS_PER_PRINCIPAL:
+        if (
+            same_principal < MAX_STOPPED_MARKS_PER_PRINCIPAL
+            and len(self._stopped_runs) < MAX_STOPPED_MARKS_TOTAL
+        ):
             self._stopped_runs[run_key] = now + STOPPED_RUN_MARK_TTL_S
             return
-        principal_id = run_key[0]
-        if (
-            principal_id not in self._stopped_overflow
-            and len(self._stopped_overflow) >= MAX_STOPPED_OVERFLOW_PRINCIPALS
-        ):
-            principal_id = None
-        self._stopped_overflow[principal_id] = now + STOPPED_RUN_MARK_TTL_S
+        expiry = now + STOPPED_RUN_MARK_TTL_S
+        for key, mark_expiry in list(self._stopped_runs.items()):
+            if key[0] == run_key[0] and not (
+                key in self._backends
+                or key in self._pending_spawns
+                or key in self._stopping_backends
+            ):
+                expiry = max(expiry, mark_expiry)
+                del self._stopped_runs[key]
+        self._stopped_overflow[run_key[0]] = expiry
+
+    def _stopped_reason_locked(self, run_key: tuple[str | None, str | None]) -> str:
+        """Diagnostics for a stopped refusal; caller holds the lock.
+
+        ``run_mark`` is the local prohibition for this exact run;
+        ``principal_overflow`` is the principal-wide fail-closed
+        block set at mark capacity. The two must stay
+        distinguishable (DOT finding on #626); neither is a
+        global refusal.
+        """
+        if run_key in self._stopped_runs:
+            return "run_mark"
+        return "principal_overflow"
+
+    def _stopped_reason(self, principal_id: str | None, run_id: str | None) -> str:
+        with self._lock:
+            return self._stopped_reason_locked((principal_id, run_id))
 
     def _materialize_overflow_mark_locked(self, run_key: tuple[str | None, str | None]) -> None:
         """Pin the overflow fence to a run gaining a resource.
@@ -3089,8 +3135,6 @@ class HostDesktopService:
         if run_key in self._stopped_runs:
             return
         overflow_expiry = self._stopped_overflow.get(run_key[0], 0.0)
-        if run_key[0] is not None:
-            overflow_expiry = max(overflow_expiry, self._stopped_overflow.get(None, 0.0))
         if time.monotonic() <= overflow_expiry:
             self._stopped_runs[run_key] = overflow_expiry
 
@@ -5007,7 +5051,8 @@ class HostDesktopService:
         if self._is_run_stopped(principal_id, run_id):
             raise DesktopError(
                 "run_stopped",
-                "this run was stopped after an unverified window change; "
+                "this run was stopped "
+                f"({self._stopped_reason(principal_id, run_id)}); "
                 "no further desktop control calls are accepted for it",
             )
         window = self._resolve_window(token, principal_id, run_id, window_id=window_id)

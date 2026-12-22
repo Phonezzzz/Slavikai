@@ -335,10 +335,11 @@ def test_desktop_stopped_marks_overflow_fails_closed_without_eviction(
     for index in range(6):
         assert service.stop_run("me", f"run-{index}") is None
     mine = {key for key in service._stopped_runs if key[0] == "me"}
-    # No mark is evicted (K-12): bound + first two unbound fill
-    # the cap, later STOPs set the principal-wide dispatch block
-    # instead of dropping an existing prohibition.
-    assert mine == {("me", "bound"), ("me", "run-0"), ("me", "run-1")}
+    # No prohibition is evicted (K-12, slice 75): at the cap the
+    # principal's unbound marks collapse into its principal-wide
+    # dispatch block; the bound mark stays individual.
+    assert mine == {("me", "bound")}
+    assert "me" in service._stopped_overflow
     assert ("other", "run-x") in service._stopped_runs
     # Every stopped run -- and any new run of the principal --
     # stays refused while the overflow block is live; the other
@@ -368,7 +369,10 @@ def test_process_stopped_marks_overflow_fails_closed_without_eviction(
         with service._lock:
             service._record_stopped_mark_locked(pair)
     mine = {key for key in service._stopped_runs if key[0] == "me"}
-    assert mine == {("me", "bound"), ("me", "run-0"), ("me", "run-1")}
+    # Slice 75: unbound marks collapse into the overflow block;
+    # the bound mark stays individual.
+    assert mine == {("me", "bound")}
+    assert "me" in service._stopped_overflow
     assert ("other", "run-x") in service._stopped_runs
     with service._lock:
         for index in range(6):
@@ -390,3 +394,145 @@ def test_desktop_overflow_mark_materializes_on_read_admission() -> None:
     assert service._is_run_stopped("me", "run-1") is True
     # No overflow, no mark: a fresh run is not stopped.
     assert service._is_run_stopped("me", "run-2") is False
+
+
+# --- slice 75: STOP overflow is principal-scoped (DOT on #626) -------------
+
+
+def _process_service() -> HostProcessService:
+    service = HostProcessService.__new__(HostProcessService)
+    service._lock = threading.Lock()
+    service._records = {}
+    service._stopped_runs = {}
+    service._stopped_overflow = {}
+    return service
+
+
+def test_process_overflow_never_blocks_foreign_or_none_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(process_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 2)
+    service = _process_service()
+    # Many principals overflow: each gets its own entry, no
+    # global sentinel appears, and an innocent principal (named
+    # or None) that never stopped anything stays admissible.
+    for index in range(50):
+        for run in range(3):
+            with service._lock:
+                service._record_stopped_mark_locked((f"p{index}", f"run-{run}"))
+    assert None not in service._stopped_overflow
+    assert len(service._stopped_overflow) == 50
+    with service._lock:
+        for index in range(50):
+            assert service._is_stopped_locked((f"p{index}", "brand-new")) is True
+            assert service._stopped_reason_locked((f"p{index}", "brand-new")) == (
+                "principal_overflow"
+            )
+        assert service._is_stopped_locked(("innocent", "any")) is False
+        assert service._is_stopped_locked((None, "any")) is False
+    # The None principal overflowing blocks only itself.
+    for run in range(3):
+        with service._lock:
+            service._record_stopped_mark_locked((None, f"run-{run}"))
+    with service._lock:
+        assert service._is_stopped_locked((None, "brand-new")) is True
+        assert service._is_stopped_locked(("innocent", "any")) is False
+
+
+def test_desktop_overflow_never_blocks_foreign_or_none_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(desktop_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 2)
+    service = _desktop_service()
+    for index in range(50):
+        for run in range(3):
+            assert service.stop_run(f"p{index}", f"run-{run}") is None
+    assert None not in service._stopped_overflow
+    assert len(service._stopped_overflow) == 50
+    for index in range(50):
+        assert service._is_run_stopped(f"p{index}", "brand-new") is True
+        assert service._stopped_reason(f"p{index}", "brand-new") == "principal_overflow"
+    assert service._is_run_stopped("innocent", "any") is False
+    assert service._is_run_stopped(None, "any") is False
+    for run in range(3):
+        assert service.stop_run(None, f"run-{run}") is None
+    assert service._is_run_stopped(None, "brand-new") is True
+    assert service._is_run_stopped("innocent", "any") is False
+    # Materialization is principal-scoped too: a foreign read
+    # admission gains no mark from another principal's overflow.
+    service._materialize_overflow_mark_locked(("innocent", "run-1"))
+    assert ("innocent", "run-1") not in service._stopped_runs
+
+
+def test_stopped_marks_total_budget_collapses_own_principal_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Total individual marks bounded across principals: at the
+    # global budget a new unbound STOP collapses its OWN
+    # principal into overflow; foreign principals keep their
+    # marks and an innocent principal stays admissible.
+    monkeypatch.setattr(process_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 100)
+    monkeypatch.setattr(process_module, "MAX_STOPPED_MARKS_TOTAL", 6)
+    service = _process_service()
+    with service._lock:
+        for index in range(3):
+            service._record_stopped_mark_locked(("a", f"run-{index}"))
+            service._record_stopped_mark_locked(("b", f"run-{index}"))
+        assert len(service._stopped_runs) == 6
+        service._record_stopped_mark_locked(("c", "run-0"))
+        # c collapsed into its own overflow (no individual mark),
+        # a/b marks untouched, innocent admissible.
+        assert ("c", "run-0") not in service._stopped_runs
+        assert service._is_stopped_locked(("c", "anything")) is True
+        assert service._is_stopped_locked(("a", "run-0")) is True
+        assert service._stopped_reason_locked(("a", "run-0")) == "run_mark"
+        assert service._is_stopped_locked(("innocent", "any")) is False
+        assert len(service._stopped_runs) <= 6
+
+    monkeypatch.setattr(desktop_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 100)
+    monkeypatch.setattr(desktop_module, "MAX_STOPPED_MARKS_TOTAL", 6)
+    desktop = _desktop_service()
+    for index in range(3):
+        assert desktop.stop_run("a", f"run-{index}") is None
+        assert desktop.stop_run("b", f"run-{index}") is None
+    assert len(desktop._stopped_runs) == 6
+    assert desktop.stop_run("c", "run-0") is None
+    assert ("c", "run-0") not in desktop._stopped_runs
+    assert desktop._is_run_stopped("c", "anything") is True
+    assert desktop._is_run_stopped("a", "run-0") is True
+    assert desktop._stopped_reason("a", "run-0") == "run_mark"
+    assert desktop._is_run_stopped("innocent", "any") is False
+    assert len(desktop._stopped_runs) <= 6
+
+
+def test_collapsed_overflow_expiry_covers_collapsed_marks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Collapse must not shorten a prohibition: overflow expiry
+    # is no earlier than every collapsed mark's expiry, and a
+    # bound mark is never collapsed away.
+    monkeypatch.setattr(desktop_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 2)
+    desktop = _desktop_service()
+    far = time.monotonic() + 10_000.0
+    desktop._stopped_runs[("me", "run-0")] = far
+    desktop._stopped_runs[("me", "bound")] = far
+    desktop._pending_spawns[("me", "bound")] = 1
+    assert desktop.stop_run("me", "run-1") is None
+    assert ("me", "run-0") not in desktop._stopped_runs
+    assert ("me", "bound") in desktop._stopped_runs
+    assert desktop._stopped_overflow["me"] >= far
+    assert desktop._is_run_stopped("me", "run-0") is True
+
+    monkeypatch.setattr(process_module, "MAX_STOPPED_MARKS_PER_PRINCIPAL", 2)
+    service = _process_service()
+    service._records = {"p1": SimpleNamespace(principal_id="me", run_id="bound")}
+    stopped_mono = time.monotonic() + 10_000.0
+    service._stopped_runs = {("me", "run-0"): stopped_mono, ("me", "bound"): stopped_mono}
+    with service._lock:
+        service._record_stopped_mark_locked(("me", "run-1"))
+        assert ("me", "run-0") not in service._stopped_runs
+        assert ("me", "bound") in service._stopped_runs
+        assert service._stopped_overflow["me"] >= (
+            stopped_mono + process_module.STOPPED_RUN_MARK_TTL_S
+        )
+        assert service._is_stopped_locked(("me", "run-0")) is True

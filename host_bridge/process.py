@@ -121,7 +121,17 @@ STOPPED_RUN_MARK_TTL_S = 600.0
 # record are always recorded individually -- record count is
 # already bounded by MAX_RUNNING_PROCESSES + MAX_FINISHED_RECORDS.
 MAX_STOPPED_MARKS_PER_PRINCIPAL = 1024
-MAX_STOPPED_OVERFLOW_PRINCIPALS = 4096
+# Slice 75 (DOT finding on #626): the overflow block is strictly
+# principal-scoped -- there is no global sentinel, so one
+# principal exhausting its mark capacity never refuses another
+# principal (the None key is the unbound principal itself, not a
+# global fallback). Individual marks are additionally bounded in
+# total across principals; at either cap the principal's own
+# unbound marks collapse into its single overflow entry (expiry
+# no earlier than any collapsed mark), so retention is the total
+# mark budget plus one expiring entry per distinct authenticated
+# principal that overflowed. Bound marks stay individual.
+MAX_STOPPED_MARKS_TOTAL = 16384
 # The single shared deadline bound for host.process.stop (E03-T06):
 # one deadline governs the whole STOP, not one per process.
 STOP_WAIT_MAX_S = 4.0
@@ -2378,8 +2388,9 @@ class HostProcessService:
         self._stopped_runs: dict[tuple[str | None, str | None], float] = {}
         # principal_id -> expiry_mono of the fail-closed spawn
         # block set when the principal's stopped-mark capacity is
-        # exhausted (slice 73, K-12). The None key is the global
-        # fallback when the overflow table itself is full.
+        # exhausted (slice 73, K-12). Strictly principal-scoped
+        # (slice 75): the None key is the unbound principal
+        # itself, never a global block for other principals.
         self._stopped_overflow: dict[str | None, float] = {}
         self._lock = threading.Lock()
         self._probe: ProbeResult | None = None
@@ -2685,7 +2696,11 @@ class HostProcessService:
                     # The run was stopped before this commit: fail
                     # fast with a typed error instead of creating a
                     # process that then has to be killed (I7).
-                    raise ProcessError("run_stopped", f"run {run_id!r} was already stopped")
+                    reason = self._stopped_reason_locked(binding)
+                    raise ProcessError(
+                        "run_stopped",
+                        f"run {run_id!r} was already stopped ({reason})",
+                    )
                 running = sum(
                     1
                     for record in self._records.values()
@@ -4088,13 +4103,18 @@ class HostProcessService:
 
         Caller must hold ``self._lock``. An existing mark
         refreshes, and a mark with a bound record is always
-        recorded individually. A new unbound mark is recorded
-        while the principal is under
-        MAX_STOPPED_MARKS_PER_PRINCIPAL; at capacity no existing
-        mark is evicted (K-12) -- instead the principal-wide spawn
-        block is set/refreshed for a full TTL, which refuses new
-        processes for this run and every other run of the
-        principal until it expires.
+        recorded individually. While the principal's overflow
+        block is live a new unbound STOP only refreshes it. A
+        new unbound mark is recorded while the principal is
+        under MAX_STOPPED_MARKS_PER_PRINCIPAL and the total
+        mark budget MAX_STOPPED_MARKS_TOTAL holds; at either
+        cap no existing prohibition is evicted (K-12) --
+        instead the principal's own unbound marks collapse into
+        its principal-wide spawn block (expiry no earlier than
+        any collapsed mark), which refuses new processes for
+        this run and every other run of the same principal
+        until it expires. Another principal is never refused
+        by this principal's overflow (slice 75).
         """
         now = time.monotonic()
         bound = any(
@@ -4103,27 +4123,48 @@ class HostProcessService:
         if bound or pair in self._stopped_runs:
             self._stopped_runs[pair] = now
             return
+        if now <= self._stopped_overflow.get(pair[0], 0.0):
+            self._stopped_overflow[pair[0]] = now + STOPPED_RUN_MARK_TTL_S
+            return
         same_principal = sum(1 for key in self._stopped_runs if key[0] == pair[0])
-        if same_principal < MAX_STOPPED_MARKS_PER_PRINCIPAL:
+        if (
+            same_principal < MAX_STOPPED_MARKS_PER_PRINCIPAL
+            and len(self._stopped_runs) < MAX_STOPPED_MARKS_TOTAL
+        ):
             self._stopped_runs[pair] = now
             return
-        principal_id = pair[0]
-        if (
-            principal_id not in self._stopped_overflow
-            and len(self._stopped_overflow) >= MAX_STOPPED_OVERFLOW_PRINCIPALS
-        ):
-            principal_id = None
-        self._stopped_overflow[principal_id] = now + STOPPED_RUN_MARK_TTL_S
+        bound_pairs = {(record.principal_id, record.run_id) for record in self._records.values()}
+        expiry = now + STOPPED_RUN_MARK_TTL_S
+        for key, stopped_mono in list(self._stopped_runs.items()):
+            if key[0] == pair[0] and key not in bound_pairs:
+                expiry = max(expiry, stopped_mono + STOPPED_RUN_MARK_TTL_S)
+                del self._stopped_runs[key]
+        self._stopped_overflow[pair[0]] = expiry
 
     def _is_stopped_locked(self, pair: tuple[str | None, str | None]) -> bool:
-        """STOP prohibition check; caller must hold ``self._lock``."""
+        """STOP prohibition check; caller must hold ``self._lock``.
+
+        Strictly principal-scoped (slice 75): only the pair's own
+        mark or its own principal's overflow block refuses; the
+        None principal's overflow never refuses a named principal
+        and vice versa.
+        """
         if pair in self._stopped_runs:
             return True
-        now = time.monotonic()
-        overflow_expiry = self._stopped_overflow.get(pair[0], 0.0)
-        if pair[0] is not None:
-            overflow_expiry = max(overflow_expiry, self._stopped_overflow.get(None, 0.0))
-        return now <= overflow_expiry
+        return time.monotonic() <= self._stopped_overflow.get(pair[0], 0.0)
+
+    def _stopped_reason_locked(self, pair: tuple[str | None, str | None]) -> str:
+        """Diagnostics for a stopped refusal; caller holds the lock.
+
+        ``run_mark`` is the local prohibition for this exact run;
+        ``principal_overflow`` is the principal-wide fail-closed
+        block set at mark capacity. The two must stay
+        distinguishable (DOT finding on #626); neither is a
+        global refusal.
+        """
+        if pair in self._stopped_runs:
+            return "run_mark"
+        return "principal_overflow"
 
     def _sweep_finished(self) -> None:
         now = time.time()
