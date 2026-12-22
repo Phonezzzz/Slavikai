@@ -1897,8 +1897,21 @@ class UIHub:
                     # Import ingress obeys the same retention as the
                     # append path: newest messages win, an imported
                     # history cannot exceed the session bound until
-                    # the next append happens to trim it.
-                    imported_messages = imported_messages[-self._max_messages_per_session :]
+                    # the next append happens to trim it. List order
+                    # is not chronological for an import (export
+                    # splits chat/workspace lanes and parse
+                    # concatenates them), so restore chronology by
+                    # created_at (stable for equal/unreadable stamps)
+                    # before trimming, or newer chat messages would
+                    # be evicted in favour of older workspace ones.
+                    imported_messages = sorted(
+                        imported_messages,
+                        key=lambda message: (
+                            message.get("created_at")
+                            if isinstance(message.get("created_at"), str)
+                            else ""
+                        ),
+                    )[-self._max_messages_per_session :]
                 next_state = _SessionState(
                     principal_id=normalized_principal,
                     messages=imported_messages,

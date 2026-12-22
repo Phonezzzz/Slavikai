@@ -38,7 +38,9 @@ MAX_ARTIFACT_TOMBSTONES_PER_SESSION = 500
 MAX_ARTIFACT_ID_CHARS = 256
 MAX_ARTIFACT_TITLE_CHARS = 512
 MAX_ARTIFACT_CONTENT_CHARS = 1_000_000
-MAX_ARTIFACT_FILE_NAME_CHARS = 255
+# 512 aligns with the filename-marker token cap that produces file
+# artifacts; a nested path name is legitimate well past 255.
+MAX_ARTIFACT_FILE_NAME_CHARS = 512
 MAX_ARTIFACT_FILE_EXT_CHARS = 32
 MAX_ARTIFACT_LANGUAGE_CHARS = 64
 MAX_ARTIFACT_CREATED_AT_CHARS = 64
@@ -139,6 +141,17 @@ def normalize_artifact(raw: object) -> dict[str, JSONValue] | None:
         return None
     file_content_raw = raw.get("file_content")
     if isinstance(file_content_raw, str) and len(file_content_raw) > MAX_ARTIFACT_CONTENT_CHARS:
+        return None
+    file_name_raw = raw.get("file_name")
+    if (
+        raw.get("artifact_kind") == "file"
+        and isinstance(file_name_raw, str)
+        and len(file_name_raw) > MAX_ARTIFACT_FILE_NAME_CHARS
+    ):
+        # A file artifact without its name is not downloadable
+        # (_artifact_file_payload requires it): dropping an oversize
+        # name would keep a silently broken record, so the record
+        # is refused whole like an oversize content.
         return None
     title_raw = raw.get("title")
     if isinstance(title_raw, str) and len(title_raw.strip()) > MAX_ARTIFACT_TITLE_CHARS:

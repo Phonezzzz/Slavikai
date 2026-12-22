@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -52,12 +53,23 @@ def test_oversize_artifact_record_refused_whole(field: str, value: str) -> None:
 
 def test_artifact_at_caps_accepted_and_oversize_optional_fields_dropped() -> None:
     record = _artifact(content="c" * MAX_ARTIFACT_CONTENT_CHARS)
-    record["file_name"] = "f" * 300
     record["created_at"] = "z" * 100
     normalized = normalize_artifact(record)
     assert normalized is not None
-    assert normalized["file_name"] is None
     assert normalized["created_at"] is None
+
+
+def test_file_artifact_name_never_silently_dropped() -> None:
+    # A nested-path name past 255 is legitimate and kept; an oversize
+    # name refuses the record whole instead of keeping a file
+    # artifact whose download then fails for a missing name.
+    record = _artifact()
+    record["file_name"] = "nested/" * 37 + "result.txt"
+    normalized = normalize_artifact(record)
+    assert normalized is not None
+    assert normalized["file_name"] == record["file_name"]
+    record["file_name"] = "f" * 513
+    assert normalize_artifact(record) is None
 
 
 def test_oversize_tombstone_id_refused() -> None:
@@ -207,3 +219,52 @@ def test_import_and_restore_messages_trimmed_to_retention() -> None:
         assert messages[-1]["message_id"] == "m19"  # type: ignore[index]
 
     asyncio.run(check())
+
+
+def test_import_trim_keeps_newest_across_lanes() -> None:
+    # Export splits chat/workspace lanes and import parse
+    # concatenates them, so list order is not chronological: the
+    # trim must keep the newest by created_at, not by position.
+    async def run() -> None:
+        hub = UIHub(max_messages_per_session=2)
+        persisted = replace(
+            _persisted(0),
+            messages=[
+                {
+                    "message_id": "chat-new-1",
+                    "role": "user",
+                    "lane": "chat",
+                    "content": "new",
+                    "created_at": "2026-01-03T00:00:00+00:00",
+                },
+                {
+                    "message_id": "chat-new-2",
+                    "role": "user",
+                    "lane": "chat",
+                    "content": "newer",
+                    "created_at": "2026-01-04T00:00:00+00:00",
+                },
+                {
+                    "message_id": "ws-old-1",
+                    "role": "user",
+                    "lane": "workspace",
+                    "content": "old",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "message_id": "ws-old-2",
+                    "role": "user",
+                    "lane": "workspace",
+                    "content": "older",
+                    "created_at": "2026-01-02T00:00:00+00:00",
+                },
+            ],
+        )
+        await hub.import_sessions([persisted], principal_id="legacy", mode="replace")
+        session = await hub.get_session("s1", principal_id="legacy")
+        assert session is not None
+        messages = session["messages"]
+        assert isinstance(messages, list)
+        assert [m["message_id"] for m in messages] == ["chat-new-1", "chat-new-2"]  # type: ignore[index]
+
+    asyncio.run(run())
