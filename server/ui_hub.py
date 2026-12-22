@@ -85,6 +85,10 @@ class FolderNameTooLongError(ValueError):
     """A new folder name exceeds MAX_FOLDER_NAME_LENGTH characters."""
 
 
+class SessionTitleTooLongError(ValueError):
+    """A new session title exceeds MAX_SESSION_TITLE_LENGTH characters."""
+
+
 class FolderNameConflictError(ValueError):
     """A rename would collide with another folder of the same principal."""
 
@@ -149,6 +153,12 @@ DEFAULT_MAX_TOTAL_FOLDERS = 1000
 # The UI creates folders through window.prompt with no maxlength;
 # the bound lives server-side so every creation path shares it.
 MAX_FOLDER_NAME_LENGTH = 200
+# Session titles are persisted in title_override and returned whole in
+# every session list; the bound mirrors the folder-name cap. A legacy
+# oversize title restored from storage stays readable and a no-op
+# rename to the same value still succeeds -- only a new oversize
+# title is refused, never truncated.
+MAX_SESSION_TITLE_LENGTH = 200
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 # SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
@@ -1736,6 +1746,10 @@ class UIHub:
                 raise KeyError("session not found")
             if state.title_override == normalized:
                 return {"session_id": session_id, "title": normalized}
+            if len(normalized) > MAX_SESSION_TITLE_LENGTH:
+                raise SessionTitleTooLongError(
+                    f"session title exceeds {MAX_SESSION_TITLE_LENGTH} characters"
+                )
             state.title_override = normalized
             state.updated_at = _utc_iso_now()
             if await self._persist_session_locked(session_id):

@@ -79,11 +79,13 @@ from server.http_api import (
 )
 from server.ui_hub import (
     MAX_FOLDER_NAME_LENGTH,
+    MAX_SESSION_TITLE_LENGTH,
     FolderCapacityError,
     FolderNameConflictError,
     FolderNameTooLongError,
     SessionCapacityError,
     SessionReplacedError,
+    SessionTitleTooLongError,
     UIHub,
 )
 from server.ui_session_storage import PersistedSession
@@ -1485,6 +1487,13 @@ async def handle_ui_session_title_update(request: web.Request) -> web.Response:
             message="Session not found.",
             error_type="invalid_request_error",
             code="session_not_found",
+        )
+    except SessionTitleTooLongError:
+        return error_response(
+            status=400,
+            message=f"title должен быть не длиннее {MAX_SESSION_TITLE_LENGTH} символов.",
+            error_type="invalid_request_error",
+            code="session_title_too_long",
         )
     except ValueError:
         return error_response(

@@ -2930,6 +2930,26 @@ create и probe, cap полей живёт и в `_save_provider_instance`,
 FS-границы, T11 acceptance не заявляется. Claim
 `deployment.health_readiness` v60->v61 остаётся partial.
 
+**Пятьдесят пятый срез.** Bounded session title классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main).
+Census: folder name (200), provider display_name (200) и
+artifact title (512) bounded, а session `title_override` — нет:
+probe на main dad235f1 принял title длиной 1000000 символов,
+он персистится и целиком возвращается в каждом list_sessions.
+Теперь cap 200 символов (зеркало folder name) в
+`UIHub.set_session_title` после incarnation-check и до мутации:
+own oversize — typed `SessionTitleTooLongError`, handler 400
+`session_title_too_long`, без truncate и без изменения прежнего
+title; foreign/absent остаются неразличимыми 404 даже при
+oversize (не oracle). Import title_override не переносит;
+legacy oversize в хранилище остаётся читаемым, no-op rename в
+то же значение проходит, новый oversize отказывается. Честный
+остаток: legacy oversize живёт до ручного rename; UI-срезы
+после merge #503, судьба shim (TD), внешний остаток полного
+восстановления, broker без OS FS-границы, T11 acceptance не
+заявляется. Claim `ui.result_delivery` v14->v15 остаётся
+partial.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
