@@ -5,10 +5,12 @@ import json
 import os
 import re
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -56,8 +58,15 @@ class SkillCandidateWriter:
             override = os.getenv(ENV_CANDIDATES_DIR, "")
             candidates_dir = Path(override) if override else DEFAULT_CANDIDATES_DIR
         self._candidates_dir = candidates_dir
-        self._created_keys: set[str] = set()
-        self._recent_fingerprints: dict[str, datetime] = {}
+        # Retention window, not process-lifetime registries: the writer
+        # lives as long as the Agent, so an unbounded key/fingerprint
+        # set grows with every distinct candidate ever suggested even
+        # though the files themselves are capped. Both registries keep
+        # at most max_candidates entries (FIFO); an evicted key may be
+        # suggested again, still subject to the fingerprint cooldown
+        # and the on-disk check.
+        self._created_keys: OrderedDict[str, None] = OrderedDict()
+        self._recent_fingerprints: OrderedDict[str, datetime] = OrderedDict()
         self._now = now or _utc_now
         resolved = config or load_skill_candidate_config()
         resolved_max = max_candidates if max_candidates is not None else resolved.max_candidates
@@ -77,9 +86,19 @@ class SkillCandidateWriter:
             return None
         self._cleanup_candidates()
         path = self._write(draft, fingerprint)
-        self._created_keys.add(key)
-        self._recent_fingerprints[fingerprint] = self._now()
+        self._created_keys[key] = None
+        self._trim_registry(self._created_keys)
+        self._remember_fingerprint(fingerprint, self._now())
         return path
+
+    def _trim_registry(self, registry: OrderedDict[str, Any]) -> None:
+        while len(registry) > self._max_candidates:
+            registry.popitem(last=False)
+
+    def _remember_fingerprint(self, fingerprint: str, when: datetime) -> None:
+        self._recent_fingerprints[fingerprint] = when
+        self._recent_fingerprints.move_to_end(fingerprint)
+        self._trim_registry(self._recent_fingerprints)
 
     def _write(self, draft: CandidateDraft, fingerprint: str) -> Path:
         self._candidates_dir.mkdir(parents=True, exist_ok=True)
@@ -106,14 +125,40 @@ class SkillCandidateWriter:
         # Cleanup runs before the incoming write, so keep one slot free:
         # otherwise the directory settles at max_candidates + 1.
         keep = self._max_candidates - 1
-        if len(candidates) <= keep:
+        if len(candidates) > keep:
+            overflow = len(candidates) - keep
+            for path in candidates[:overflow]:
+                _archive_candidate(path, archive_dir)
+        self._prune_archive(archive_dir)
+
+    def _prune_archive(self, archive_dir: Path) -> None:
+        # The archive is retention, not a second unbounded store:
+        # overflow/TTL moves used to accumulate there forever, so the
+        # max_candidates cap limited the live directory while disk use
+        # grew without bound. Keep the newest max_candidates archived
+        # drafts; total retained files stay within twice the cap.
+        archived = sorted(archive_dir.glob("*.md"), key=lambda path: (_file_mtime(path), path.name))
+        excess = len(archived) - self._max_candidates
+        if excess <= 0:
             return
-        overflow = len(candidates) - keep
-        for path in candidates[:overflow]:
-            _archive_candidate(path, archive_dir)
+        for path in archived[:excess]:
+            try:
+                path.unlink()
+            except OSError:
+                continue
 
     def _is_in_cooldown(self, fingerprint: str) -> bool:
         now = self._now()
+        # Fingerprint entries are only useful inside the cooldown
+        # window; drop expired ones instead of retaining every
+        # fingerprint the process has ever seen.
+        expired = [
+            known
+            for known, when in self._recent_fingerprints.items()
+            if (now - when).total_seconds() >= self._cooldown_seconds
+        ]
+        for known in expired:
+            del self._recent_fingerprints[known]
         recent = self._recent_fingerprints.get(fingerprint)
         if recent and (now - recent).total_seconds() < self._cooldown_seconds:
             return True
@@ -125,7 +170,7 @@ class SkillCandidateWriter:
                 # Anchor to the file time: recording `now` would extend
                 # the cooldown on every check and block the candidate
                 # for as long as it keeps being suggested.
-                self._recent_fingerprints[fingerprint] = file_time
+                self._remember_fingerprint(fingerprint, file_time)
                 return True
         return False
 
