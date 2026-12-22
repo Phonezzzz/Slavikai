@@ -24,6 +24,7 @@
 - `docs/agent/COMMAND_LANE_POLICY.md` — границы командного режима.
 - `docs/agent/ROUTING_POLICY.md` — действующая маршрутизация запросов.
 - `docs/agent/STOP_RESPONSES.md` — единый формат остановки.
+- [Распоряжения Owner](docs/team/orders.md) и `docs/team/orders.jsonl` — проверить при старте, возобновлении и смене базы. На свежей версии выполните `make orders`.
 - `docs/team/TEAM.md` — роли, полномочия и порядок решений.
 - `docs/team/ENGINES.md` — три инженерных двигателя, владение путями и контракты.
 - `docs/team/TRANSITION.md` §1 — действующая модель и назначения.

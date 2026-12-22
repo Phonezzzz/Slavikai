@@ -17,6 +17,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import orders
+else:
+    import orders  # type: ignore[import-not-found,no-redef]
+
 REPO = "Phonezzzz/Slavikai"
 REPO_ID = 1117228012
 TEST_ROOT = Path("/var/tmp")
@@ -395,6 +400,10 @@ def execute(args: argparse.Namespace, root: Path) -> None:
         validate_origin()
         git("fetch", "origin", "main")
         base = git("rev-parse", "origin/main")
+        applicable = orders.deliver(root, base, branch, sha)
+        actor = orders.engine(branch) or "governance"
+        if actor == "governance" and args.land:
+            raise Blocked("Для governance нужен ручной FF")
         previous = remote(branch)
         number = args.pr
         if number:
@@ -411,6 +420,7 @@ def execute(args: argparse.Namespace, root: Path) -> None:
                 base,
                 "--",
                 "scripts/team/integrate.py",
+                "scripts/team/orders.py",
                 ".github/workflows",
                 "Makefile",
                 "AGENTS.md",
@@ -487,6 +497,17 @@ def execute(args: argparse.Namespace, root: Path) -> None:
             print(url, flush=True)
             number = int(url.splitlines()[-1].rsplit("/", 1)[1])
         check_pr(number, branch, candidate, base)
+        for order in applicable:
+            orders.record(
+                root,
+                order,
+                actor,
+                "existing_pr" if args.pr else "applied",
+                base,
+                branch,
+                candidate,
+                number,
+            )
         if args.request_codex:
             # Только новая публикация. При повторном запуске не дублировать запрос.
             require(
@@ -540,6 +561,17 @@ def execute(args: argparse.Namespace, root: Path) -> None:
             run_check("git-check", lock_fd, env)
         local(branch, candidate)
         check_pr(number, branch, candidate, base)
+        for order in applicable:
+            orders.record(
+                root,
+                order,
+                actor,
+                "existing_local_pass" if args.pr else "local_pass",
+                base,
+                branch,
+                candidate,
+                number,
+            )
         if args.land:
             land(number, branch, base, candidate, root)
         else:

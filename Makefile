@@ -65,6 +65,7 @@ help:
 	@echo
 	@echo "Git:"
 	@echo "  make guard-main      Fail if current branch is main"
+	@echo "  make orders          Show current Owner orders (orders-status for evidence)"
 	@echo "  make preflight       Clean branch + candidate-check (no upstream)"
 	@echo "  make candidate-check Contracts, skills, lint, formatting and types"
 	@echo "  make git-check       Clean, fully pushed PR branch plus canonical check"
@@ -218,8 +219,18 @@ test: venv
 test-behavior: venv
 	"$(VENV_PY)" -m pytest --no-cov -m behavior
 
+.PHONY: orders orders-status orders-ack orders-validate
+orders:
+	"$(PYTHON)" -m scripts.team.orders show
+orders-status:
+	"$(PYTHON)" -m scripts.team.orders status
+orders-ack:
+	"$(PYTHON)" -m scripts.team.orders ack
+orders-validate:
+	"$(PYTHON)" -m scripts.team.orders validate
+
 .PHONY: candidate-check
-candidate-check: check-no-legacy-ui check-contracts skills-check lint format-check type ui-type
+candidate-check: orders-validate check-no-legacy-ui check-contracts skills-check lint format-check type ui-type
 
 .PHONY: check
 check: candidate-check ui-test test
@@ -255,6 +266,7 @@ guard-main:
 
 .PHONY: preflight
 preflight: guard-main
+	"$(PYTHON)" -m scripts.team.orders preflight
 	@if [[ -n "$$(git status --porcelain)" ]]; then \
 		echo "Preflight requires a clean worktree."; \
 		git status --short; \
@@ -310,6 +322,7 @@ git-check:
 		echo "$$merge_commits"; \
 		exit 1; \
 	fi; \
+	"$(PYTHON)" -m scripts.team.orders gate; \
 	$(MAKE) check; \
 	echo "OK: PR branch is ready to merge."; \
 	echo "Confirm current CI, independent review and acceptance before fast-forward."

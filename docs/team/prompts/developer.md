@@ -19,7 +19,7 @@
 
 ## Что читать перед действием
 
-1. `AGENTS.md`.
+1. `AGENTS.md` и [распоряжения](../orders.md) из актуального main при каждом старте, возобновлении и изменении базы. Выполни `make orders`.
 2. `docs/team/TRANSITION.md` §1, `docs/team/TEAM.md`, `docs/team/ENGINES.md`.
 3. Свой roadmap `docs/roadmaps/<engine>.md`.
 4. `docs/workflow/dev_workflow.md`, `docs/SOURCE_OF_TRUTH.md`,
@@ -69,7 +69,10 @@
 3. Уточнение объёма: что меняется для пользователя, затрагиваемые пути и механизмы, критерии
    приёмки, failure paths, зависимости, что проверено и что осталось гипотезой.
 4. Ветка от актуального `origin/main` в своём worktree, `make preflight` до правок. Реализация минимальным связным изменением, targeted tests на механизм и failure paths;
-   anti-pseudo audit по `AGENTS.md`; `make check`.
+   anti-pseudo audit по `AGENTS.md`. По ORD-001 для новой задачи до первого push используй
+   [интегратор](../../workflow/integration.md): до коммита `make candidate-check`, полный
+   прогон в `make git-check`. Для ручного исключения — `make check` до коммита и
+   `ORDER_MANUAL_REASON` с причиной при `make git-check`.
 5. Публикация ветки, PR со ссылкой на задачу и evidence; CI и независимое review текущего
    HEAD; исправить подтверждённое, оспорить необоснованное с evidence, повторить проверки на
    новом HEAD.

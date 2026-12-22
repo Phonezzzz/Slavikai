@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from scripts.team import integrate as q
+from scripts.team import orders
 
 
 def evidence(sha):
@@ -97,7 +98,13 @@ def repo(tmp_path, monkeypatch):
         "candidate-check:\n\t@true\ngit-check:\n"
         '\t@test "$$PYTEST_ADDOPTS" = "--basetemp=$$TMPDIR/p"\n\t@test ! -e ../fail\n'
     )
-    q.git("add", "Makefile")
+    monkeypatch.setenv("SLAVIKAI_ENGINE", "interaction")
+    registry = Path(orders.REGISTER)
+    registry.parent.mkdir(parents=True)
+    registry.write_bytes(
+        (Path(q.__file__).resolve().parents[2] / registry).read_bytes().splitlines(keepends=True)[0]
+    )
+    q.git("add", "Makefile", orders.REGISTER)
     q.git("commit", "-m", "base")
     q.git("push", "origin", "main")
     q.git("switch", "-c", "pr-test")
@@ -251,6 +258,12 @@ def test_author_queue_with_real_git(repo, monkeypatch, mode):
         with pytest.raises(subprocess.CalledProcessError if mode == "local" else q.Blocked):
             q.execute(args, repo / "queue")
     assert q.remote("main") == (sha if mode == "ok" else base)
+    phases = [e["phase"] for e in orders.history(repo / "queue")]
+    assert "delivered" in phases
+    if mode == "ok" or mode == "no_land":
+        assert phases == ["delivered", "applied", "local_pass"]
+    if mode == "local":
+        assert phases == ["delivered", "applied"]
     assert not list((repo / "queue").glob("q-*"))
 
 
