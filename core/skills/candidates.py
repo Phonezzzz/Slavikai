@@ -15,6 +15,7 @@ import yaml
 from config.skills_config import SkillCandidateConfig, load_skill_candidate_config
 from core.skills.models import SkillRisk
 from core.skills.yaml_loader import load_yaml_unique
+from llm.strict_json import read_bounded_text_file
 
 DEFAULT_CANDIDATES_DIR = Path(__file__).resolve().parents[2] / "skills" / "_candidates"
 ENV_CANDIDATES_DIR = "SKILLS_CANDIDATES_DIR"
@@ -261,8 +262,11 @@ def _read_fingerprint(path: Path) -> str | None:
     try:
         # utf-8-sig: tolerate a BOM so the fingerprint/cooldown survives
         # an editor round-trip; plain utf-8 decodes identically.
-        raw = path.read_text(encoding="utf-8-sig")
-    except OSError:
+        # Bounded: cooldown checks read every candidate file, an
+        # oversize/substituted file must not materialize whole just
+        # to look up a front-matter fingerprint.
+        raw = read_bounded_text_file(path, encoding="utf-8-sig")
+    except (OSError, ValueError):
         return None
     front = _extract_front_matter(raw)
     if front is None:

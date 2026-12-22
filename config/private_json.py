@@ -32,7 +32,7 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
-from llm.strict_json import dumps_strict
+from llm.strict_json import MAX_JSON_FILE_BYTES, dumps_strict
 
 
 def write_private_json(
@@ -43,6 +43,11 @@ def write_private_json(
 ) -> None:
     """Atomically write ``payload`` as private (``0600``) JSON at ``path``."""
     text = dumps_strict(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n"
+    if len(text.encode("utf-8")) > MAX_JSON_FILE_BYTES:
+        # The loaders read these files under the same bound; saving
+        # past it would create a config its own loader then rejects.
+        # Reject before touching the target, previous file intact.
+        raise ValueError(f"config payload too large: {path} exceeds {MAX_JSON_FILE_BYTES} bytes")
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
     replaced = False

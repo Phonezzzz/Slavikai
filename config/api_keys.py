@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from config.private_json import write_private_json
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 
 DEFAULT_API_KEYS_PATH = Path(__file__).resolve().parent / "api_keys.json"
 
@@ -21,7 +21,7 @@ def load_api_keys(*, path: Path = DEFAULT_API_KEYS_PATH) -> dict[str, str]:
         # credential would crash UTF-8 use far from here, and deep
         # nesting must stay inside ApiKeyStoreError, not RecursionError.
         raw: object = loads_strict(
-            path.read_text(encoding="utf-8-sig"),
+            read_bounded_text_file(path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate api_keys key",
         )
     except (OSError, ValueError) as exc:

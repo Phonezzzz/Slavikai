@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from config.private_json import write_private_json
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 
 MODEL_CONFIG_PATH = Path("config/model_config.json")
@@ -78,7 +78,7 @@ def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
         return None
     try:
         data = loads_strict(
-            path.read_text(encoding="utf-8-sig"),
+            read_bounded_text_file(path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate model config key",
         )
         if not isinstance(data, dict):

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 from shared.identity import normalize_email
 
 DEFAULT_HOST = "127.0.0.1"
@@ -93,7 +93,7 @@ def load_http_server_config(path: Path = DEFAULT_PATH) -> HttpServerConfig:
         # rebind the server (last-wins), and deep nesting or a lone
         # surrogate must stay inside the RuntimeError below.
         data = loads_strict(
-            path.read_text(encoding="utf-8-sig"),
+            read_bounded_text_file(path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate http_server config key",
         )
     except Exception as exc:  # noqa: BLE001

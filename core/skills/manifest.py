@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 
 from core.skills.models import SkillEntry, SkillManifest, SkillRisk
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 
 DEFAULT_SKILLS_ROOT = Path(__file__).resolve().parents[2] / "skills"
 DEFAULT_MANIFEST_PATH = DEFAULT_SKILLS_ROOT / "_generated" / "skills.manifest.json"
@@ -66,7 +66,7 @@ def load_manifest(
         raise SkillManifestError(f"Skills manifest not found: {manifest_path}")
     try:
         data = loads_strict(
-            manifest_path.read_text(encoding="utf-8"),
+            read_bounded_text_file(manifest_path, encoding="utf-8"),
             duplicate_key_prefix="duplicate manifest key",
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.private_json import write_private_json
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 
 DEFAULT_PATH = Path("config/memory.json")
 DEFAULT_INBOX_MAX_ITEMS = 200
@@ -129,7 +129,7 @@ def load_memory_config(path: Path = DEFAULT_PATH) -> MemoryConfig:
         return MemoryConfig()
     try:
         data = loads_strict(
-            path.read_text(encoding="utf-8"),
+            read_bounded_text_file(path, encoding="utf-8"),
             duplicate_key_prefix="duplicate memory config key",
         )
         if not isinstance(data, dict):

@@ -7,7 +7,7 @@ from typing import Final, Literal, cast
 
 from config.api_keys import DEFAULT_API_KEYS_PATH, load_api_keys
 from config.private_json import write_private_json
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 
 EmbeddingsProvider = Literal["local", "openai"]
 
@@ -34,7 +34,7 @@ def _load_ui_settings_blob(path: Path = DEFAULT_UI_SETTINGS_PATH) -> dict[str, o
         # embeddings from local to a remote provider (last-wins);
         # rejection degrades to the local defaults below.
         raw = loads_strict(
-            path.read_text(encoding="utf-8-sig"),
+            read_bounded_text_file(path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate ui settings key",
         )
     except Exception:  # noqa: BLE001

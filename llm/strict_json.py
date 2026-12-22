@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 # Same bound the Interaction HTTP body parser applies: legitimate
@@ -22,6 +23,42 @@ MAX_PROVIDER_RESPONSE_BYTES = 64 * 1024 * 1024
 
 class ResponseBodyTooLarge(ValueError):
     """Sync provider response body exceeded the accumulation bound."""
+
+
+# Bound on an operator/config JSON file read before strict parsing,
+# aligned with the ChatGPT plan record cap (llm.chatgpt_plan
+# MAX_RECORD): legitimate configs are hundreds of bytes and the
+# skills manifest is tens of KiB, while an oversize or substituted
+# file (a symlink to a huge/blob source) must not materialize in
+# memory whole before any parse boundary can fire. Oversize is a
+# typed ValueError, never a silent truncation that would fabricate
+# a config.
+MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
+
+
+class FileTooLarge(ValueError):
+    """A bounded file read exceeded the accumulation bound."""
+
+
+def read_bounded_text_file(
+    path: Path,
+    *,
+    encoding: str = "utf-8",
+    limit: int = MAX_JSON_FILE_BYTES,
+) -> str:
+    """Read a text file under an accumulation bound.
+
+    Reads at most ``limit + 1`` bytes: oversize raises
+    :class:`FileTooLarge` (a ``ValueError``, so existing typed
+    config error paths keep working) without naming file content.
+    ``OSError`` and ``UnicodeDecodeError`` propagate exactly as
+    ``Path.read_text`` raised them.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise FileTooLarge(f"file too large: {path} exceeds {limit} bytes")
+    return raw.decode(encoding)
 
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")

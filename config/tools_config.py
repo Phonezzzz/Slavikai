@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from config.private_json import write_private_json
-from llm.strict_json import loads_strict
+from llm.strict_json import loads_strict, read_bounded_text_file
 
 DEFAULT_TOOLS_STATE: dict[str, bool] = {
     "fs": True,
@@ -63,7 +63,7 @@ def load_tools_config(path: Path = DEFAULT_PATH) -> ToolsConfig:
         # Strict: a duplicated safe_mode/shell key must not silently
         # disable safe mode or enable tools (last-wins).
         data = loads_strict(
-            path.read_text(encoding="utf-8-sig"),
+            read_bounded_text_file(path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate tools config key",
         )
         if not isinstance(data, dict):

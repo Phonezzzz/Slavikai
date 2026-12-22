@@ -833,6 +833,20 @@ POST без `allow_redirects=False`: 307/308 переотправил бы POST 
 «JSON parse failed» (parse/oversize `ValueError` по-прежнему parse),
 response закрывается на всех путях. Claims не повышены, AC-15 открыт
 за Owner.
+Slice 133 (2026-12-22): файловая граница того же accumulation-класса —
+operator config loaders (model/api_keys/memory/tools/shell/http/
+ui_embeddings), skills manifest и candidate fingerprint читали файл
+целиком через `read_text` до strict parse: oversize или подменённый
+файл материализовался в память до любой границы (probe на базе:
+8M-символьный system_prompt принят, 50MB candidate прочитан ради
+fingerprint). Теперь `read_bounded_text_file` в `llm/strict_json.py`
+читает не больше `MAX_JSON_FILE_BYTES` (4 MiB; легитимные конфиги —
+сотни байт, manifest — 24 КБ), oversize — типизированный
+`ValueError` без содержимого в существующих error paths
+(ui_embeddings деградирует в local, candidate fingerprint — None),
+а `write_private_json` отклоняет payload больше лимита до касания
+target, чтобы save не создавал файл, который собственный loader
+потом не читает. Claims не повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном
