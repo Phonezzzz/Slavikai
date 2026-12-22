@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -417,6 +417,37 @@ def response_json_or_unknown(response: requests.Response, *, provider: str) -> A
             status_code=getattr(response, "status_code", None),
             retryable=False,
             attempts=attempts,
+            dispatch_state="unknown_sent",
+        ) from exc
+
+
+def stream_events_or_unknown[T](
+    events: Iterable[T],
+    *,
+    provider: str,
+    status_code: int | None = None,
+) -> Iterator[T]:
+    """Iterate an accepted provider stream under the unknown contract.
+
+    Callers wrap the event stream only after ``raise_for_status``:
+    the provider has accepted and may already have processed (and
+    partially delivered) the generation, so a transport failure
+    while reading the body — including a TLS record error, which
+    alone would classify as ``not_sent`` — is an unknown outcome,
+    never a retryable network error inviting a duplicate
+    generation. Parse/limit ``ValueError`` passes through unchanged.
+    """
+    try:
+        yield from events
+    except ValueError:
+        raise
+    except requests.RequestException as exc:
+        raise ProviderRequestError(
+            provider=provider,
+            kind="timeout" if isinstance(exc, requests.Timeout) else "network",
+            status_code=status_code,
+            retryable=False,
+            attempts=1,
             dispatch_state="unknown_sent",
         ) from exc
 

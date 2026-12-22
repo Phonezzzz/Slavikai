@@ -24,6 +24,7 @@ from llm.retry import (
     reject_redirect,
     request_with_retry,
     response_json_or_unknown,
+    stream_events_or_unknown,
 )
 from llm.stream_model import (
     StreamEvent,
@@ -559,9 +560,13 @@ class XAiBrain(Brain):
             response.raise_for_status()
             reject_redirect(response)
             yield from iter_cancellable(
-                iter_openai_sse_events(
-                    iter_bounded_stream_lines(response.iter_content(chunk_size=65536)),
+                stream_events_or_unknown(
+                    iter_openai_sse_events(
+                        iter_bounded_stream_lines(response.iter_content(chunk_size=65536)),
+                        provider="xai",
+                    ),
                     provider="xai",
+                    status_code=response.status_code,
                 ),
                 cancellation_token=cancellation_token,
             )

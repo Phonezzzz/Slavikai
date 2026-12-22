@@ -811,6 +811,18 @@ Slice 130 (2026-12-22): остаток review Slice 129 тем же контра
 реальный счётчик dispatch в `attempts` вместо заниженной единицы
 (`request_with_retry` несёт счётчик на response до parse-границы).
 Claims не повышены, AC-15 открыт за Owner.
+Slice 131 (2026-12-22): stream-сторона того же контракта — обрыв
+чтения принятого потока (после `raise_for_status`, delta уже выдана)
+больше не выходит сырым transport-исключением: mid-stream
+`SSLError` классифицировался как `not_sent` («повторите запрос») и
+мог маскироваться отменой при уже обработанной генерации.
+`stream_events_or_unknown` в `llm/retry.py` оборачивает
+`iter_openai_sse_events` на requests-сайтах (DeepSeek/Inception/
+OpenRouter/xAI) в `ProviderRequestError` (`unknown_sent`,
+`retryable=False`, статус сохранён); parse/limit `ValueError`
+проходит без изменений. Local/ChatGPT plan идут через
+`provider_http` с уже помеченной фазой и не тронуты. Claims не
+повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном
