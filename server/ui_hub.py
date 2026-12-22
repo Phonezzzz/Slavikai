@@ -3511,12 +3511,27 @@ class UIHub:
         if total >= self._max_total_subscribers:
             raise SubscriberCapacityError("subscriber capacity exceeded")
 
-    async def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, JSONValue]]:
+    async def subscribe(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> asyncio.Queue[dict[str, JSONValue]]:
         queue: asyncio.Queue[dict[str, JSONValue]] = asyncio.Queue(
             maxsize=self._subscriber_queue_maxsize
         )
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # With an expected incarnation the subscription binds to
+            # the incarnation whose ownership was verified: a
+            # same-principal successor raises SessionReplacedError,
+            # a foreign or absent one raises KeyError (missing, no
+            # existence oracle), and no subscriber is registered on
+            # the successor. The check precedes admission so a
+            # capacity refusal cannot oracle a foreign successor.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 raise KeyError(session_id)
             self._check_subscriber_admission_locked(state)
@@ -3531,6 +3546,8 @@ class UIHub:
         *,
         last_event_id: str | None,
         from_start: bool = False,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[
         asyncio.Queue[dict[str, JSONValue]],
         list[dict[str, JSONValue]],
@@ -3560,7 +3577,15 @@ class UIHub:
             else None
         )
         async with self._lock:
-            state = self._sessions.get(session_id)
+            # Incarnation binding as in subscribe(): the check, the
+            # admission, the registration, the replay slice and the
+            # snapshot are one lock section, so a successor installed
+            # after ownership was verified refuses typed instead of
+            # serving its replay/snapshot/live events to the stale
+            # subscriber, and no subscriber lands on the successor.
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
             if state is None:
                 raise KeyError(session_id)
             self._check_subscriber_admission_locked(state)

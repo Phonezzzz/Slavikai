@@ -293,14 +293,26 @@ class _FakeHub:
         self.subscribe_calls: list[dict[str, Any]] = []
         self.unsubscribed: list[Any] = []
 
+    async def capture_owned_session_incarnation(self, session_id: str, principal_id: str) -> str:
+        return "incarnation-1"
+
     async def subscribe_with_initial_snapshot(
         self,
         session_id: str,
         *,
         last_event_id: str | None,
         from_start: bool = False,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[_FakeQueue, list[dict[str, Any]], bool, dict[str, Any], dict[str, Any]]:
-        self.subscribe_calls.append({"last_event_id": last_event_id, "from_start": from_start})
+        self.subscribe_calls.append(
+            {
+                "last_event_id": last_event_id,
+                "from_start": from_start,
+                "principal_id": principal_id,
+                "expected_incarnation": expected_incarnation,
+            }
+        )
         tail = self._replay[-1]["id"] if self._replay else None
         status: dict[str, Any] = {"type": "status", "payload": {"session_id": session_id}}
         workflow: dict[str, Any] = {
@@ -375,7 +387,14 @@ def test_handler_cursorless_connect_replays_from_start(
         live=[dict(replay[0]), _message_event("ev-2", "B")],
     )
     response = _run_stream(monkeypatch, hub)
-    assert hub.subscribe_calls == [{"last_event_id": None, "from_start": True}]
+    assert hub.subscribe_calls == [
+        {
+            "last_event_id": None,
+            "from_start": True,
+            "principal_id": "",
+            "expected_incarnation": "incarnation-1",
+        }
+    ]
     events = _written_events(response)
     # Replay first, then the initial snapshot, then live; the
     # replay/live overlap is delivered exactly once, no resync.
@@ -418,7 +437,14 @@ def test_handler_ambiguous_cursor_stays_resync_only(
     monkeypatch.setattr(events_handler, "single_header", _ambiguous)
     hub = _FakeHub(replay=[], stale=False)
     response = _run_stream(monkeypatch, hub)
-    assert hub.subscribe_calls == [{"last_event_id": None, "from_start": False}]
+    assert hub.subscribe_calls == [
+        {
+            "last_event_id": None,
+            "from_start": False,
+            "principal_id": "",
+            "expected_incarnation": "incarnation-1",
+        }
+    ]
     events = _written_events(response)
     assert [event["type"] for event in events] == [
         "session.resync_required",
@@ -433,7 +459,14 @@ def test_handler_cursor_connect_does_not_replay_from_start(
 ) -> None:
     hub = _FakeHub(replay=[], stale=True)
     response = _run_stream(monkeypatch, hub, headers={"Last-Event-ID": "gone"})
-    assert hub.subscribe_calls == [{"last_event_id": "gone", "from_start": False}]
+    assert hub.subscribe_calls == [
+        {
+            "last_event_id": "gone",
+            "from_start": False,
+            "principal_id": "",
+            "expected_incarnation": "incarnation-1",
+        }
+    ]
     events = _written_events(response)
     assert events[0]["type"] == "session.resync_required"
     assert events[0]["payload"]["reason"] == "last_event_id_stale"

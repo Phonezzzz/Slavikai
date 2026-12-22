@@ -1007,12 +1007,32 @@ stale qualify запускал probe по конфигу successor (иденти
 копия модели проходила config compare) и устанавливал
 квалификацию на scope-агента, а capabilities отвечал по
 конфигу successor. Тесты —
-`tests/test_incarnation_qualification.py`. Честный
+`tests/test_incarnation_qualification.py`. Тот же класс закрыт
+для chat events stream subscribe: handler захватывает
+owned-инкарнацию сразу после resolve (сессия, созданная по
+client-supplied id, привязывает инкарнацию создания, foreign
+successor в этом окне читается как absent), а hub проверяет
+principal+incarnation атомарно под своим lock до admission и
+регистрации подписчика, в той же lock-секции, что replay slice
+и начальный status/workflow snapshot: successor в окне получает
+typed отказ (409 session_replaced своему, 404
+session_not_found чужому/отсутствующему, без successor replay,
+snapshot и live events в ответе), отказ не регистрирует
+подписчика и предшествует capacity-отказу (без oracle на
+foreign successor), absent id не пересоздаётся — раньше handler
+подписывался только по session_id после resolve, и successor,
+установленный до subscribe, отдавал свой replay и live events
+stale-подписчику, включая foreign successor предыдущему
+владельцу. Уже подписанный stream сохраняет дизайн successor
+семантики: merge-overwrite carry с session_replaced resync,
+delete — session_deleted и закрытие. Тесты —
+`tests/test_incarnation_events.py`. Честный
 остаток класса: прочие id-адресованные мутации вне
 перечисленных (title/folder/delete-last/delete/model/policy/
 workflow/status-state/run-cancel/plan-execute/
 decision-answer/chat-send/project-command/
-approval-continue/v1-chat/terminal/qualification) отдельным
+approval-continue/v1-chat/terminal/qualification/events-stream)
+отдельным
 аудитом — workspace file/git/run и root-select,
 approve-session, desktop approval rules, memory мутации;
 UI-срезы — после merge #503.

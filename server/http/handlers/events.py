@@ -5,6 +5,7 @@ from collections.abc import Mapping
 
 from aiohttp import web
 
+from server.http.common.auth import _request_principal_id
 from server.http.common.responses import error_response
 from server.http.common.singleton_headers import (
     AmbiguousHeaderError,
@@ -17,7 +18,7 @@ from server.http_api import (
     _session_not_found_response,
 )
 from server.metrics import increment_metric
-from server.ui_hub import SubscriberCapacityError, UIHub
+from server.ui_hub import SessionReplacedError, SubscriberCapacityError, UIHub
 from shared.models import JSONValue
 
 EventLane = str | None
@@ -49,6 +50,18 @@ async def _handle_ui_events_stream(
     if session_error is not None:
         return session_error
     if session_id is None:
+        return _session_not_found_response()
+    # Bind to the incarnation resolve just verified, before any
+    # further await. A session created by resolve for a
+    # client-supplied id binds the incarnation creation
+    # established; a foreign successor in this window captures
+    # None and reads as absent. Subscribing by session id alone
+    # would serve a successor installed before the subscribe lock
+    # section -- including a foreign principal's -- its replay,
+    # status/workflow snapshot and live events.
+    principal_id = _request_principal_id(request) or ""
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
+    if incarnation is None:
         return _session_not_found_response()
     try:
         last_event_id_raw = single_header(request, "Last-Event-ID")
@@ -83,6 +96,15 @@ async def _handle_ui_events_stream(
             # ambiguous (duplicated) cursor names no position and
             # stays resync-only below.
             from_start=last_event_id is None and not ambiguous_cursor,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+        )
+    except SessionReplacedError:
+        return error_response(
+            status=409,
+            message="Session was replaced by a newer incarnation.",
+            error_type="invalid_request_error",
+            code="session_replaced",
         )
     except KeyError:
         return error_response(

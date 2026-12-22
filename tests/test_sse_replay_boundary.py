@@ -216,8 +216,17 @@ class _FakeHub:
         self.queue = _FakeQueue([])
         self.unsubscribed: list[Any] = []
 
+    async def capture_owned_session_incarnation(self, session_id: str, principal_id: str) -> str:
+        return "incarnation-1"
+
     async def subscribe_with_initial_snapshot(
-        self, session_id: str, *, last_event_id: str | None, from_start: bool = False
+        self,
+        session_id: str,
+        *,
+        last_event_id: str | None,
+        from_start: bool = False,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
     ) -> tuple[Any, list[dict[str, Any]], bool, dict[str, Any], dict[str, Any]]:
         return (
             self.queue,
