@@ -141,3 +141,55 @@ def test_stream_read_failure_closes_response() -> None:
     with pytest.raises(ConnectionError):
         read_bounded_response_body(response)
     assert response.closed
+
+
+class BrokenBodyResponse(StreamingResponse):
+    """Error response whose body drops mid-read (transport failure)."""
+
+    def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201, ARG002
+        yield b'{"error":'
+        raise requests.ConnectionError("connection dropped mid-body")
+
+
+def test_chatgpt_plan_error_status_survives_body_transport_failure(monkeypatch) -> None:
+    import llm.chatgpt_plan as chatgpt_plan
+
+    monkeypatch.setattr(
+        requests.Session,
+        "request",
+        lambda self, *a, **kw: BrokenBodyResponse([], status_code=401),  # noqa: ARG005
+    )
+    with pytest.raises(chatgpt_plan.ChatGPTPlanError) as exc_info:
+        chatgpt_plan._request("GET", "https://example.invalid/x")
+    failure = exc_info.value
+    assert failure.code == "chatgpt_plan_authorization"
+    assert failure.upstream_status == 401
+    assert failure.body_shape == "unknown"
+
+
+def test_embeddings_error_status_survives_body_transport_failure(monkeypatch, tmp_path) -> None:
+    from memory.vector_index import VectorIndex
+
+    monkeypatch.setattr(
+        "memory.vector_index.requests.post",
+        lambda url, **kwargs: BrokenBodyResponse([], status_code=429),  # noqa: ARG005
+    )
+    index = VectorIndex(str(tmp_path / "vectors.db"), provider="openai", openai_api_key="test-key")
+    try:
+        with pytest.raises(RuntimeError, match=r"\(429\): HTTP 429"):
+            index._encode_openai(["hello"])
+    finally:
+        index.close()
+
+
+def test_synthetic_metadata_response_close_and_iterate_do_not_crash() -> None:
+    from llm.provider_http import _response_metadata
+
+    class Upstream:
+        status = 302
+        headers: dict[str, str] = {}
+
+    response = _response_metadata(Upstream(), "https://example.invalid/")
+    response.close()  # before any body access
+    assert list(response.iter_content(10)) == []
+    assert response.content == b""

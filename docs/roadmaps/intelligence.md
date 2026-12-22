@@ -784,6 +784,16 @@ embeddings error body ограничен без маскировки стату�
 сохранением классификации статуса. Превышение — терминальный
 `ResponseBodyTooLarge` без повтора и молчаливой обрезки. Claims не
 повышены, AC-15 открыт за Owner.
+Slice 128 (2026-12-22): известный HTTP-статус ошибки не маскируется
+обрывом чтения error body — остаток review Slice 127: transport-drop
+при чтении тела ошибки ChatGPT plan `_request` превращал известный
+401/429 в generic transport 503 без `upstream_status`, embeddings
+пробрасывал сырой `ConnectionError` вместо статуса; синтетический
+ответ `provider_http` падал на `close()`/`iter_content()` до первого
+доступа к телу. Теперь статус авторитетен (теряется только код ошибки
+из тела), embeddings сохраняет статус и закрывает ответ,
+`_content_consumed=True` делает синтетический ответ полностью
+requests-совместимым. Claims не повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

@@ -248,7 +248,10 @@ def _request(
                 else:
                     body_shape = "detail" if isinstance(body.get("detail"), str) else "unknown"
                     code = None
-            except ValueError:
+            except (ValueError, requests.RequestException):
+                # Oversize/malformed body or a transport drop while
+                # reading it: the HTTP status is already known and
+                # stays authoritative; only the error code is lost.
                 code = None
             failure = _upstream_error(
                 response.status_code,

@@ -484,10 +484,11 @@ class VectorIndex:
 
         if response.status_code >= 400:
             # Error body is bounded like the success body; an oversize
-            # error body must not mask the HTTP status itself.
+            # body or a transport drop while reading it must not mask
+            # the HTTP status itself.
             try:
                 error_body = read_bounded_response_body(response)
-            except ResponseBodyTooLarge:
+            except (ResponseBodyTooLarge, requests.RequestException):
                 error_body = b""
             message = (
                 error_body.decode("utf-8", errors="replace").strip()
@@ -503,6 +504,7 @@ class VectorIndex:
                     details = error_raw.get("message")
                     if isinstance(details, str) and details.strip():
                         message = details.strip()
+            response.close()
             raise RuntimeError(
                 f"OpenAI embeddings request failed ({response.status_code}): {message[:500]}"
             )

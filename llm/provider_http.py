@@ -189,6 +189,7 @@ def _response_metadata(upstream: aiohttp.ClientResponse, url: str) -> requests.R
     # body until the caller assigns the bounded error/success body,
     # so a redirect/error read cannot crash inside requests.
     response._content = b""
+    response._content_consumed = True  # type: ignore[attr-defined]
     response.status_code = upstream.status
     response.headers.update(upstream.headers)
     response.url = url
