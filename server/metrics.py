@@ -124,7 +124,7 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
     # E08 request resource bounds: connections/requests refused for
     # exceeding the head/body deadlines or the aggregate bounds
     # (concurrent connections, pipelined queue, total head size,
-    # SSE subscribers, long-handler admission),
+    # SSE subscribers, long-handler admission, provider instances),
     # by reason only -- never the remote address, route or
     # principal (a head timeout has none).
     "request_resource_denials_total": {
@@ -139,6 +139,7 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
                 "subscriber_limit",
                 "handler_limit",
                 "approval_limit",
+                "provider_limit",
             }
         ),
     },

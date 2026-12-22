@@ -2903,6 +2903,33 @@ merge #503, судьба shim (TD), внешний остаток полного
 восстановления, broker без OS FS-границы, T11 acceptance не
 заявляется.
 
+**Пятьдесят четвёртый срез.** Bounded custom provider instances
+классом — persisted остаток bounded-класса вне `ui/` (#503 не в
+main). Census: реестры admission/idempotency/approval/
+chat-cancellation/metrics/model-revisions уже bounded, trace и
+tool логи ротируются писателями; папки, сессии и desktop rules
+имеют cap, а custom provider instances — нет. Probe до фикса:
+200 инстансов сохранено без отказа, затем запись с display_name
+100000 символов и base_url 100021 символ сохранилась и читается
+обратно (blob 226047 байт); каждый save переписывает весь
+settings blob, список моделей перечитывает и парсит его на
+каждый инстанс — рост квадратичен. Теперь cap 64 инстанса с
+явным typed отказом `provider_capacity_exceeded` (503, счётчик
+`request_resource_denials_total{reason=provider_limit}`) до
+сетевого probe и на save при гонке, без eviction; display_name
+до 200 и base_url до 2048 символов проверяются до probe на
+create и probe, cap полей живёт и в `_save_provider_instance`,
+чтобы ни один caller не сохранил сверхдлинную запись. Legacy
+записи сверх cap остаются читаемыми и молча не удаляются —
+отказываются только новые. Возобновлён с сохранённого состояния
+по разрешению Owner 2026-12-22 (66/#646, 78/#638 и 80/#642 уже
+смержены, запись честно перенумерована — 51/52/53 заняты срезами
+82/78/80). Честный остаток: legacy blob сверх cap живёт до
+ручной чистки; UI-срезы после merge #503, судьба shim (TD),
+внешний остаток полного восстановления, broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`deployment.health_readiness` v60->v61 остаётся partial.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -109,12 +109,32 @@ async def handle_ui_provider_probe(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if len(base_raw.strip()) > ui_settings.MAX_PROVIDER_BASE_URL_CHARS:
+        return error_response(
+            status=400,
+            message=(
+                "Base URL не должен быть длиннее "
+                f"{ui_settings.MAX_PROVIDER_BASE_URL_CHARS} символов."
+            ),
+            error_type="invalid_request_error",
+            code="invalid_base_url",
+        )
     try:
         base_url = ui_settings._normalize_openai_base_url(base_raw)
     except ValueError as exc:
         return error_response(
             status=400,
             message=str(exc),
+            error_type="invalid_request_error",
+            code="invalid_base_url",
+        )
+    if len(base_url) > ui_settings.MAX_PROVIDER_BASE_URL_CHARS:
+        return error_response(
+            status=400,
+            message=(
+                "Base URL не должен быть длиннее "
+                f"{ui_settings.MAX_PROVIDER_BASE_URL_CHARS} символов."
+            ),
             error_type="invalid_request_error",
             code="invalid_base_url",
         )
@@ -159,6 +179,26 @@ async def handle_ui_provider_create(request: web.Request) -> web.Response:
         )
     assert isinstance(name_raw, str) and isinstance(base_raw, str)
     assert isinstance(key_raw, str)
+    if len(name_raw.strip()) > ui_settings.MAX_PROVIDER_DISPLAY_NAME_CHARS:
+        return error_response(
+            status=400,
+            message=(
+                "display_name должен быть не длиннее "
+                f"{ui_settings.MAX_PROVIDER_DISPLAY_NAME_CHARS} символов."
+            ),
+            error_type="invalid_request_error",
+            code="provider_display_name_too_long",
+        )
+    if len(base_raw.strip()) > ui_settings.MAX_PROVIDER_BASE_URL_CHARS:
+        return error_response(
+            status=400,
+            message=(
+                "Base URL не должен быть длиннее "
+                f"{ui_settings.MAX_PROVIDER_BASE_URL_CHARS} символов."
+            ),
+            error_type="invalid_request_error",
+            code="invalid_base_url",
+        )
     try:
         base_url = ui_settings._normalize_openai_base_url(base_raw)
     except ValueError as exc:
@@ -167,6 +207,24 @@ async def handle_ui_provider_create(request: web.Request) -> web.Response:
             message=str(exc),
             error_type="invalid_request_error",
             code="invalid_base_url",
+        )
+    if len(base_url) > ui_settings.MAX_PROVIDER_BASE_URL_CHARS:
+        return error_response(
+            status=400,
+            message=(
+                "Base URL не должен быть длиннее "
+                f"{ui_settings.MAX_PROVIDER_BASE_URL_CHARS} символов."
+            ),
+            error_type="invalid_request_error",
+            code="invalid_base_url",
+        )
+    if len(ui_settings._load_provider_instances()) >= ui_settings.MAX_CUSTOM_PROVIDER_INSTANCES:
+        increment_metric("request_resource_denials_total", reason="provider_limit")
+        return error_response(
+            status=503,
+            message="Custom provider instance capacity exceeded.",
+            error_type="configuration_error",
+            code="provider_capacity_exceeded",
         )
     models, status, message = await asyncio.to_thread(
         ui_settings._probe_openai_models, base_url, key_raw.strip()
@@ -189,6 +247,14 @@ async def handle_ui_provider_create(request: web.Request) -> web.Response:
         except Exception:
             ui_settings._delete_provider_instance(provider_id)
             raise
+    except ui_settings.ProviderInstanceCapacityError:
+        increment_metric("request_resource_denials_total", reason="provider_limit")
+        return error_response(
+            status=503,
+            message="Custom provider instance capacity exceeded.",
+            error_type="configuration_error",
+            code="provider_capacity_exceeded",
+        )
     except Exception:  # noqa: BLE001
         return error_response(
             status=500,

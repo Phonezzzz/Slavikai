@@ -99,6 +99,24 @@ MODEL_FETCH_TIMEOUT: Final[int] = 20
 MODELS_CATALOG_MAX_BYTES: Final[int] = 4 * 1024 * 1024
 MODELS_CATALOG_MAX_MODELS: Final[int] = 10000
 MODEL_ID_MAX_CHARS: Final[int] = 512
+# Bounded custom provider instances (E08 slice 81), same persisted
+# class as the folder/session/desktop-rule caps: every save rewrites
+# the whole settings blob and the model list re-reads and re-parses
+# it per instance, so an unbounded count (or an unbounded
+# display_name/base_url in one record) makes settings and model
+# listing quadratic in owner-supplied text. Capacity refusal is
+# explicit and never evicts a saved instance; legacy records beyond
+# the caps stay readable and are never silently dropped -- only new
+# records are refused.
+MAX_CUSTOM_PROVIDER_INSTANCES: Final[int] = 64
+MAX_PROVIDER_DISPLAY_NAME_CHARS: Final[int] = 200
+MAX_PROVIDER_BASE_URL_CHARS: Final[int] = 2048
+
+
+class ProviderInstanceCapacityError(RuntimeError):
+    """A new custom provider instance exceeds its budget."""
+
+
 UI_SETTINGS_PATH: Final[Path] = Path(__file__).resolve().parents[3] / ".run" / "ui_settings.json"
 API_KEYS_PATH: Final[Path] = DEFAULT_API_KEYS_PATH
 MODEL_CONFIG_PATH: Final[Path] = (
@@ -207,10 +225,21 @@ def _load_provider_instance(
 def _save_provider_instance(
     *, display_name: str, base_url: str, ui_settings_path: Path | None = None
 ) -> str:
+    # The field caps live here, not only in the HTTP handler, so no
+    # caller can persist an overlong record; the load path keeps
+    # legacy overlong records readable instead of dropping them.
+    if len(display_name) > MAX_PROVIDER_DISPLAY_NAME_CHARS:
+        raise ValueError(
+            f"display_name должен быть не длиннее {MAX_PROVIDER_DISPLAY_NAME_CHARS} символов."
+        )
+    if len(base_url) > MAX_PROVIDER_BASE_URL_CHARS:
+        raise ValueError(f"Base URL не должен быть длиннее {MAX_PROVIDER_BASE_URL_CHARS} символов.")
     path = ui_settings_path or UI_SETTINGS_PATH
     provider_id = f"{CUSTOM_PROVIDER_PREFIX}{uuid.uuid4().hex}"
     payload = _load_ui_settings_blob(ui_settings_path=path)
     instances = _load_provider_instances(ui_settings_path=path)
+    if len(instances) >= MAX_CUSTOM_PROVIDER_INSTANCES:
+        raise ProviderInstanceCapacityError("custom provider instance capacity exceeded")
     instances[provider_id] = {
         "display_name": display_name,
         "base_url": base_url,
