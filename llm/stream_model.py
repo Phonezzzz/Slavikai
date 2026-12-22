@@ -13,6 +13,24 @@ from shared.models import JSONValue, ToolResult
 
 StreamTextMode = Literal["append", "replace"]
 
+# Границы накопления потокового ответа провайдера. Провайдер (включая
+# custom/local endpoint) не должен иметь возможности неограниченно
+# наращивать память агента одним потоком: размер одного SSE-события,
+# число одновременно незавершённых tool calls, накопленные аргументы
+# одного вызова и всех вызовов, длина id/name. Нарушение — терминальная
+# типизированная ошибка потока, а не молчаливая обрезка: обрезанные
+# аргументы фабриковали бы tool call, которого провайдер не отправлял.
+MAX_STREAM_EVENT_CHARS = 4 * 1024 * 1024
+MAX_PENDING_TOOL_CALLS = 256
+MAX_TOOL_ARGUMENTS_CHARS = 4 * 1024 * 1024
+MAX_TOTAL_TOOL_ARGUMENTS_CHARS = 16 * 1024 * 1024
+MAX_TOTAL_TEXT_CHARS = 16 * 1024 * 1024
+MAX_TOOL_IDENTITY_CHARS = 1024
+
+
+class _StreamLimitExceeded(Exception):
+    """Поток провайдера превысил границу накопления адаптера."""
+
 
 @dataclass(frozen=True, slots=True)
 class StreamEvent:
@@ -85,6 +103,8 @@ class OpenAIStreamEventAdapter:
         self.text_mode = text_mode
         self.provider = provider
         self._pending_calls: dict[int, _PendingToolCall] = {}
+        self._total_arguments_chars = 0
+        self._total_text_chars = 0
         self._finish_reason: str | None = None
         self._terminal_error = False
 
@@ -98,24 +118,43 @@ class OpenAIStreamEventAdapter:
 
         events: list[StreamEvent] = []
         choices_raw = payload.get("choices")
-        if isinstance(choices_raw, list):
-            for choice in choices_raw:
-                if not isinstance(choice, dict):
-                    continue
-                delta_raw = choice.get("delta")
-                if isinstance(delta_raw, dict):
-                    text = message_content_to_text(delta_raw.get("content"))
-                    if not text:
-                        refusal_raw = delta_raw.get("refusal")
-                        text = refusal_raw if isinstance(refusal_raw, str) else ""
-                    if text:
-                        events.append(TextDelta(text=text, mode=self.text_mode))
-                    tool_calls_raw = delta_raw.get("tool_calls")
-                    if isinstance(tool_calls_raw, list):
-                        events.extend(self._feed_tool_calls(tool_calls_raw))
-                finish_reason_raw = choice.get("finish_reason")
-                if isinstance(finish_reason_raw, str) and finish_reason_raw:
-                    self._finish_reason = finish_reason_raw
+        try:
+            if isinstance(choices_raw, list):
+                for choice in choices_raw:
+                    if not isinstance(choice, dict):
+                        continue
+                    delta_raw = choice.get("delta")
+                    if isinstance(delta_raw, dict):
+                        text = message_content_to_text(delta_raw.get("content"))
+                        if not text:
+                            refusal_raw = delta_raw.get("refusal")
+                            text = refusal_raw if isinstance(refusal_raw, str) else ""
+                        if text:
+                            # append: downstream накапливает сумму; replace:
+                            # событие — полный текст, суммирование дало бы
+                            # false-positive, достаточно границы одного текста.
+                            if self.text_mode == "append":
+                                if self._total_text_chars + len(text) > MAX_TOTAL_TEXT_CHARS:
+                                    raise _StreamLimitExceeded
+                                self._total_text_chars += len(text)
+                            elif len(text) > MAX_TOTAL_TEXT_CHARS:
+                                raise _StreamLimitExceeded
+                            events.append(TextDelta(text=text, mode=self.text_mode))
+                        tool_calls_raw = delta_raw.get("tool_calls")
+                        if isinstance(tool_calls_raw, list):
+                            self._feed_tool_calls(tool_calls_raw, events)
+                    finish_reason_raw = choice.get("finish_reason")
+                    if isinstance(finish_reason_raw, str) and finish_reason_raw:
+                        self._finish_reason = finish_reason_raw
+        except _StreamLimitExceeded:
+            self._terminal_error = True
+            events.append(
+                Error(
+                    message="Поток провайдера превысил границу накопления ответа.",
+                    code="stream_limit_exceeded",
+                )
+            )
+            return events
 
         usage = parse_reported_usage(payload.get("usage"), provider=self.provider)
         if usage is not None:
@@ -185,23 +224,33 @@ class OpenAIStreamEventAdapter:
         events.append(Done(finish_reason="error" if self._terminal_error else self._finish_reason))
         return events
 
-    def _feed_tool_calls(self, tool_calls: list[JSONValue]) -> list[StreamEvent]:
-        events: list[StreamEvent] = []
+    def _feed_tool_calls(self, tool_calls: list[JSONValue], events: list[StreamEvent]) -> None:
         for fallback_index, item in enumerate(tool_calls):
             if not isinstance(item, dict):
                 continue
             index_raw = item.get("index")
-            index = index_raw if isinstance(index_raw, int) and index_raw >= 0 else fallback_index
-            pending = self._pending_calls.setdefault(index, _PendingToolCall(index=index))
+            index = index_raw if type(index_raw) is int and index_raw >= 0 else fallback_index
+            pending = self._pending_calls.get(index)
+            if pending is None:
+                if len(self._pending_calls) >= MAX_PENDING_TOOL_CALLS:
+                    raise _StreamLimitExceeded
+                pending = _PendingToolCall(index=index)
+                self._pending_calls[index] = pending
             call_id_raw = item.get("id")
             if isinstance(call_id_raw, str) and call_id_raw:
-                pending.call_id = _merge_stream_fragment(pending.call_id, call_id_raw)
+                merged_id = _merge_stream_fragment(pending.call_id, call_id_raw)
+                if len(merged_id) > MAX_TOOL_IDENTITY_CHARS:
+                    raise _StreamLimitExceeded
+                pending.call_id = merged_id
             function_raw = item.get("function")
             if not isinstance(function_raw, dict):
                 continue
             name_raw = function_raw.get("name")
             if isinstance(name_raw, str) and name_raw:
-                pending.name = _merge_stream_fragment(pending.name, name_raw)
+                merged_name = _merge_stream_fragment(pending.name, name_raw)
+                if len(merged_name) > MAX_TOOL_IDENTITY_CHARS:
+                    raise _StreamLimitExceeded
+                pending.name = merged_name
             if pending.name and not pending.started:
                 events.append(
                     ToolCallStarted(
@@ -213,7 +262,14 @@ class OpenAIStreamEventAdapter:
                 pending.started = True
             arguments_raw = function_raw.get("arguments")
             if isinstance(arguments_raw, str) and arguments_raw:
+                if (
+                    len(pending.raw_arguments) + len(arguments_raw) > MAX_TOOL_ARGUMENTS_CHARS
+                    or self._total_arguments_chars + len(arguments_raw)
+                    > MAX_TOTAL_TOOL_ARGUMENTS_CHARS
+                ):
+                    raise _StreamLimitExceeded
                 pending.raw_arguments += arguments_raw
+                self._total_arguments_chars += len(arguments_raw)
                 events.append(
                     ToolCallArgumentsDelta(
                         call_id=pending.resolved_id(),
@@ -221,7 +277,6 @@ class OpenAIStreamEventAdapter:
                         index=pending.index,
                     )
                 )
-        return events
 
 
 def iter_openai_sse_events(
@@ -236,11 +291,25 @@ def iter_openai_sse_events(
             raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         )
         normalized = line.strip()
+        if len(normalized) > MAX_STREAM_EVENT_CHARS + 64:
+            yield Error(
+                message="Событие потока провайдера превышает допустимый размер.",
+                code="stream_limit_exceeded",
+            )
+            yield Done(finish_reason="error")
+            return
         if not normalized or normalized.startswith(":") or not normalized.startswith("data:"):
             continue
         data_part = normalized.removeprefix("data:").strip()
         if not data_part:
             continue
+        if len(data_part) > MAX_STREAM_EVENT_CHARS:
+            yield Error(
+                message="Событие потока провайдера превышает допустимый размер.",
+                code="stream_limit_exceeded",
+            )
+            yield Done(finish_reason="error")
+            return
         if data_part == "[DONE]":
             yield from adapter.finish()
             return
