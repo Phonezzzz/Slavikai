@@ -132,6 +132,12 @@ def _bare_broker() -> BrokerServer:
     server._connections = {}
     server._next_conn_id = 0
     server._stop = threading.Event()
+    server._max_connections = 16
+    server._connection_reserve = 4
+    server._max_inflight = 64
+    server._inflight_reserve = 8
+    server._live_connections = 0
+    server._ordinary_connections = 0
     return server
 
 
@@ -172,7 +178,7 @@ def test_broker_accept_loop_survives_connection_thread_start_failure(
             return item
 
     server._listener = _Listener()  # type: ignore[assignment]
-    failing_thread.fail_names = {"_handle_connection"}
+    failing_thread.fail_names = {"_handle_connection_admitted"}
     try:
         server.serve_forever()
         # Accepted connection is closed, not leaked, and the loop
@@ -188,6 +194,11 @@ def test_daemon_accept_loop_survives_connection_thread_start_failure(
 ) -> None:
     daemon = object.__new__(HostBridgeDaemon)
     daemon._stop = threading.Event()
+    daemon._admission_lock = threading.Lock()
+    daemon._max_connections = 64
+    daemon._connection_reserve = 16
+    daemon._live_connections = 0
+    daemon._ordinary_connections = 0
     conn, peer = socket.socketpair()
     accepts: list[Any] = [(conn, None), OSError("listener closed")]
 
@@ -199,7 +210,7 @@ def test_daemon_accept_loop_survives_connection_thread_start_failure(
             return item
 
     daemon._listener = _Listener()  # type: ignore[assignment]
-    failing_thread.fail_names = {"_handle"}
+    failing_thread.fail_names = {"_handle_admitted"}
     try:
         daemon.serve_forever()
         assert conn.fileno() == -1

@@ -408,6 +408,7 @@ class HostBridgeDaemon:
         self._connection_reserve = max(1, min(16, max_connections // 4))
         self._admission_lock = threading.Lock()
         self._live_connections = 0
+        self._ordinary_connections = 0
         self._live_dispatch_workers = 0
 
     @property
@@ -646,9 +647,11 @@ class HostBridgeDaemon:
                 break
             with self._admission_lock:
                 admitted = self._live_connections < self._max_connections + self._connection_reserve
-                priority_only = self._live_connections >= self._max_connections
+                priority_only = self._ordinary_connections >= self._max_connections
                 if admitted:
                     self._live_connections += 1
+                    if not priority_only:
+                        self._ordinary_connections += 1
             if not admitted:
                 # Admission bound (slice 74): refuse before any
                 # protocol bytes, the same deterministic close as
@@ -669,15 +672,38 @@ class HostBridgeDaemon:
                 # the daemon's only accept loop.
                 with self._admission_lock:
                     self._live_connections -= 1
+                    if not priority_only:
+                        self._ordinary_connections -= 1
                 conn.close()
                 continue
 
     def _handle_admitted(self, conn: socket.socket, priority_only: bool) -> None:
+        final_priority_only = priority_only
         try:
-            self._handle(conn, priority_only=priority_only)
+            final_priority_only = self._handle(conn, priority_only=priority_only)
         finally:
             with self._admission_lock:
                 self._live_connections -= 1
+                if not final_priority_only:
+                    self._ordinary_connections -= 1
+
+    def _try_promote_connection(self, priority_only: bool) -> bool:
+        """Promote a reserve connection once an ordinary slot frees.
+
+        A connection admitted priority-only under saturation must
+        not stay priority-only for its whole life after the load
+        drops (Codex P2 on slice 74: the worker's one multiplexed
+        broker connection, and any held daemon connection). The
+        ordinary cap is never exceeded: promotion claims a free
+        ordinary slot under the admission lock.
+        """
+        if not priority_only:
+            return False
+        with self._admission_lock:
+            if self._ordinary_connections < self._max_connections:
+                self._ordinary_connections += 1
+                return False
+        return True
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -739,17 +765,17 @@ class HostBridgeDaemon:
             return False
         return True
 
-    def _handle(self, conn: socket.socket, *, priority_only: bool = False) -> None:
+    def _handle(self, conn: socket.socket, *, priority_only: bool = False) -> bool:
         with conn:
             try:
                 peer = self._peer_cred_fn(conn)
             except (BridgeConfigError, OSError):
                 self._close_gracefully(conn)
-                return
+                return priority_only
             if peer.uid != self._expected_uid:
                 # deterministic refusal before any protocol bytes
                 self._close_gracefully(conn)
-                return
+                return priority_only
             conn.settimeout(self._request_timeout_s)
             reader = conn.makefile("rb")
             while not self._stop.is_set():
@@ -757,11 +783,11 @@ class HostBridgeDaemon:
                     frame = read_frame(reader)
                 except FrameTooLargeError as exc:
                     self._send(conn, encode_error(exc))
-                    return
+                    return priority_only
                 except (TimeoutError, OSError):
-                    return
+                    return priority_only
                 if frame is None:
-                    return
+                    return priority_only
                 # DOT [FINDING] 2026-12-04 21:48 (P2): decode runs in
                 # its own try — the fallback below answers a
                 # request-bound internal_error, so it may run ONLY
@@ -781,12 +807,12 @@ class HostBridgeDaemon:
                 except MalformedRequestError as exc:
                     # peer does not speak the protocol: answer, then close
                     self._send(conn, encode_error(exc))
-                    return
+                    return priority_only
                 except BridgeProtocolError as exc:
                     # semantic rejection (unknown capability/version/field,
                     # invalid request ID): framing is intact, stay usable
                     if not self._send(conn, encode_error(exc)):
-                        return
+                        return priority_only
                     continue
                 except Exception:
                     # No current request exists to bind an answer to,
@@ -797,7 +823,8 @@ class HostBridgeDaemon:
                     # The traceback stays on stderr: an unexpected
                     # error must stay visible, not silently converted.
                     traceback.print_exc()
-                    return
+                    return priority_only
+                priority_only = self._try_promote_connection(priority_only)
                 if priority_only and request.capability not in _PRIORITY_CAPABILITIES:
                     # Reserve connection (slice 74): ordinary work
                     # is refused typed and the connection closes so
@@ -812,13 +839,13 @@ class HostBridgeDaemon:
                             )
                         ),
                     )
-                    return
+                    return priority_only
                 try:
                     result = self._dispatch_with_deadline(request)
                 except RequestTimeoutError as exc:
                     # handler was abandoned; its state is unknown: close
                     self._send(conn, encode_error(exc))
-                    return
+                    return priority_only
                 except BridgeProtocolError as exc:
                     # semantic rejection (unknown capability/version/field,
                     # invalid request ID): framing is intact, stay usable.
@@ -826,7 +853,7 @@ class HostBridgeDaemon:
                     # (only protocol.py raises it), so no arm is lost
                     # by the split.
                     if not self._send(conn, encode_error(exc)):
-                        return
+                        return priority_only
                     continue
                 except Exception:
                     # Codex #213 wave 18, P2 4804371028 (hardening,
@@ -857,8 +884,8 @@ class HostBridgeDaemon:
                             )
                         ),
                     ):
-                        return
-                    return
+                        return priority_only
+                    return priority_only
                 payload = encode_success(result, request.request_id)
                 if len(payload) - 1 > MAX_FRAME_BYTES:
                     # Backstop: handlers budget their own output, but a
@@ -871,7 +898,8 @@ class HostBridgeDaemon:
                         )
                     )
                 if not self._send(conn, payload):
-                    return
+                    return priority_only
+            return priority_only
 
     def _deadline_for(self, capability: str) -> float:
         """Per-capability deadline (E03-T04): 30 s for tree walks/moves,

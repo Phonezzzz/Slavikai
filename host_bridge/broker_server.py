@@ -271,6 +271,7 @@ class BrokerServer:
         # connections saturate the cap (same class as the daemon).
         self._connection_reserve = max(1, min(4, max_connections // 4))
         self._live_connections = 0
+        self._ordinary_connections = 0
         self._a11y_bus_address: str | None = None
         self._a11y_bus_address_at: float = 0.0
         self._a11y_lock = threading.Lock()
@@ -487,9 +488,11 @@ class BrokerServer:
                 break
             with self._conn_cond:
                 admitted = self._live_connections < self._max_connections + self._connection_reserve
-                priority_only = self._live_connections >= self._max_connections
+                priority_only = self._ordinary_connections >= self._max_connections
                 if admitted:
                     self._live_connections += 1
+                    if not priority_only:
+                        self._ordinary_connections += 1
             if not admitted:
                 # Admission bound (slice 74): refuse before any
                 # protocol bytes; live connections (the worker's
@@ -510,15 +513,20 @@ class BrokerServer:
                 # broker's only accept loop.
                 with self._conn_cond:
                     self._live_connections -= 1
+                    if not priority_only:
+                        self._ordinary_connections -= 1
                 conn.close()
                 continue
 
     def _handle_connection_admitted(self, conn: socket.socket, priority_only: bool) -> None:
+        final_priority_only = priority_only
         try:
-            self._handle_connection(conn, priority_only=priority_only)
+            final_priority_only = self._handle_connection(conn, priority_only=priority_only)
         finally:
             with self._conn_cond:
                 self._live_connections -= 1
+                if not final_priority_only:
+                    self._ordinary_connections -= 1
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -549,7 +557,7 @@ class BrokerServer:
 
     # -- connection handling -------------------------------------------
 
-    def _handle_connection(self, conn: socket.socket, *, priority_only: bool = False) -> None:
+    def _handle_connection(self, conn: socket.socket, *, priority_only: bool = False) -> bool:
         with self._conn_cond:
             self._next_conn_id += 1
             conn_id = self._next_conn_id
@@ -558,7 +566,7 @@ class BrokerServer:
         try:
             cred = read_peer_cred(conn)
             if cred.uid != os.getuid():
-                return
+                return priority_only
             reader = conn.makefile("rb")
             write_lock = threading.Lock()
 
@@ -577,7 +585,7 @@ class BrokerServer:
             while not self._stop.is_set():
                 line = reader.readline(MAX_BROKER_FRAME_BYTES + 1)
                 if not line or len(line) > MAX_BROKER_FRAME_BYTES:
-                    return
+                    return priority_only
                 # Each request runs on its own thread: a long CUL
                 # stdio relay must not block a STOP for the same run
                 # (K-12: STOP is never queued behind a control call).
@@ -588,6 +596,14 @@ class BrokerServer:
                 # keep a priority reserve for STOP-class frames.
                 request_id, priority = _frame_admission(line)
                 with self._conn_cond:
+                    # Promotion (Codex P2 on slice 74): a reserve
+                    # connection admitted under saturation becomes
+                    # ordinary once a slot frees -- the worker's one
+                    # multiplexed connection must not refuse ordinary
+                    # frames for its whole life after reconciliation.
+                    if priority_only and self._ordinary_connections < self._max_connections:
+                        self._ordinary_connections += 1
+                        priority_only = False
                     total_inflight = sum(s.inflight for s in self._connections.values())
                     limit = self._max_inflight
                     if not priority:
@@ -626,7 +642,7 @@ class BrokerServer:
                     with self._conn_cond:
                         self._connections[conn_id].inflight -= 1
                         self._conn_cond.notify_all()
-                    return
+                    return priority_only
         except (OSError, ValueError):
             pass
         finally:
@@ -654,6 +670,7 @@ class BrokerServer:
                 conn.close()
             except OSError:
                 pass
+        return priority_only
 
     def _serve_frame(self, conn_id: int, line: bytes, respond: Any) -> None:
         try:

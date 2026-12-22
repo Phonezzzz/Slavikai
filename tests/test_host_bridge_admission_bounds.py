@@ -498,3 +498,76 @@ def test_systemctl_settlement_probe_is_priority() -> None:
     ):
         line = _broker_frame("r", "broker.systemctl", {"operation": operation})
         assert _frame_admission(line) == ("r", expected)
+
+
+def test_broker_reserve_connection_promoted_when_slot_frees(
+    registry: RootsRegistry, tmp_path: Path
+) -> None:
+    # Codex P2: priority_only must not stick for the life of the
+    # worker connection after ordinary capacity frees.
+    server = BrokerServer(registry, socket_dir=tmp_path / "sock", max_connections=1)
+    server.dispatch = lambda request, conn_id=None: {"ok": True}  # type: ignore[method-assign]
+    socket_path = tmp_path / "broker.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path))
+    listener.listen(4)
+    listener.settimeout(0.2)
+    server._listener = listener
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    reserve = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        held.connect(str(socket_path))
+        _wait_for(lambda: server._live_connections == 1)
+        reserve.settimeout(5.0)
+        reserve.connect(str(socket_path))
+        reader = reserve.makefile("rb")
+        reserve.sendall(_broker_frame("o1", "broker.process_probe", {}))
+        assert json.loads(reader.readline())["error"]["code"] == ("broker_capacity_exceeded")
+        held.close()
+        _wait_for(lambda: server._ordinary_connections == 0)
+        reserve.sendall(_broker_frame("o2", "broker.process_probe", {}))
+        answer = json.loads(reader.readline())
+        assert answer["request_id"] == "o2"
+        assert answer["ok"] is True
+        reader.close()
+    finally:
+        held.close()
+        reserve.close()
+        server.shutdown()
+        thread.join(timeout=2.0)
+
+
+def test_daemon_reserve_connection_promoted_when_slot_frees(
+    tmp_path: Path,
+) -> None:
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    daemon = HostBridgeDaemon(socket_path, max_connections=1, request_timeout_s=10.0)
+    thread = _start_daemon(daemon)
+    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    reserve = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        held.connect(str(socket_path))
+        _wait_for(lambda: daemon._live_connections == 1)
+        reserve.settimeout(5.0)
+        reserve.connect(str(socket_path))
+        reader = reserve.makefile("rb")
+        reserve.sendall(client.encode_request("bridge.ping", request_id="p1", params={}))
+        frame = client.read_frame(reader)
+        assert frame is not None and json.loads(frame)["ok"] is True
+        held.close()
+        _wait_for(lambda: daemon._ordinary_connections == 0)
+        reserve.sendall(client.encode_request("host.fs.stat", request_id="s1", params={}))
+        frame = client.read_frame(reader)
+        assert frame is not None
+        payload = json.loads(frame)
+        # Promoted: ordinary request reaches dispatch (typed params
+        # refusal), not the reserve capacity refusal.
+        assert payload["error"]["code"] != "bridge_capacity_exceeded"
+        reader.close()
+    finally:
+        held.close()
+        reserve.close()
+        daemon.shutdown()
+        thread.join(timeout=2.0)
