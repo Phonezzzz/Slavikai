@@ -36,6 +36,7 @@ MAX_DESKTOP_RULE_DESCRIPTION_CHARS = 500
 MAX_DESKTOP_SCOPE_FIELD_CHARS = 4096
 MAX_DESKTOP_SCOPE_COMMAND_CHARS = 8192
 MAX_DESKTOP_SCOPE_ACTIONS = 64
+MAX_DESKTOP_SCOPE_ACTION_CHARS = 128
 
 
 class DesktopApprovalCapacityError(ValueError):
@@ -79,7 +80,7 @@ def _validate_rule_text(rule: DesktopApprovalRule) -> None:
         )
     if scope.actions is not None and (
         len(scope.actions) > MAX_DESKTOP_SCOPE_ACTIONS
-        or any(len(item) > MAX_DESKTOP_SCOPE_FIELD_CHARS for item in scope.actions)
+        or any(len(item) > MAX_DESKTOP_SCOPE_ACTION_CHARS for item in scope.actions)
     ):
         raise ValueError(
             f"scope.actions должен содержать не более {MAX_DESKTOP_SCOPE_ACTIONS} операций"
@@ -540,6 +541,7 @@ class DesktopPolicyStore:
             if len(rules) >= self._max_rules or subject_rules >= self._max_rules_per_subject:
                 raise DesktopApprovalCapacityError("desktop approval rule capacity exceeded")
             rules.append(rule)
+            self._check_write_size_locked(rules)
             self._write_locked(rules)
         return rule
 
@@ -572,6 +574,7 @@ class DesktopPolicyStore:
                     _validate_rule_text(updated)
                 next_rules.append(updated)
             if updated is not None:
+                self._check_write_size_locked(next_rules)
                 self._write_locked(next_rules)
             return updated
 
@@ -660,6 +663,18 @@ class DesktopPolicyStore:
         if migrated and not self._load_errors and persist_legacy_mapping:
             self._write_locked(rules)
         return rules
+
+    def _check_write_size_locked(self, rules: list[DesktopApprovalRule]) -> None:
+        """Refuse a write the load bound would then reject.
+
+        Without this, individually-valid rules could serialize
+        past the load ceiling and brick the store (even list and
+        remove would refuse) until an external reset.
+        """
+        payload = [rule.to_dict() for rule in rules]
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if len(serialized.encode("utf-8")) > self._max_load_bytes:
+            raise DesktopApprovalCapacityError("desktop approval store capacity exceeded")
 
     def _write_locked(self, rules: list[DesktopApprovalRule]) -> None:
         if self._read_only:

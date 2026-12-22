@@ -2700,12 +2700,16 @@ legacy over-cap store читается/обновляется/удаляется
 отказывают до удаления под cap (как folders); текст новых правил
 ограничен (description 500, поля scope 4096, command 8192, actions
 64), загрузка файла ограничена размером 16 MiB и числом правил 4096
-fail-closed как invalid store, не частичная загрузка. Отказы typed:
+fail-closed как invalid store, не частичная загрузка, а запись
+(add/update) проверяет сериализованный размер до атомарной замены:
+индивидуально валидные правила не могут записать файл сверх load
+потолка и запереть store (Codex P2). Отказы typed:
 `503 approval_capacity_exceeded` (approve-session) и
 `503 desktop_approval_capacity_exceeded` (desktop CRUD), на
 decision/continue/plan-resume путях грант-отказ не продолжает эффект
 молча (typed not-started / continuation unavailable, checkpoint и
-decision сохраняются), невалидный по длине scope — typed
+decision сохраняются; отказ до эффекта возвращает decision в
+pending для повтора после освобождения ёмкости, Codex P2), невалидный по длине scope — typed
 `invalid_desktop_approval_scope` вместо 500; отказы считаются той же
 bounded метрикой `request_resource_denials_total` с новым reason
 `approval_limit`. `SessionApprovalStore` вынесен в

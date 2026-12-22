@@ -2363,6 +2363,11 @@ async def _complete_ui_decision(
         ProviderKeyDelegationRequired.code,
         "user_auth_attempt_expired",
         "user_auth_retry_unavailable",
+        # Bounded approval stores: the grant was refused before
+        # any effect, so the answered pause stays pending and
+        # can be retried once capacity frees.
+        "approval_capacity_exceeded",
+        "invalid_desktop_approval_scope",
     }
     resume_error_code: str | None = None
     if isinstance(resume, dict):
@@ -2418,13 +2423,19 @@ async def _complete_ui_decision(
             "user_auth_retry_unavailable": (
                 "Окно входа ещё открыто: войди в Chromium на ПК и нажми «Готово»."
             ),
+            "approval_capacity_exceeded": (
+                "Хранилище подтверждений заполнено. Подтверждение можно повторить позже."
+            ),
+            "invalid_desktop_approval_scope": (
+                "Область подтверждения слишком велика для сохранения."
+            ),
         }
         details_raw = resume.get("details")
         details = details_raw if isinstance(details_raw, dict) else None
         return error_response(
             status=(
                 503
-                if resume_error_code == "memory_write_failed"
+                if resume_error_code in {"memory_write_failed", "approval_capacity_exceeded"}
                 else 403
                 if resume_error_code in {"model_access_denied", ProviderKeyDelegationRequired.code}
                 else 409

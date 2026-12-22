@@ -271,3 +271,64 @@ def test_desktop_rule_create_capacity_refusal_is_typed(monkeypatch, tmp_path) ->
             await client.close()
 
     asyncio.run(run())
+
+
+def test_persistent_write_never_bricks_store_past_load_bound(tmp_path) -> None:
+    path = tmp_path / "rules.json"
+    store = DesktopPolicyStore(path, max_load_bytes=20_000)
+    big_actions = tuple(f"action-{index}-" + "x" * 100 for index in range(64))
+    added = 0
+    with pytest.raises(DesktopApprovalCapacityError):
+        for index in range(10):
+            store.add_rule(
+                DesktopApprovalRule.create(
+                    effect="deny",
+                    scope=DesktopApprovalScope(
+                        tool="desktop_gui",
+                        action="click",
+                        target_pattern=f"t-{index}",
+                        actions=big_actions,
+                    ),
+                    source="persistent",
+                    subject_principal_id="owner",
+                )
+            )
+            added += 1
+    assert 0 < added < 10
+    # The previous readable version survived the refused write.
+    assert len(store.list_rules()) == added
+    assert path.stat().st_size <= 20_000
+    # Update into an oversized shape refuses the same way.
+    with pytest.raises(DesktopApprovalCapacityError):
+        store.update_rule(
+            store.list_rules()[0].rule_id,
+            scope=DesktopApprovalScope(
+                tool="desktop_gui",
+                action="click",
+                target_pattern="z" * 4000,
+                actions=big_actions,
+            ),
+        )
+    assert len(store.list_rules()) == added
+
+
+def test_capacity_refusal_restores_pending_decision() -> None:
+    # The grant refusal happens before any effect, so the
+    # answered pause must return to pending (retryable), not
+    # resolve. Guard the validation-code set that drives the
+    # restore in _complete_ui_decision.
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path("server/http/handlers/decision.py").read_text())
+    code_sets = [
+        {elt.value for elt in node.elts if isinstance(elt, ast.Constant)}
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Set)
+    ]
+    assert any(
+        "approval_continuation_unavailable" in codes
+        and "approval_capacity_exceeded" in codes
+        and "invalid_desktop_approval_scope" in codes
+        for codes in code_sets
+    )
