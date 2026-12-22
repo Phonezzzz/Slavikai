@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 from collections.abc import Callable
 from pathlib import Path
@@ -32,14 +33,42 @@ def parse_github_import_args(args_raw: str) -> tuple[str, str | None]:
     return repo_url, branch
 
 
+# GitHub caps repository names at 100 characters and usernames far
+# below that; the same cap for both segments keeps every derived
+# directory name (including the -N collision suffix) well inside
+# filesystem limits, so an over-long segment is a typed refusal
+# instead of an unhandled ENAMETOOLONG after directories were made.
+_MAX_SEGMENT_CHARS: Final[int] = 100
+
+
 def _validate_github_segment(value: str) -> str:
     normalized = value.strip()
     if not normalized:
+        raise ValueError("Некорректный сегмент пути GitHub.")
+    if len(normalized) > _MAX_SEGMENT_CHARS:
+        raise ValueError("Сегмент пути GitHub слишком длинный.")
+    # A dot segment is a path operator, not a name: owner ".." used
+    # to resolve the clone target into the workspace root itself,
+    # outside github/, and repo "..git" reaches the same shape after
+    # the .git suffix is stripped.
+    if normalized in {".", ".."}:
         raise ValueError("Некорректный сегмент пути GitHub.")
     allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
     if any(char not in allowed for char in normalized):
         raise ValueError("Допустимы только owner/repo с символами [a-zA-Z0-9-_.].")
     return normalized
+
+
+def _require_real_directory(path: Path) -> None:
+    """Refuse a planted symlink or file where a directory is needed.
+
+    Checked before any mkdir: a symlinked github/ or github/<owner>
+    would otherwise let the mkdir below create directories outside
+    the principal workspace root, and the containment check after
+    the fact could only refuse with the side effect already done.
+    """
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
+        raise ValueError("Каталог назначения GitHub import недоступен.")
 
 
 def resolve_github_target(repo_url: str, *, workspace_root: Path | None = None) -> tuple[Path, str]:
@@ -59,12 +88,19 @@ def resolve_github_target(repo_url: str, *, workspace_root: Path | None = None) 
     # the shared legacy tree.
     root = (workspace_root or SANDBOX_PROJECT_ROOT).resolve()
     github_root = root / "github"
-    github_root.mkdir(parents=True, exist_ok=True)
     target_root = github_root / owner
+    # Validation of everything the caller controls finishes before
+    # the first mkdir, so a refusal creates nothing inside or
+    # outside the principal root.
+    _require_real_directory(github_root)
+    _require_real_directory(target_root)
+    github_root.mkdir(parents=True, exist_ok=True)
     target_root.mkdir(parents=True, exist_ok=True)
     candidate = target_root / repo_name
     suffix = 1
-    while candidate.exists():
+    # lexists, not exists: a dangling symlink at the target is a
+    # taken name, never a clone destination to write through.
+    while os.path.lexists(candidate):
         candidate = target_root / f"{repo_name}-{suffix}"
         suffix += 1
     relative_target = candidate.resolve().relative_to(root)

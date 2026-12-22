@@ -2804,6 +2804,29 @@ handler, счётчик `auth_denials_total{reason=invalid_host}`,
 заморожены и ждут Owner, UI-срезы после merge #503, судьба shim
 (TD), внешний остаток полного восстановления.
 
+**Пятьдесят первый срез.** Containment цели `github_import`
+классом — вне `ui/` (#503 не в main). Цель клона строилась из
+owner/repo сегментов URL без проверки dot-сегментов и длины, а
+containment проверялся после `mkdir`: probe на main —
+`github.com/../evil` давал relative_target `evil` (цель в корне
+workspace principal, вне `github/`), repo `..git` после срезания
+`.git` давал цель `.-1`, сегмент 300 символов — необработанный
+`OSError` ENAMETOOLONG с уже созданными каталогами (decision-resume
+путь `ValueError` даже не ловил), symlink `github/` наружу —
+отказ, но каталог owner уже создан вне корня principal. Теперь
+одна точка `resolve_github_target`: dot-сегменты и сегменты длиннее
+100 символов отказывают typed до любого `mkdir`, существующие
+`github/` и `github/<owner>` как symlink или не-каталог отказывают
+без создания чего-либо, dangling symlink цели считается занятым
+именем (`lexists`, суффикс дальше), decision-resume отвечает тем же
+typed отказом вместо 500. Claim `identity.principal_isolation` v39
+остаётся partial. Честный остаток: предок, заменённый между
+проверкой и будущим реальным clone, не привязан fd (clone сейчас
+sandbox stub); workspace-класс среза 66, session-ingress 78/#638,
+lock-реестры 80/#642 и provider instances 81 заморожены и ждут
+Owner, UI-срезы после merge #503, судьба shim (TD), внешний остаток
+полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

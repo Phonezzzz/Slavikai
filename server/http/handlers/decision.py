@@ -1037,9 +1037,16 @@ async def _complete_ui_decision(
                 import_principal_id = _agent_scope(request, session_id).principal_id
                 owner_principal_id = _owner_principal_id(request.app["auth_config"])
                 principal_root = _principal_workspace_root(import_principal_id, owner_principal_id)
-                target_path, relative_target = _resolve_github_target(
-                    repo_url, workspace_root=principal_root
-                )
+                try:
+                    target_path, relative_target = _resolve_github_target(
+                        repo_url, workspace_root=principal_root
+                    )
+                except ValueError as exc:
+                    return {
+                        "ok": False,
+                        "error": str(exc),
+                        "source_endpoint": source_endpoint,
+                    }
                 await _recheck()
                 cloned, clone_result = await _clone_github_repository(
                     repo_url=repo_url,
