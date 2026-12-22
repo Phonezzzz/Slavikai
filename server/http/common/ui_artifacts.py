@@ -198,17 +198,49 @@ def _is_probable_named_file(candidate: str) -> bool:
     return True
 
 
+def _marker_candidates(raw_name: str) -> list[str]:
+    """Filename candidates inside one scanned token.
+
+    The whole token first. An escaped newline (literal ``\\n``,
+    as in ``app.py\\n``` ``) is a boundary the old regex stopped
+    at -- its extension match ended before the backslash -- so a
+    probable prefix before such an escape is also a candidate,
+    and the remainder after the escape is scanned the same way.
+    A backslash that is not an escape boundary (a Windows path
+    separator) does not split the token.
+    """
+    if _is_probable_named_file(raw_name):
+        return [raw_name]
+    candidates: list[str] = []
+    rest = raw_name
+    while True:
+        cut = -1
+        for escape in ("\\n", "\\r", "\\t"):
+            index = rest.find(escape)
+            if index > 0 and (cut < 0 or index < cut):
+                cut = index
+        if cut < 0:
+            return candidates
+        prefix, rest = rest[:cut], rest[cut + 2 :]
+        if _is_probable_named_file(prefix):
+            candidates.append(prefix)
+        if _is_probable_named_file(rest):
+            candidates.append(rest)
+            return candidates
+        if not rest:
+            return candidates
+
+
 def _extract_named_file_markers(marker_chunk: str) -> list[str]:
     names: list[str] = []
     for match in _FILENAME_TOKEN_PATTERN.finditer(marker_chunk):
         raw_name = match.group(0)
         if len(raw_name) > _MAX_FILENAME_TOKEN_CHARS:
             continue
-        if not _is_probable_named_file(raw_name):
-            continue
-        normalized = _normalize_candidate_file_name(raw_name)
-        if normalized:
-            names.append(normalized)
+        for candidate in _marker_candidates(raw_name):
+            normalized = _normalize_candidate_file_name(candidate)
+            if normalized:
+                names.append(normalized)
     return names
 
 

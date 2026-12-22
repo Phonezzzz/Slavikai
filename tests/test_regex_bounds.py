@@ -87,3 +87,12 @@ def test_filename_markers_huge_token() -> None:
 def test_request_likely_canvas_huge_input() -> None:
     assert _request_likely_canvas(HUGE_TOKEN) is False
     assert _request_likely_canvas(HUGE_TOKEN + " create app.py") is True
+
+
+def test_filename_markers_escaped_newline_boundary() -> None:
+    # Literal backslash-n between the name and a code fence: the
+    # old regex stopped its extension match at the backslash.
+    assert _extract_named_file_markers("app.py\\n```python") == ["app.py"]
+    assert _extract_named_file_markers("app.py\\nmore.py") == ["app.py", "more.py"]
+    # A Windows path separator is not an escape boundary.
+    assert _extract_named_file_markers(r"src\app.py") == [r"src\app.py"]
