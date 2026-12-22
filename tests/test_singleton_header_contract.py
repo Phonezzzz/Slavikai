@@ -59,24 +59,45 @@ def test_duplicate_origin_or_fetch_site_refuses_mutation() -> None:
         await client.start_server()
         try:
             same_origin = str(client.make_url("/")).rstrip("/")
-            for headers in (
-                CIMultiDict([("Origin", same_origin), ("Origin", same_origin)]),
-                CIMultiDict([("Origin", same_origin), ("Origin", "https://evil.example")]),
-                CIMultiDict([("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")]),
-                CIMultiDict([("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")]),
-                CIMultiDict(
-                    [
-                        ("Origin", same_origin),
-                        ("Host", same_origin.split("://", 1)[1]),
-                        ("Host", "evil.example"),
-                    ]
+            for headers, code in (
+                (
+                    CIMultiDict([("Origin", same_origin), ("Origin", same_origin)]),
+                    "invalid_origin",
+                ),
+                (
+                    CIMultiDict([("Origin", same_origin), ("Origin", "https://evil.example")]),
+                    "invalid_origin",
+                ),
+                (
+                    CIMultiDict(
+                        [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")]
+                    ),
+                    "invalid_origin",
+                ),
+                (
+                    CIMultiDict(
+                        [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")]
+                    ),
+                    "invalid_origin",
+                ),
+                # A duplicated Host under the bypass is the rebinding
+                # guard's refusal, named for the authority itself.
+                (
+                    CIMultiDict(
+                        [
+                            ("Origin", same_origin),
+                            ("Host", same_origin.split("://", 1)[1]),
+                            ("Host", "evil.example"),
+                        ]
+                    ),
+                    "invalid_host",
                 ),
             ):
                 refused = await client.post(
                     "/ui/api/folders", json={"name": "dup"}, headers=headers
                 )
                 assert refused.status == 403, headers
-                assert (await refused.json())["error"]["code"] == "invalid_origin"
+                assert (await refused.json())["error"]["code"] == code
             folders = await (await client.get("/ui/api/folders")).json()
             assert folders["folders"] == []
         finally:

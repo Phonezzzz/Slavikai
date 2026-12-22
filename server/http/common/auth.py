@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -377,10 +378,9 @@ def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Respo
     Browser-attested foreign requests (``Sec-Fetch-Site``
     cross-site/same-site, or a foreign ``Origin``) are refused even
     with a Bearer token, and UI reads are refused on foreign
-    attestation.  This does not defend DNS rebinding, where the
-    foreign name itself resolves to this server and both headers
-    attest same-origin; that needs a Host allowlist policy and stays
-    an explicit residual.
+    attestation.  DNS rebinding -- the foreign name itself resolves
+    to this server and both headers attest same-origin -- is the
+    Host authority check in ``_rebinding_refusal``, not this guard.
     """
     mutating = request.method in _MUTATING_METHODS
     if not mutating and not guard_reads:
@@ -419,6 +419,84 @@ def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Respo
     )
 
 
+def _is_loopback_authority(authority: str) -> bool:
+    """True only for a loopback ``Host`` authority, fail-closed.
+
+    ``localhost`` (one trailing root dot tolerated, as browsers send
+    it), 127.0.0.0/8 and ``::1`` -- including the IPv4-mapped
+    spelling a browser normalizes to -- qualify, with or without a
+    numeric port.  Everything else is not loopback: other names are
+    never resolved (a DNS answer is not proof, and under rebinding
+    it is the attack), non-canonical address spellings a browser
+    would have normalized away (``127.1``, hex/octal forms) do not
+    qualify, and userinfo, percent-encoding, a bare unbracketed
+    IPv6 literal or a non-numeric port make the authority invalid
+    rather than loopback.
+    """
+    host = authority.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        name, rest = host[1:end], host[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return False
+    else:
+        name, sep, port = host.rpartition(":")
+        if sep:
+            if not port.isdigit():
+                return False
+        else:
+            name = host
+        if ":" in name:
+            return False
+    name = name.casefold().removesuffix(".")
+    if name == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped is not None and mapped.is_loopback
+
+
+def _rebinding_refusal(request: web.Request, auth_config: HttpAuthConfig) -> web.Response | None:
+    """Refuse a foreign ``Host`` authority under the local bypass.
+
+    The bypass grants owner identity with no credential and boot
+    already accepts it only on a provably loopback bind, so the
+    only legitimate authority in this mode is loopback.  A foreign
+    name that resolves to this server (DNS rebinding) attests
+    same-origin in both ``Origin`` and ``Sec-Fetch-Site``, which is
+    why the CSRF guard cannot see it; the authority itself is the
+    evidence.  A missing or duplicated ``Host`` attests nothing and
+    is refused the same way.  ``X-Forwarded-Host`` is never
+    consulted: it is client-presented and this mode has no proxy.
+
+    Scoped to the bypass on purpose: the Cloudflare deployment's
+    public hostname is not in config, and there the Access JWT
+    audience and the host-only cookie bind the request instead.
+    """
+    if not auth_config.allow_unauth_local:
+        return None
+    try:
+        host = single_header(request, "Host")
+    except AmbiguousHeaderError:
+        host = None
+    if host is not None and _is_loopback_authority(host):
+        return None
+    increment_metric("auth_denials_total", reason="invalid_host")
+    return error_response(
+        status=403,
+        message="Request host is not a loopback authority.",
+        error_type="invalid_request_error",
+        code="invalid_host",
+    )
+
+
 @web.middleware
 async def auth_gate_middleware(
     request: web.Request,
@@ -435,6 +513,9 @@ async def auth_gate_middleware(
     # header a cross-site page cannot attach, so only their mutations
     # (ambient under the local bypass) are guarded.
     auth_config: HttpAuthConfig = request.app["auth_config"]
+    refusal = _rebinding_refusal(request, auth_config)
+    if refusal is not None:
+        return refusal
     refusal = _cross_site_refusal(request, guard_reads=is_ui_api)
     if refusal is not None:
         return refusal

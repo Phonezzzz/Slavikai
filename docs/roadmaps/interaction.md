@@ -2780,6 +2780,30 @@ token-scan с cap токена 512, семантика probable/normalize
 Claim `deployment.health_readiness` v60 остаётся partial:
 судьба shim (TD) и внешний остаток полного восстановления.
 
+**Пятидесятый срез.** DNS rebinding в loopback local bypass закрыт
+Host-allowlist-ом — записанный остаток CSRF-контракта. Bypass даёт
+owner identity без credential и boot принимает его только на
+loopback bind, но чужое имя, резолвящееся на этот сервер,
+аттестовало same-origin в `Origin` и `Sec-Fetch-Site` одновременно:
+probe на main — POST и GET `/ui/api/folders` с `Host: evil.example`
+и same-origin attestation = 200 (папка создана, список отдан), GET
+`/v1/models` чужим Host без attestation = 200. Теперь в этом режиме
+на `/ui/api/*`, `/v1/*` и `/slavik/*` проходит только loopback
+authority (`localhost`, 127.0.0.0/8, `::1` включая IPv4-mapped
+написание, опциональный числовой порт); чужой, отсутствующий или
+дублирующийся `Host` — typed 403 `invalid_host` до identity и
+handler, счётчик `auth_denials_total{reason=invalid_host}`,
+`X-Forwarded-Host` не консультируется, некананические написания
+адреса (`127.1`, hex/octal), userinfo и percent-encoding не
+квалифицируются, имена не резолвятся. Вне bypass allowlist нет:
+публичный hostname Cloudflare-деплоя конфигу не известен, там
+запрос привязывают Access JWT audience и host-only cookie;
+документ/health поверхности отвечают под любой authority. Claim
+`identity.principal_isolation` v38 остаётся partial. Честный
+остаток: workspace-класс среза 66 и session-ingress срез 78/#638
+заморожены и ждут Owner, UI-срезы после merge #503, судьба shim
+(TD), внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

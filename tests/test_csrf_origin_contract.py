@@ -39,6 +39,39 @@ def _local_bypass_app():
     )
 
 
+def _token_app():
+    """Public-authority scenarios run credential-bound, not bypass.
+
+    Under the local bypass a foreign Host authority is refused as
+    DNS rebinding before the CSRF guard (see
+    test_host_rebinding_contract.py), so the https public-origin
+    shapes below -- the Cloudflare deployment's -- are exercised in
+    token mode with the UI cookie, where the CSRF guard is the
+    deciding check.
+    """
+    return create_app(
+        agent=DummyAgent(),
+        max_request_bytes=1_000_000,
+        ui_storage=InMemoryUISessionStorage(),
+        auth_config=HttpAuthConfig(
+            api_token="csrf-test-token",
+            allow_unauth_local=False,
+            browser_auth_mode="token",
+        ),
+    )
+
+
+async def _login_cookie(client: TestClient) -> dict[str, str]:
+    login = await client.post(
+        "/ui/api/auth/login",
+        json={"token": "csrf-test-token"},
+        headers={"Origin": str(client.make_url("/")).rstrip("/")},
+    )
+    assert login.status == 200
+    cookie = login.cookies["slavik_ui_auth"].value
+    return {"Cookie": f"slavik_ui_auth={cookie}"}
+
+
 def _invalid_origin_denials() -> int:
     snapshot = metrics_snapshot()
     metrics = snapshot["metrics"]
@@ -147,27 +180,24 @@ def test_cross_site_mutations_are_refused_before_the_handler() -> None:
                 headers={"Sec-Fetch-Site": "same-origin"},
             )
             assert created_meta.status == 200
-            # Authority alone is not an origin: a plaintext origin on
-            # a public authority is refused even when Host matches,
-            # while the https origin of the same authority passes.
-            downgrade = await client.post(
-                "/ui/api/folders",
-                json={"name": "downgrade-folder"},
-                headers={"Origin": "http://example.test", "Host": "example.test"},
-            )
-            assert downgrade.status == 403
-            https_origin = await client.post(
-                "/ui/api/folders",
-                json={"name": "https-folder"},
-                headers={"Origin": "https://example.test", "Host": "example.test"},
-            )
-            assert https_origin.status == 200
+            # A public authority under the credential-less bypass is
+            # the DNS-rebinding shape whatever scheme the Origin
+            # claims: refused as invalid_host before the CSRF guard.
+            # The https public-origin pass lives in the token-mode
+            # scenarios below.
+            for origin in ("http://example.test", "https://example.test"):
+                rebound = await client.post(
+                    "/ui/api/folders",
+                    json={"name": "rebound-folder"},
+                    headers={"Origin": origin, "Host": "example.test"},
+                )
+                assert rebound.status == 403
+                assert (await rebound.json())["error"]["code"] == "invalid_host"
 
             folders = await (await client.get("/ui/api/folders")).json()
             assert {folder["name"] for folder in folders["folders"]} == {
                 "ui-folder",
                 "meta-folder",
-                "https-folder",
             }
         finally:
             await client.close()
@@ -365,9 +395,10 @@ def test_explicit_default_port_is_the_same_origin() -> None:
     """
 
     async def run() -> None:
-        client = TestClient(TestServer(_local_bypass_app()))
+        client = TestClient(TestServer(_token_app()))
         await client.start_server()
         try:
+            cookie = await _login_cookie(client)
             for name, headers in (
                 (
                     "host-default-port",
@@ -382,7 +413,9 @@ def test_explicit_default_port_is_the_same_origin() -> None:
                     {"Origin": "https://example.test:443", "Host": "example.test:443"},
                 ),
             ):
-                created = await client.post("/ui/api/folders", json={"name": name}, headers=headers)
+                created = await client.post(
+                    "/ui/api/folders", json={"name": name}, headers={**cookie, **headers}
+                )
                 assert created.status == 200, (name, created.status)
             for name, headers in (
                 (
@@ -398,9 +431,11 @@ def test_explicit_default_port_is_the_same_origin() -> None:
                     {"Origin": "https://example.test:80", "Host": "example.test"},
                 ),
             ):
-                refused = await client.post("/ui/api/folders", json={"name": name}, headers=headers)
+                refused = await client.post(
+                    "/ui/api/folders", json={"name": name}, headers={**cookie, **headers}
+                )
                 assert refused.status == 403, (name, refused.status)
-            folders = await (await client.get("/ui/api/folders")).json()
+            folders = await (await client.get("/ui/api/folders", headers=cookie)).json()
             assert {folder["name"] for folder in folders["folders"]} == {
                 "host-default-port",
                 "origin-default-port",
@@ -421,9 +456,10 @@ def test_malformed_origin_is_refused_typed_never_500() -> None:
     """
 
     async def run() -> None:
-        client = TestClient(TestServer(_local_bypass_app()))
+        client = TestClient(TestServer(_token_app()))
         await client.start_server()
         try:
+            cookie = await _login_cookie(client)
             for bad_origin in (
                 "//example.test",
                 "example.test",
@@ -434,11 +470,11 @@ def test_malformed_origin_is_refused_typed_never_500() -> None:
                 refused = await client.post(
                     "/ui/api/folders",
                     json={"name": "malformed"},
-                    headers={"Origin": bad_origin, "Host": "example.test"},
+                    headers={**cookie, "Origin": bad_origin, "Host": "example.test"},
                 )
                 assert refused.status == 403, (bad_origin, refused.status)
                 assert (await refused.json())["error"]["code"] == "invalid_origin"
-            folders = await (await client.get("/ui/api/folders")).json()
+            folders = await (await client.get("/ui/api/folders", headers=cookie)).json()
             assert folders["folders"] == []
         finally:
             await client.close()
