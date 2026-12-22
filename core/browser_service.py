@@ -373,10 +373,17 @@ class BrowserService:
         # loser would see a spurious profile_busy while the winner is
         # still constructing its backend). RLock, not Lock: a lease
         # provider or backend factory that re-enters handle() for the
-        # same profile on the same thread must not deadlock. Entries
-        # are bounded by the distinct profiles this service ever
-        # serves and are never removed (removal would race waiters).
-        self._creation_locks: dict[tuple[str, str], threading.RLock] = {}
+        # same profile on the same thread must not deadlock. The
+        # registry holds weak values only: a holder, waiter or
+        # re-entrant caller keeps a strong reference through its
+        # ``with`` frame, so an entry lives exactly while that lock
+        # instance can still be acquired and dies with the last
+        # reference instead of accumulating one entry per distinct
+        # profile ever served. Removal cannot race a waiter, because
+        # a waiter is itself a reference holder.
+        self._creation_locks: weakref.WeakValueDictionary[tuple[str, str], threading.RLock] = (
+            weakref.WeakValueDictionary()
+        )
         # In-flight create/close transitions per profile, counted
         # (re-entrant provider/factory paths nest). The state
         # projection answers unknown while a count is non-zero:

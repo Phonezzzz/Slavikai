@@ -2872,6 +2872,37 @@ delivery hub и normalize state (eviction публикует
 `ui.result_delivery` v14 остаётся partial: end-to-end replay по
 delivery ID из RunState и UI-потребители не доказаны.
 
+**Пятьдесят третий срез.** Bounded lock-реестры классом — записанный
+остаток bounded-класса вне `ui/` (#503 не в main). Run locks agent
+provider регистрировались сильно на всю жизнь процесса (одна запись
+на distinct principal/session scope: вытеснение гонялось бы с
+вызывающим, который может await до acquire), per-profile browser
+creation locks — так же (never removed, removal гонялся бы с
+waiter-ами). Probe на main: `lock_for` по 10000 distinct scope и
+`_creation_lock` по 10000 distinct profile с отбрасыванием ссылок
+удержали по 10001 записи в обоих реестрах при session/profile
+churn. Census класса: desktop `_run_tx_locks` уже refcounted с
+удалением на нуле, agent creation locks — фиксированный stripe
+pool; остались ровно эти два реестра. Теперь оба держат weak
+values (`WeakValueDictionary`): holder и waiter неизбежно держат
+strong reference через локальную переменную / frame `async with` и
+`with`, через который acquire и release, поэтому запись живёт
+ровно пока этот экземпляр lock ещё можно acquire, идентичность
+переживает await до acquire, waiter разделяет экземпляр holder-а,
+re-entrant browser creation остаётся на том же RLock; idle lock
+без ссылок умирает вместе с записью, и следующий вызывающий
+получает новый незалоченный lock. Реестры ограничены lock-ами, на
+которые реально есть ссылки, а не всеми scope/profile за жизнь
+процесса; lock, ссылку на который вызывающий держит вечно, живёт
+вечно — это его ссылка, не реестр. Возобновлён с сохранённого
+состояния по разрешению Owner 2026-12-22 (66/#646 и 78/#638 уже
+смержены, запись честно перенумерована). Claim
+`identity.principal_isolation` v40->v41 остаётся partial. Честный
+остаток: provider instances срез 81 ещё в работе, UI-срезы после
+merge #503, судьба shim (TD), внешний остаток полного
+восстановления, broker без OS FS-границы, T11 acceptance не
+заявляется.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

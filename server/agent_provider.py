@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -76,7 +77,13 @@ class ScopedAgentProvider[T]:
             raise ValueError("retirement_timeout_seconds must be positive")
         self._factory = factory
         self._agents: dict[AgentScope, _AgentEntry[T]] = {}
-        self._locks: dict[AgentScope, asyncio.Lock] = {}
+        # Weak values: a run lock lives exactly as long as some
+        # caller holds a reference to it (see lock_for), so the
+        # registry is bounded by locks actually in use, not by
+        # every scope ever seen.
+        self._locks: weakref.WeakValueDictionary[AgentScope, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._creation_locks: tuple[asyncio.Lock, ...] = tuple(
             asyncio.Lock() for _ in range(AGENT_CREATION_LOCK_STRIPES)
         )
@@ -173,10 +180,16 @@ class ScopedAgentProvider[T]:
 
     def lock_for(self, scope: AgentScope) -> asyncio.Lock:
         # Run locks are handed to callers that may await before
-        # acquiring, so evicting an idle one races a holder of the
-        # reference: two tasks could hold different locks for one
-        # scope. They stay registered for the process lifetime
-        # (one small lock per distinct scope ever seen).
+        # acquiring, so evicting an idle one from a strong registry
+        # would race a holder of the reference: two tasks could hold
+        # different locks for one scope. The registry therefore holds
+        # weak values only. A holder or waiter necessarily keeps a
+        # strong reference (the local variable / ``async with`` frame
+        # it will acquire and release through), so the entry lives
+        # exactly while that instance can still be acquired; once the
+        # last reference is dropped nobody can acquire it again and
+        # the entry dies with the lock. Session churn cannot grow
+        # the registry past the locks actually referenced.
         if self._shared_lock is not None:
             return self._shared_lock
         lock = self._locks.get(scope)
