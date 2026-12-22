@@ -8,9 +8,14 @@ from typing import Final, Literal
 from server.artifact_records import normalize_artifact
 from shared.models import JSONValue
 
-_REQUEST_FILENAME_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(?P<name>[A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,12})"
-)
+# Candidate filename tokens are scanned linearly, never matched
+# with a backtracking pattern over the whole text: the previous
+# ``[chars]+\.[ext]`` regex is quadratic on a long token without
+# a dot (measured 16k chars = 217 ms on chat input, which blocks
+# the event loop). A token longer than any plausible path is not
+# a filename marker.
+_FILENAME_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._/\\-]+")
+_MAX_FILENAME_TOKEN_CHARS: Final[int] = 512
 _CODE_FENCE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"```(?P<lang>[a-zA-Z0-9_-]*)(?P<sep>\n|\\n)(?P<code>.*?)```",
     re.DOTALL,
@@ -195,8 +200,10 @@ def _is_probable_named_file(candidate: str) -> bool:
 
 def _extract_named_file_markers(marker_chunk: str) -> list[str]:
     names: list[str] = []
-    for match in _REQUEST_FILENAME_PATTERN.finditer(marker_chunk):
-        raw_name = match.group("name")
+    for match in _FILENAME_TOKEN_PATTERN.finditer(marker_chunk):
+        raw_name = match.group(0)
+        if len(raw_name) > _MAX_FILENAME_TOKEN_CHARS:
+            continue
         if not _is_probable_named_file(raw_name):
             continue
         normalized = _normalize_candidate_file_name(raw_name)

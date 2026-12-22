@@ -30,7 +30,13 @@ Rules:
   secrets (emails, bearer/token/password assignments, JWTs) and
   absolute paths. That is a safety net for legacy call sites, not a
   guarantee: new Interaction call sites must keep messages static
-  and put facts in validated structured fields.
+  and put facts in validated structured fields. The message is
+  bounded (``MAX_LOG_MESSAGE_CHARS``): a legacy record carrying a
+  provider error body or a long opaque token must not produce an
+  unbounded log line or stall the logging call in the sanitizer --
+  the email pattern backtracks quadratically on a long token
+  without ``@``, so the bound is applied before any regex runs and
+  the pattern itself carries RFC-sized quantifier limits.
 - Exceptions contribute only ``exc_type`` (the class name); the
   exception message and traceback (which embed paths and argument
   values) are not serialized. ``log_event`` sanitizes at the record:
@@ -111,7 +117,15 @@ _CODE_FIELDS = ("component", "state", "reason_code")
 _ID_FIELDS = ("run_id", "session_id")
 ALLOWED_FIELDS = frozenset(_CODE_FIELDS + _ID_FIELDS)
 
-_EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Address/domain size limits double as backtracking bounds: with
+# unbounded quantifiers the email pattern is quadratic on a long
+# token that never reaches ``@`` (measured: 16k chars = 243 ms in
+# the formatter, 100k did not finish in 30 s).
+_EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]{1,320}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,63}")
+MAX_LOG_MESSAGE_CHARS = 2048
+MAX_LOG_LOGGER_CHARS = 128
+MAX_LOG_LEVEL_CHARS = 32
+_TRUNCATED_MARKER = " [truncated]"
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+\S+")
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization|cookie)\b"
@@ -127,7 +141,19 @@ _HOME_PATH_PATTERN = re.compile(r"(?<![\w.-])~/[^\s\"'`,;:)\]]*")
 
 
 def sanitize_message(message: str) -> str:
-    """Best-effort redaction of obvious secrets and paths in free text."""
+    """Best-effort redaction of obvious secrets and paths in free text.
+
+    Bounded before any regex runs: an overlong message is cut at
+    the last word boundary inside the cap (a single huge token --
+    exactly the shape that stalls the sanitizer and may itself be
+    a credential -- is dropped whole rather than partially
+    echoed) and marked ``[truncated]``.
+    """
+    truncated = len(message) > MAX_LOG_MESSAGE_CHARS
+    if truncated:
+        head = message[: MAX_LOG_MESSAGE_CHARS - len(_TRUNCATED_MARKER)]
+        cut = max(head.rfind(" "), head.rfind("\n"), head.rfind("\t"))
+        message = head[:cut] if cut > 0 else ""
     text = _JWT_PATTERN.sub("[redacted]", message)
     text = _BEARER_PATTERN.sub("Bearer [redacted]", text)
     text = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1=[redacted]", text)
@@ -135,6 +161,8 @@ def sanitize_message(message: str) -> str:
     text = _WINDOWS_PATH_PATTERN.sub("[path]", text)
     text = _UNIX_PATH_PATTERN.sub("[path]", text)
     text = _HOME_PATH_PATTERN.sub("[path]", text)
+    if truncated:
+        text = f"{text}{_TRUNCATED_MARKER}" if text else _TRUNCATED_MARKER.strip()
     return text
 
 
@@ -153,8 +181,8 @@ class StructuredLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, object] = {
             "ts": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
-            "level": record.levelname.lower(),
-            "logger": record.name,
+            "level": record.levelname[:MAX_LOG_LEVEL_CHARS].lower(),
+            "logger": record.name[:MAX_LOG_LOGGER_CHARS],
             "event": _validated_event(record),
             "message": sanitize_message(record.getMessage()),
         }
