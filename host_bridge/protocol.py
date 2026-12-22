@@ -410,6 +410,7 @@ REGISTERED_BRIDGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "window_mismatch",
         "window_not_focused",
         "window_not_found",
+        "write_capacity_exceeded",
         "write_excluded",
         "write_incomplete",
     }

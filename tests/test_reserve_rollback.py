@@ -150,9 +150,8 @@ def test_broker_inflight_rolls_back_when_request_thread_fails_to_start(
         server._handle_connection(broker_end)
     finally:
         worker_end.close()
-    state = server._connections[1]
-    assert state.closed is True
-    assert state.inflight == 0
+    # Slice 73: the settled closed state is pruned, not retained.
+    assert server._connections == {}
     # The barrier for a later connection settles immediately instead
     # of answering live_handles_busy until the broker restarts.
     server._wait_reconcile_barrier(conn_id=2)
