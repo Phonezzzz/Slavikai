@@ -122,9 +122,11 @@ def test_discovery_persistence_selection_and_completion(
         json: dict[str, object],
         headers: dict[str, str],
         timeout: int,
+        stream: bool,
         allow_redirects: bool,
         proxies: object = None,
     ) -> FakeResponse:
+        assert stream is True
         assert allow_redirects is False
         observed.append(("completion", url, headers["Authorization"]))
         assert json["model"] == "unknown/vendor.model:latest"

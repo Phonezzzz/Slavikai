@@ -25,7 +25,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from llm.strict_json import dumps_strict, loads_strict
+from llm.strict_json import dumps_strict, loads_strict, read_bounded_response_body
 from shared.models import JSONValue
 
 ISSUER = "https://auth.openai.com"
@@ -222,13 +222,22 @@ def _request(
         with requests.Session() as session:
             session.trust_env = False
             response = session.request(
-                method, url, timeout=(4, 8), allow_redirects=False, data=data, headers=headers
+                method,
+                url,
+                timeout=(4, 8),
+                allow_redirects=False,
+                data=data,
+                headers=headers,
+                stream=True,
             )
             if response.status_code == 200:
-                return {} if empty else _loads_object(response.content)
+                if empty:
+                    response.close()
+                    return {}
+                return _loads_object(read_bounded_response_body(response))
             body_shape = "unknown"
             try:
-                body = _loads_object(response.content)
+                body = _loads_object(read_bounded_response_body(response))
                 error = body.get("error")
                 if isinstance(error, dict):
                     body_shape = "structured"
@@ -252,6 +261,7 @@ def _request(
             )
             failure.upstream_status = response.status_code
             failure.body_shape = body_shape
+            response.close()
             raise failure
     except requests.ConnectionError:
         raise ChatGPTPlanError(

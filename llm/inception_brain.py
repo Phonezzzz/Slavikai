@@ -150,6 +150,7 @@ class InceptionBrain(Brain):
                 json=payload,
                 headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
+                stream=True,
                 allow_redirects=False,
             ),
             provider="inception",

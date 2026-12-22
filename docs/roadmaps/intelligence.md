@@ -767,6 +767,23 @@ Slice 126 (2026-12-22): транспортная граница одной ст�
 `StreamLineTooLong` при накоплении, адаптер отображает его в
 `stream_limit_exceeded`, ChatGPT plan — в protocol error; молчаливой
 обрезки нет. Claims не повышены, AC-15 открыт за Owner.
+Slice 127 (2026-12-22): граница sync (непотокового) тела ответа тем же
+классом — остаток Slice 124–126: поток ограничен, но sync-ответы
+материализовались без предела (requests brains с `stream=False`
+скачивали тело целиком до классификации статуса/retry, включая
+error body на каждой попытке 429; embeddings читали `response.text`
+целиком; `provider_http._post` — `upstream.read()` без границы;
+ChatGPT plan `_request` — `response.content` целиком; probe на базе:
+70 MiB sync-тело принято). Теперь sync-сайты постят с `stream=True`,
+классификация статуса/retry предшествует чтению тела (error response
+закрывается без скачивания), тело материализуется чанками под
+`MAX_PROVIDER_RESPONSE_BYTES` (64 MiB, вровень с суммарной границей
+потока) в `read_bounded_response_body`/`response_json_strict`,
+embeddings error body ограничен без маскировки статуса,
+`_post` читает bounded `readexactly`, ChatGPT plan — bounded read с
+сохранением классификации статуса. Превышение — терминальный
+`ResponseBodyTooLarge` без повтора и молчаливой обрезки. Claims не
+повышены, AC-15 открыт за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

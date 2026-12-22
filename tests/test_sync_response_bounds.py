@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import pytest
+import requests
+
+import llm.strict_json as strict_json
+from llm.deepseek_brain import DeepSeekBrain
+from llm.retry import RetryPolicy, request_with_retry
+from llm.strict_json import (
+    ResponseBodyTooLarge,
+    read_bounded_response_body,
+    response_json_strict,
+)
+from llm.types import ModelConfig
+from shared.models import LLMMessage
+
+
+class StreamingResponse(requests.Response):
+    """Sync response whose body is not yet downloaded (stream=True)."""
+
+    def __init__(self, chunks: list[bytes], status_code: int = 200) -> None:
+        super().__init__()
+        self.status_code = status_code
+        self._content = False
+        self.raw = object()  # a real stream=True response has a raw stream
+        self._chunks = chunks
+        self.consumed = 0
+        self.closed = False
+
+    def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201, ARG002
+        for chunk in self._chunks:
+            self.consumed += len(chunk)
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_streamed_body_over_limit_rejected_early_and_closed() -> None:
+    response = StreamingResponse([b"x" * 100] * 100)
+    with pytest.raises(ResponseBodyTooLarge):
+        read_bounded_response_body(response, limit=250)
+    assert response.closed
+    # Accumulation stops at the bound, not after the whole body.
+    assert response.consumed <= 300
+
+
+def test_streamed_body_within_limit_materializes_and_parses() -> None:
+    response = StreamingResponse([b'{"content": ', b'"hi"}'])
+    assert response_json_strict(response) == {"content": "hi"}
+    assert response._content == b'{"content": "hi"}'
+
+
+def test_materialized_body_over_limit_rejected() -> None:
+    response = requests.Response()
+    response._content = b'{"content": "' + b"x" * 1000 + b'"}'
+    with pytest.raises(ResponseBodyTooLarge):
+        read_bounded_response_body(response, limit=100)
+
+
+def test_oversize_error_carries_no_body_content() -> None:
+    response = StreamingResponse([b'{"secret_field": "' + b"x" * 1000 + b'"}'])
+    with pytest.raises(ResponseBodyTooLarge) as exc_info:
+        read_bounded_response_body(response, limit=100)
+    assert "secret_field" not in str(exc_info.value)
+
+
+def test_deepseek_sync_posts_streaming_and_rejects_oversize(monkeypatch) -> None:
+    monkeypatch.setattr(strict_json, "MAX_PROVIDER_RESPONSE_BYTES", 1024)
+    seen: dict[str, object] = {}
+
+    def fake_post(url, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        del url
+        seen.update(kwargs)
+        return StreamingResponse(
+            [b'{"choices": [{"message": {"content": "'] + [b"x" * 512] * 10 + [b'"}}]}']
+        )
+
+    monkeypatch.setattr("llm.deepseek_brain.requests.post", fake_post)
+    brain = DeepSeekBrain(
+        api_key="test-key",
+        default_config=ModelConfig(provider="deepseek", model="test-model"),
+    )
+    with pytest.raises(ResponseBodyTooLarge):
+        brain.generate([LLMMessage(role="user", content="ping")])
+    assert seen["stream"] is True
+
+
+def test_retry_admission_refusal_does_not_download_error_body() -> None:
+    refused = StreamingResponse([b"x" * 100000], status_code=429)
+    ok = requests.Response()
+    ok.status_code = 200
+    ok._content = b'{"content": "hi"}'
+    responses = iter([refused, ok])
+
+    result = request_with_retry(
+        lambda: next(responses),
+        provider="deepseek",
+        policy=RetryPolicy(base_delay_seconds=0.0),
+    )
+
+    assert result is ok
+    assert refused.consumed == 0
+    assert refused.closed
+
+
+def test_synthetic_redirect_response_reaches_json_fallback_not_attribute_error() -> None:
+    # provider_http metadata response: _content is False, raw is None.
+    response = requests.Response()
+    response.status_code = 302
+    assert read_bounded_response_body(response) == b""
+    with pytest.raises(ValueError):
+        response_json_strict(response)
+
+
+def test_chatgpt_plan_redirect_error_stays_typed() -> None:
+    from llm.chatgpt_plan_brain import _http_error
+
+    response = requests.Response()
+    response.status_code = 302
+    failure = _http_error(response)
+    assert failure.upstream_status == 302
+    assert failure.body_shape == "unknown"
+
+
+def test_whitespace_body_is_malformed_not_json_fallback() -> None:
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"   "
+    with pytest.raises(ValueError):
+        response_json_strict(response)
+
+
+def test_stream_read_failure_closes_response() -> None:
+    class BrokenResponse(StreamingResponse):
+        def iter_content(self, chunk_size: int = 65536):  # noqa: ANN201, ARG002
+            yield b'{"partial"'
+            raise ConnectionError("connection dropped mid-body")
+
+    response = BrokenResponse([])
+    with pytest.raises(ConnectionError):
+        read_bounded_response_body(response)
+    assert response.closed

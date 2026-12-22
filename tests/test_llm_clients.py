@@ -53,7 +53,7 @@ def _mock_stream_response(lines: list[str]):
 def test_openrouter_generate(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -339,7 +339,7 @@ def test_openrouter_without_key_raises(monkeypatch) -> None:
 def test_xai_generate(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -365,7 +365,7 @@ def test_xai_generate(monkeypatch) -> None:
 def test_xai_generate_web_search_uses_responses_api(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -410,7 +410,7 @@ def test_xai_generate_web_search_uses_responses_api(monkeypatch) -> None:
 
 
 def test_xai_web_search_accepts_output_tool_call_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -434,7 +434,7 @@ def test_xai_web_search_accepts_output_tool_call_evidence(monkeypatch) -> None:
 
 
 def test_xai_web_search_accepts_action_sources_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -465,7 +465,7 @@ def test_xai_web_search_accepts_action_sources_evidence(monkeypatch) -> None:
 
 
 def test_xai_web_search_accepts_output_annotations_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -501,7 +501,7 @@ def test_xai_web_search_accepts_output_annotations_evidence(monkeypatch) -> None
 
 
 def test_xai_web_search_accepts_server_side_usage_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -524,7 +524,7 @@ def test_xai_web_search_accepts_server_side_usage_evidence(monkeypatch) -> None:
 def test_xai_web_search_substring_names_are_not_evidence(monkeypatch) -> None:
     # A name merely containing the substring (not_web_search,
     # web_search_disabled) is not evidence the search executed.
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -564,7 +564,7 @@ def test_xai_web_search_substring_names_are_not_evidence(monkeypatch) -> None:
     ],
 )
 def test_xai_web_search_list_and_dict_usage_evidence(monkeypatch, usage) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout, allow_redirects
         return _mock_response({"output_text": "answer", "server_side_tool_usage": usage})
 
@@ -593,7 +593,7 @@ def test_xai_web_search_list_and_dict_usage_evidence(monkeypatch, usage) -> None
     ],
 )
 def test_xai_web_search_empty_usage_is_not_evidence(monkeypatch, usage) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout, allow_redirects
         return _mock_response({"output_text": "answer", "server_side_tool_usage": usage})
 
@@ -609,7 +609,7 @@ def test_xai_web_search_empty_usage_is_not_evidence(monkeypatch, usage) -> None:
 
 
 def test_xai_web_search_without_evidence_marks_not_executed(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         del url, json, headers, timeout
         return _mock_response({"output_text": "plain answer"})
 
@@ -628,7 +628,7 @@ def test_xai_web_search_without_evidence_marks_not_executed(monkeypatch) -> None
 def test_xai_stream_web_search_uses_responses_api(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         calls["url"] = url
         calls["json"] = json
         del headers, timeout
@@ -660,7 +660,7 @@ def test_xai_without_key_raises(monkeypatch) -> None:
 def test_inception_generate_uses_reasoning_defaults(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout, allow_redirects):
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001, ARG001
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers

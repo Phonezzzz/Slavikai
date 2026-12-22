@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 import numpy as np
 import requests
 
-from llm.strict_json import dumps_strict, loads_strict, response_json_strict
+from llm.strict_json import (
+    ResponseBodyTooLarge,
+    dumps_strict,
+    loads_strict,
+    read_bounded_response_body,
+    response_json_strict,
+)
 from shared.models import JSONValue, VectorSearchResult
 from shared.sqlite import ThreadLocalSQLiteConnection
 
@@ -471,14 +477,24 @@ class VectorIndex:
                 },
                 json={"model": self.openai_model, "input": texts},
                 timeout=self.openai_timeout_seconds,
+                stream=True,
             )
         except requests.RequestException as exc:
             raise RuntimeError(f"OpenAI embeddings request failed: {exc}") from exc
 
         if response.status_code >= 400:
-            message = response.text.strip() or f"HTTP {response.status_code}"
+            # Error body is bounded like the success body; an oversize
+            # error body must not mask the HTTP status itself.
             try:
-                payload = response_json_strict(response)
+                error_body = read_bounded_response_body(response)
+            except ResponseBodyTooLarge:
+                error_body = b""
+            message = (
+                error_body.decode("utf-8", errors="replace").strip()
+                or f"HTTP {response.status_code}"
+            )
+            try:
+                payload = loads_strict(error_body) if error_body.strip() else None
             except Exception:  # noqa: BLE001
                 payload = None
             if isinstance(payload, dict):
@@ -488,7 +504,7 @@ class VectorIndex:
                     if isinstance(details, str) and details.strip():
                         message = details.strip()
             raise RuntimeError(
-                f"OpenAI embeddings request failed ({response.status_code}): {message}"
+                f"OpenAI embeddings request failed ({response.status_code}): {message[:500]}"
             )
 
         try:

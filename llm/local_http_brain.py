@@ -233,6 +233,7 @@ class LocalHttpBrain(Brain):
                 # Built per attempt: handle re-gates before each retry.
                 headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
+                stream=True,
                 allow_redirects=False,
                 proxies=proxies,
             )

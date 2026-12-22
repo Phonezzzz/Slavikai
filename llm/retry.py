@@ -406,8 +406,16 @@ def request_with_retry(
 ) -> requests.Response:
     def checked_request() -> requests.Response:
         response = operation()
-        response.raise_for_status()
-        reject_redirect(response)
+        try:
+            # Status classification precedes any body read: sync
+            # callers post with stream=True, so an admission refusal
+            # (425/429) is retried without downloading a possibly
+            # huge error body on every attempt.
+            response.raise_for_status()
+            reject_redirect(response)
+        except requests.HTTPError:
+            response.close()
+            raise
         return response
 
     return (policy or RetryPolicy()).run(

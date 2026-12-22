@@ -23,6 +23,12 @@ class FakeHttpResponse:
             await self._read()
         return json.dumps(self.payload).encode()
 
+    async def readexactly(self, n):
+        body = await self.read()
+        if len(body) >= n:
+            return body[:n]
+        raise asyncio.IncompleteReadError(body, n)
+
     def iter_any(self):
         return self._lines()
 

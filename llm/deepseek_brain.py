@@ -215,6 +215,7 @@ class DeepSeekBrain(Brain):
                 json=payload,
                 headers=self._build_headers(),
                 timeout=DEFAULT_TIMEOUT,
+                stream=True,
                 allow_redirects=False,
             ),
             provider="deepseek",

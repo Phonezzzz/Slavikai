@@ -10,6 +10,20 @@ from typing import Any
 # nesting escapes typed error paths as RecursionError.
 MAX_JSON_DEPTH = 100
 
+# Bound on a whole sync (non-stream) provider response body, aligned
+# with the streaming total cap (llm.stream_model.MAX_STREAM_TOTAL_CHARS):
+# a legitimate sync answer carries at most the bounded text/tool
+# payload plus usage, while an endless or huge body from a provider
+# or custom endpoint must not grow agent memory before any parse
+# boundary can fire. Oversize is a terminal typed error, never a
+# silent truncation that would fabricate a result.
+MAX_PROVIDER_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+class ResponseBodyTooLarge(ValueError):
+    """Sync provider response body exceeded the accumulation bound."""
+
+
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
@@ -137,19 +151,94 @@ def loads_strict(
         raise json.JSONDecodeError("invalid JSON value", "", 0) from None
 
 
+def read_bounded_response_body(response: Any, *, limit: int | None = None) -> bytes:
+    """Materialize a sync response body under an accumulation bound.
+
+    A not-yet-downloaded body (``stream=True``, ``_content is False``)
+    is read in chunks and rejected as soon as it exceeds ``limit``,
+    closing the response instead of downloading it whole; an
+    already-materialized body is size-checked before parsing. The
+    error carries no body content. Response-like objects without a
+    raw body return ``b""`` so callers keep their ``json()`` fallback.
+    """
+    if limit is None:
+        limit = MAX_PROVIDER_RESPONSE_BYTES
+    raw = getattr(response, "_content", None)
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > limit:
+            raise ResponseBodyTooLarge("provider response body too large")
+        return bytes(raw)
+    if isinstance(raw, str):
+        body = raw.encode("utf-8", errors="replace")
+        if len(body) > limit:
+            raise ResponseBodyTooLarge("provider response body too large")
+        return body
+    iter_content = getattr(response, "iter_content", None)
+    # A synthetic response (provider_http metadata, raw is None) claims
+    # an undownloaded body but has no stream behind it; reading it
+    # would crash inside requests instead of reaching the json()
+    # fallback. Only a real raw stream is read chunk by chunk.
+    has_raw_stream = not (hasattr(response, "raw") and response.raw is None)
+    if raw is False and callable(iter_content) and has_raw_stream:
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            for chunk in iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                data = (
+                    chunk.encode("utf-8", errors="replace")
+                    if isinstance(chunk, str)
+                    else bytes(chunk)
+                )
+                total += len(data)
+                if total > limit:
+                    raise ResponseBodyTooLarge("provider response body too large")
+                chunks.append(data)
+        except BaseException:
+            # Oversize or a transport/decode failure mid-body: release
+            # the connection instead of leaving it to GC/timeout.
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        body = b"".join(chunks)
+        try:
+            response._content = body
+        except AttributeError:
+            pass
+        return body
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        if len(content) > limit:
+            raise ResponseBodyTooLarge("provider response body too large")
+        return bytes(content)
+    if isinstance(content, str):
+        body = content.encode("utf-8", errors="replace")
+        if len(body) > limit:
+            raise ResponseBodyTooLarge("provider response body too large")
+        return body
+    return b""
+
+
 def response_json_strict(response: Any) -> Any:
     """Strict-parse a provider HTTP response body.
 
-    Production responses carry the raw body in ``content``; parse that so
-    duplicate keys are visible. Response-like objects without a raw body
-    (test doubles returning an already-parsed dict, where duplicates
-    cannot be represented) fall back to their ``json()``.
+    Production responses carry the raw body; parse that so duplicate
+    keys are visible, materializing a streamed body under
+    ``MAX_PROVIDER_RESPONSE_BYTES``. Response-like objects without a
+    raw body (test doubles returning an already-parsed dict, where
+    duplicates cannot be represented) fall back to their ``json()``.
     """
-    content = getattr(response, "content", None)
-    if isinstance(content, (bytes, bytearray)) and content:
-        return loads_strict(bytes(content))
-    if isinstance(content, str) and content.strip():
-        return loads_strict(content)
+    body = read_bounded_response_body(response)
+    if body:
+        # A whitespace-only body is a malformed payload, not an absent
+        # one: strict-parse it (and fail) instead of fabricating a
+        # result from json() on an empty body.
+        return loads_strict(body)
     return response.json()
 
 

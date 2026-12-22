@@ -16,6 +16,7 @@ from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 from llm.cancellation import GenerationCancelled, bind_cancellation_resource, cancellation_requested
 from llm.retry import ProviderRequestError, RetryPolicy
 from llm.stream_model import MAX_STREAM_LINE_CHARS, StreamLineTooLong
+from llm.strict_json import MAX_PROVIDER_RESPONSE_BYTES, ResponseBodyTooLarge
 from shared.models import JSONValue
 
 
@@ -184,6 +185,10 @@ async def _bounded_error_body(response: aiohttp.ClientResponse) -> bytes:
 
 def _response_metadata(upstream: aiohttp.ClientResponse, url: str) -> requests.Response:
     response = requests.Response()
+    # No raw stream behind this synthetic response: an explicit empty
+    # body until the caller assigns the bounded error/success body,
+    # so a redirect/error read cannot crash inside requests.
+    response._content = b""
     response.status_code = upstream.status
     response.headers.update(upstream.headers)
     response.url = url
@@ -195,8 +200,16 @@ async def _post(
 ) -> requests.Response:
     async with _open_post(url, headers, payload, timeout) as upstream:
         response = _response_metadata(upstream, url)
-        response._content = await upstream.read()
-        return response
+        # Bounded materialization: upstream.read() would accumulate a
+        # huge/endless sync body whole before any parse boundary.
+        # readexactly(limit + 1) succeeding proves oversize; the
+        # incomplete-read partial is the complete body within bound.
+        try:
+            await upstream.content.readexactly(MAX_PROVIDER_RESPONSE_BYTES + 1)
+        except asyncio.IncompleteReadError as exc:
+            response._content = exc.partial
+            return response
+        raise ResponseBodyTooLarge("provider response body too large")
 
 
 async def _stream_post(
