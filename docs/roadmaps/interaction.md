@@ -3101,7 +3101,14 @@ restore) по точному producer-контракту: core booleans
 attempted/settled/unconfirmed только exact bool и никогда не
 изобретаются (present-but-unreadable факт читается unknown,
 never settled; unconfirmed warning не теряется), id cap 256
-(зеркало stop/message id), code cap 128, desktop только
+(зеркало stop/message id; oversize plan/task id, который
+producer длиной не ограничивает, представляется
+domain-separated SHA-256 полного текста по паттерну
+idempotency-key, иначе факт отвязался бы от исполнения и
+следующая same-plan запись или restore сбросили бы
+предупреждение — привязка остаётся точной, literal id в форме
+хеша перехешируется и чужую идентичность не подделывает),
+code cap 128, desktop только
 stopped/unconfirmed, workspace-process block whitelist с
 зеркалами Execution STOP (target 64, evidence 512, records
 256, updated_at 64); oversize optional-поле или коллекция не

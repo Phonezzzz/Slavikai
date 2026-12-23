@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -393,5 +394,98 @@ def test_import_and_restore_bound_legacy_facts() -> None:
         workflow = await restored_hub.get_session_workflow("s1")
         assert workflow["run_stop"] == expected_run_stop
         assert workflow["plan_cancel"] == expected_plan_cancel
+
+    asyncio.run(run())
+
+
+def test_oversize_plan_task_ids_keep_exact_binding() -> None:
+    """Plan/task ids are not length-bounded by their producer, so
+    dropping an oversize id would unbind the fact and the next
+    same-plan workflow write (or restore) would drop the
+    unconfirmed warning. The bounded representation must keep
+    exact binding: same execution keeps and settles the fact, a
+    different execution sharing the id prefix does not, and a
+    literal id spelled like the hashed form cannot forge it."""
+
+    async def run() -> None:
+        long_plan = "plan-" + "p" * 5000
+        long_task = "task-" + "t" * 5000
+        plan = {"plan_id": long_plan, "status": "running"}
+        task = {
+            "task_id": long_task,
+            "plan_id": long_plan,
+            "plan_hash": "hash-1",
+            "status": "running",
+        }
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        session_id = await hub.create_session(OWNER)
+        await hub.set_session_workflow(
+            session_id, mode="plan", active_plan=dict(plan), active_task=dict(task)
+        )
+        assert await hub.record_plan_cancel(
+            session_id,
+            principal_id=OWNER,
+            plan_cancel=_plan_cancel(plan_id=long_plan, task_id=long_task),
+        )
+        workflow = await hub.get_session_workflow(session_id)
+        fact = workflow["plan_cancel"]
+        assert isinstance(fact, dict)
+        assert fact["unconfirmed"] is True
+        assert isinstance(fact["plan_id"], str)
+        assert len(fact["plan_id"]) <= MAX_SETTLEMENT_ID_CHARS
+        assert fact["plan_id"] != long_plan
+        # A same-plan workflow write keeps the warning.
+        await hub.set_session_workflow(session_id, mode="plan")
+        workflow = await hub.get_session_workflow(session_id)
+        assert workflow["plan_cancel"] == fact
+        # Terminal publication of the same execution settles it.
+        await hub.set_session_workflow(
+            session_id,
+            active_plan={**plan, "status": "completed"},
+            active_task={**task, "status": "completed"},
+        )
+        workflow = await hub.get_session_workflow(session_id)
+        settled = workflow["plan_cancel"]
+        assert isinstance(settled, dict)
+        assert settled["settled"] is True
+        assert settled["unconfirmed"] is False
+
+        # A different oversize plan sharing the prefix does not
+        # inherit the fact on import/restore.
+        other_plan = {**plan, "plan_id": long_plan + "-other"}
+        persisted = _persisted(None, _plan_cancel(plan_id=long_plan, task_id=long_task))
+        persisted = replace(
+            persisted,
+            active_plan=other_plan,
+            active_task={**task, "plan_id": long_plan + "-other"},
+        )
+        storage = InMemoryUISessionStorage()
+        storage.save_session(persisted)
+        restored = UIHub(storage=storage)
+        assert (await restored.get_session_workflow("s1"))["plan_cancel"] is None
+        # The same execution restores with the warning intact.
+        persisted = replace(persisted, active_plan=dict(plan), active_task=dict(task))
+        storage = InMemoryUISessionStorage()
+        storage.save_session(persisted)
+        restored = UIHub(storage=storage)
+        restored_fact = (await restored.get_session_workflow("s1"))["plan_cancel"]
+        assert isinstance(restored_fact, dict)
+        assert restored_fact["unconfirmed"] is True
+        assert restored_fact["plan_id"] == fact["plan_id"]
+
+        # A literal plan id spelled like the hashed form is a
+        # different identity from the long id it imitates.
+        forged_plan = {"plan_id": fact["plan_id"], "status": "running"}
+        forged_task = {
+            "task_id": "task-1",
+            "plan_id": fact["plan_id"],
+            "plan_hash": "hash-1",
+            "status": "running",
+        }
+        persisted = replace(persisted, active_plan=forged_plan, active_task=forged_task)
+        storage = InMemoryUISessionStorage()
+        storage.save_session(persisted)
+        restored = UIHub(storage=storage)
+        assert (await restored.get_session_workflow("s1"))["plan_cancel"] is None
 
     asyncio.run(run())

@@ -1010,6 +1010,57 @@ def _copy_plan_cancel(
     return deepcopy(plan_cancel) if plan_cancel is not None else None
 
 
+def _bounded_settlement_id(value: str) -> str:
+    """Exact bounded identity for a plan/task id a fact binds to.
+
+    Plan/task ids are not length-bounded by their producer
+    (normalize_plan_payload accepts any non-empty string), so a
+    cap that simply dropped an oversize id would unbind the
+    fact: the next same-plan workflow write -- and restore --
+    would drop the unconfirmed warning for an execution that may
+    still be running. Short ids keep their literal form; a
+    longer id is represented by the domain-separated SHA-256 of
+    its full text (the idempotency-key pattern), and a literal
+    id spelled like that hashed form is rehashed under its own
+    domain so it cannot forge a long id's identity. Comparisons
+    against the workflow's raw ids go through the same function
+    (_plan_cancel_id_matches), so binding stays exact.
+    """
+    if len(value) > MAX_SETTLEMENT_ID_CHARS:
+        digest = hashlib.sha256(
+            b"slavikai-settlement-long-id\x00" + value.encode("utf-8")
+        ).hexdigest()
+        return f"sha256:{digest}"
+    if (
+        len(value) == 71
+        and value.startswith("sha256:")
+        and all(char in "0123456789abcdef" for char in value[7:])
+    ):
+        digest = hashlib.sha256(
+            b"slavikai-settlement-literal-id\x00" + value.encode("utf-8")
+        ).hexdigest()
+        return f"sha256:{digest}"
+    return value
+
+
+def _settlement_binding_id(fact: dict[str, JSONValue], key: str, value: object) -> None:
+    if value is _UNSET:
+        return
+    if value is None:
+        fact[key] = None
+    elif isinstance(value, str):
+        fact[key] = _bounded_settlement_id(value)
+
+
+def _plan_cancel_id_matches(fact_value: object, workflow_value: str | None) -> bool:
+    """True iff the fact's bounded id names this workflow id."""
+    return (
+        isinstance(fact_value, str)
+        and workflow_value is not None
+        and fact_value == _bounded_settlement_id(workflow_value)
+    )
+
+
 def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
     """Bound one plan-cancel settlement fact to the producer contract.
 
@@ -1017,11 +1068,10 @@ def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
     as before. The fact keeps exactly attempted/settled/
     unconfirmed (exact bools only, never defaulted -- an
     unreadable fact reads unknown, never settled), the plan/task
-    ids it names and its reason code, each at its bound; unknown
-    keys and oversize values are not recorded, never truncated.
-    An oversize plan/task id is dropped to absent rather than
-    refusing the fact, so the unconfirmed warning survives even
-    when the execution it names cannot be bound within the cap.
+    ids it names (exact bounded identity, see
+    _bounded_settlement_id) and its reason code at its bound;
+    unknown keys and oversize values are not recorded, never
+    truncated.
     """
     if not isinstance(value, dict):
         return None
@@ -1029,12 +1079,8 @@ def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
     _settlement_bool(fact, "attempted", value.get("attempted"))
     _settlement_bool(fact, "settled", value.get("settled"))
     _settlement_bool(fact, "unconfirmed", value.get("unconfirmed"))
-    _settlement_text(
-        fact, "plan_id", value.get("plan_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
-    )
-    _settlement_text(
-        fact, "task_id", value.get("task_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
-    )
+    _settlement_binding_id(fact, "plan_id", value.get("plan_id", _UNSET))
+    _settlement_binding_id(fact, "task_id", value.get("task_id", _UNSET))
     _settlement_text(
         fact,
         "reason_code",
@@ -1162,10 +1208,14 @@ def _plan_cancel_reconciled(
     if plan_cancel is None or plan_cancel.get("unconfirmed") is not True:
         return plan_cancel
     plan_id, task_id = _workflow_plan_task_ids(plan, task)
-    if plan_cancel.get("plan_id") != plan_id:
+    if not _plan_cancel_id_matches(plan_cancel.get("plan_id"), plan_id):
         return plan_cancel
     fact_task_id = plan_cancel.get("task_id")
-    if fact_task_id is not None and task_id is not None and fact_task_id != task_id:
+    if (
+        fact_task_id is not None
+        and task_id is not None
+        and not _plan_cancel_id_matches(fact_task_id, task_id)
+    ):
         return plan_cancel
     plan_terminal = isinstance(plan, dict) and plan.get("status") in _PLAN_TERMINAL_STATUSES
     task_terminal = isinstance(task, dict) and task.get("status") in _PLAN_TERMINAL_STATUSES
@@ -1192,9 +1242,9 @@ def _plan_cancel_for_workflow(
     if plan_cancel is None:
         return None
     plan_id, task_id = _workflow_plan_task_ids(plan, task)
-    if plan_cancel.get("plan_id") != plan_id:
+    if not _plan_cancel_id_matches(plan_cancel.get("plan_id"), plan_id):
         return None
-    if task_id is not None and plan_cancel.get("task_id") != task_id:
+    if task_id is not None and not _plan_cancel_id_matches(plan_cancel.get("task_id"), task_id):
         return None
     return _plan_cancel_reconciled(plan_cancel, plan, task)
 
