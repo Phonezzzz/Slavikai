@@ -3119,9 +3119,12 @@ security read. Теперь cap 64 записи и 128 символов ключ
 hub set/CAS-merge/commit, import, restore, snapshot, export,
 transfer-export, storage clone/split/encode/decode; oversize-ключ
 не записывается без truncate, `safe_mode` по-прежнему вырезается
-(policy владеет им), сверх entry-cap сначала сохраняются
-False-записи — выпадение ограничения молча включило бы инструмент
-обратно, выпадение True-override лишь возвращает default.
+(policy владеет им), сверх entry-cap записи выживают по тирам
+известные False → неизвестные False → известные True →
+неизвестные True (Codex P2: 64 неизвестных False не вытесняют
+`fs: False`) — выпадение известного ограничения молча включило
+бы инструмент обратно, выпадение True-override лишь возвращает
+default; whitelist CAS и тиры делят один `KNOWN_TOOLS_STATE_KEYS`.
 Сравнение security-revision судит bounded-to-bounded: сохранение,
 только сбрасывающее over-bound legacy записи, не требует новой
 ревизии. Глобальный tools_state bounded по построению

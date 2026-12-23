@@ -128,3 +128,33 @@ def test_transfer_export_serializes_bounded_tools_state() -> None:
         normalize_auto_state_fn=lambda _v: None,
     )
     _assert_bounded(payload["tools_state"])  # type: ignore[arg-type]
+
+
+def test_unknown_false_entries_never_crowd_out_known_restriction() -> None:
+    # Codex P2 on the first head: 64 unknown False entries before
+    # fs=False must not drop the live restriction, on restore or
+    # when the restriction is then set through the CAS.
+    crowd = {f"u{i}": False for i in range(MAX_TOOLS_STATE_ENTRIES)}
+    crowd["fs"] = False
+    bounded = bounded_tools_state(dict(crowd))
+    assert bounded is not None
+    assert bounded["fs"] is False
+    assert len(bounded) == MAX_TOOLS_STATE_ENTRIES
+
+    async def run() -> None:
+        storage = InMemoryUISessionStorage()
+        storage.save_session(_persisted({f"u{i}": False for i in range(MAX_TOOLS_STATE_ENTRIES)}))
+        hub = UIHub(storage=storage)
+        snapshot = await hub.get_session_security_snapshot("s1", principal_id=OWNER)
+        assert snapshot is not None
+        updated = await hub.compare_and_set_session_security(
+            "s1",
+            principal_id=OWNER,
+            expected_revision=snapshot.revision,
+            tools_state={"fs": False},
+        )
+        assert updated.tools_state is not None
+        assert updated.tools_state["fs"] is False
+        assert updated.revision != snapshot.revision
+
+    asyncio.run(run())

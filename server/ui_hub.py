@@ -26,6 +26,7 @@ from server.artifact_records import (
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
+    KNOWN_TOOLS_STATE_KEYS,
     InMemoryUISessionStorage,
     PersistedFolder,
     PersistedSession,
@@ -2525,8 +2526,7 @@ class UIHub:
         if profile is not None and profile not in {"sandbox", "index", "yolo"}:
             raise ValueError("Invalid session policy")
         if tools_state is not None and any(
-            key not in {"fs", "shell", "web", "project", "img", "tts", "stt"}
-            or not isinstance(value, bool)
+            key not in KNOWN_TOOLS_STATE_KEYS or not isinstance(value, bool)
             for key, value in tools_state.items()
         ):
             raise ValueError("Invalid session tools")

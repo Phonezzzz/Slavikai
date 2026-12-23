@@ -132,11 +132,16 @@ _MESSAGE_COLUMN_ADD: tuple[tuple[str, str], ...] = (
 # growth (entry cap mirrors no registry -- the hub must not learn the
 # tool list -- key cap mirrors the computer-event tool cap). An
 # oversize key is not recorded, never truncated into a different
-# tool name. Past the entry cap, False entries win first: a dropped
-# restriction would silently re-enable a tool the owner disabled,
-# while a dropped True override only falls back to the default.
+# tool name. Past the entry cap, entries survive by tier -- known
+# False, unknown False, known True, unknown True: a dropped known
+# restriction would silently re-enable a tool the owner disabled
+# (64 unknown False entries must not crowd out fs=False), while a
+# dropped True override only falls back to the default. The known
+# set mirrors DEFAULT_TOOLS_STATE minus safe_mode and is the same
+# whitelist the hub CAS enforces, defined here so both share it.
 MAX_TOOLS_STATE_ENTRIES = 64
 MAX_TOOLS_STATE_KEY_CHARS = 128
+KNOWN_TOOLS_STATE_KEYS = frozenset({"fs", "shell", "web", "project", "img", "tts", "stt"})
 
 
 def bounded_tools_state(value: object) -> dict[str, bool] | None:
@@ -152,13 +157,17 @@ def bounded_tools_state(value: object) -> dict[str, bool] | None:
         and 0 < len(key) <= MAX_TOOLS_STATE_KEY_CHARS
     ]
     if len(entries) > MAX_TOOLS_STATE_ENTRIES:
-        kept = {
-            key
-            for key, _item in (
-                [entry for entry in entries if not entry[1]]
-                + [entry for entry in entries if entry[1]]
-            )[:MAX_TOOLS_STATE_ENTRIES]
-        }
+        tiers = (
+            [entry for entry in entries if entry[0] in KNOWN_TOOLS_STATE_KEYS and not entry[1]]
+            + [
+                entry
+                for entry in entries
+                if entry[0] not in KNOWN_TOOLS_STATE_KEYS and not entry[1]
+            ]
+            + [entry for entry in entries if entry[0] in KNOWN_TOOLS_STATE_KEYS and entry[1]]
+            + [entry for entry in entries if entry[0] not in KNOWN_TOOLS_STATE_KEYS and entry[1]]
+        )
+        kept = {key for key, _item in tiers[:MAX_TOOLS_STATE_ENTRIES]}
         entries = [entry for entry in entries if entry[0] in kept]
     return dict(entries) or None
 
