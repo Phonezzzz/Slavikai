@@ -3223,6 +3223,30 @@ UI-срезы после merge #503, судьба shim (TD), broker без OS
 FS-границы, T11 acceptance не заявляется. Claim
 `runtime.browser.session_service` v15->v16 остаётся implemented.
 
+**Срез 99.** Bounded+strict чтение ui_settings классом —
+bounded-остаток вне `ui/` (#503 не в main) и вне срезов
+88/91/92/96/97/98 (их нумерация и claim v20 не дублируются).
+Census: все config-загрузчики (api_keys, model_store,
+tools/shell/memory/http_server, ui_embeddings) читают свои файлы
+bounded (`MAX_JSON_FILE_BYTES` 4MiB) + `loads_strict`, писатель
+`write_private_json` ограничен тем же bound, а серверный
+`_load_ui_settings_blob` был единственным читателем того же
+`ui_settings.json` без bound и с plain `json.loads`; legacy
+web-search key в том же модуле читался `read_text` без bound на
+каждый resolve. Probe на main `fcf4d702`: значение в 50M символов
+загрузилось целиком, duplicate `policy_profile` дал last-wins
+strict→permissive, `NaN` принят. Теперь зеркало config-паттерна:
+`read_bounded_text_file` (utf-8-sig) + `loads_strict` с duplicate
+prefix; oversize/duplicate/non-finite деградирует в те же `{}`
+defaults, что и битый файл, без truncate конфига; legacy key
+bounded 64KiB, oversize/undecodable — fail-closed `None` без
+truncate credential и без проброса `UnicodeDecodeError`. Честный
+остаток: `core/desktop_policy.py` store читается после stat-bound
+(TOCTOU-окно, чужой файл вне среза), UI-срезы после merge #503,
+судьба shim (TD), broker без OS FS-границы, T11 acceptance не
+заявляется. Claim `ui.result_delivery` остаётся v19 partial: v20
+не заявляется, она за срезом 91.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

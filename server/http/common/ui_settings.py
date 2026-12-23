@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import difflib
-import json
 import os
 import re
 import uuid
@@ -33,6 +32,7 @@ from config.ui_embeddings_settings import (
 )
 from llm.local_http_brain import DEFAULT_LOCAL_ENDPOINT
 from llm.provider_http import is_loopback_url, proxies_for_provider_url
+from llm.strict_json import loads_strict, read_bounded_text_file
 from llm.types import (
     CUSTOM_PROVIDER_ID_PATTERN,
     ModelConfig,
@@ -83,6 +83,7 @@ STT_LEGACY_API_KEY_ENV: Final[str] = "STT_API_KEY"
 WEB_SEARCH_LEGACY_API_KEY_PATH: Final[Path] = (
     Path(__file__).resolve().parents[3] / "config" / "web_search_api_key.txt"
 )
+_MAX_LEGACY_API_KEY_BYTES: Final[int] = 64 * 1024
 XAI_MODELS_ENDPOINT: Final[str] = "https://api.x.ai/v1/models"
 OPENROUTER_MODELS_ENDPOINT: Final[str] = "https://openrouter.ai/api/v1/models"
 DEEPSEEK_MODELS_ENDPOINT: Final[str] = "https://api.deepseek.com/models"
@@ -567,7 +568,18 @@ def _load_ui_settings_blob(
     if not ui_settings_path.exists():
         return {}
     try:
-        raw = json.loads(ui_settings_path.read_text(encoding="utf-8"))
+        # Bounded + strict, mirroring every config/ loader of this
+        # same file (ui_embeddings_settings) and the write_private_json
+        # bound: an oversize or substituted ui_settings.json must not
+        # materialize whole in memory on every settings read, and a
+        # duplicated key must not silently switch security posture
+        # (policy profile, tools shell/safe_mode) last-wins.
+        # Oversize/duplicate/non-finite degrades to the same {}
+        # defaults as a corrupt file, never a truncated config.
+        raw = loads_strict(
+            read_bounded_text_file(ui_settings_path, encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate ui settings key",
+        )
     except Exception:  # noqa: BLE001
         return {}
     if not isinstance(raw, dict):
@@ -796,8 +808,17 @@ def _load_legacy_tool_api_key(provider: str, purpose: KeyPurpose) -> str | None:
         return normalized or None
     if provider in {"serper", "serpapi"}:
         try:
-            normalized = WEB_SEARCH_LEGACY_API_KEY_PATH.read_text(encoding="utf-8").strip()
-        except OSError:
+            # Bounded like every other credential file read: a
+            # substituted oversize key file must not materialize
+            # whole per resolve; oversize/undecodable fails closed
+            # to no legacy key instead of propagating or truncating
+            # a credential into a different one.
+            normalized = read_bounded_text_file(
+                WEB_SEARCH_LEGACY_API_KEY_PATH,
+                encoding="utf-8",
+                limit=_MAX_LEGACY_API_KEY_BYTES,
+            ).strip()
+        except (OSError, ValueError):
             return None
         return normalized or None
     return None
