@@ -194,20 +194,47 @@ rootless Podman 5.7.0: adoption живого контейнера, удержа�
 для другого principal, подтверждённый kill/reap).
 Статус E04-T05 остаётся `partial`.
 
+**Follow-up срез (ветка `pr-execution-e04-t05-leftovers`, база `59c845f6`).**
+Закрыты остатки review #625 и #636 без изменения `server/http/app.py`:
+`log_tail` считает прирост от удержанного bounded-хвоста и fingerprint
+прошлого окна, поэтому повторный вызов без нового вывода идемпотентен
+(`total_bytes`/`retained_from` не растут), а engine-ротация сверх удержанного
+хвоста остаётся эвристикой; отсутствие пригодного снимка лога не считается
+подтверждённым пустым окном и не двигает offsets/хвост; конкурентные
+`poll`/`log`/spool сериализуют read-modify-write состояния и хвоста процесса
+общим advisory flock; ошибка движка в `container exists` уже даёт
+`unknown` (проверено тестом, без правки кода); `probe`/`kill` при
+подтверждённом `container_missing` освобождают staging-слот штатным путём и
+снимают ledger-запись, сохраняя исход `lost`; ledger делает fsync каталога,
+сбой unlink и stale-запись снимаются в reconcile при подтверждённом
+отсутствии контейнера и отсутствии allocation в pool
+(`RootlessStagePool.has_allocation`), финальный `get` не бросает наружу;
+добавлены unit-тесты на реальный `RootlessStagePool` (`excluded_slots`,
+host→view в `release_reconciled`), повторный `log_tail`, stale ledger и
+поведение при неизвестном исходе. Claim `runtime.execution.workspace_process_registry`
+поднят до v10 (`partial`) и сужен до проверенного. Статус E04-T05 остаётся
+`partial`.
+
 **Остаток.** Полный рестарт процесса сервера с новым staging helper/pool:
 `RootlessStagePool` по E04-T03 fail-closed отказывает в reuse при
-сохранённых mounts, поэтому reconciliation самого pool не входит в срез 5 и
-live не проверялся. Фонового таймера/daemon и timeout-reaper по расписанию
-нет (`reconcile_staging`/`reap_orphans` вызывает доверенный вызывающий);
-проводка не-desktop captured Run к STOP-fence в `ToolGateway`, регистрация
-backend в HTTP-композиции — зона Interaction, полная приёмка E04-T05 не
-выполнена. Осознанно не исправлены: эвристика `_appended_bytes` (сужена до
-монотонности), spool-лог при недоступном движке, отсутствие нижней границы
-`max_log_bytes`, `lost` по identity mismatch не удаляет контейнер без
-вызова `reap_orphans`, оборванная последняя запись при чтении во время
-записи conmon принимается как полная и восстанавливается на следующем
-чтении. Backend в `core/`, в HTTP-композицию не подключён; регистрация —
-зона Interaction.
+сохранённых mounts, reconciliation самого pool не выполнен и live не
+проверялся. Фонового таймера/daemon и timeout-reaper по расписанию нет
+(`reconcile_staging`/`reap_orphans` вызывает доверенный вызывающий). HTTP-
+регистрация backend и STOP-fence — зона Interaction (server/http/app.py,
+ToolGateway не менялись). Полная приёмка E04-T05 не выполнена. Осознанно не
+исправлены: spool-лог при недоступном движке, отсутствие нижней границы
+`max_log_bytes`, `lost` по identity mismatch не удаляет контейнер без вызова
+`reap_orphans`, оборванная последняя запись conmon при чтении во время записи
+принимается как полная; эвристика `_appended_bytes`/`_log_growth` при
+ротации, вытеснившей весь удержанный хвост, считает весь текущий window
+приростом. P3 из отчёта независимого review не исправлены в этом PR и
+остаются остатком: stage в состоянии `unknown` не освобождает слот;
+часть тестов использует мягкий/записывающий fake pool вместо полного
+отказного `RootlessStagePool`; `RootlessStagePool.has_allocation` не
+различает чужой путь и отсутствие allocation; `_log_growth` при окне той же
+длины, но с изменённым содержимым/ротацией опирается на line-overlap
+эвристику; формулировка claim v10 остаётся описательной и не доказывает все
+пути (статус `partial`). Backend в `core/`, в HTTP-композицию не подключён.
 
 **Пакет.** `docs/refinement/E04-T05.md`.
 

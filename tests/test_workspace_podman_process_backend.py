@@ -9,12 +9,14 @@ and skips with an explicit reason otherwise.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -346,6 +348,10 @@ class _RecordingPool:
         self.released_unpublished.append(bounded)
         self.allocations.pop(bounded.operation_root, None)
         self._discard(bounded)
+
+    def has_allocation(self, operation_root: Path) -> bool:
+        # A refused release means the pool still holds the allocation.
+        return self.refuse_reconcile or operation_root in self.allocations
 
     def release_reconciled(self, operation_root: Path) -> bool:
         if self.refuse_reconcile:
@@ -696,6 +702,217 @@ def test_logs_parse_rotation_offsets_and_bound(
     assert parse_engine_log(b"bad line\n") == {"stdout": b"", "stderr": b""}
 
 
+def test_repeated_log_tail_after_bounded_cut_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    logpath = Path(container["HostConfig"]["LogConfig"]["Path"])
+    lines = [f"line-{index}-" + "x" * 20 + "\n" for index in range(4)]
+    expected_full = "".join(lines).encode()
+    assert len(expected_full) > 64
+    logpath.write_bytes(b"".join(_engine_log_line("stdout", line.rstrip("\n")) for line in lines))
+
+    first = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    second = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    third = h.backend.log_tail(record, "stdout")
+    assert first.data == second.data == third.tail == expected_full[-64:]
+    assert first.total_bytes == len(expected_full)
+    assert second.total_bytes == len(expected_full)
+    assert third.total_bytes == len(expected_full)
+    expected_retained = len(expected_full) - 64
+    assert first.retained_from == second.retained_from == third.retained_from == expected_retained
+    assert first.truncated is True and second.truncated is True
+
+    # New output beyond the retained tail grows the total only by the new line.
+    new_line = "line-4-" + "y" * 20
+    logpath.write_bytes(
+        b"".join(_engine_log_line("stdout", line.rstrip("\n")) for line in lines)
+        + _engine_log_line("stdout", new_line)
+    )
+    appended = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    expected_total = len(expected_full) + len(new_line.encode()) + 1
+    assert appended.total_bytes == expected_total
+    assert appended.retained_from == expected_total - 64
+    assert appended.data == (expected_full + (new_line + "\n").encode())[-64:]
+
+
+def test_unavailable_log_snapshot_preserves_offsets_and_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    logpath = Path(container["HostConfig"]["LogConfig"]["Path"])
+    original_log = (
+        _engine_log_line("stdout", "first")
+        + _engine_log_line("stderr", "err")
+        + _engine_log_line("stdout", "second")
+    )
+    logpath.write_bytes(original_log)
+
+    first = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    state_path = h.backend._log_state_path(process_id)
+    seen_path = h.backend._seen_path(process_id, "stdout")
+    state_before = state_path.read_bytes()
+    seen_before = seen_path.read_bytes()
+    assert first.data == b"first\nsecond\n"
+    assert first.total_bytes == len(b"first\nsecond\n")
+
+    # The engine log source disappears temporarily: this is "no snapshot",
+    # not a confirmed empty window.
+    logpath.unlink()
+    try:
+        outage = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+        backend_outage = h.backend.log_tail(record, "stdout")
+    finally:
+        logpath.write_bytes(original_log)
+    assert outage.data == first.data
+    assert outage.next_offset == first.next_offset
+    assert outage.retained_from == first.retained_from
+    assert outage.total_bytes == first.total_bytes
+    assert backend_outage.tail == b"first\nsecond\n"
+    assert backend_outage.total_bytes == first.total_bytes
+    assert backend_outage.retained_from == first.retained_from
+    assert state_path.read_bytes() == state_before
+    assert seen_path.read_bytes() == seen_before
+
+    # After recovery only the genuinely new line is counted, exactly once.
+    logpath.write_bytes(original_log + _engine_log_line("stdout", "third"))
+    recovered = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    assert recovered.total_bytes == first.total_bytes + len(b"third\n")
+    assert recovered.data == b"first\nsecond\nthird\n"
+    repeat = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    assert repeat.total_bytes == recovered.total_bytes
+    assert repeat.retained_from == recovered.retained_from
+    assert repeat.data == recovered.data
+
+
+def test_concurrent_poll_and_log_preserve_state_and_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    logpath = Path(container["HostConfig"]["LogConfig"]["Path"])
+    initial_log = _engine_log_line("stdout", "out-1") + _engine_log_line("stderr", "err-1")
+    logpath.write_bytes(initial_log)
+
+    entered = threading.Event()
+    release = threading.Event()
+    first_save_lock = threading.Lock()
+    first_save = [True]
+    original_save = h.backend._save_log_state
+
+    def gated_save(saved_process_id: str, state: dict[str, dict[str, object]]) -> None:
+        block = False
+        with first_save_lock:
+            if first_save[0]:
+                first_save[0] = False
+                block = True
+        if block:
+            entered.set()
+            assert release.wait(5.0)
+        original_save(saved_process_id, state)
+
+    monkeypatch.setattr(h.backend, "_save_log_state", gated_save)
+    results: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def run_log() -> None:
+        try:
+            results["log"] = h.registry.log(
+                h.caller, process_id, stream="stdout", offset=0, max_bytes=4096
+            )
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+
+    def run_poll() -> None:
+        try:
+            results["poll"] = h.registry.poll(h.caller, process_id)
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+
+    log_thread = threading.Thread(target=run_log)
+    log_thread.start()
+    assert entered.wait(5.0)
+    poll_thread = threading.Thread(target=run_poll)
+    poll_thread.start()
+    time.sleep(0.1)
+    release.set()
+    log_thread.join(5.0)
+    poll_thread.join(5.0)
+    assert not log_thread.is_alive() and not poll_thread.is_alive()
+    assert errors == []
+    assert results["log"].data == b"out-1\n"
+    assert results["poll"].stdout.data == b"out-1\n"
+    assert results["poll"].stderr.data == b"err-1\n"
+
+    state_path = h.backend._log_state_path(process_id)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["stdout"]["total"] == len(b"out-1\n")
+    assert state["stderr"]["total"] == len(b"err-1\n")
+
+    # The next output grows both streams exactly once and never rolls back.
+    logpath.write_bytes(
+        initial_log + _engine_log_line("stdout", "out-2") + _engine_log_line("stderr", "err-2")
+    )
+    next_poll = h.registry.poll(
+        h.caller, process_id, stdout_offset=0, stderr_offset=0, max_bytes=4096
+    )
+    assert next_poll.stdout.total_bytes == len(b"out-1\nout-2\n")
+    assert next_poll.stderr.total_bytes == len(b"err-1\nerr-2\n")
+    assert next_poll.stdout.total_bytes >= results["log"].total_bytes
+    assert next_poll.stderr.total_bytes >= results["poll"].stderr.total_bytes
+    repeat = h.registry.poll(h.caller, process_id, stdout_offset=0, stderr_offset=0, max_bytes=4096)
+    assert repeat.stdout.total_bytes == next_poll.stdout.total_bytes
+    assert repeat.stderr.total_bytes == next_poll.stderr.total_bytes
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state["stdout"]["total"] == len(b"out-1\nout-2\n")
+    assert final_state["stderr"]["total"] == len(b"err-1\nerr-2\n")
+
+
+def test_log_state_lock_blocks_another_consumer_until_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    Path(container["HostConfig"]["LogConfig"]["Path"]).write_bytes(
+        _engine_log_line("stdout", "one")
+    )
+    lock_path = h.backend._private_log_root() / f"{process_id}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def read_tail() -> None:
+        try:
+            h.backend.log_tail(record, "stdout")
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+        finally:
+            done.set()
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        thread = threading.Thread(target=read_tail)
+        thread.start()
+        assert done.wait(0.2) is False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        thread.join(5.0)
+        assert not thread.is_alive()
+        assert done.is_set()
+        assert errors == []
+    finally:
+        os.close(fd)
+
+
 def test_engine_log_partial_records_join_without_inserted_newlines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -952,6 +1169,189 @@ def test_orphan_container_reaped_releases_slot_only_after_confirmed_rm(
     assert all(rec["Name"] != f"slavikai-workspace-{second_id}" for rec in h.containers().values())
     assert len(h.pool.released_unpublished) == 2
     assert h.pool.allocations == {}
+
+
+def test_container_missing_probe_and_kill_release_stage_and_record_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    binding = h.backend._stage_ledger.get(process_id)
+    assert binding is not None
+    containers = h.containers()
+    containers.pop(record.identity.container_id)
+    h.containers_path.write_text(json.dumps(containers))
+
+    probed = h.backend.probe(record)
+    assert probed.state == "lost"
+    assert probed.reason_code == "container_missing"
+    assert h.backend._stage_ledger.get(process_id) is None
+    assert len(h.pool.released_unpublished) == 1
+    assert h.pool.allocations == {}
+    assert h.commands("stop") == []
+    polled = h.registry.poll(h.caller, process_id)
+    assert polled.record.state == "lost"
+    assert polled.record.live is False
+
+    # The kill path confirms the same missing container and releases the slot.
+    other_root = tmp_path / "kill-missing"
+    other_root.mkdir(mode=0o700)
+    h2 = _Harness(other_root, monkeypatch)
+    record2 = h2.launch()
+    process_id2 = record2.process_id
+    containers2 = h2.containers()
+    containers2.pop(record2.identity.container_id)
+    h2.containers_path.write_text(json.dumps(containers2))
+    killed = h2.backend.kill(record2)
+    assert killed.state == "lost"
+    assert killed.reason_code == "container_missing"
+    assert h2.backend._stage_ledger.get(process_id2) is None
+    assert len(h2.pool.released_unpublished) == 1
+    assert h2.commands("stop") == []
+
+
+def test_container_exists_engine_error_keeps_stage_held_on_probe_and_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    (h.engine / "fail_inspect").write_text("1")
+    (h.engine / "fail_exists").write_text("1")
+
+    probed = h.backend.probe(record)
+    assert probed.state == "unknown"
+    assert probed.reason_code == "process_inspect_unavailable"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.backend._stage_ledger.held_slots() == frozenset({"slot-0"})
+    assert h.pool.released_unpublished == []
+    assert h.pool.allocations
+
+    killed = h.backend.kill(record)
+    assert killed.state == "unknown"
+    assert killed.reason_code == "process_inspect_unavailable"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.pool.released_unpublished == []
+    assert h.commands("stop") == [] and h.commands("rm") == []
+    assert h.container(process_id)[0] == record.identity.container_id
+
+
+def test_stale_ledger_cleared_after_confirmed_absence_and_slot_is_reusable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    containers = h.containers()
+    containers.pop(record.identity.container_id)
+    h.containers_path.write_text(json.dumps(containers))
+
+    # The stage is released, but the ledger unlink fails (crash window).
+    original_remove = h.backend._stage_ledger.remove
+
+    def failing_remove(_process_id: str) -> bool:
+        raise WorkspaceUnavailable("ledger unlink failed")
+
+    monkeypatch.setattr(h.backend._stage_ledger, "remove", failing_remove)
+    probed = h.backend.probe(record)
+    assert probed.state == "lost"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.backend._stage_ledger.held_slots() == frozenset({"slot-0"})
+    assert h.pool.allocations == {}
+
+    # The next reconcile clears the stale entry because the container is
+    # proven absent and the pool holds no allocation for it.
+    monkeypatch.setattr(h.backend._stage_ledger, "remove", original_remove)
+    h.mark_record(process_id, "lost")
+    report = h.backend.reap_orphans(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "released"
+    assert h.backend._stage_ledger.get(process_id) is None
+    assert h.backend._stage_ledger.held_slots() == frozenset()
+    assert h.pool.allocations == {}
+
+    # The slot is no longer excluded from prepare.
+    second = h.launch()
+    second_binding = h.backend._stage_ledger.get(second.process_id)
+    assert second_binding is not None and second_binding.slot == "slot-0"
+
+
+def test_release_stage_does_not_raise_when_final_ledger_get_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    h.mark_record(process_id, "lost")
+    containers = h.containers()
+    containers.pop(record.identity.container_id)
+    h.containers_path.write_text(json.dumps(containers))
+
+    def broken_get(_process_id: str) -> object:
+        raise WorkspaceUnavailable("ledger unreadable")
+
+    monkeypatch.setattr(h.backend._stage_ledger, "get", broken_get)
+    assert h.backend._release_stage(process_id, container_absent=True) is False
+    assert h.pool.released_unpublished != []
+
+
+def test_real_rootless_stage_pool_excluded_slots_and_host_view_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.rootless_staging import RootlessStagePool, StagingLimits
+
+    state = tmp_path / "engine"
+    state.mkdir(mode=0o700)
+    profile = RootlessPodmanProfile(state, os.geteuid(), os.getegid(), "synthetic", (), ())
+    pool = RootlessStagePool(profile, StagingLimits(4096 * 16, 64, 2))
+    pool.root.mkdir(mode=0o700)
+    view = tmp_path / "view" / "bounded-staging"
+    view.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(RootlessStagePool, "check_current", lambda _self: None)
+    pool._view = view
+    pool._revision = "env-rev"
+    slots = []
+    for index in range(2):
+        slot = view / f"slot-{index}"
+        slot.mkdir(mode=0o700)
+        slots.append((slot, (slot.stat().st_dev, slot.stat().st_ino)))
+    pool._slots = tuple(slots)
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="alice")
+    (workspace.root / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    binding = replace(
+        workspace.bind(principal_id="alice", session_id="s1"), environment_revision="env-rev"
+    )
+    snapshot = workspace.capture(binding, limits=WorkspaceLimits(1024, 65536, 50, 8))
+
+    bounded = pool.prepare(workspace, snapshot, excluded_slots={"slot-0"})
+    relative = bounded.operation_root.relative_to(view)
+    assert relative.parts[0] == "slot-1"
+    assert list((view / "slot-0").iterdir()) == []
+    host_operation = pool.root / relative
+    assert pool.has_allocation(host_operation) is True
+    assert pool.has_allocation(bounded.operation_root) is True
+
+    backend = RootlessPodmanWorkspaceProcessBackend(
+        profile,
+        limits=WorkspaceLimits(1024, 65536, 50, 8),
+        staging_pool=pool,
+        workspace=workspace,
+    )
+    assert backend._slot_name_for(bounded) == "slot-1"
+
+    bounded.stage.begin_process()
+    assert pool.release_reconciled(host_operation) is True
+    assert pool.has_allocation(host_operation) is False
+    assert not bounded.operation_root.exists()
+    assert pool.release_reconciled(host_operation) is False
+
+    # After the release the previously excluded slot is usable again.
+    again = pool.prepare(workspace, snapshot)
+    assert again.operation_root.relative_to(view).parts[0] == "slot-0"
 
 
 def test_identity_mismatch_keeps_slot_held_and_outcome_unconfirmed(

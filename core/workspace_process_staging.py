@@ -145,6 +145,13 @@ class WorkspaceProcessStageLedger:
         _valid_hex(process_id, 32, "stage process_id")
         return self.root / f"{process_id}.json"
 
+    def _fsync_root(self) -> None:
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def bind(self, binding: StageBinding) -> None:
         self._check_directory()
         path = self._entry_path(binding.process_id)
@@ -163,6 +170,7 @@ class WorkspaceProcessStageLedger:
             finally:
                 os.close(fd)
             os.replace(temp, path)
+            self._fsync_root()
         except OSError as exc:
             try:
                 temp.unlink(missing_ok=True)
@@ -241,6 +249,10 @@ class WorkspaceProcessStageLedger:
             return False
         except OSError as exc:
             raise WorkspaceUnavailable("workspace process stage ledger removal failed") from exc
+        try:
+            self._fsync_root()
+        except OSError as exc:
+            raise WorkspaceUnavailable("workspace process stage ledger sync failed") from exc
         return True
 
     def held_slots(self) -> frozenset[str]:
