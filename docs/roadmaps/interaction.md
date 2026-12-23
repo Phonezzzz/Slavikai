@@ -3049,6 +3049,33 @@ UI-срезы после merge #503, судьба shim (TD), broker без OS
 FS-границы, T11 acceptance не заявляется. Claim
 `ui.result_delivery` v16->v17 остаётся partial.
 
+**Шестидесятый срез.** Bounded computer events классом —
+in-memory остаток bounded-класса вне `ui/` (#503 не в main) и вне
+среза 88 (live browser sessions, PR #659). Census: messages,
+artifacts, session files/output/title/model, folders и sessions
+bounded, а `computer_events` — только count cap 200: размер
+события не ограничен, kind/tool/path/command/error — произвольные
+строки, лишние ключи и вложенность хранились как есть, caller dict
+— по ссылке; список целиком возвращается в каждом session
+snapshot и chat-ответе, summary повторяет latest error. Probe на
+main 7ef4b71b: одно событие с path/command/error по 5000000 и
+вложенным blob дало snapshot JSON 75001103 байт; 200 событий с
+command по 1000000 — 200000000 символов. Теперь нормализация на
+единственном ingress `UIHub.append_computer_events` по точному
+контракту producer и UI parse (kind/tool/ts/ok/path/command/
+error/duration_ms; лишнее и неверные типы отбрасываются, дефолты
+kind/tool/ts как в UI parse): caps kind/tool 128, path 4096
+(зеркало session file path), command/error 8192; oversize
+optional-поле не записывается целиком без truncate (частичная
+команда или ошибка не выдаётся за оригинал), факт события
+kind/tool/ok/ts сохраняется — producer внутренний, отказ не
+валит ход (паттерн session files/output); копии на чтении
+snapshot/get. Честный остаток: команда или ошибка длиннее cap не
+видна в activity-ленте (сам эффект и его результат в истории и
+RunState не теряются); UI-срезы после merge #503, судьба shim
+(TD), broker без OS FS-границы, T11 acceptance не заявляется.
+Claim `ui.result_delivery` v17->v18 остаётся partial.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

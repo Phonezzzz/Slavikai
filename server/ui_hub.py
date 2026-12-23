@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -43,6 +44,56 @@ from shared.session_domain import (
 
 def _utc_iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()  # noqa: UP017
+
+
+def _bounded_computer_event(event: Mapping[str, object]) -> dict[str, JSONValue]:
+    """Normalize one computer-activity event to the stored bound.
+
+    The stored shape is exactly the producer/UI contract
+    (kind/tool/ts/ok/path/command/error/duration_ms): unknown keys
+    and wrong-typed values are dropped, kind/tool/ts fall back to
+    the UI parse defaults, and an oversize optional string is not
+    recorded at all -- never truncated, which would present a
+    partial command or error as the original. The event fact
+    (kind/tool/ok/ts) always survives: the producer is internal
+    chat completion, so refusing the append would fail the turn
+    that produced it (the session files/output pattern). A fresh
+    dict is built, so caller mutation cannot rewrite stored state.
+    """
+    kind = event.get("kind")
+    tool = event.get("tool")
+    ts = event.get("ts")
+    normalized: dict[str, JSONValue] = {
+        "kind": kind
+        if isinstance(kind, str) and kind and len(kind) <= MAX_COMPUTER_EVENT_KIND_CHARS
+        else "tool_started",
+        "tool": tool
+        if isinstance(tool, str) and len(tool) <= MAX_COMPUTER_EVENT_TOOL_CHARS
+        else "",
+        "ts": ts
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+        else 0,
+    }
+    ok = event.get("ok")
+    if isinstance(ok, bool):
+        normalized["ok"] = ok
+    for field_name, cap in (
+        ("path", MAX_COMPUTER_EVENT_PATH_CHARS),
+        ("command", MAX_COMPUTER_EVENT_COMMAND_CHARS),
+        ("error", MAX_COMPUTER_EVENT_ERROR_CHARS),
+    ):
+        value = event.get(field_name)
+        if isinstance(value, str) and value and len(value) <= cap:
+            normalized[field_name] = value
+    duration_ms = event.get("duration_ms")
+    if (
+        isinstance(duration_ms, (int, float))
+        and not isinstance(duration_ms, bool)
+        and math.isfinite(duration_ms)
+        and duration_ms >= 0
+    ):
+        normalized["duration_ms"] = duration_ms
+    return normalized
 
 
 def _bounded_session_files(files: Iterable[object]) -> list[str]:
@@ -199,6 +250,21 @@ class _SessionListSortableItem(TypedDict):
 
 DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_COMPUTER_EVENTS = 200
+# Computer-activity events are in-memory only but returned whole in
+# every session snapshot and chat response, and the summary repeats
+# the latest error. The count was capped; the event size was not, so
+# one tool call with an unbounded path/command/error (or any extra
+# nested payload a caller attached) grew memory and every snapshot
+# without limit. Fields are capped at the single append ingress
+# (_bounded_computer_event): path mirrors the session-file path cap,
+# command/error are display strings generous for a real command line
+# or error message. Worst case retained text is therefore
+# 200 * (128 + 128 + 4096 + 8192 + 8192) chars per session.
+MAX_COMPUTER_EVENT_KIND_CHARS = 128
+MAX_COMPUTER_EVENT_TOOL_CHARS = 128
+MAX_COMPUTER_EVENT_PATH_CHARS = 4096
+MAX_COMPUTER_EVENT_COMMAND_CHARS = 8192
+MAX_COMPUTER_EVENT_ERROR_CHARS = 8192
 DEFAULT_MAX_SESSIONS = 200
 # Instance-wide budget across principals. The per-principal cap alone
 # would let total sessions grow with the number of principals; at the
@@ -2233,7 +2299,7 @@ class UIHub:
                 "auto_state": dict(state.auto_state) if state.auto_state is not None else None,
                 "run_stop": _copy_run_stop(state.run_stop),
                 "plan_cancel": _copy_plan_cancel(state.plan_cancel),
-                "computer_events": list(state.computer_events),
+                "computer_events": [dict(item) for item in state.computer_events],
                 "computer_summary": build_computer_activity_summary(state.computer_events),
             }
             if active_generation is not _UNSET:
@@ -2274,7 +2340,7 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 return []
-            return list(state.computer_events)
+            return [dict(item) for item in state.computer_events]
 
     async def get_computer_summary(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
@@ -2302,7 +2368,9 @@ class UIHub:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
                 return
-            state.computer_events.extend(events)
+            state.computer_events.extend(
+                _bounded_computer_event(event) for event in events if isinstance(event, Mapping)
+            )
             if len(state.computer_events) > MAX_COMPUTER_EVENTS:
                 state.computer_events = state.computer_events[-MAX_COMPUTER_EVENTS:]
 
