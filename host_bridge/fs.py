@@ -560,7 +560,7 @@ def load_registry(
             read_bounded_text_file(config_path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate key in host bridge config: ",
         )
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise BridgeConfigError(f"cannot read host bridge config {config_path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise BridgeConfigError(f"host bridge config must be a JSON object: {config_path}")

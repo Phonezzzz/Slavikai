@@ -772,7 +772,7 @@ def load_profiles(registry: RootsRegistry) -> tuple[ProcessProfile, ...]:
             read_bounded_text_file(config_path, encoding="utf-8-sig"),
             duplicate_key_prefix="duplicate key in host bridge config: ",
         )
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise _reject(f"host-bridge config is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise _reject("host-bridge config must be a JSON object")
