@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -164,3 +165,62 @@ def test_vector_index_rejects_destructive_params(tmp_path) -> None:
     index = VectorIndex(str(tmp_path / "v.db"))
     with pytest.raises(ValueError):
         index.search("q", top_k=-1)
+
+
+def _insert_row(index, path, content, vector, meta="{}", namespace="code") -> None:
+    embedding = np.array(vector, dtype=np.float32).tobytes()
+    with index.conn:
+        index.conn.execute(
+            "INSERT INTO vectors (path, content, embedding, meta, namespace) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (path, content, embedding, meta, namespace),
+        )
+
+
+def test_vector_search_top_k_ties_and_corrupt_meta(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model", lambda self, name: DummyModel()
+    )
+    index = VectorIndex(str(tmp_path / "vec.db"))
+    _insert_row(index, "a", "я" * 5000, [1.0, 0.0, 0.0])
+    _insert_row(index, "b", "low", [0.0, 1.0, 0.0])
+    _insert_row(index, "c", "mid", [1.0, 1.0, 0.0])
+    _insert_row(index, "d", "tie", [1.0, 0.0, 0.0])
+    # Битый meta при максимальном score не должен вытеснять валидные
+    # строки из bounded heap.
+    _insert_row(index, "e", "corrupt", [1.0, 0.0, 0.0], meta="not json")
+    _insert_row(index, "f", "tie2", [2.0, 0.0, 0.0])
+
+    results = index.search("query", namespace="code", top_k=3)
+    assert [res.path for res in results] == ["a", "d", "f"]
+    assert results[0].snippet == "я" * 200
+
+    results = index.search("query", namespace="code", top_k=4)
+    assert [res.path for res in results] == ["a", "d", "f", "c"]
+
+
+def test_vector_search_scan_memory_bounded_by_top_k(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model", lambda self, name: DummyModel()
+    )
+    index = VectorIndex(str(tmp_path / "vec.db"))
+    embedding = np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes()
+    rows = [(f"p{i:05d}", "x" * 5000, embedding, "{}", "code") for i in range(3000)]
+    with index.conn:
+        index.conn.cursor().executemany(
+            "INSERT INTO vectors (path, content, embedding, meta, namespace) "
+            "VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+    del rows
+
+    tracemalloc.start()
+    try:
+        results = index.search("query", namespace="code", top_k=5)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(results) == 5
+    # fetchall всего namespace давал >15 MB на этом объёме; bounded
+    # scan держит одну строку и heap на top_k.
+    assert peak < 8 * 1024 * 1024

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import math
 from collections.abc import Callable
@@ -355,12 +356,22 @@ class VectorIndex:
             # для одной строки, честный пустой результат вместо NaN.
             return []
         cur = self.conn.cursor()
+        # Bounded scan: namespace может держать max_records строк по
+        # 5000 символов, а поиску нужны top_k результатов и snippet из
+        # 200 символов. substr в SQL и итерация курсора вместо
+        # fetchall не материализуют весь namespace ради top_k.
         cur.execute(
-            "SELECT path, content, embedding, meta FROM vectors WHERE namespace = ?",
+            "SELECT path, substr(content, 1, 200), embedding, meta "
+            "FROM vectors WHERE namespace = ?",
             (namespace,),
         )
-        results: list[VectorSearchResult] = []
-        for path, content, emb_blob, meta_json in cur.fetchall():
+        # Heap на top_k: (score, -seq) — при равных score раньше
+        # встреченная строка выигрывает, как при стабильной сортировке
+        # полного списка; seq не даёт сравнивать сами результаты.
+        best: list[tuple[float, int, VectorSearchResult]] = []
+        seq = 0
+        for path, content, emb_blob, meta_json in cur:
+            seq += 1
             # Повреждённая строка derived-индекса (NULL path/content/
             # embedding, битый JSON, meta не объект) пропускается, а не
             # роняет поиск и сборку капсулы: чинит её rebuild/verify,
@@ -377,7 +388,7 @@ class VectorIndex:
                 continue
             if not isinstance(meta, dict):
                 continue
-            embedding = np.frombuffer(bytes(emb_blob), dtype=np.float32)
+            embedding = np.frombuffer(memoryview(emb_blob), dtype=np.float32)
             if query_embedding.shape != embedding.shape:
                 continue
             if not np.all(np.isfinite(embedding)):
@@ -391,11 +402,15 @@ class VectorIndex:
             similarity = float(np.dot(query_embedding, embedding) / denominator)
             if not np.isfinite(similarity):
                 continue
-            results.append(
-                VectorSearchResult(path=path, snippet=content[:200], score=similarity, meta=meta)
-            )
-        results.sort(key=lambda item: item.score, reverse=True)
-        return results[:top_k]
+            if len(best) >= top_k and (similarity, -seq) <= (best[0][0], best[0][1]):
+                continue
+            result = VectorSearchResult(path=path, snippet=content, score=similarity, meta=meta)
+            if len(best) < top_k:
+                heapq.heappush(best, (similarity, -seq, result))
+            else:
+                heapq.heapreplace(best, (similarity, -seq, result))
+        best.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in best]
 
     def ensure_runtime_ready(self) -> None:
         if self.provider == "local":
