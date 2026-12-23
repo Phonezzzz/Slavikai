@@ -2973,6 +2973,32 @@ T11 acceptance не заявляется. Claim `ui.result_delivery`
 остаётся v15 partial: v16 не заявляется, она за замороженным
 срезом 84.
 
+
+**Пятьдесят седьмой срез.** Bounded session output классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main) и вне
+среза 84 (session model id, PR #655, claim v16 за ним). Census:
+messages (500), artifacts (100 + total budget, content 1M), files
+(1000 + 1M суммарно), imported message content (1M) bounded, а
+session `output_text` — нет: probe на main 59c845f6 принял финал
+длиной 5000000 символов через set, прямой import и restore, он
+персистится и целиком возвращается в get_session_output,
+get_session и export. Теперь cap 1000000 символов (зеркало
+artifact content и imported message content) одним
+`_bounded_session_output` на всех ingress (set, import, restore):
+oversize отказывается целиком без truncate (как artifact —
+усечённый финал молча выдавал бы частичный ответ за доставленный;
+полный финал остаётся в assistant message), прежний output при
+этом очищается вместе с `output_updated_at`, а не остаётся stale,
+исключения producer-у нет (внутреннее завершение чата после
+append сообщения ход не ломает). Transfer-parse output не
+переносит; прямой import и legacy restore over-bound очищаются
+тем же bound. Честный остаток: финал длиннее cap не виден через
+output endpoint/state (только в истории сообщений), live message
+content по-прежнему без cap, UI-срезы после merge #503, судьба
+shim (TD), broker без OS FS-границы, T11 acceptance не
+заявляется. Claim `ui.result_delivery` остаётся v15 partial: v16
+не заявляется, она за срезом 84.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

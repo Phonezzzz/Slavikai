@@ -75,6 +75,24 @@ def _bounded_session_files(files: Iterable[object]) -> list[str]:
     return newest_first
 
 
+def _bounded_session_output(value: object) -> str | None:
+    """Normalize a session output to the retention bound.
+
+    Strips, maps empty to None, and refuses an oversize output
+    whole -- never truncated, mirroring artifact content: a
+    truncated final would silently present a partial answer as
+    the delivered one. Every ingress (set, import, restore) goes
+    through here so a legacy over-bound output cannot resurrect
+    past the bound.
+    """
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    if not normalized or len(normalized) > MAX_SESSION_OUTPUT_CHARS:
+        return None
+    return normalized
+
+
 def _decision_expires_at(decision: dict[str, JSONValue]) -> datetime | None:
     """Срок ``expires_at`` decision в UTC (зеркало проверки в session GET)."""
     raw = decision.get("expires_at")
@@ -201,6 +219,15 @@ MAX_SESSION_TITLE_LENGTH = 200
 MAX_SESSION_FILES = 1000
 MAX_SESSION_FILE_PATH_CHARS = 4096
 MAX_SESSION_FILES_TOTAL_CHARS = 1_000_000
+# Session output is the last chat final, replaced whole each turn,
+# persisted in output_text and returned whole by
+# get_session_output/get_session/export. The cap mirrors artifact
+# content and imported message content. An oversize final is not
+# recorded (and clears the previous output rather than leaving it
+# stale): the producer is internal chat completion, so a refusal
+# exception would fail the turn after its assistant message was
+# already appended, and that message keeps the full final.
+MAX_SESSION_OUTPUT_CHARS = 1_000_000
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 # SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
@@ -1310,7 +1337,7 @@ class UIHub:
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
     ) -> None:
-        normalized = content.strip() if isinstance(content, str) else ""
+        next_content = _bounded_session_output(content)
         async with self._lock:
             # Bound write: a successor installed after admission
             # refuses typed (same principal) or as missing
@@ -1324,7 +1351,6 @@ class UIHub:
                     raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
-            next_content: str | None = normalized or None
             if state.output_text == next_content:
                 return
             state.output_text = next_content
@@ -1940,6 +1966,7 @@ class UIHub:
                     item.artifact_tombstones,
                 )
                 imported_messages = [dict(message) for message in item.messages]
+                imported_output = _bounded_session_output(item.output_text)
                 if (
                     self._max_messages_per_session > 0
                     and len(imported_messages) > self._max_messages_per_session
@@ -1964,8 +1991,10 @@ class UIHub:
                 next_state = _SessionState(
                     principal_id=normalized_principal,
                     messages=imported_messages,
-                    output_text=item.output_text,
-                    output_updated_at=item.output_updated_at,
+                    output_text=imported_output,
+                    output_updated_at=(
+                        item.output_updated_at if imported_output is not None else None
+                    ),
                     files=_bounded_session_files(item.files),
                     artifacts=imported_artifacts,
                     artifact_tombstones=imported_tombstones,
@@ -4901,13 +4930,16 @@ class UIHub:
                 # a snapshot written under a larger (or no) bound
                 # cannot resurrect an over-bound history.
                 messages = messages[-self._max_messages_per_session :]
+            restored_output = _bounded_session_output(restored.output_text)
             restored_plan = dict(restored.active_plan) if restored.active_plan is not None else None
             restored_task = dict(restored.active_task) if restored.active_task is not None else None
             self._sessions[restored.session_id] = _SessionState(
                 principal_id=principal_id,
                 messages=messages,
-                output_text=restored.output_text,
-                output_updated_at=restored.output_updated_at,
+                output_text=restored_output,
+                output_updated_at=(
+                    restored.output_updated_at if restored_output is not None else None
+                ),
                 files=_bounded_session_files(restored.files),
                 artifacts=restored_artifacts,
                 artifact_tombstones=restored_tombstones,
