@@ -160,11 +160,15 @@ def _canonical_timestamp(value: str) -> str | None:
     candidate = _FRACTIONAL_SECONDS.sub(r"\1", value, count=1)
     try:
         parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
+    except (ValueError, OverflowError):
+        # Overflow: a stamp at the datetime range edge whose UTC
+        # conversion leaves the range (0001-01-01 with a positive
+        # offset) names no representable instant; the caller
+        # fallback applies instead of crashing restore.
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).isoformat()
 
 
 def _bounded_timestamp(value: object, *, fallback: str) -> str:
@@ -206,11 +210,11 @@ def _decision_expires_at(decision: dict[str, JSONValue]) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 SessionStatus = Literal["ok", "busy", "error"]
@@ -1827,7 +1831,12 @@ class UIHub:
                         "session_id": session_id,
                         "title": title,
                         "created_at": state.created_at,
-                        "updated_at": datetime.fromisoformat(state.updated_at),
+                        # _parse_session_timestamp brings naive and
+                        # aware stamps to one UTC basis (a canonicalized
+                        # oversize stamp is aware, a bounded legacy one
+                        # may be naive) and maps garbage to epoch, so
+                        # sorting never mixes the two or crashes.
+                        "updated_at": self._parse_session_timestamp(state.updated_at),
                         "message_count": chat_count,
                         "chat_message_count": chat_count,
                         "workspace_message_count": workspace_count,
@@ -5585,7 +5594,7 @@ class UIHub:
             if parsed.tzinfo is None:
                 return parsed.replace(tzinfo=timezone.utc)  # noqa: UP017
             return parsed.astimezone(timezone.utc)  # noqa: UP017
-        except ValueError:
+        except (ValueError, OverflowError):
             return datetime.fromtimestamp(0, tz=timezone.utc)  # noqa: UP017
 
     def _build_session_title(self, messages: list[dict[str, JSONValue]]) -> str:

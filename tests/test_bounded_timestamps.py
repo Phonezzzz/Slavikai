@@ -200,3 +200,56 @@ def test_restore_normal_stamps_unchanged() -> None:
         assert folders[0]["updated_at"] == recent
 
     asyncio.run(run())
+
+
+def test_restore_range_edge_oversize_stamp_falls_back_not_crashes() -> None:
+    async def run() -> None:
+        storage = InMemoryUISessionStorage()
+        recent = _recent()
+        # Parses, but the UTC conversion leaves the datetime range:
+        # restore must apply the fallback, not crash hub creation.
+        edge = "0001-01-01T00:00:00." + "0" * 65 + "+01:00"
+        storage.save_session(_persisted(created_at=edge, updated_at=recent, output_updated_at=edge))
+        hub = UIHub(storage=storage)
+        exported = await hub.export_sessions(OWNER)
+        assert exported[0].created_at == recent
+        assert exported[0].output_updated_at is None
+
+    asyncio.run(run())
+
+
+def test_list_sessions_mixed_naive_and_canonicalized_stamps_sort() -> None:
+    async def run() -> None:
+        storage = InMemoryUISessionStorage()
+        base = datetime.now(UTC) - timedelta(hours=1)
+        naive = base.replace(tzinfo=None).isoformat()
+        long_naive = (
+            (base + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S.") + "123456" + "7" * 100_000
+        )
+        storage.save_session(
+            PersistedSession(
+                session_id="naive",
+                principal_id=OWNER,
+                created_at=naive,
+                updated_at=naive,
+                status="ok",
+                decision=None,
+                messages=[],
+            )
+        )
+        storage.save_session(
+            PersistedSession(
+                session_id="long",
+                principal_id=OWNER,
+                created_at=long_naive,
+                updated_at=long_naive,
+                status="ok",
+                decision=None,
+                messages=[],
+            )
+        )
+        hub = UIHub(storage=storage)
+        listed = await hub.list_sessions(OWNER)
+        assert [item["session_id"] for item in listed] == ["long", "naive"]
+
+    asyncio.run(run())
