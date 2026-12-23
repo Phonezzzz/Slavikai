@@ -64,3 +64,8 @@ def test_local_sync_text_over_limit_typed_error() -> None:
     data = {"choices": [{"message": {"content": "x" * (MAX_TOTAL_TEXT_CHARS + 1)}}]}
     with pytest.raises(ChatResponseError, match="exceeds limit"):
         _parse_chat_result(data)
+
+
+def test_unicode_object_arguments_not_inflated() -> None:
+    call = ToolCall(id="c", name="t", arguments={"content": "я" * 700000})
+    validate_sync_result("", None, [call])

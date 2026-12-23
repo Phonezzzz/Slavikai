@@ -64,7 +64,11 @@ def validate_sync_result(
         if len(call.id) > MAX_TOOL_IDENTITY_CHARS or len(call.name) > MAX_TOOL_IDENTITY_CHARS:
             raise SyncResultTooLarge("provider tool identity exceeds limit")
         raw = call.raw_arguments
-        size = len(raw) if raw is not None else len(json.dumps(call.arguments))
+        size = (
+            len(raw)
+            if raw is not None
+            else len(json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":")))
+        )
         if size > MAX_TOOL_ARGUMENTS_CHARS:
             raise SyncResultTooLarge("provider tool arguments exceed limit")
         total_arguments += size
