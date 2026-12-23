@@ -9,6 +9,7 @@ import re
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Literal, TypedDict, TypeVar, cast
@@ -412,6 +413,35 @@ MAX_MESSAGE_ATTACHMENT_CHARS = 80_000
 MAX_MESSAGE_ATTACHMENTS_TOTAL_CHARS = 160_000
 MAX_MESSAGE_ATTACHMENT_NAME_CHARS = 255
 MAX_MESSAGE_ATTACHMENT_MIME_CHARS = 128
+# Typed settlement facts (run_stop / plan_cancel) are persisted and
+# returned whole in every workflow snapshot, SSE session.workflow
+# event, resync and export, and the generation-snapshot signature
+# serializes run_stop on each snapshot build. Their producers emit
+# one exact small shape (RunStopOutcome.to_payload plus stream_id;
+# the plan-cancel fact), but the hub stored any dict as supplied --
+# unknown keys, arbitrary nesting and unbounded strings/collections
+# -- shallow-copied, so caller mutation of a nested block rewrote
+# the stored fact. Facts are normalized at the _normalize_run_stop /
+# _normalize_plan_cancel ingresses (workflow write, record_*,
+# workflow+decision, import, restore) to the producer contract:
+# core booleans only as exact bools (a missing or wrong-typed flag
+# is never invented, so the UI fail-closed parse still reads
+# unknown; a settled claim is never manufactured and an unconfirmed
+# warning never dropped), ids mirror the stop/message id cap,
+# stable codes mirror the computer-event kind cap, and the nested
+# workspace-process block mirrors the Execution STOP bounds
+# (target/evidence/records). An oversize optional field or
+# collection is not recorded at all -- never truncated, which
+# would present a partial census as the whole one -- while the
+# fact itself survives: the producer is internal, so refusing the
+# record would lose the unconfirmed warning it exists to carry.
+MAX_SETTLEMENT_ID_CHARS = 256
+MAX_SETTLEMENT_CODE_CHARS = 128
+MAX_SETTLEMENT_COVERS = 8
+MAX_SETTLEMENT_TARGETS = 256
+MAX_SETTLEMENT_TARGET_CHARS = 64
+MAX_SETTLEMENT_EVIDENCE_CHARS = 512
+MAX_SETTLEMENT_UPDATED_AT_CHARS = 64
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 # SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
@@ -769,35 +799,250 @@ class _FolderState:
 def _copy_run_stop(
     run_stop: dict[str, JSONValue] | None,
 ) -> dict[str, JSONValue] | None:
-    if run_stop is None:
+    # Deep copy: the nested desktop/workspace_processes blocks and
+    # their target lists must not alias stored state, or a caller
+    # mutating a snapshot it was handed rewrites the fact every
+    # other tab and the next persist then read.
+    return deepcopy(run_stop) if run_stop is not None else None
+
+
+def _settlement_bool(fact: dict[str, JSONValue], key: str, value: object) -> None:
+    if isinstance(value, bool):
+        fact[key] = value
+
+
+def _settlement_text(
+    fact: dict[str, JSONValue],
+    key: str,
+    value: object,
+    cap: int,
+    *,
+    nullable: bool = False,
+) -> None:
+    if value is _UNSET:
+        return
+    if value is None and nullable:
+        fact[key] = None
+    elif isinstance(value, str) and len(value) <= cap:
+        fact[key] = value
+
+
+def _settlement_int(
+    fact: dict[str, JSONValue],
+    key: str,
+    value: object,
+    *,
+    nullable: bool = False,
+    minimum: int = 0,
+) -> None:
+    if value is _UNSET:
+        return
+    if value is None and nullable:
+        fact[key] = None
+    elif type(value) is int and minimum <= value <= 2**63 - 1:
+        fact[key] = value
+
+
+def _bounded_code_list(value: object, *, cap: int, item_cap: int) -> list[JSONValue] | None:
+    """The whole list, or None when it cannot be recorded whole.
+
+    A partial scope/target list would present a truncated census
+    as the complete one, so an over-cap or malformed collection
+    is omitted by the caller instead of truncated.
+    """
+    if not isinstance(value, list) or len(value) > cap:
         return None
-    copied = dict(run_stop)
-    desktop = copied.get("desktop")
-    if isinstance(desktop, dict):
-        copied["desktop"] = dict(desktop)
-    return copied
+    if not all(isinstance(item, str) and len(item) <= item_cap for item in value):
+        return None
+    return list(value)
+
+
+def _bounded_settlement_targets(value: object) -> list[JSONValue] | None:
+    if not isinstance(value, list) or len(value) > MAX_SETTLEMENT_TARGETS:
+        return None
+    targets: list[JSONValue] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            return None
+        record: dict[str, JSONValue] = {}
+        _settlement_text(record, "target", entry.get("target"), MAX_SETTLEMENT_TARGET_CHARS)
+        _settlement_text(record, "state", entry.get("state"), MAX_SETTLEMENT_CODE_CHARS)
+        _settlement_text(record, "evidence", entry.get("evidence"), MAX_SETTLEMENT_EVIDENCE_CHARS)
+        _settlement_int(record, "version", entry.get("version"), minimum=1)
+        _settlement_text(
+            record, "updated_at", entry.get("updated_at"), MAX_SETTLEMENT_UPDATED_AT_CHARS
+        )
+        if len(record) != 5:
+            # A record missing a producer field is not the typed
+            # evidence it claims to be; the whole list is omitted
+            # rather than a partial census presented as complete.
+            return None
+        targets.append(record)
+    return targets
+
+
+def _bounded_target_outcomes(value: object) -> dict[str, JSONValue] | None:
+    if not isinstance(value, dict) or len(value) > MAX_SETTLEMENT_TARGETS:
+        return None
+    outcomes: dict[str, JSONValue] = {}
+    for target, outcome in value.items():
+        if (
+            not isinstance(target, str)
+            or len(target) > MAX_SETTLEMENT_TARGET_CHARS
+            or not isinstance(outcome, str)
+            or len(outcome) > MAX_SETTLEMENT_CODE_CHARS
+        ):
+            return None
+        outcomes[target] = outcome
+    return outcomes
+
+
+def _bounded_workspace_processes(value: object) -> dict[str, JSONValue] | None:
+    """Whitelist the workspace-process STOP block, or None.
+
+    None means the block cannot be recorded as supplied (not a
+    dict); the caller omits the key, which claims nothing about
+    that scope, instead of recording None -- the producer's
+    explicit "no workspace scope configured" fact.
+    """
+    if not isinstance(value, dict):
+        return None
+    block: dict[str, JSONValue] = {}
+    _settlement_text(block, "principal_id", value.get("principal_id"), MAX_SETTLEMENT_ID_CHARS)
+    _settlement_text(block, "run_id", value.get("run_id", _UNSET), MAX_SETTLEMENT_ID_CHARS)
+    _settlement_bool(block, "requested", value.get("requested"))
+    _settlement_text(
+        block, "outcome", value.get("outcome", _UNSET), MAX_SETTLEMENT_CODE_CHARS, nullable=True
+    )
+    outcomes = _bounded_target_outcomes(value.get("target_outcomes"))
+    if outcomes is not None:
+        block["target_outcomes"] = outcomes
+    _settlement_bool(block, "stopped", value.get("stopped"))
+    _settlement_bool(block, "unconfirmed", value.get("unconfirmed"))
+    _settlement_text(
+        block, "reason_code", value.get("reason_code", _UNSET), MAX_SETTLEMENT_CODE_CHARS
+    )
+    _settlement_text(block, "error_type", value.get("error_type"), MAX_SETTLEMENT_CODE_CHARS)
+    expected = _bounded_code_list(
+        value.get("expected_targets"),
+        cap=MAX_SETTLEMENT_TARGETS,
+        item_cap=MAX_SETTLEMENT_TARGET_CHARS,
+    )
+    if expected is not None:
+        block["expected_targets"] = expected
+    targets = _bounded_settlement_targets(value.get("targets"))
+    if targets is not None:
+        block["targets"] = targets
+    _settlement_bool(block, "census_complete", value.get("census_complete"))
+    return block
 
 
 def _normalize_run_stop(value: object) -> dict[str, JSONValue] | None:
-    """Only a dict fact is stored; anything else is no fact (None)."""
+    """Bound one run-stop settlement fact to the producer contract.
+
+    Only a dict fact is stored; anything else is no fact (None),
+    as before. A dict keeps exactly the producer fields
+    (RunStopOutcome.to_payload plus the stream_id the cancel path
+    binds the fact to) at their bounds; unknown keys, wrong types
+    and oversize optional values are not recorded, never
+    truncated. The core attempted/settled/unconfirmed flags are
+    kept only as exact bools and never defaulted: a present but
+    unreadable fact stays present and reads unknown in the UI,
+    never settled and never silently absent.
+    """
     if not isinstance(value, dict):
         return None
-    return _copy_run_stop({str(key): item for key, item in value.items()})
+    fact: dict[str, JSONValue] = {}
+    _settlement_text(
+        fact, "run_id", value.get("run_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
+    )
+    covers_raw = value.get("covers")
+    if isinstance(covers_raw, str):
+        # Legacy facts recorded before covers became a scope list
+        # carry the single scope as a bare string; adopt it as the
+        # one-element list the current producer emits.
+        covers_raw = [covers_raw]
+    covers = _bounded_code_list(
+        covers_raw, cap=MAX_SETTLEMENT_COVERS, item_cap=MAX_SETTLEMENT_CODE_CHARS
+    )
+    if covers is not None:
+        fact["covers"] = covers
+    _settlement_bool(fact, "attempted", value.get("attempted"))
+    _settlement_bool(fact, "settled", value.get("settled"))
+    _settlement_bool(fact, "unconfirmed", value.get("unconfirmed"))
+    _settlement_text(fact, "reason", value.get("reason"), MAX_SETTLEMENT_CODE_CHARS)
+    desktop = value.get("desktop", _UNSET)
+    if desktop is None:
+        fact["desktop"] = None
+    elif isinstance(desktop, dict):
+        block: dict[str, JSONValue] = {}
+        _settlement_bool(block, "stopped", desktop.get("stopped"))
+        _settlement_bool(block, "unconfirmed", desktop.get("unconfirmed"))
+        if block:
+            fact["desktop"] = block
+    _settlement_text(
+        fact, "error", value.get("error", _UNSET), MAX_SETTLEMENT_CODE_CHARS, nullable=True
+    )
+    _settlement_int(fact, "effect_seq", value.get("effect_seq", _UNSET), nullable=True)
+    _settlement_text(
+        fact,
+        "effect_outcome",
+        value.get("effect_outcome", _UNSET),
+        MAX_SETTLEMENT_CODE_CHARS,
+        nullable=True,
+    )
+    workspace = value.get("workspace_processes", _UNSET)
+    if workspace is None:
+        fact["workspace_processes"] = None
+    elif workspace is not _UNSET:
+        bounded_workspace = _bounded_workspace_processes(workspace)
+        if bounded_workspace is not None:
+            fact["workspace_processes"] = bounded_workspace
+    _settlement_text(
+        fact, "stream_id", value.get("stream_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
+    )
+    return fact
 
 
 def _copy_plan_cancel(
     plan_cancel: dict[str, JSONValue] | None,
 ) -> dict[str, JSONValue] | None:
-    if plan_cancel is None:
-        return None
-    return dict(plan_cancel)
+    return deepcopy(plan_cancel) if plan_cancel is not None else None
 
 
 def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
-    """Only a dict fact is stored; anything else is no fact (None)."""
+    """Bound one plan-cancel settlement fact to the producer contract.
+
+    Only a dict fact is stored; anything else is no fact (None),
+    as before. The fact keeps exactly attempted/settled/
+    unconfirmed (exact bools only, never defaulted -- an
+    unreadable fact reads unknown, never settled), the plan/task
+    ids it names and its reason code, each at its bound; unknown
+    keys and oversize values are not recorded, never truncated.
+    An oversize plan/task id is dropped to absent rather than
+    refusing the fact, so the unconfirmed warning survives even
+    when the execution it names cannot be bound within the cap.
+    """
     if not isinstance(value, dict):
         return None
-    return {str(key): item for key, item in value.items()}
+    fact: dict[str, JSONValue] = {}
+    _settlement_bool(fact, "attempted", value.get("attempted"))
+    _settlement_bool(fact, "settled", value.get("settled"))
+    _settlement_bool(fact, "unconfirmed", value.get("unconfirmed"))
+    _settlement_text(
+        fact, "plan_id", value.get("plan_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
+    )
+    _settlement_text(
+        fact, "task_id", value.get("task_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
+    )
+    _settlement_text(
+        fact,
+        "reason_code",
+        value.get("reason_code", _UNSET),
+        MAX_SETTLEMENT_CODE_CHARS,
+        nullable=True,
+    )
+    return fact
 
 
 _PLAN_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}

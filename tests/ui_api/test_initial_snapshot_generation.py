@@ -25,7 +25,7 @@ UNCONFIRMED = {
     "unconfirmed": True,
     "reason": "unconfirmed_stop",
     "stream_id": "s-1",
-    "covers": "host_bridge_processes",
+    "covers": ["host_bridge_processes"],
 }
 
 

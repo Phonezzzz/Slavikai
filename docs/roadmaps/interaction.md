@@ -3076,6 +3076,47 @@ RunState не теряются); UI-срезы после merge #503, судьб
 (TD), broker без OS FS-границы, T11 acceptance не заявляется.
 Claim `ui.result_delivery` v17->v18 остаётся partial.
 
+**Шестьдесят первый срез.** Bounded settlement facts классом —
+in-memory/persisted остаток bounded-класса вне `ui/` (#503 не в
+main) и вне среза 88 (live browser sessions, PR #659). Census
+dict-полей сессии: `folder_id` уже existence-checked на
+assign/import/restore-reconcile; `decision_packet`,
+`active_plan`, `active_task` и `auto_state` несут легитимно
+большие approval/plan/task/auto payloads с семантиками других
+контрактов и остаются отдельными срезами; `workspace_root` —
+следующий кандидат. А typed settlement facts `run_stop` и
+`plan_cancel` имеют точный маленький producer-контракт
+(`RunStopOutcome.to_payload` + `stream_id`, plan-cancel fact,
+fail-closed UI parse), но hub хранил любой dict как есть
+shallow-copy: лишние ключи и вложенность, строки и коллекции
+без bound, nested aliasing caller->stored; факты персистятся и
+целиком едут в каждом workflow snapshot/SSE/resync/export, а
+generation-signature сериализует `run_stop` на каждой сборке
+snapshot. Probe на main baa8d354: факты с blob по 5000000 дали
+workflow JSON 1085203869 байт, caller-мутация nested
+`plan_cancel` переписала stored fact. Теперь нормализация на
+существующих ingress `_normalize_run_stop`/`_normalize_plan_cancel`
+(workflow write, `record_*`, workflow+decision, import,
+restore) по точному producer-контракту: core booleans
+attempted/settled/unconfirmed только exact bool и никогда не
+изобретаются (present-but-unreadable факт читается unknown,
+never settled; unconfirmed warning не теряется), id cap 256
+(зеркало stop/message id), code cap 128, desktop только
+stopped/unconfirmed, workspace-process block whitelist с
+зеркалами Execution STOP (target 64, evidence 512, records
+256, updated_at 64); oversize optional-поле или коллекция не
+записывается целиком без truncate (частичный census не
+выдаётся за полный), факт и предупреждение сохраняются —
+producer внутренний; legacy bare-string `covers` принимается
+как одноэлементный scope list; deep copy на чтении
+snapshot/export. Честный остаток: oversize reason/evidence/
+nested-деталь не видна в workflow (сам settlement и его
+warning сохраняются; cancel-ответ producer-а не меняется);
+decision/plan/task/auto dict-поля и `workspace_root` ещё без
+bound; UI-срезы после merge #503, судьба shim (TD), broker
+без OS FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` v18->v19 остаётся partial.
+
 **Шестьдесят четвёртый срез.** Bounded session/folder timestamps
 классом — persisted остаток bounded-класса вне `ui/` (#503 не в
 main) и вне замороженных срезов 88/90/91/92. Census: messages,
