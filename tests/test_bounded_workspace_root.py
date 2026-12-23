@@ -273,3 +273,22 @@ def test_legacy_absent_root_write_uses_hub_legacy_principal() -> None:
         assert hub._sessions["legacy-sid"].workspace_root == "/tmp/work"
 
     asyncio.run(run())
+
+
+def test_resolve_candidate_uses_stripped_path_and_refuses_non_string(tmp_path: Path) -> None:
+    """Gemini finding on PR #662: the length check judged the
+    stripped path while Path() used the raw one, so a padded
+    valid root was refused as missing; a non-string must refuse
+    typed instead of raising AttributeError on strip."""
+    from server.http.common.workspace_paths import resolve_workspace_root_candidate
+
+    resolved = resolve_workspace_root_candidate(
+        f"  {tmp_path}  ", policy_profile="yolo", workspace_root=tmp_path
+    )
+    assert resolved == tmp_path.resolve()
+    with pytest.raises(ValueError):
+        resolve_workspace_root_candidate(
+            None,  # type: ignore[arg-type]
+            policy_profile="yolo",
+            workspace_root=tmp_path,
+        )

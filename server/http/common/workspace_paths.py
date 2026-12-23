@@ -79,12 +79,15 @@ def resolve_workspace_root_candidate(
     policy_profile: str,
     workspace_root: Path,
 ) -> Path:
-    if len(path_raw.strip()) > MAX_WORKSPACE_ROOT_CHARS:
+    if not isinstance(path_raw, str):
+        raise ValueError("Путь workspace root должен быть строкой.")
+    normalized = path_raw.strip()
+    if len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
         # Past PATH_MAX the path cannot name a real directory;
         # refuse typed instead of failing resolve with
         # ENAMETOOLONG, and never echo the oversize path.
         raise ValueError("Путь workspace root слишком длинный.")
-    candidate = Path(path_raw).expanduser().resolve()
+    candidate = Path(normalized).expanduser().resolve()
     if is_private_runtime_path(candidate):
         raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
     if not candidate.exists() or not candidate.is_dir():
