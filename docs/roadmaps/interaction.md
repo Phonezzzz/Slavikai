@@ -3337,6 +3337,7 @@ Trace, чьё начало выпало из хвоста, честно не н�
 (TD), broker без OS FS-границы, T11 acceptance не заявляется.
 Claim `ui.result_delivery` остаётся v21 partial (v21 закрыта
 срезом 92): новая версия не заявляется, v21 не дублируется.
+
 **Срез 101.** Bounded+strict чтение persisted security-конфигов
 классом — bounded-остаток вне `ui/` (#503 не в main) и вне срезов
 96/97/98/100. Census: все config-загрузчики и `ui_settings`
