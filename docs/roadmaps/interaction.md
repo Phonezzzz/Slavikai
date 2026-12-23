@@ -3107,7 +3107,13 @@ domain-separated SHA-256 полного текста по паттерну
 idempotency-key, иначе факт отвязался бы от исполнения и
 следующая same-plan запись или restore сбросили бы
 предупреждение — привязка остаётся точной, literal id в форме
-хеша перехешируется и чужую идентичность не подделывает),
+хеша на raw producer-ingress перехешируется и чужую
+идентичность не подделывает, а сохранённый факт явно помечает
+хешированную идентичность (`plan_id_hashed`/`task_id_hashed`),
+и только persisted-ingress restore/import по этой метке
+сохраняет каноническую форму как есть, поэтому
+record → persist → restore → повторный restore идемпотентен и
+unconfirmed не теряется после перезапуска),
 code cap 128, desktop только
 stopped/unconfirmed, workspace-process block whitelist с
 зеркалами Execution STOP (target 64, evidence 512, records

@@ -489,3 +489,162 @@ def test_oversize_plan_task_ids_keep_exact_binding() -> None:
         assert (await restored.get_session_workflow("s1"))["plan_cancel"] is None
 
     asyncio.run(run())
+
+
+def test_oversize_settlement_ids_survive_persist_restore_cycles() -> None:
+    """The stored canonical identity must survive real restarts.
+
+    Persist saves the already-normalized fact, so restore reads
+    the hashed form back: rehashing it as a raw literal would
+    unbind the fact and drop the unconfirmed warning on the
+    first restart. The fact marks a hashed identity explicitly
+    and only the persisted ingress honours the marker, so a raw
+    literal id spelled like the hashed form -- with or without a
+    forged marker -- still cannot forge a long id's identity.
+    """
+
+    async def run() -> None:
+        long_plan = "plan-" + "p" * 5000
+        long_task = "task-" + "t" * 5000
+        plan = {"plan_id": long_plan, "status": "running"}
+        task = {
+            "task_id": long_task,
+            "plan_id": long_plan,
+            "plan_hash": "hash-1",
+            "status": "running",
+        }
+        storage = InMemoryUISessionStorage()
+        hub = UIHub(storage=storage)
+        session_id = await hub.create_session(OWNER)
+        await hub.set_session_workflow(
+            session_id, mode="plan", active_plan=dict(plan), active_task=dict(task)
+        )
+        assert await hub.record_plan_cancel(
+            session_id,
+            principal_id=OWNER,
+            plan_cancel=_plan_cancel(plan_id=long_plan, task_id=long_task),
+        )
+        fact = (await hub.get_session_workflow(session_id))["plan_cancel"]
+        assert isinstance(fact, dict)
+        assert fact["plan_id_hashed"] is True
+        assert fact["task_id_hashed"] is True
+        # Record -> persist -> restore -> repeated restore: the
+        # exact stored fact, warning included, every time.
+        for _ in range(2):
+            restored = UIHub(storage=storage)
+            restored_fact = (await restored.get_session_workflow(session_id))["plan_cancel"]
+            assert restored_fact == fact
+            assert isinstance(restored_fact, dict)
+            assert restored_fact["unconfirmed"] is True
+        # Snapshot import of the exported canonical fact is the
+        # same persisted identity, not a raw literal.
+        imported = UIHub(storage=InMemoryUISessionStorage())
+        await imported.import_sessions(
+            [
+                replace(
+                    _persisted(None, dict(fact)),
+                    active_plan=dict(plan),
+                    active_task=dict(task),
+                )
+            ],
+            principal_id=OWNER,
+            mode="merge",
+        )
+        assert (await imported.get_session_workflow("s1"))["plan_cancel"] == fact
+
+        # A raw literal plan id spelled like the hashed form is
+        # its own identity: recorded, kept by a same-plan write,
+        # and stable across restarts, but never the long plan's.
+        literal_plan_id = fact["plan_id"]
+        assert isinstance(literal_plan_id, str)
+        literal_storage = InMemoryUISessionStorage()
+        literal_hub = UIHub(storage=literal_storage)
+        literal_session = await literal_hub.create_session(OWNER)
+        await literal_hub.set_session_workflow(
+            literal_session,
+            mode="plan",
+            active_plan={"plan_id": literal_plan_id, "status": "running"},
+        )
+        assert await literal_hub.record_plan_cancel(
+            literal_session,
+            principal_id=OWNER,
+            plan_cancel=_plan_cancel(plan_id=literal_plan_id, task_id=None),
+        )
+        literal_fact = (await literal_hub.get_session_workflow(literal_session))["plan_cancel"]
+        assert isinstance(literal_fact, dict)
+        assert literal_fact["plan_id"] != literal_plan_id
+        assert literal_fact["plan_id_hashed"] is True
+        assert "task_id_hashed" not in literal_fact
+        await literal_hub.set_session_workflow(literal_session, mode="plan")
+        assert (await literal_hub.get_session_workflow(literal_session))[
+            "plan_cancel"
+        ] == literal_fact
+        for _ in range(2):
+            restored = UIHub(storage=literal_storage)
+            assert (await restored.get_session_workflow(literal_session))[
+                "plan_cancel"
+            ] == literal_fact
+        # The literal fact does not bind to the long plan it
+        # imitates, and the long fact does not bind to it either.
+        for stored_fact, active_plan, active_task in (
+            (literal_fact, plan, task),
+            (
+                fact,
+                {"plan_id": literal_plan_id, "status": "running"},
+                {
+                    "task_id": "task-1",
+                    "plan_id": literal_plan_id,
+                    "plan_hash": "hash-1",
+                    "status": "running",
+                },
+            ),
+        ):
+            other_storage = InMemoryUISessionStorage()
+            other_storage.save_session(
+                replace(
+                    _persisted(None, dict(stored_fact)),
+                    active_plan=dict(active_plan),
+                    active_task=dict(active_task),
+                )
+            )
+            other = UIHub(storage=other_storage)
+            assert (await other.get_session_workflow("s1"))["plan_cancel"] is None
+
+        # A forged marker on the raw producer ingress claims
+        # nothing: the canonical spelling is rehashed as a
+        # literal and the next same-plan write drops the fact
+        # instead of binding it to the long plan.
+        forged = _plan_cancel(plan_id=literal_plan_id, task_id=long_task)
+        forged["plan_id_hashed"] = True
+        await hub.set_session_workflow(session_id, plan_cancel=forged)
+        forged_fact = (await hub.get_session_workflow(session_id))["plan_cancel"]
+        assert isinstance(forged_fact, dict)
+        assert forged_fact["plan_id"] != literal_plan_id
+        await hub.set_session_workflow(session_id, mode="plan")
+        assert (await hub.get_session_workflow(session_id))["plan_cancel"] is None
+
+        # A marker that is not exactly True claims nothing on
+        # restore either, and a marker beside a short literal id
+        # does not invent a hashed identity for it.
+        malformed = dict(fact)
+        malformed["plan_id_hashed"] = "true"
+        malformed["task_id_hashed"] = 1
+        malformed_storage = InMemoryUISessionStorage()
+        malformed_storage.save_session(
+            replace(
+                _persisted(None, malformed),
+                active_plan=dict(plan),
+                active_task=dict(task),
+            )
+        )
+        malformed_hub = UIHub(storage=malformed_storage)
+        assert (await malformed_hub.get_session_workflow("s1"))["plan_cancel"] is None
+        short_storage = InMemoryUISessionStorage()
+        short_fact = _plan_cancel()
+        short_fact["plan_id_hashed"] = True
+        short_fact["task_id_hashed"] = True
+        short_storage.save_session(_persisted(None, short_fact))
+        short_hub = UIHub(storage=short_storage)
+        assert (await short_hub.get_session_workflow("s1"))["plan_cancel"] == _plan_cancel()
+
+    asyncio.run(run())

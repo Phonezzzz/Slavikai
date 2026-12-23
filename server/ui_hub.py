@@ -1010,8 +1010,16 @@ def _copy_plan_cancel(
     return deepcopy(plan_cancel) if plan_cancel is not None else None
 
 
+def _is_canonical_settlement_id(value: str) -> bool:
+    return (
+        len(value) == 71
+        and value.startswith("sha256:")
+        and all(char in "0123456789abcdef" for char in value[7:])
+    )
+
+
 def _bounded_settlement_id(value: str) -> str:
-    """Exact bounded identity for a plan/task id a fact binds to.
+    """Exact bounded identity for a raw plan/task id a fact binds to.
 
     Plan/task ids are not length-bounded by their producer
     (normalize_plan_payload accepts any non-empty string), so a
@@ -1025,17 +1033,23 @@ def _bounded_settlement_id(value: str) -> str:
     domain so it cannot forge a long id's identity. Comparisons
     against the workflow's raw ids go through the same function
     (_plan_cancel_id_matches), so binding stays exact.
+
+    This maps a raw id only. The stored fact marks a hashed
+    identity explicitly (``<key>_hashed``), and the persisted
+    ingresses (restore, snapshot import) honour that marker:
+    without it, re-normalizing the stored canonical form would
+    rehash it as a literal, unbind the fact from its execution
+    and drop the unconfirmed warning on the first restart. A
+    raw producer fact never carries the marker -- the raw
+    ingresses ignore it -- so a literal id spelled like the
+    hashed form still cannot forge a long id's identity there.
     """
     if len(value) > MAX_SETTLEMENT_ID_CHARS:
         digest = hashlib.sha256(
             b"slavikai-settlement-long-id\x00" + value.encode("utf-8")
         ).hexdigest()
         return f"sha256:{digest}"
-    if (
-        len(value) == 71
-        and value.startswith("sha256:")
-        and all(char in "0123456789abcdef" for char in value[7:])
-    ):
+    if _is_canonical_settlement_id(value):
         digest = hashlib.sha256(
             b"slavikai-settlement-literal-id\x00" + value.encode("utf-8")
         ).hexdigest()
@@ -1043,13 +1057,25 @@ def _bounded_settlement_id(value: str) -> str:
     return value
 
 
-def _settlement_binding_id(fact: dict[str, JSONValue], key: str, value: object) -> None:
+def _settlement_binding_id(
+    fact: dict[str, JSONValue], key: str, value: object, *, canonical: bool
+) -> None:
     if value is _UNSET:
         return
     if value is None:
         fact[key] = None
     elif isinstance(value, str):
-        fact[key] = _bounded_settlement_id(value)
+        if canonical and _is_canonical_settlement_id(value):
+            # Already the persisted identity, marked as such by
+            # the fact that stored it: keep it verbatim so
+            # normalization is idempotent across restarts.
+            fact[key] = value
+            fact[f"{key}_hashed"] = True
+            return
+        bounded = _bounded_settlement_id(value)
+        fact[key] = bounded
+        if bounded != value:
+            fact[f"{key}_hashed"] = True
 
 
 def _plan_cancel_id_matches(fact_value: object, workflow_value: str | None) -> bool:
@@ -1061,7 +1087,9 @@ def _plan_cancel_id_matches(fact_value: object, workflow_value: str | None) -> b
     )
 
 
-def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
+def _normalize_plan_cancel(
+    value: object, *, persisted: bool = False
+) -> dict[str, JSONValue] | None:
     """Bound one plan-cancel settlement fact to the producer contract.
 
     Only a dict fact is stored; anything else is no fact (None),
@@ -1071,7 +1099,13 @@ def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
     ids it names (exact bounded identity, see
     _bounded_settlement_id) and its reason code at its bound;
     unknown keys and oversize values are not recorded, never
-    truncated.
+    truncated. ``persisted`` marks a fact read back from storage
+    or a snapshot import: only there does an explicit
+    ``<key>_hashed`` marker make a canonical hashed id the
+    already-stored identity instead of a raw literal to rehash,
+    which keeps record -> persist -> restore idempotent. A
+    marker that is not exactly True, or one beside a
+    non-canonical id, claims nothing and the id is read raw.
     """
     if not isinstance(value, dict):
         return None
@@ -1079,8 +1113,18 @@ def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
     _settlement_bool(fact, "attempted", value.get("attempted"))
     _settlement_bool(fact, "settled", value.get("settled"))
     _settlement_bool(fact, "unconfirmed", value.get("unconfirmed"))
-    _settlement_binding_id(fact, "plan_id", value.get("plan_id", _UNSET))
-    _settlement_binding_id(fact, "task_id", value.get("task_id", _UNSET))
+    _settlement_binding_id(
+        fact,
+        "plan_id",
+        value.get("plan_id", _UNSET),
+        canonical=persisted and value.get("plan_id_hashed") is True,
+    )
+    _settlement_binding_id(
+        fact,
+        "task_id",
+        value.get("task_id", _UNSET),
+        canonical=persisted and value.get("task_id_hashed") is True,
+    )
     _settlement_text(
         fact,
         "reason_code",
@@ -2577,7 +2621,7 @@ class UIHub:
                     # survives only if it names the imported
                     # workflow's own plan/task execution.
                     plan_cancel=_plan_cancel_for_workflow(
-                        _normalize_plan_cancel(item.plan_cancel),
+                        _normalize_plan_cancel(item.plan_cancel, persisted=True),
                         imported_plan,
                         imported_task,
                     ),
@@ -5546,7 +5590,7 @@ class UIHub:
                 # (e.g. by an older reset rule) is not restored as
                 # that workflow's settlement.
                 plan_cancel=_plan_cancel_for_workflow(
-                    _normalize_plan_cancel(restored.plan_cancel),
+                    _normalize_plan_cancel(restored.plan_cancel, persisted=True),
                     restored_plan,
                     restored_task,
                 ),
