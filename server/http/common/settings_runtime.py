@@ -114,7 +114,11 @@ class SettingsRuntimeBindings:
         return ui_settings._load_provider_api_keys(api_keys_path=self._api_keys_path())
 
     def save_provider_api_keys(self, api_keys: dict[str, str]) -> None:
-        ui_settings._save_provider_api_keys(api_keys, api_keys_path=self._api_keys_path())
+        ui_settings._save_provider_api_keys(
+            api_keys,
+            api_keys_path=self._api_keys_path(),
+            ui_settings_path=self._ui_settings_path(),
+        )
 
     def drop_legacy_provider_api_keys(self) -> bool:
         return ui_settings._drop_legacy_provider_api_keys(ui_settings_path=self._ui_settings_path())

@@ -737,11 +737,32 @@ def _save_provider_api_keys(
     api_keys: dict[str, str],
     *,
     api_keys_path: Path = API_KEYS_PATH,
+    ui_settings_path: Path | None = None,
 ) -> None:
+    # Filtering the whole key set through the permissive registry
+    # read would silently drop every custom-provider key whenever
+    # that read degrades to {} (a transient failure or a corrupt
+    # ui_settings.json looks exactly like "no such instance"), and
+    # save_api_keys then rewrites the store without them. One
+    # strict snapshot decides membership for the whole set: an
+    # existing but unreadable registry refuses typed before any
+    # write, so the key store stays byte-identical. A save carrying
+    # no non-builtin key never consults the registry, so builtin
+    # saves keep working while ui_settings.json awaits repair.
+    if any(
+        provider not in API_KEY_SETTINGS_PROVIDERS and api_key.strip()
+        for provider, api_key in api_keys.items()
+    ):
+        payload = _load_ui_settings_blob_for_update(
+            ui_settings_path=ui_settings_path or UI_SETTINGS_PATH
+        )
+        instances = _parse_provider_instances(payload.get("provider_instances"))
+    else:
+        instances = {}
     supported = {
         provider: api_key
         for provider, api_key in api_keys.items()
-        if provider in API_KEY_SETTINGS_PROVIDERS or _load_provider_instance(provider) is not None
+        if provider in API_KEY_SETTINGS_PROVIDERS or provider in instances
     }
     save_api_keys(supported, path=api_keys_path)
 
