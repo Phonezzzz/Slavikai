@@ -105,3 +105,10 @@ def test_legacy_key_undecodable_fails_closed(
 def test_legacy_key_missing_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ui_settings, "WEB_SEARCH_LEGACY_API_KEY_PATH", tmp_path / "nope.txt")
     assert _load_legacy_tool_api_key("serper", "web_search") is None
+
+
+def test_legacy_key_bom_stripped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = tmp_path / "web_search_api_key.txt"
+    key.write_bytes(b"\xef\xbb\xbfsecret-key\n")
+    monkeypatch.setattr(ui_settings, "WEB_SEARCH_LEGACY_API_KEY_PATH", key)
+    assert _load_legacy_tool_api_key("serper", "web_search") == "secret-key"

@@ -815,7 +815,7 @@ def _load_legacy_tool_api_key(provider: str, purpose: KeyPurpose) -> str | None:
             # a credential into a different one.
             normalized = read_bounded_text_file(
                 WEB_SEARCH_LEGACY_API_KEY_PATH,
-                encoding="utf-8",
+                encoding="utf-8-sig",
                 limit=_MAX_LEGACY_API_KEY_BYTES,
             ).strip()
         except (OSError, ValueError):
