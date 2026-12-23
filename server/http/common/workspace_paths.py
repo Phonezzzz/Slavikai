@@ -131,6 +131,8 @@ def browse_directories(
     else:
         raise ValueError(f"Неизвестный policy profile: {policy_profile}")
 
+    if not isinstance(path_raw, str):
+        raise ValueError("Путь должен быть строкой.")
     normalized = path_raw.strip()
     if len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
         raise ValueError("Путь слишком длинный.")

@@ -320,3 +320,17 @@ def test_absent_root_write_with_principal_creates_owned_session() -> None:
         assert hub._sessions["member-sid"].principal_id == MEMBER
 
     asyncio.run(run())
+
+
+def test_browse_directories_refuses_non_string_typed(tmp_path: Path) -> None:
+    """Gemini finding on PR #662, sibling of the candidate check:
+    browse_directories must refuse a non-string typed instead of
+    raising AttributeError on strip."""
+    from server.http.common.workspace_paths import browse_directories
+
+    with pytest.raises(ValueError):
+        browse_directories(
+            None,  # type: ignore[arg-type]
+            policy_profile="yolo",
+            workspace_root=tmp_path,
+        )
