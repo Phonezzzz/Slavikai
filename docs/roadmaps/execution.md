@@ -43,9 +43,9 @@ TaskRunStore.
    Тест готовности: owner-live рестарт посреди Run; в коде — тест
    worker-гейта по unresolved settlements.
 3. **Workspace-файлы и одна ревизия (сценарий 2).**
-   Сейчас есть: canonical workspace FS (E04-T02); PR #663
-   (merge-кандидат, все гейты 0) доказывает canonical Run path на
-   rootless Podman живыми тестами.
+   Сейчас есть: canonical workspace FS (E04-T02); opt-in real
+   workspace E2E (SLAVIK_RUN_QUALIFIED_EXECUTION_E2E=1) доказывает
+   canonical Run path на rootless Podman живыми тестами.
    Нет: приёмка E04-T06 «index/download/tools читают одну ревизию; при
    смене корня нет публикации» не закрыта; остаток того же класса в
    `tools/project_tool.py` (stat до чтения, FIFO блокирует, размер до
@@ -76,7 +76,7 @@ TaskRunStore.
 
 ## Backlog одной строкой
 
-Claim v11 в #663; P3 из review #625/#636 (stage `unknown` без
+P3 из review #625/#636 (stage `unknown` без
 освобождения слота, мягкий fake pool в части тестов, `has_allocation`
 не различает чужой путь, `_log_growth` эвристика); spool-лог при
 недоступном движке; `lost` без `reap_orphans`; E05-T06 TTL и косметика;
