@@ -3338,6 +3338,39 @@ Trace, чьё начало выпало из хвоста, честно не н�
 Claim `ui.result_delivery` остаётся v21 partial (v21 закрыта
 срезом 92): новая версия не заявляется, v21 не дублируется.
 
+**Срез 100.** Mutation не перезаписывает существующий, но
+нечитаемый `ui_settings.json` — закрытие DOT [FINDING] P2 по #668
+и residual по #669. Чтение среза 99 деградирует strict-rejected
+файл (duplicate, non-finite, oversize, corrupt, non-object) в те
+же `{}` defaults, что и отсутствующий, а все read-modify-write
+писатели того же файла (provider instances save/delete, policy,
+runtime checks, legacy drop, embeddings writer) сохраняли весь
+blob поверх — остальные настройки и custom providers терялись при
+обычном сохранении одного поля. Probe на main `e04d57f5`:
+duplicate-файл с policy и custom provider после policy-save и
+после embeddings-save оставался только с записанным полем. Теперь
+общий strict load-for-update (`load_ui_settings_for_update` в
+`config/ui_embeddings_settings.py`): mutation строится только из
+успешно прочитанного bounded+strict snapshot, существующий
+нечитаемый или не-регулярный (FIFO/директория, не открывается)
+файл — typed `UiSettingsUnreadableError` без записи и без
+содержимого в сообщении, исходные bytes неизменны для ручного
+восстановления; первый failed read отказывает, даже если повторный
+уже успешен (guard только перед write этого не доказывал, DOT
+residual). Финальный guard в обоих `_save_ui_settings_blob`
+сохранён как дополнительный для generic blob save. Отсутствующий
+и читаемый — прежнее поведение, чистый read остаётся
+safe-defaults и не открывает не-регулярный файл в обоих модулях.
+Sweep класса: остальные config-загрузчики (api_keys, model_store,
+tools, shell, memory, http_server) на нечитаемом файле бросают уже
+на чтении, silent-defaults был только ui_settings. Честный
+остаток: автоматического recovery/quarantine нет — нечитаемый файл
+чинится вручную, до этого сохранения настроек отказывают;
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` остаётся v21 partial (v21 — срез 92, этот
+срез версию не двигает и не дублирует).
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

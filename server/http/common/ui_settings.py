@@ -27,12 +27,17 @@ from config.tools_config import (
 from config.tts_config import TtsConfig
 from config.ui_embeddings_settings import (
     UIEmbeddingsSettings,
+    assert_ui_settings_replaceable,
     load_ui_embeddings_settings,
+    load_ui_settings_for_update,
     save_ui_embeddings_settings,
+)
+from config.ui_embeddings_settings import (
+    UiSettingsUnreadableError as UiSettingsUnreadableError,
 )
 from llm.local_http_brain import DEFAULT_LOCAL_ENDPOINT
 from llm.provider_http import is_loopback_url, proxies_for_provider_url
-from llm.strict_json import loads_strict, read_bounded_text_file
+from llm.strict_json import read_bounded_text_file
 from llm.types import (
     CUSTOM_PROVIDER_ID_PATTERN,
     ModelConfig,
@@ -188,6 +193,10 @@ def _normalize_openai_base_url(raw: str) -> str:
 def _load_provider_instances(*, ui_settings_path: Path | None = None) -> dict[str, dict[str, str]]:
     path = ui_settings_path or UI_SETTINGS_PATH
     raw = _load_ui_settings_blob(ui_settings_path=path).get("provider_instances")
+    return _parse_provider_instances(raw)
+
+
+def _parse_provider_instances(raw: object) -> dict[str, dict[str, str]]:
     if not isinstance(raw, dict):
         return {}
     instances: dict[str, dict[str, str]] = {}
@@ -237,8 +246,10 @@ def _save_provider_instance(
         raise ValueError(f"Base URL не должен быть длиннее {MAX_PROVIDER_BASE_URL_CHARS} символов.")
     path = ui_settings_path or UI_SETTINGS_PATH
     provider_id = f"{CUSTOM_PROVIDER_PREFIX}{uuid.uuid4().hex}"
-    payload = _load_ui_settings_blob(ui_settings_path=path)
-    instances = _load_provider_instances(ui_settings_path=path)
+    # One strict snapshot for payload and instances alike: a second
+    # permissive read could degrade to {} and drop every instance.
+    payload = _load_ui_settings_blob_for_update(ui_settings_path=path)
+    instances = _parse_provider_instances(payload.get("provider_instances"))
     if len(instances) >= MAX_CUSTOM_PROVIDER_INSTANCES:
         raise ProviderInstanceCapacityError("custom provider instance capacity exceeded")
     instances[provider_id] = {
@@ -252,8 +263,8 @@ def _save_provider_instance(
 
 def _delete_provider_instance(provider: str, *, ui_settings_path: Path | None = None) -> None:
     path = ui_settings_path or UI_SETTINGS_PATH
-    payload = _load_ui_settings_blob(ui_settings_path=path)
-    instances = _load_provider_instances(ui_settings_path=path)
+    payload = _load_ui_settings_blob_for_update(ui_settings_path=path)
+    instances = _parse_provider_instances(payload.get("provider_instances"))
     instances.pop(provider, None)
     payload["provider_instances"] = instances
     _save_ui_settings_blob(payload, ui_settings_path=path)
@@ -565,26 +576,28 @@ def _load_ui_settings_blob(
     *,
     ui_settings_path: Path = UI_SETTINGS_PATH,
 ) -> dict[str, object]:
-    if not ui_settings_path.exists():
-        return {}
+    # Permissive read, same mechanism as the config reader of this
+    # file: bounded + strict (oversize/duplicate/non-finite degrade
+    # to {} defaults, never a truncated config; a duplicated key
+    # must not silently switch security posture last-wins), and a
+    # non-regular file (FIFO/device/dir) is never opened. Writers
+    # must not build on this; they use the strict load below.
     try:
-        # Bounded + strict, mirroring every config/ loader of this
-        # same file (ui_embeddings_settings) and the write_private_json
-        # bound: an oversize or substituted ui_settings.json must not
-        # materialize whole in memory on every settings read, and a
-        # duplicated key must not silently switch security posture
-        # (policy profile, tools shell/safe_mode) last-wins.
-        # Oversize/duplicate/non-finite degrades to the same {}
-        # defaults as a corrupt file, never a truncated config.
-        raw = loads_strict(
-            read_bounded_text_file(ui_settings_path, encoding="utf-8-sig"),
-            duplicate_key_prefix="duplicate ui settings key",
-        )
-    except Exception:  # noqa: BLE001
+        return load_ui_settings_for_update(ui_settings_path)
+    except UiSettingsUnreadableError:
         return {}
-    if not isinstance(raw, dict):
-        return {}
-    return raw
+
+
+def _load_ui_settings_blob_for_update(
+    *,
+    ui_settings_path: Path = UI_SETTINGS_PATH,
+) -> dict[str, object]:
+    # The snapshot every read-modify-write writer in this module
+    # (provider instances, policy, runtime checks, legacy drop)
+    # builds its mutation on: an existing but unreadable file
+    # refuses typed instead of degrading to {} defaults that the
+    # save would then write over every other stored setting.
+    return load_ui_settings_for_update(ui_settings_path)
 
 
 def _save_ui_settings_blob(
@@ -592,6 +605,9 @@ def _save_ui_settings_blob(
     *,
     ui_settings_path: Path = UI_SETTINGS_PATH,
 ) -> None:
+    # Final guard at the single write choke point, for payloads not
+    # built from the strict load above (generic blob save).
+    assert_ui_settings_replaceable(ui_settings_path)
     write_private_json(ui_settings_path, payload)
 
 
@@ -663,7 +679,7 @@ def _save_policy_settings(
     yolo_armed_at: str | None,
     ui_settings_path: Path = UI_SETTINGS_PATH,
 ) -> None:
-    payload = _load_ui_settings_blob(ui_settings_path=ui_settings_path)
+    payload = _load_ui_settings_blob_for_update(ui_settings_path=ui_settings_path)
     payload["policy"] = {
         "profile": _normalize_policy_profile(profile),
         "yolo_armed": yolo_armed,
@@ -734,7 +750,7 @@ def _drop_legacy_provider_api_keys(
     *,
     ui_settings_path: Path = UI_SETTINGS_PATH,
 ) -> bool:
-    payload = _load_ui_settings_blob(ui_settings_path=ui_settings_path)
+    payload = _load_ui_settings_blob_for_update(ui_settings_path=ui_settings_path)
     if "providers" not in payload:
         return False
     payload.pop("providers", None)
@@ -771,7 +787,7 @@ def _save_provider_runtime_checks(
     *,
     ui_settings_path: Path = UI_SETTINGS_PATH,
 ) -> None:
-    payload = _load_ui_settings_blob(ui_settings_path=ui_settings_path)
+    payload = _load_ui_settings_blob_for_update(ui_settings_path=ui_settings_path)
     serialized: dict[str, object] = {}
     for provider in sorted(API_KEY_SETTINGS_PROVIDERS):
         item = checks.get(provider)
