@@ -3076,6 +3076,31 @@ RunState не теряются); UI-срезы после merge #503, судьб
 (TD), broker без OS FS-границы, T11 acceptance не заявляется.
 Claim `ui.result_delivery` v17->v18 остаётся partial.
 
+**Шестьдесят четвёртый срез.** Bounded session/folder timestamps
+классом — persisted остаток bounded-класса вне `ui/` (#503 не в
+main) и вне замороженных срезов 88/90/91/92. Census: messages,
+artifacts, files, output, title, model, folders/sessions count и
+computer events bounded, message и artifact `created_at` capped
+64, а persisted timestamps сессии и папки — нет: probe на main
+b787981a принял session `created_at`/`updated_at` по 1000025
+символов через transfer-parse, `created_at` и `output_updated_at`
+того же размера через прямой hub import и restore, folder
+`created_at`/`updated_at` — через restore; всё персистится и
+целиком возвращается в session/folder list и export. Теперь cap
+64 (зеркало message/artifact `created_at`) одним helper на всех
+ingress (transfer-parse с sanitization note, hub import, restore
+сессий и папок): bounded stamp как есть, oversize валидный ISO
+канонизируется в тот же instant bounded-строкой без truncate
+(TTL prune и сортировка по `updated_at` сохраняют смысл), oversize
+мусор — fallback по полю (`created_at` → bounded `updated_at`/now,
+`updated_at` → epoch, как прежний parse мусора,
+`output_updated_at` → None); импорт целиком не отказывается.
+Честный остаток: oversize мусорный stamp теряет исходную строку
+(временем она не была), UI-срезы после merge #503, судьба shim
+(TD), broker без OS FS-границы, T11 acceptance не заявляется.
+Claim `ui.result_delivery` остаётся v18 partial: v19 не
+заявляется, она за замороженными срезами.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -179,13 +179,28 @@ def _parse_imported_session(
     session_id = session_id_raw.strip()
     created_at_raw = raw.get("created_at")
     updated_at_raw = raw.get("updated_at")
+    # Session stamps obey the same 64-char bound as imported message
+    # created_at: an oversize stamp is reset like a missing one,
+    # never persisted and echoed whole in every list and export.
+    # The hub bounds direct import/restore the same way.
     created_at = (
-        created_at_raw
-        if isinstance(created_at_raw, str) and created_at_raw.strip()
+        created_at_raw.strip()
+        if isinstance(created_at_raw, str)
+        and created_at_raw.strip()
+        and len(created_at_raw.strip()) <= _MAX_IMPORTED_CREATED_AT_CHARS
         else utc_iso_fn()
     )
     updated_at = (
-        updated_at_raw if isinstance(updated_at_raw, str) and updated_at_raw.strip() else created_at
+        updated_at_raw.strip()
+        if isinstance(updated_at_raw, str)
+        and updated_at_raw.strip()
+        and len(updated_at_raw.strip()) <= _MAX_IMPORTED_CREATED_AT_CHARS
+        else created_at
+    )
+    oversize_stamps = sum(
+        1
+        for raw_stamp in (created_at_raw, updated_at_raw)
+        if isinstance(raw_stamp, str) and len(raw_stamp.strip()) > _MAX_IMPORTED_CREATED_AT_CHARS
     )
     messages: list[dict[str, JSONValue]] = []
     messages_raw = raw.get("messages")
@@ -197,6 +212,9 @@ def _parse_imported_session(
     def _note(key: str) -> None:
         if sanitization_report is not None:
             sanitization_report[key] = sanitization_report.get(key, 0) + 1
+
+    for _ in range(oversize_stamps):
+        _note("oversize_timestamps_reset")
 
     def _count_stripped_trace_ids(items: list[object]) -> None:
         for entry in items:

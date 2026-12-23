@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -142,6 +143,60 @@ def _bounded_session_output(value: object) -> str | None:
     if not normalized or len(normalized) > MAX_SESSION_OUTPUT_CHARS:
         return None
     return normalized
+
+
+_EPOCH_ISO = datetime.fromtimestamp(0, tz=UTC).isoformat()
+_FRACTIONAL_SECONDS = re.compile(r"(\.\d{6})\d+")
+
+
+def _canonical_timestamp(value: str) -> str | None:
+    """The instant ``value`` names, as a bounded UTC ISO string.
+
+    Fractional seconds past microsecond precision are dropped
+    before parsing, so canonicalizing an oversize-but-valid stamp
+    never hands the parser an unbounded digit run. Anything that
+    does not parse as an ISO instant is None.
+    """
+    candidate = _FRACTIONAL_SECONDS.sub(r"\1", value, count=1)
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _bounded_timestamp(value: object, *, fallback: str) -> str:
+    """Normalize a persisted timestamp to the retention bound.
+
+    A bounded stamp is kept as written. An oversize stamp that
+    still names an instant is canonicalized to that same instant
+    (never truncated -- a cut stamp could name a different time),
+    so TTL pruning and sorting keep their meaning. Oversize
+    garbage takes the caller fallback: the field was never a
+    usable time, and keeping it would persist and echo an
+    unbounded string in every list/export. Every ingress
+    (import, restore) goes through here so a legacy over-bound
+    stamp cannot resurrect past the bound.
+    """
+    if isinstance(value, str):
+        normalized = value.strip()
+        if normalized and len(normalized) <= MAX_TIMESTAMP_CHARS:
+            return normalized
+        if normalized:
+            canonical = _canonical_timestamp(normalized)
+            if canonical is not None:
+                return canonical
+    return fallback
+
+
+def _bounded_optional_timestamp(value: object) -> str | None:
+    """``_bounded_timestamp`` for a stamp that may be absent."""
+    if value is None:
+        return None
+    bounded = _bounded_timestamp(value, fallback="")
+    return bounded or None
 
 
 def _decision_expires_at(decision: dict[str, JSONValue]) -> datetime | None:
@@ -337,6 +392,15 @@ MAX_SESSION_MODEL_ID_LENGTH = 512
 MAX_MESSAGE_CONTENT_CHARS = 1_000_000
 MAX_MESSAGE_ID_CHARS = 256
 MAX_MESSAGE_CREATED_AT_CHARS = 64
+# Persisted session/folder timestamps (session created_at/updated_at/
+# output_updated_at, folder created_at/updated_at) are returned whole
+# in every session/folder list and export. Message and artifact
+# created_at were capped at 64, but these stamps were not: a transfer
+# import could persist a megabyte created_at and echo it forever.
+# The cap mirrors the message/artifact stamp bound; an oversize
+# valid instant is canonicalized, oversize garbage falls back per
+# field (see _bounded_timestamp).
+MAX_TIMESTAMP_CHARS = 64
 MAX_MESSAGE_ATTACHMENTS = 8
 MAX_MESSAGE_ATTACHMENT_CHARS = 80_000
 MAX_MESSAGE_ATTACHMENTS_TOTAL_CHARS = 160_000
@@ -2131,7 +2195,7 @@ class UIHub:
                     if isinstance(decision_id, str):
                         last_decision_id = decision_id
                 restored_updated_at = _utc_iso_now()
-                created_at = item.created_at or restored_updated_at
+                created_at = _bounded_timestamp(item.created_at, fallback=restored_updated_at)
                 existing = self._sessions.get(item.session_id)
                 if existing is not None and existing.principal_id != normalized_principal:
                     continue
@@ -2174,7 +2238,9 @@ class UIHub:
                     messages=imported_messages,
                     output_text=imported_output,
                     output_updated_at=(
-                        item.output_updated_at if imported_output is not None else None
+                        _bounded_optional_timestamp(item.output_updated_at)
+                        if imported_output is not None
+                        else None
                     ),
                     files=_bounded_session_files(item.files),
                     artifacts=imported_artifacts,
@@ -5130,6 +5196,10 @@ class UIHub:
                 # cannot resurrect an over-bound history.
                 messages = messages[-self._max_messages_per_session :]
             restored_output = _bounded_session_output(restored.output_text)
+            restored_updated_at = _bounded_timestamp(restored.updated_at, fallback=_EPOCH_ISO)
+            restored_created_at = _bounded_timestamp(
+                restored.created_at, fallback=restored_updated_at
+            )
             restored_plan = dict(restored.active_plan) if restored.active_plan is not None else None
             restored_task = dict(restored.active_task) if restored.active_task is not None else None
             self._sessions[restored.session_id] = _SessionState(
@@ -5137,7 +5207,9 @@ class UIHub:
                 messages=messages,
                 output_text=restored_output,
                 output_updated_at=(
-                    restored.output_updated_at if restored_output is not None else None
+                    _bounded_optional_timestamp(restored.output_updated_at)
+                    if restored_output is not None
+                    else None
                 ),
                 files=_bounded_session_files(restored.files),
                 artifacts=restored_artifacts,
@@ -5166,8 +5238,8 @@ class UIHub:
                     restored_plan,
                     restored_task,
                 ),
-                created_at=restored.created_at,
-                updated_at=restored.updated_at,
+                created_at=restored_created_at,
+                updated_at=restored_updated_at,
             )
             if restored.principal_id != principal_id:
                 migrated_session_ids.append(restored.session_id)
@@ -5201,11 +5273,12 @@ class UIHub:
         migrated_folder_ids: list[str] = []
         for item in self._storage.load_folders():
             principal_id = self._normalize_persisted_principal_id(item.principal_id)
+            folder_updated_at = _bounded_timestamp(item.updated_at, fallback=_EPOCH_ISO)
             self._folders[item.folder_id] = _FolderState(
                 principal_id=principal_id,
                 name=item.name,
-                created_at=item.created_at,
-                updated_at=item.updated_at,
+                created_at=_bounded_timestamp(item.created_at, fallback=folder_updated_at),
+                updated_at=folder_updated_at,
             )
             if item.principal_id != principal_id:
                 migrated_folder_ids.append(item.folder_id)
