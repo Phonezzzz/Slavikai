@@ -30,6 +30,7 @@ from server.ui_session_storage import (
     PersistedFolder,
     PersistedSession,
     UISessionStorage,
+    bounded_tools_state,
     legacy_session_from_domain_records,
     split_persisted_session_domains,
 )
@@ -2572,17 +2573,23 @@ class UIHub:
         profile: PolicyProfile,
         tools_state: dict[str, bool] | None,
     ) -> _SessionState:
+        # A merge of two bounded maps can exceed the entry cap; the
+        # commit is the last funnel before memory and storage, so it
+        # canonicalizes (False entries win) instead of trusting the
+        # caller. Comparing bounded-to-bounded keeps a no-op commit
+        # over legacy over-bound state a no-op.
+        tools_state = bounded_tools_state(tools_state)
         existing = self._sessions.get(session_id)
         if (
             existing is not None
             and state.policy_profile == profile
-            and state.tools_state == tools_state
+            and bounded_tools_state(state.tools_state) == tools_state
         ):
             return state
         candidate = replace(
             state,
             policy_profile=profile,
-            tools_state=dict(tools_state) if tools_state is not None else None,
+            tools_state=tools_state,
             security_revision=uuid.uuid4().hex,
             updated_at=_utc_iso_now(),
         )
@@ -4798,15 +4805,10 @@ class UIHub:
         self,
         value: dict[str, bool] | None,
     ) -> dict[str, bool] | None:
-        if not isinstance(value, dict):
-            return None
-        normalized: dict[str, bool] = {}
-        for key, item in value.items():
-            if isinstance(key, str) and isinstance(item, bool):
-                if key == "safe_mode":
-                    continue
-                normalized[key] = item
-        return normalized or None
+        # One bounded canonicalization for every ingress and egress
+        # (set, CAS merge, import, restore, snapshot, export):
+        # storage owns it so the persisted form obeys the same bound.
+        return bounded_tools_state(value)
 
     def _publish_to_subscribers(
         self,

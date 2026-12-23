@@ -3101,6 +3101,37 @@ ingress (transfer-parse с sanitization note, hub import, restore
 Claim `ui.result_delivery` остаётся v18 partial: v19 не
 заявляется, она за замороженными срезами.
 
+**Шестьдесят пятый срез.** Bounded session tools_state классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main) и вне
+замороженных срезов 88/90/91/92 (их номера 61/62/63 и claim v19 не
+дублируются; 64-й закрыт #665). Census: messages, artifacts,
+files, output, title, model, folders/sessions count, computer
+events и timestamps bounded, HTTP security POST и CAS whitelist-ят
+семь известных ключей tools, transfer-parse фильтрует, а
+hub-нормализация `tools_state` — нет: probe на main c3172224
+принял через set, прямой import и restore 100002 записи с ключом
+1000000 символов (JSON 2588914 байт), всё персистится в
+`tools_state_json` и целиком возвращается в snapshot, export и
+security read. Теперь cap 64 записи и 128 символов ключа
+(зеркало computer-event tool; известных ключей семь, запас на
+рост реестра без обучения хаба списку инструментов) одним
+`bounded_tools_state` в storage-слое на всех ingress и egress:
+hub set/CAS-merge/commit, import, restore, snapshot, export,
+transfer-export, storage clone/split/encode/decode; oversize-ключ
+не записывается без truncate, `safe_mode` по-прежнему вырезается
+(policy владеет им), сверх entry-cap сначала сохраняются
+False-записи — выпадение ограничения молча включило бы инструмент
+обратно, выпадение True-override лишь возвращает default.
+Сравнение security-revision судит bounded-to-bounded: сохранение,
+только сбрасывающее over-bound legacy записи, не требует новой
+ревизии. Глобальный tools_state bounded по построению
+(`ToolsConfig`). Честный остаток: неизвестные ключи внутри cap
+по-прежнему хранятся инертно (effective state их игнорирует),
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` остаётся v18 partial: v19 не заявляется, она
+за замороженными срезами.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

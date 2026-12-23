@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from core.tracer import TraceRecord
 from server.artifact_records import normalize_artifact_state
-from server.ui_session_storage import PersistedSession
+from server.ui_session_storage import PersistedSession, bounded_tools_state
 from shared.models import JSONValue
 from shared.sanitize import strip_principal_stamp
 
@@ -404,7 +404,7 @@ def _serialize_persisted_session(
             "yolo_armed": bool(session.yolo_armed),
             "yolo_armed_at": session.yolo_armed_at,
         },
-        "tools_state": dict(session.tools_state) if isinstance(session.tools_state, dict) else None,
+        "tools_state": bounded_tools_state(session.tools_state),
         "mode": normalize_mode_value_fn(session.mode),
         "active_plan": (
             normalize_plan_payload_fn(session.active_plan)

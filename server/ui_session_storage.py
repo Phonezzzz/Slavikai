@@ -122,6 +122,47 @@ _MESSAGE_COLUMN_ADD: tuple[tuple[str, str], ...] = (
 )
 
 
+# Session tools_state is a bool map over a handful of known tool keys
+# (seven today, safe_mode excluded -- policy owns it), persisted in
+# tools_state_json and returned whole in every session snapshot,
+# export and security read. The HTTP security endpoint and the CAS
+# whitelist the keys, but hub set/import/restore and the storage
+# decode accepted an arbitrary map: 100k entries with a megabyte key
+# persisted and echoed forever. The caps are generous for real tool
+# growth (entry cap mirrors no registry -- the hub must not learn the
+# tool list -- key cap mirrors the computer-event tool cap). An
+# oversize key is not recorded, never truncated into a different
+# tool name. Past the entry cap, False entries win first: a dropped
+# restriction would silently re-enable a tool the owner disabled,
+# while a dropped True override only falls back to the default.
+MAX_TOOLS_STATE_ENTRIES = 64
+MAX_TOOLS_STATE_KEY_CHARS = 128
+
+
+def bounded_tools_state(value: object) -> dict[str, bool] | None:
+    """Canonical bounded tools_state, or None when nothing survives."""
+    if not isinstance(value, dict):
+        return None
+    entries = [
+        (key, item)
+        for key, item in value.items()
+        if isinstance(key, str)
+        and isinstance(item, bool)
+        and key != "safe_mode"
+        and 0 < len(key) <= MAX_TOOLS_STATE_KEY_CHARS
+    ]
+    if len(entries) > MAX_TOOLS_STATE_ENTRIES:
+        kept = {
+            key
+            for key, _item in (
+                [entry for entry in entries if not entry[1]]
+                + [entry for entry in entries if entry[1]]
+            )[:MAX_TOOLS_STATE_ENTRIES]
+        }
+        entries = [entry for entry in entries if entry[0] in kept]
+    return dict(entries) or None
+
+
 class _UnsupportedSchemaError(RuntimeError):
     """UI session schema cannot be adopted or migrated automatically.
 
@@ -259,7 +300,7 @@ def split_persisted_session_domains(session: PersistedSession) -> PersistedSessi
             policy_profile=session.policy_profile,
             yolo_armed=session.yolo_armed,
             yolo_armed_at=session.yolo_armed_at,
-            tools_state=(dict(session.tools_state) if session.tools_state is not None else None),
+            tools_state=bounded_tools_state(session.tools_state),
             security_revision=session.security_revision,
             mode=session.mode,
             active_plan=(dict(session.active_plan) if session.active_plan is not None else None),
@@ -306,7 +347,7 @@ def legacy_session_from_domain_records(records: PersistedSessionDomainRecords) -
         policy_profile=workspace.policy_profile,
         yolo_armed=workspace.yolo_armed,
         yolo_armed_at=workspace.yolo_armed_at,
-        tools_state=(dict(workspace.tools_state) if workspace.tools_state is not None else None),
+        tools_state=bounded_tools_state(workspace.tools_state),
         security_revision=workspace.security_revision,
         mode=workspace.mode,
         active_plan=(dict(workspace.active_plan) if workspace.active_plan is not None else None),
@@ -344,12 +385,11 @@ def _check_security_revision(
     if current_revision is None or current_revision != expected:
         raise ValueError("Session security revision conflict")
     # Match the existing UIHub restore normalization, without rewriting stored data.
-    previous_tools = {
-        key: value for key, value in (current_tools or {}).items() if key != "safe_mode"
-    }
-    next_tools = {
-        key: value for key, value in (session.tools_state or {}).items() if key != "safe_mode"
-    }
+    # Both sides bounded: a save that only drops over-bound legacy
+    # entries is not a security change and must not demand a new
+    # revision from an ordinary persist.
+    previous_tools = bounded_tools_state(current_tools) or {}
+    next_tools = bounded_tools_state(session.tools_state) or {}
     changed = (
         normalize_policy_profile(current_profile)
         != normalize_policy_profile(session.policy_profile)
@@ -488,9 +528,7 @@ class InMemoryUISessionStorage:
             policy_profile=session.policy_profile,
             yolo_armed=session.yolo_armed,
             yolo_armed_at=session.yolo_armed_at,
-            tools_state=(
-                dict(session.tools_state) if isinstance(session.tools_state, dict) else None
-            ),
+            tools_state=bounded_tools_state(session.tools_state),
             security_revision=session.security_revision,
             mode=session.mode,
             active_plan=(dict(session.active_plan) if session.active_plan is not None else None),
@@ -1475,19 +1513,12 @@ class SQLiteUISessionStorage:
     def _decode_tools_state(self, value: object) -> dict[str, bool] | None:
         if not isinstance(value, str):
             return None
-        parsed = safe_json_loads(value)
-        if not isinstance(parsed, dict):
-            return None
-        decoded: dict[str, bool] = {}
-        for key, item in parsed.items():
-            if isinstance(key, str) and isinstance(item, bool):
-                decoded[key] = item
-        return decoded or None
+        return bounded_tools_state(safe_json_loads(value))
 
     def _encode_tools_state(self, value: dict[str, bool] | None) -> str | None:
-        if not isinstance(value, dict):
+        normalized = bounded_tools_state(value)
+        if normalized is None:
             return None
-        normalized = {str(key): bool(item) for key, item in value.items() if isinstance(item, bool)}
         return json.dumps(normalized, ensure_ascii=False)
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
