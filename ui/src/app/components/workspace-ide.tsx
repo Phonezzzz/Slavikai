@@ -908,10 +908,13 @@ export function WorkspaceIde({
     }
     setIndexing(true);
     try {
-      const { indexedCode, indexedDocs, skipped } = await postWorkspaceIndex(requestHeaders);
+      const { indexedCode, indexedDocs, skipped, truncated } =
+        await postWorkspaceIndex(requestHeaders);
       setTerminalLines((prev) => [
         ...prev,
-        `[${terminalTimestamp()}] index complete: code=${indexedCode} docs=${indexedDocs} skipped=${skipped}`,
+        truncated
+          ? `[${terminalTimestamp()}] index partial (scan cap reached, index is incomplete): code=${indexedCode} docs=${indexedDocs} skipped=${skipped}`
+          : `[${terminalTimestamp()}] index complete: code=${indexedCode} docs=${indexedDocs} skipped=${skipped}`,
       ]);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to index Computer.';

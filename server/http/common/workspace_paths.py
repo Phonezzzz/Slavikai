@@ -14,6 +14,16 @@ from shared.sandbox import is_private_runtime_path
 
 MAX_BROWSE_ENTRIES: Final[int] = 200
 
+# Bounded browse scan (slice 97). The response was capped at
+# MAX_BROWSE_ENTRIES, but reaching it listed and sorted the whole
+# directory and resolved every name until enough directories were
+# found: probe on b9a8759f, one directory with 30000 files took
+# 4.49 s synchronously in the handler. The scan now streams
+# scandir, skips non-directories without resolving them, examines
+# at most this many entries and reports ``truncated`` when the
+# cap (or the entry cap) actually cut the listing.
+MAX_BROWSE_EXAMINED_ENTRIES: Final[int] = 10_000
+
 
 async def workspace_root_for_session(
     *,
@@ -159,30 +169,42 @@ def browse_directories(
         if is_inside_home:
             raise ValueError("Просмотр домашней директории запрещён при index policy.")
 
-    entries: list[dict[str, str]] = []
+    qualifying: list[dict[str, str]] = []
+    examined = 0
+    scan_truncated = False
     try:
-        raw_names = sorted(os.listdir(candidate), key=lambda name: name.casefold())
+        with os.scandir(candidate) as scan:
+            for entry in scan:
+                if examined >= MAX_BROWSE_EXAMINED_ENTRIES:
+                    scan_truncated = True
+                    break
+                examined += 1
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                full_path = candidate / name
+                try:
+                    resolved = full_path.resolve()
+                except OSError:
+                    continue
+                if is_private_runtime_path(resolved) or not resolved.is_dir():
+                    continue
+                if full_path.is_symlink():
+                    try:
+                        resolved.relative_to(base)
+                    except ValueError:
+                        continue
+                qualifying.append({"name": name, "path": str(full_path)})
     except OSError as exc:
         raise ValueError(f"Нет доступа к директории: {exc}") from exc
 
-    for name in raw_names:
-        if len(entries) >= max_entries:
-            break
-        if name.startswith("."):
-            continue
-        full_path = candidate / name
-        try:
-            resolved = full_path.resolve()
-        except OSError:
-            continue
-        if is_private_runtime_path(resolved) or not resolved.is_dir():
-            continue
-        if full_path.is_symlink():
-            try:
-                resolved.relative_to(base)
-            except ValueError:
-                continue
-        entries.append({"name": name, "path": str(full_path)})
+    qualifying.sort(key=lambda item: item["name"].casefold())
+    entries = qualifying[:max_entries] if max_entries > 0 else []
 
     parent_path = str(candidate.parent) if candidate != base else None
 
@@ -199,6 +221,6 @@ def browse_directories(
         "path": str(candidate),
         "parent": parent_path,
         "entries": entries,
-        "truncated": len(entries) >= max_entries,
+        "truncated": scan_truncated or len(qualifying) > max_entries,
         "breadcrumbs": breadcrumbs,
     }

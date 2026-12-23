@@ -356,7 +356,7 @@ export const postWorkspaceRootSelect = async (
 
 export const postWorkspaceIndex = async (
   headers: Record<string, string>,
-): Promise<{ indexedCode: number; indexedDocs: number; skipped: number }> => {
+): Promise<{ indexedCode: number; indexedDocs: number; skipped: number; truncated: boolean }> => {
   const { response, payload } = await fetchJson('/ui/api/workspace/index', {
     method: 'POST',
     headers,
@@ -368,6 +368,7 @@ export const postWorkspaceIndex = async (
     indexedCode: getNumber(payload, 'indexed_code') ?? 0,
     indexedDocs: getNumber(payload, 'indexed_docs') ?? 0,
     skipped: getNumber(payload, 'skipped') ?? 0,
+    truncated: (payload as Record<string, unknown>).truncated === true,
   };
 };
 

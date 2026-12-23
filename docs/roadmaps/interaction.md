@@ -3371,6 +3371,51 @@ FS-границы, T11 acceptance не заявляется. Claim
 `ui.result_delivery` остаётся v21 partial (v21 — срез 92, этот
 срез версию не двигает и не дублирует).
 
+**Шестьдесят восьмой срез (срез 97).** Bounded workspace
+directory scans классом — остаток bounded-класса вне `ui/`
+(#503 не в main) и вне среза 101 (security config reads чужого
+координатора). Census: единственный Interaction index-reader
+`server/http/common/workspace_index.py` читал кандидатов
+stat+`read_text` без квалификации fd и без cap на скан, а
+`browse_directories` при cap ответа 200 перечислял, сортировал
+и резолвил всю директорию. Probe на main `b9a8759f`: FIFO с
+разрешённым расширением блокировал index навсегда (нет возврата
+за 8 с, handler индексирует синхронно), 20000 мелких файлов
+проиндексированы и upsert-нуты целиком, файл со stat 10 при
+фактических 5000000 байт upsert-нут 5000000 chars при cap
+1000000, browse одной директории с 30000 файлов — 4.49 с.
+Теперь index: собственный streaming descriptor-walk от pinned
+root fd (os.walk материализовал список имён директории целиком),
+caps 10000 индексируемых файлов / 64000000 суммарных байт /
+100000 просмотренных записей, честный `truncated` в stats
+(включая legit файл, отказавший только по остатку total-bytes
+бюджета) и в UI (`index partial` вместо безусловного
+`index complete`); каждый ребёнок открывается openat +
+`O_NOFOLLOW` от pinned parent fd, квалификация на fd (regular
+file, размер в cap) и bounded `pread` cap+1, поэтому FIFO и
+symlink на FIFO пропускаются без блокировки, рост после fstat
+ловится на прочитанных байтах, in-root symlink на regular file
+по-прежнему индексируется (target нормализуется, containment
+проверяется и открывается тем же descriptor-walk-ом от root),
+escape, symlink chain и подмена leaf/родителя между listing и
+open — нет (DOT P2 по #672 закрыт классом, probe leaf-swap до
+фикса читал внешний файл). Browse: streaming
+scandir, не-директории пропускаются без resolve, cap 10000
+просмотренных записей, `truncated` только при реальном
+обрезании (ровно cap директорий — не truncated). Тот же класс
+в boot-проверке restore: детект staging-остатков сканирует
+корень целиком, но сообщение называет первые 20 и счётчик.
+Честный остаток: тот же stat+read_text класс в
+`tools/project_tool.py` index — Execution, здесь не тронут,
+нужен seam владельцу; index-handler по-прежнему синхронный
+(ограничен caps, не вынесен в поток); symlink на файл через
+symlinked промежуточные компоненты внутри root теперь
+пропускается fail-closed (descriptor-walk не следует symlink-ам
+компонентов); UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` остаётся v21 partial (v21 — срез 92, этот
+срез версию не двигает и не дублирует).
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

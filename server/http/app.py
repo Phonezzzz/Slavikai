@@ -1717,19 +1717,28 @@ def _refuse_incomplete_restore() -> None:
     ``make restore-state-rollback CONFIRM=ROLLBACK-RESTORE`` first.
     """
     root = api.PROJECT_ROOT
-    artifacts: list[str] = []
+    # Detection scans the whole root (a staging leftover past any
+    # cap must still refuse boot), but the refusal message names
+    # only the first few artifacts plus a count: a root planted
+    # with thousands of staging names must not turn the boot error
+    # into an unbounded string.
+    named: list[str] = []
+    total = 0
     if (root / ".run" / ".restore-in-progress").exists():
-        artifacts.append(".run/.restore-in-progress")
+        named.append(".run/.restore-in-progress")
+        total += 1
     if root.is_dir():
-        artifacts.extend(
-            sorted(
-                child.name for child in root.iterdir() if child.name.startswith(".restore-staging-")
-            )
-        )
-    if artifacts:
+        for child in root.iterdir():
+            if child.name.startswith(".restore-staging-"):
+                total += 1
+                if len(named) < 20:
+                    named.append(child.name)
+    if total:
+        suffix = f" (+{total - len(named)} more)" if total > len(named) else ""
         raise RuntimeError(
             "incomplete state restore detected ("
-            + ", ".join(artifacts)
+            + ", ".join(sorted(named))
+            + suffix
             + "); refusing to start on partially restored state -- "
             "roll back with make restore-state-rollback "
             "CONFIRM=ROLLBACK-RESTORE"
