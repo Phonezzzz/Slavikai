@@ -3338,6 +3338,25 @@ Trace, чьё начало выпало из хвоста, честно не н�
 Claim `ui.result_delivery` остаётся v21 partial (v21 закрыта
 срезом 92): новая версия не заявляется, v21 не дублируется.
 
+**Срез 101.** Bounded+strict чтение persisted security-конфигов
+классом — bounded-остаток вне `ui/` (#503 не в main) и вне срезов
+96/97/98/100. Census: все config-загрузчики и `ui_settings`
+(срез 99) читают bounded+strict, а три security-читателя — нет:
+desktop approval store (`stat`-bound + `read_text`, TOCTOU-окно,
+plain `json.loads`), `host_bridge` roots и process profiles (тот
+же файл конфига, без bound, plain loads). Probe на main
+`a14b96a5`: дублированный root `mode` ro->rw принят last-wins —
+доступ молча расширен. Теперь зеркало config-паттерна
+`read_bounded_text_file` + `loads_strict` во всех трёх: store
+сохраняет свой 16MiB ceiling накоплением вместо stat-then-read,
+bridge config — 4MiB; duplicate/non-finite/oversize — typed
+refusal целиком без частичной загрузки, прежние fail-closed пути
+и BOM сохранены. Честный остаток: decision_packet/active_plan/
+active_task/auto_state без cap (чужие семантики), UI-срезы после
+merge #503, судьба shim (TD), broker без OS FS-границы, T11
+acceptance не заявляется. Claim `runtime.host_bridge.daemon`
+v46->v47 остаётся partial.
+
 **Срез 100.** Mutation не перезаписывает существующий, но
 нечитаемый `ui_settings.json` — закрытие DOT [FINDING] P2 по #668
 и residual по #669. Чтение среза 99 деградирует strict-rejected

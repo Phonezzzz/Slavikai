@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from core.browser_effects import classify_browser_operation, superseded_effect_classes
+from llm.strict_json import loads_strict, read_bounded_text_file
 from shared.models import JSONValue, ToolRequest
 
 PolicyEffect = Literal["allow", "ask", "deny"]
@@ -603,10 +604,17 @@ class DesktopPolicyStore:
         if not self.path.exists():
             return []
         try:
-            if self.path.stat().st_size > self._max_load_bytes:
-                self._load_errors.append("store invalid: file too large")
-                raise ValueError("Desktop approval store file too large")
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            # Bounded accumulation read, not stat-then-read: the
+            # stat bound had a TOCTOU window where a swapped or
+            # growing file materialized whole, and plain json.loads
+            # kept the last of duplicate keys (a duplicated effect
+            # deny->allow would silently widen a grant). Strict
+            # parse mirrors the config loaders; oversize/duplicate/
+            # non-finite is an invalid store, never a partial load.
+            raw = loads_strict(
+                read_bounded_text_file(self.path, encoding="utf-8-sig", limit=self._max_load_bytes),
+                duplicate_key_prefix="duplicate desktop approval store key",
+            )
         except (OSError, ValueError) as exc:
             self._load_errors.append(f"store invalid: {exc}")
             raise

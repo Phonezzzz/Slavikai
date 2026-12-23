@@ -90,6 +90,7 @@ from host_bridge.protocol import (
     RequestTimeoutError,
 )
 from host_bridge.spawn_helper import TAIL_BYTES, landlock_abi
+from llm.strict_json import loads_strict, read_bounded_text_file
 
 # --- limits (T05 proposal §4 + owner corrections) ---------------------
 
@@ -765,8 +766,13 @@ def load_profiles(registry: RootsRegistry) -> tuple[ProcessProfile, ...]:
     if config_path is None or not config_path.exists():
         return ()
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # Same file, same bounded+strict contract as load_registry:
+        # a duplicated profile binary must not silently win.
+        data = loads_strict(
+            read_bounded_text_file(config_path, encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate host bridge config key",
+        )
+    except (OSError, ValueError) as exc:
         raise _reject(f"host-bridge config is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise _reject("host-bridge config must be a JSON object")

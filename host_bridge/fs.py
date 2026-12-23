@@ -74,7 +74,6 @@ import bisect
 import ctypes
 import errno
 import hashlib
-import json
 import os
 import re
 import stat as stat_mod
@@ -107,6 +106,7 @@ from host_bridge.protocol import (
     UnknownCapabilityError,
     encode_success,
 )
+from llm.strict_json import loads_strict, read_bounded_text_file
 from shared.patch import apply_unified_patch, validate_patch_contract
 from shared.sandbox import read_mount_bindings
 
@@ -552,8 +552,15 @@ def load_registry(
             f"host bridge config path exists but is not a regular file: {config_path}"
         )
     try:
-        payload = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # Bounded+strict like every config loader: plain loads kept
+        # the last of duplicate keys (a duplicated root mode
+        # ro->rw silently widened access) and read_text had no
+        # accumulation bound at all.
+        payload = loads_strict(
+            read_bounded_text_file(config_path, encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate host bridge config key",
+        )
+    except (OSError, ValueError) as exc:
         raise BridgeConfigError(f"cannot read host bridge config {config_path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise BridgeConfigError(f"host bridge config must be a JSON object: {config_path}")
