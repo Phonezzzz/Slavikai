@@ -45,6 +45,36 @@ def _utc_iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()  # noqa: UP017
 
 
+def _bounded_session_files(files: Iterable[object]) -> list[str]:
+    """Normalize a session file list to the retention bound.
+
+    Strips entries, drops empties and paths past
+    MAX_SESSION_FILE_PATH_CHARS, deduplicates keeping the newest
+    occurrence, then evicts oldest entries until both the count and
+    total-character budgets hold. Every ingress (merge, import,
+    restore) goes through here so a legacy over-bound list cannot
+    resurrect past the bound.
+    """
+    newest_first: list[str] = []
+    seen: set[str] = set()
+    total_chars = 0
+    for item in reversed(list(files)):
+        if not isinstance(item, str):
+            continue
+        path = item.strip()
+        if not path or len(path) > MAX_SESSION_FILE_PATH_CHARS or path in seen:
+            continue
+        if len(newest_first) >= MAX_SESSION_FILES:
+            break
+        if total_chars + len(path) > MAX_SESSION_FILES_TOTAL_CHARS:
+            break
+        seen.add(path)
+        newest_first.append(path)
+        total_chars += len(path)
+    newest_first.reverse()
+    return newest_first
+
+
 def _decision_expires_at(decision: dict[str, JSONValue]) -> datetime | None:
     """Срок ``expires_at`` decision в UTC (зеркало проверки в session GET)."""
     raw = decision.get("expires_at")
@@ -159,6 +189,18 @@ MAX_FOLDER_NAME_LENGTH = 200
 # rename to the same value still succeeds -- only a new oversize
 # title is refused, never truncated.
 MAX_SESSION_TITLE_LENGTH = 200
+# Session files accumulate one merge per chat turn (paths extracted
+# from tool calls) and are persisted in files_json and returned whole
+# by get_session_files/get_session/export. Retention mirrors
+# messages/artifacts: newest win, oldest are evicted, never a refusal
+# -- the merge producer is internal chat completion, so refusing a
+# new file would fail the turn that produced it. A path past
+# PATH_MAX cannot name a real file and is not recorded. Re-merging a
+# known path refreshes it to newest so a file the agent just touched
+# again is not the next eviction victim.
+MAX_SESSION_FILES = 1000
+MAX_SESSION_FILE_PATH_CHARS = 4096
+MAX_SESSION_FILES_TOTAL_CHARS = 1_000_000
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 # SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
@@ -1339,18 +1381,12 @@ class UIHub:
                     raise KeyError("session not found")
                 state = _SessionState()
                 self._sessions[session_id] = state
-            existing = list(state.files)
-            seen = set(existing)
-            changed = False
-            for path in normalized:
-                if path in seen:
-                    continue
-                existing.append(path)
-                seen.add(path)
-                changed = True
-            if not changed:
+            # Retention bound: newest win (a re-merged path counts
+            # as newest), oldest evict; oversize paths never record.
+            merged = _bounded_session_files([*state.files, *normalized])
+            if merged == list(state.files):
                 return list(state.files)
-            state.files = existing
+            state.files = merged
             state.updated_at = _utc_iso_now()
             if await self._persist_session_locked(session_id):
                 raise asyncio.CancelledError()
@@ -1930,7 +1966,7 @@ class UIHub:
                     messages=imported_messages,
                     output_text=item.output_text,
                     output_updated_at=item.output_updated_at,
-                    files=list(item.files),
+                    files=_bounded_session_files(item.files),
                     artifacts=imported_artifacts,
                     artifact_tombstones=imported_tombstones,
                     subscribers=subscribers,
@@ -4872,7 +4908,7 @@ class UIHub:
                 messages=messages,
                 output_text=restored.output_text,
                 output_updated_at=restored.output_updated_at,
-                files=list(restored.files),
+                files=_bounded_session_files(restored.files),
                 artifacts=restored_artifacts,
                 artifact_tombstones=restored_tombstones,
                 last_decision_id=last_decision_id,

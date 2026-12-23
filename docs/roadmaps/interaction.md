@@ -2950,6 +2950,29 @@ legacy oversize в хранилище остаётся читаемым, no-op r
 заявляется. Claim `ui.result_delivery` v14->v15 остаётся
 partial.
 
+**Пятьдесят шестой срез.** Bounded session files классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main) и вне
+замороженного среза 84 (session model id, ждёт решения Owner).
+Census: messages (500), artifacts (100 + total budget), computer
+events (200), folders/sessions bounded, а session `files` — нет:
+probe на main ef1499f6 принял merge из 100000 путей и путь длиной
+1000000 символов, список персистится в `files_json` и целиком
+возвращается в get_session_files/get_session/export. Теперь
+retention в `UIHub` тем же `_bounded_session_files` на всех
+ingress (merge, import, restore): cap 1000 файлов и 1000000
+суммарных символов, новейшие выигрывают, старейшие вытесняются,
+отказа новому файлу нет (producer — внутреннее завершение чата,
+отказ ломал бы ход, который файл создал); путь длиннее 4096
+(PATH_MAX) не записывается, повторный merge известного пути
+обновляет его в новейшие. Import files не переносит, но прямой
+import/restore over-bound списка обрезается тем же retention.
+Честный остаток: вытесненный файл больше не скачивается через
+session files (как вытесненные messages/artifacts); UI-срезы
+после merge #503, судьба shim (TD), broker без OS FS-границы,
+T11 acceptance не заявляется. Claim `ui.result_delivery`
+остаётся v15 partial: v16 не заявляется, она за замороженным
+срезом 84.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
