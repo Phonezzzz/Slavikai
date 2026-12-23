@@ -26,6 +26,21 @@ path component must be a real directory, never a symlink: an alias (one
 profile or owner directory symlinked to another) would let two identities
 drive one ``user_data_dir`` under two different leases, so it is refused.
 
+Capacity: live sessions are bounded process-wide
+(``MAX_LIVE_BROWSER_SESSIONS``). Agents are scoped per
+principal/session and each owns its own ``BrowserService``, so a
+per-instance cap would not bound the process: with 200 sessions per
+principal, every chat that opened the browser could hold its own
+Chromium indefinitely. Admission is a slot reservation taken before
+the lease and backend creation, so concurrent creators of distinct
+profiles cannot race past the cap; a refused creation is the typed
+``BrowserSessionCapacityError`` and no lease or backend is started.
+Live sessions are never evicted to admit a new one, closing a
+session frees its slot, the close operation itself is never refused
+(a temporary close session takes an unchecked slot), and a stranded
+lease from an unconfirmed close keeps its slot -- that Chromium may
+still be alive, so the slot is not recycled on an unproven close.
+
 Lease (E02-T03): lease files live in their own root,
 ``<profile-root>.leases`` next to the profile root
 (``~/.local/state/slavikai/browser-profiles.leases`` by default), as
@@ -293,12 +308,103 @@ def _profile_component(value: str, field: str) -> str:
     return encoded
 
 
+#: Live browser sessions per process, mirroring the desktop
+#: ``MAX_LIVE_BACKENDS`` admission cap: each session is a Chromium
+#: backend, and the closed owner/member group needs a handful of
+#: concurrent profiles, not one per chat session.
+MAX_LIVE_BROWSER_SESSIONS = 16
+
+
+class BrowserSessionCapacityError(RuntimeError):
+    """The process live-session budget is exhausted.
+
+    Raised before any lease is taken or backend constructed, so a
+    refusal starts no Chromium and holds no profile. The tool layer
+    maps it to the stable ``browser_capacity_exceeded`` code, like
+    ``profile_busy``; the message carries no principal or profile.
+    """
+
+
+# RLock, not Lock: garbage collection can run a dead slot's
+# __del__ -> release() on a thread that already holds this lock
+# (allocation inside the critical section), and a plain Lock
+# would self-deadlock that thread.
+_capacity_lock = threading.RLock()
+_capacity_used = 0
+
+
+class _CapacitySlot:
+    """One reserved live-session slot, released exactly once.
+
+    The slot is taken before lease/backend creation and held for the
+    session's whole life, so in-flight creations, published sessions
+    and stranded unconfirmed closes all count against the same
+    budget with no window between judging the cap and occupying it.
+    Release is explicit on every confirmed-close path; ``__del__``
+    is only the backstop for a session abandoned without close
+    (its backend is then unreachable too), never the mechanism a
+    live session relies on.
+    """
+
+    __slots__ = ("_released",)
+
+    def __init__(self) -> None:
+        self._released = False
+
+    def release(self) -> None:
+        global _capacity_used
+        with _capacity_lock:
+            if self._released:
+                return
+            self._released = True
+            _capacity_used -= 1
+
+    def __del__(self) -> None:  # backstop, see class docstring
+        try:
+            self.release()
+        except BaseException:  # noqa: BLE001 - interpreter shutdown
+            pass
+
+
+def _acquire_capacity_slot(*, refuse_when_full: bool) -> _CapacitySlot:
+    """Reserve one slot atomically, or refuse typed before any effect.
+
+    ``refuse_when_full=False`` is the close path: closing must never
+    be refused by the budget it is trying to free, but the temporary
+    close backend still occupies a slot while it exists (and keeps
+    it if its close strands), so load accounting stays honest and
+    new creations wait until it drains.
+    """
+    global _capacity_used
+    with _capacity_lock:
+        if refuse_when_full and _capacity_used >= MAX_LIVE_BROWSER_SESSIONS:
+            raise BrowserSessionCapacityError(
+                "browser_capacity_exceeded: too many live browser sessions"
+            )
+        _capacity_used += 1
+    return _CapacitySlot()
+
+
+# Stranded leases and their capacity slots, retained process-wide
+# until process end. Retention must not live on a BrowserService
+# instance: agents are scoped per principal/session, so the service
+# that stranded a close is garbage-collected with its agent, and a
+# per-instance list would drop the lease fd (releasing the profile
+# flock) and the slot (via ``_CapacitySlot.__del__``) while the
+# Chromium may still be alive -- silently recycling both. The
+# per-service ``_unconfirmed_leases`` list remains only the state
+# projection for that service; this registry is the retention.
+_stranded_retained: list[tuple[BrowserProfileLease | None, _CapacitySlot | None]] = []
+_stranded_lock = threading.Lock()
+
+
 @dataclass
 class _BrowserSession:
     """One live session: the backend plus its profile lease, if any."""
 
     backend: BrowserAutomationBackend
     lease: BrowserProfileLease | None = None
+    slot: _CapacitySlot | None = None
 
 
 SESSION_PRESENT = "present"
@@ -443,12 +549,14 @@ class BrowserService:
                 try:
                     result = session.backend.handle(request)
                 except BaseException:
-                    self._strand(key, session.lease)
+                    self._strand(key, session.lease, session.slot)
                     raise
                 if result.ok:
                     self._release_lease(session.lease)
+                    if session.slot is not None:
+                        session.slot.release()
                 else:
-                    self._strand(key, session.lease)
+                    self._strand(key, session.lease, session.slot)
                 return result
             finally:
                 self._end_transition(key)
@@ -489,20 +597,32 @@ class BrowserService:
         requests can never discover a backend that is already
         closing.
         """
+        # Reserve capacity before the lease: a refusal must start no
+        # Chromium and hold no profile, and concurrent creators of
+        # distinct profiles must not race past the process cap while
+        # their backends are still being constructed. The temporary
+        # close session (publish=False) is never refused -- closing
+        # frees capacity -- but still occupies a slot while it lives.
+        slot = _acquire_capacity_slot(refuse_when_full=publish)
         try:
             lease = self._acquire_lease(profile)
         except BrowserProfileBusyError:
+            slot.release()
             with self._lock:
                 session = self._sessions.get(key)
             if session is None:
                 raise
             return session
+        except BaseException:
+            slot.release()
+            raise
         try:
             backend = self._backend_factory(profile)
         except BaseException:
             self._release_lease(lease)
+            slot.release()
             raise
-        candidate = _BrowserSession(backend=backend, lease=lease)
+        candidate = _BrowserSession(backend=backend, lease=lease, slot=slot)
         with self._lock:
             session = self._sessions.get(key)
             if session is None:
@@ -514,9 +634,11 @@ class BrowserService:
         try:
             candidate.backend.close()
         except BaseException:  # noqa: BLE001 - redundant close is best-effort
-            self._strand(key, candidate.lease)
+            self._strand(key, candidate.lease, candidate.slot)
         else:
             self._release_lease(candidate.lease)
+            if candidate.slot is not None:
+                candidate.slot.release()
         return session
 
     def close(self, profile: BrowserProfile) -> None:
@@ -576,11 +698,18 @@ class BrowserService:
         try:
             session.backend.close()
         except BaseException:
-            self._strand(key, session.lease)
+            self._strand(key, session.lease, session.slot)
             raise
         self._release_lease(session.lease)
+        if session.slot is not None:
+            session.slot.release()
 
-    def _strand(self, key: tuple[str, str], lease: BrowserProfileLease | None) -> None:
+    def _strand(
+        self,
+        key: tuple[str, str],
+        lease: BrowserProfileLease | None,
+        slot: _CapacitySlot | None = None,
+    ) -> None:
         # Retained until process end by design (E02-T04): the stranded
         # fd still holds the profile flock, so no later leased session
         # for this profile can start (profile_busy) and a disposable
@@ -588,9 +717,17 @@ class BrowserService:
         # live Chromium. The state projection therefore keeps
         # reporting unconfirmed; clearing the record on any later
         # close would invent a confirmation that never happened.
-        if lease is not None:
-            with self._lock:
+        with self._lock:
+            if lease is not None:
                 self._unconfirmed_leases.append((key, lease))
+        if lease is not None or slot is not None:
+            # Process-wide retention, not per-service: this service
+            # dies with its agent, but the possibly-live Chromium,
+            # its profile flock and its capacity slot must not be
+            # recycled on garbage collection. Retained even without
+            # a lease (disposable backend) for the same reason.
+            with _stranded_lock:
+                _stranded_retained.append((lease, slot))
 
     def unconfirmed_close_count(self) -> int:
         """Сколько lease удержано из-за неподтверждённого закрытия Chromium."""

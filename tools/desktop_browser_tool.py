@@ -36,6 +36,7 @@ from core.browser_service import (
     BrowserAutomationBackend,
     BrowserProfile,
     BrowserService,
+    BrowserSessionCapacityError,
     acquire_browser_profile_lease,
     browser_origin_of_url,
     resolve_browser_profile_dir,
@@ -540,6 +541,17 @@ class DesktopBrowserTool:
                 )
         try:
             return self._service.handle(self._profile, request)
+        except BrowserSessionCapacityError:
+            # Stable code like profile_busy; no principal, profile or
+            # count of other sessions reaches the model or tool log.
+            return ToolResult.failure(
+                "browser_capacity_exceeded: too many live browser sessions; "
+                "close another browser session first",
+                meta={
+                    "reason_code": "browser_capacity_exceeded",
+                    "error_type": "BrowserSessionCapacityError",
+                },
+            )
         except BrowserProfileBusyError:
             # Recognizable stable code (consumers/tests match
             # ``profile_busy``); holder pid and raw text stay out.

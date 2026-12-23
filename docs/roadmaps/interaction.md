@@ -3194,6 +3194,35 @@ FS-границы, T11 acceptance не заявляется. Claim
 `ui.result_delivery` остаётся v18 partial: v19 не заявляется, она
 за замороженными срезами.
 
+**Шестьдесят шестой срез.** Bounded live browser sessions
+process-wide классом — остаток bounded-класса вне `ui/` (#503 не в
+main); возобновлён 2026-12-23 по разрешению Owner после заморозки,
+ветка rebase-нута на актуальный main, запись честно
+перенумерована — 60 занят срезом 89, 61/62/63 — срезами
+90/91/92, 64 смержен (#665), 65 — срез 95 (#666, смержен). Census: desktop live
+backends cap 16, long-handler admission 64, connections 256,
+sessions 200 на принципала, а live browser sessions — нет: агент
+scoped на principal/session и владеет своим `BrowserService`,
+поэтому per-instance cap процесс не ограничил бы. Probe на main
+0f6d12f5: 100 сервисов по одному профилю и один сервис на 100
+профилей дали 100 живых сессий (каждая — Chromium backend) без
+отказа. Теперь process-wide cap 16 (зеркало desktop
+`MAX_LIVE_BACKENDS`) слот-резервацией до lease и создания backend:
+отказ — typed `BrowserSessionCapacityError`, tool failure
+`browser_capacity_exceeded` как `profile_busy`, без принципала,
+профиля и счётчика чужих сессий; гонки создателей разных профилей
+и сервисов резервация сериализует. Живые сессии не вытесняются и
+продолжают работу, close освобождает слот и сам никогда не
+отказывается (temporary close-session берёт unchecked слот),
+упавшее создание слот возвращает, stranded lease неподтверждённого
+close слот удерживает до конца процесса (Chromium возможно жив).
+Честный остаток: брошенная без close сессия держит слот, пока жив
+её сервис/агент (idle-eviction не вводится — закрытие браузера
+пользователя по таймеру отдельное продуктовое решение);
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`runtime.browser.session_service` v15->v16 остаётся implemented.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
