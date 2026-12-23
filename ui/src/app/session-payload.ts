@@ -171,6 +171,13 @@ export type PlanCancelFact = {
   state: PlanCancelState;
   planId: string | null;
   taskId: string | null;
+  // The server bounds an oversize plan/task id in the fact to its
+  // domain-separated SHA-256 and marks that identity explicitly.
+  // A hashed id cannot be literal-compared with the raw workflow
+  // id in the client; the flags carry that distinction so the
+  // consumer can fail closed instead of hiding the warning.
+  planIdHashed: boolean;
+  taskIdHashed: boolean;
   reasonCode: string | null;
 };
 
@@ -189,7 +196,8 @@ export const parsePlanCancel = (planCancel: unknown): PlanCancelFact | null => {
     return null;
   }
   const unknown: PlanCancelFact = {
-    state: 'unknown', planId: null, taskId: null, reasonCode: null,
+    state: 'unknown', planId: null, taskId: null,
+    planIdHashed: false, taskIdHashed: false, reasonCode: null,
   };
   if (typeof planCancel !== 'object' || Array.isArray(planCancel)) {
     return unknown;
@@ -199,16 +207,27 @@ export const parsePlanCancel = (planCancel: unknown): PlanCancelFact | null => {
     settled?: unknown;
     unconfirmed?: unknown;
     plan_id?: unknown;
+    plan_id_hashed?: unknown;
     task_id?: unknown;
+    task_id_hashed?: unknown;
     reason_code?: unknown;
   };
   const text = (value: unknown): string | null => (
     typeof value === 'string' && value.trim() ? value.trim() : null
   );
+  // A hashed identity is claimed only by the exact marker beside
+  // the canonical hashed form; anything else is a literal id.
+  const hashed = (id: string | null, marker: unknown): boolean => (
+    marker === true && id !== null && /^sha256:[0-9a-f]{64}$/.test(id)
+  );
+  const planId = text(body.plan_id);
+  const taskId = text(body.task_id);
   const fact: PlanCancelFact = {
     state: 'unknown',
-    planId: text(body.plan_id),
-    taskId: text(body.task_id),
+    planId,
+    taskId,
+    planIdHashed: hashed(planId, body.plan_id_hashed),
+    taskIdHashed: hashed(taskId, body.task_id_hashed),
     reasonCode: text(body.reason_code),
   };
   if (typeof body.attempted !== 'boolean'

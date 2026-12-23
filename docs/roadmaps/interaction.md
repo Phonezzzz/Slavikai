@@ -3113,7 +3113,12 @@ idempotency-key, иначе факт отвязался бы от исполне
 и только persisted-ingress restore/import по этой метке
 сохраняет каноническую форму как есть, поэтому
 record → persist → restore → повторный restore идемпотентен и
-unconfirmed не теряется после перезапуска),
+unconfirmed не теряется после перезапуска; UI-потребитель
+`parsePlanCancel`/`PlanPanel` несёт hashed-метки и для
+хешированной идентичности показывает warning fail-closed, пока
+работа идёт, — сервер отдаёт факт только привязанным к текущему
+исполнению, а буквальное сравнение с raw id скрыло бы warning
+ровно для oversize id),
 code cap 128, desktop только
 stopped/unconfirmed, workspace-process block whitelist с
 зеркалами Execution STOP (target 64, evidence 512, records

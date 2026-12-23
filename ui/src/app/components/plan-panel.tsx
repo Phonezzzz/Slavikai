@@ -38,10 +38,17 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
   // a fact for a superseded plan/task (or a settled/not-attempted
   // fact) claims nothing here. An unreadable fact has no ids to bind
   // and stays visible while work runs (fail-closed, never settled).
+  // A hashed id (the server's bounded form of an oversize plan/task
+  // id) cannot be literal-compared with the raw workflow id here;
+  // the server serves the fact only bound to the current execution,
+  // so it likewise stays visible while work runs instead of the
+  // warning vanishing for exactly the oversize ids it protects.
   const planCancelUnconfirmed = running && planCancel != null
     && (planCancel.state === 'unconfirmed' || planCancel.state === 'unknown')
-    && (planCancel.planId === null || planCancel.planId === plan?.plan_id)
-    && (planCancel.taskId === null || planCancel.taskId === task?.task_id);
+    && (planCancel.planId === null || planCancel.planIdHashed
+      || planCancel.planId === plan?.plan_id)
+    && (planCancel.taskId === null || planCancel.taskIdHashed
+      || planCancel.taskId === task?.task_id);
   const disabled = busy || blocked || running || unknownState;
   // An unreadable plan revision carries no binding fact: approving or
   // executing that exact plan version is fail-closed (cancel stays).

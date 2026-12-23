@@ -182,8 +182,28 @@ describe('honest unknown parsers (E06)', () => {
       plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
     })).toEqual({
       state: 'unconfirmed', planId: 'P', taskId: 'T',
+      planIdHashed: false, taskIdHashed: false,
       reasonCode: 'settlement_timeout',
     });
+    // A hashed identity is claimed only by the exact marker beside
+    // the canonical hashed form; a forged or malformed marker, or
+    // one beside a literal id, claims nothing.
+    const hashedId = `sha256:${'a'.repeat(64)}`;
+    expect(parsePlanCancel({
+      attempted: true, settled: false, unconfirmed: true,
+      plan_id: hashedId, plan_id_hashed: true,
+      task_id: hashedId, task_id_hashed: 'true',
+      reason_code: 'settlement_timeout',
+    })).toEqual({
+      state: 'unconfirmed', planId: hashedId, taskId: hashedId,
+      planIdHashed: true, taskIdHashed: false,
+      reasonCode: 'settlement_timeout',
+    });
+    expect(parsePlanCancel({
+      attempted: true, settled: false, unconfirmed: true,
+      plan_id: 'P', plan_id_hashed: true, task_id: null,
+      reason_code: 'settlement_timeout',
+    })?.planIdHashed).toBe(false);
     expect(parsePlanCancel({
       attempted: true, settled: true, unconfirmed: false,
       plan_id: 'P', task_id: null, reason_code: 'not_running',

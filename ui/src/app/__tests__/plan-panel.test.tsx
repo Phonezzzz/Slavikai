@@ -97,6 +97,40 @@ it('shows the unconfirmed plan-stop warning separately and keeps cancel availabl
   // An unreadable fact stays visible while work runs (fail-closed).
   rerender(<PlanPanel {...p} mode="act" plan={{ ...plan, status: 'running' }} task={task} planCancel={parsePlanCancel('garbage')} />);
   expect(screen.getByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeTruthy();
+  // A hashed fact identity (the server's bounded form of oversize
+  // plan/task ids) cannot literal-match the raw workflow ids, but
+  // the warning must not vanish for exactly those ids: it stays
+  // visible while the oversize execution runs, and a settled
+  // hashed fact still shows nothing.
+  const hashedId = `sha256:${'b'.repeat(64)}`;
+  const longPlan = { ...plan, plan_id: `plan-${'p'.repeat(5000)}`, status: 'running' as const };
+  const longTask = parseTaskExecution({
+    task_id: `task-${'t'.repeat(5000)}`, plan_id: longPlan.plan_id,
+    plan_hash: 'H', status: 'running', current_step_id: 'S', started_at: '', updated_at: '',
+  });
+  const hashedUnconfirmed = parsePlanCancel({
+    attempted: true, settled: false, unconfirmed: true,
+    plan_id: hashedId, plan_id_hashed: true,
+    task_id: hashedId, task_id_hashed: true,
+    reason_code: 'settlement_timeout',
+  });
+  rerender(<PlanPanel {...p} mode="act" plan={longPlan} task={longTask} planCancel={hashedUnconfirmed} />);
+  expect(screen.getByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeTruthy();
+  const hashedSettled = parsePlanCancel({
+    attempted: true, settled: true, unconfirmed: false,
+    plan_id: hashedId, plan_id_hashed: true,
+    task_id: hashedId, task_id_hashed: true, reason_code: null,
+  });
+  rerender(<PlanPanel {...p} mode="act" plan={longPlan} task={longTask} planCancel={hashedSettled} />);
+  expect(screen.queryByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeNull();
+  // The same canonical spelling without the marker is a literal id
+  // for a different plan and claims nothing here.
+  const literalHashedForm = parsePlanCancel({
+    attempted: true, settled: false, unconfirmed: true,
+    plan_id: hashedId, task_id: hashedId, reason_code: 'settlement_timeout',
+  });
+  rerender(<PlanPanel {...p} mode="act" plan={longPlan} task={longTask} planCancel={literalHashedForm} />);
+  expect(screen.queryByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeNull();
 });
 
 it('chat generation busy and plan-cancel warning never block the plan stop', () => {
