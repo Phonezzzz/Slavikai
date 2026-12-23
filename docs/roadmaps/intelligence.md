@@ -869,6 +869,14 @@ id/name 1024. Раньше sync ограничивало только тело 6
 и ChatGPT completed, тип ошибки каждого brain сохранён, число
 вызовов проверяется до парсинга аргументов. Claims не повышены,
 AC-15 открыт за Owner.
+Slice 136 (2026-12-23): SQL-границы вместо cap после fetchall.
+Vector prune строил DELETE IN по всем excess id: при 40000 строк
+падал too many SQL variables внутри транзакции индексации и
+отравлял namespace навсегда. sources_for_atoms материализовал всю
+provenance ради per_atom_limit, cleanup_inbox — все id inbox ради
+overflow. Теперь подзапросы с LIMIT/OFFSET и ROW_NUMBER в SQL,
+семантика и порядок сохранены. Claims не повышены, AC-15 открыт
+за Owner.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном

@@ -617,22 +617,28 @@ class CanonicalAtomStore:
         if not stable_keys:
             return result
         placeholders = ",".join("?" for _ in stable_keys)
+        # ROW_NUMBER ограничивает строки на атом в SQL: раньше fetchall
+        # материализовал всю provenance набора ради per_atom_limit записей.
         rows = self.conn.execute(
             "SELECT stable_key, source_kind, source_id, claim_type, relation, "
+            "is_explicit, claim_count, first_claim_at, last_claim_at FROM ("
+            "SELECT stable_key, source_kind, source_id, claim_type, relation, "
             "MAX(is_explicit) AS is_explicit, SUM(claim_count) AS claim_count, "
-            "MIN(first_claim_at) AS first_claim_at, MAX(last_claim_at) AS last_claim_at "
+            "MIN(first_claim_at) AS first_claim_at, MAX(last_claim_at) AS last_claim_at, "
+            "ROW_NUMBER() OVER (PARTITION BY stable_key ORDER BY "
+            "MAX(last_claim_at) DESC, source_kind ASC, source_id ASC, "
+            "claim_type ASC, relation ASC) AS rn "
             "FROM atom_claim_source "
             f"WHERE stable_key IN ({placeholders}) "
-            "GROUP BY stable_key, source_kind, source_id, claim_type, relation "
+            "GROUP BY stable_key, source_kind, source_id, claim_type, relation"
+            ") WHERE rn <= ? "
             "ORDER BY stable_key ASC, last_claim_at DESC, source_kind ASC, "
             "source_id ASC, claim_type ASC, relation ASC",
-            tuple(stable_keys),
+            (*stable_keys, per_atom_limit),
         ).fetchall()
         for row in rows:
             source = self._row_to_source(row)
-            bucket = result[source.stable_key]
-            if len(bucket) < per_atom_limit:
-                bucket.append(source)
+            result[source.stable_key].append(source)
         return result
 
     def source_counts_for_atoms(self, stable_keys: list[str]) -> dict[str, tuple[int, int]]:

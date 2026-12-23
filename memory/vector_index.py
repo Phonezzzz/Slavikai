@@ -240,20 +240,15 @@ class VectorIndex:
                 self._prune_total()
 
     def _prune_namespace(self, namespace: str) -> None:
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT id FROM vectors WHERE namespace = ? ORDER BY id DESC",
-            (namespace,),
+        # Подзапрос вместо fetchall+IN: при большом excess список id
+        # превышал лимит SQL-переменных и prune падал внутри транзакции
+        # индексации, отравляя namespace навсегда.
+        self.conn.execute(
+            "DELETE FROM vectors WHERE namespace = ? AND id IN ("
+            "SELECT id FROM vectors WHERE namespace = ? "
+            "ORDER BY id DESC LIMIT -1 OFFSET ?)",
+            (namespace, namespace, self.max_records),
         )
-        ids = [row[0] for row in cur.fetchall()]
-        if len(ids) <= self.max_records:
-            return
-        to_delete = ids[self.max_records :]
-        if to_delete:
-            cur.execute(
-                f"DELETE FROM vectors WHERE id IN ({','.join('?' for _ in to_delete)})",
-                to_delete,
-            )
 
     def _prune_total(self) -> None:
         # Total-cap не вытесняет namespace atoms: это derived-индекс
@@ -269,15 +264,11 @@ class VectorIndex:
         if excess <= 0:
             return
         cur.execute(
-            "SELECT id FROM vectors WHERE namespace != 'atoms' ORDER BY id ASC LIMIT ?",
+            "DELETE FROM vectors WHERE id IN ("
+            "SELECT id FROM vectors WHERE namespace != 'atoms' "
+            "ORDER BY id ASC LIMIT ?)",
             (excess,),
         )
-        to_delete = [row[0] for row in cur.fetchall()]
-        if to_delete:
-            cur.execute(
-                f"DELETE FROM vectors WHERE id IN ({','.join('?' for _ in to_delete)})",
-                to_delete,
-            )
 
     def list_namespace(self, namespace: str = "default") -> list[VectorRecord]:
         """All rows of a namespace in deterministic (path, id) order.

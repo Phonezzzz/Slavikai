@@ -223,20 +223,14 @@ class CategorizedMemoryStore:
                 (MemoryCategory.INBOX.value, cutoff.isoformat()),
             )
             removed += cur.rowcount
-        rows = self.conn.execute(
-            "SELECT id FROM memory_item WHERE category = ? ORDER BY created_at DESC, id DESC",
-            (MemoryCategory.INBOX.value,),
-        ).fetchall()
-        if len(rows) <= max_items:
-            return removed
-        overflow = rows[max_items:]
         with self.conn:
-            for row in overflow:
-                cur = self.conn.execute(
-                    "DELETE FROM memory_item WHERE id = ? AND category = ?",
-                    (row["id"], MemoryCategory.INBOX.value),
-                )
-                removed += cur.rowcount
+            cur = self.conn.execute(
+                "DELETE FROM memory_item WHERE category = ? AND id IN ("
+                "SELECT id FROM memory_item WHERE category = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?)",
+                (MemoryCategory.INBOX.value, MemoryCategory.INBOX.value, max_items),
+            )
+            removed += cur.rowcount
         return removed
 
     def _init_tables(self) -> None:
