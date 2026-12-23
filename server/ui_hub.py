@@ -205,6 +205,7 @@ def _bounded_optional_timestamp(value: object) -> str | None:
     bounded = _bounded_timestamp(value, fallback="")
     return bounded or None
 
+
 def _bounded_workspace_root(value: object) -> str | None:
     """Normalize an imported/restored workspace root to the bound.
 
