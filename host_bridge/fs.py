@@ -558,7 +558,7 @@ def load_registry(
         # accumulation bound at all.
         payload = loads_strict(
             read_bounded_text_file(config_path, encoding="utf-8-sig"),
-            duplicate_key_prefix="duplicate key in host bridge config: ",
+            duplicate_key_prefix="duplicate host bridge config key",
         )
     except (OSError, ValueError) as exc:
         raise BridgeConfigError(f"cannot read host bridge config {config_path}: {exc}") from exc

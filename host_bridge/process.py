@@ -770,7 +770,7 @@ def load_profiles(registry: RootsRegistry) -> tuple[ProcessProfile, ...]:
         # a duplicated profile binary must not silently win.
         data = loads_strict(
             read_bounded_text_file(config_path, encoding="utf-8-sig"),
-            duplicate_key_prefix="duplicate key in host bridge config: ",
+            duplicate_key_prefix="duplicate host bridge config key",
         )
     except (OSError, ValueError) as exc:
         raise _reject(f"host-bridge config is not valid JSON: {exc}") from exc

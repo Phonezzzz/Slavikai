@@ -613,7 +613,7 @@ class DesktopPolicyStore:
             # non-finite is an invalid store, never a partial load.
             raw = loads_strict(
                 read_bounded_text_file(self.path, encoding="utf-8-sig", limit=self._max_load_bytes),
-                duplicate_key_prefix="duplicate key in desktop approval store: ",
+                duplicate_key_prefix="duplicate desktop approval store key",
             )
         except (OSError, ValueError) as exc:
             self._load_errors.append(f"store invalid: {exc}")
