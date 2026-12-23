@@ -275,6 +275,15 @@ class WorkspaceRootTooLongError(ValueError):
     """A new workspace root exceeds MAX_WORKSPACE_ROOT_CHARS."""
 
 
+class SessionIdTooLongError(ValueError):
+    """A new client-supplied session id exceeds MAX_SESSION_ID_LENGTH.
+
+    Raised only for an absent id: an existing own legacy oversize
+    session stays readable, and a foreign one stays missing
+    (PermissionError), so the refusal is not an existence oracle.
+    """
+
+
 class FolderNameConflictError(ValueError):
     """A rename would collide with another folder of the same principal."""
 
@@ -348,6 +357,14 @@ MAX_COMPUTER_EVENT_TOOL_CHARS = 128
 MAX_COMPUTER_EVENT_PATH_CHARS = 4096
 MAX_COMPUTER_EVENT_COMMAND_CHARS = 8192
 MAX_COMPUTER_EVENT_ERROR_CHARS = 8192
+# Client-supplied session ids are persisted as the storage key and
+# echoed whole in every session payload, list, export and response
+# header; the server-generated id is a 32-char uuid hex. The cap
+# mirrors the message-id bound. A legacy oversize id already in
+# storage stays readable/deletable -- only creating or importing a
+# new oversize id is refused, never truncated (a truncated id would
+# name a different session).
+MAX_SESSION_ID_LENGTH = 256
 DEFAULT_MAX_SESSIONS = 200
 # Instance-wide budget across principals. The per-principal cap alone
 # would let total sessions grow with the number of principals; at the
@@ -1618,6 +1635,15 @@ class UIHub:
             state.model_provider, state.model_id = selected
         return state
 
+    @staticmethod
+    def _check_new_session_id(session_id: str) -> None:
+        # Legacy unbound writes create a session for an absent id;
+        # that creation obeys the same bound as get_or_create, so no
+        # ingress installs an oversize id. Existing sessions (own
+        # legacy oversize included) never reach this check.
+        if len(session_id.strip()) > MAX_SESSION_ID_LENGTH:
+            raise SessionIdTooLongError(f"session id exceeds {MAX_SESSION_ID_LENGTH} characters")
+
     def _check_session_admission_locked(self, principal_id: str) -> None:
         if self._max_total_sessions <= 0 or len(self._sessions) < self._max_total_sessions:
             return
@@ -1646,6 +1672,10 @@ class UIHub:
             if normalized:
                 state = self._sessions.get(normalized)
                 if state is None:
+                    if len(normalized) > MAX_SESSION_ID_LENGTH:
+                        raise SessionIdTooLongError(
+                            f"session id exceeds {MAX_SESSION_ID_LENGTH} characters"
+                        )
                     self._check_session_admission_locked(normalized_principal)
                     self._sessions[normalized] = self._new_session_state(normalized_principal)
                     if await self._persist_session_locked(normalized):
@@ -1971,6 +2001,7 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             if state.output_text == next_content:
@@ -2027,6 +2058,7 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             # Retention bound: newest win (a re-merged path counts
@@ -2101,6 +2133,7 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             previous_artifacts = state.artifacts
@@ -2543,6 +2576,15 @@ class UIHub:
     ) -> int:
         normalized_principal = self._normalize_principal_id(principal_id)
         async with self._lock:
+            # An oversize imported id is refused whole before
+            # capacity/replace, so a refused import leaves existing
+            # sessions intact and never installs a truncated id
+            # naming a different session. A legacy oversize session
+            # already stored is untouched by this check.
+            if any(len(item.session_id.strip()) > MAX_SESSION_ID_LENGTH for item in sessions):
+                raise SessionIdTooLongError(
+                    f"session id exceeds {MAX_SESSION_ID_LENGTH} characters"
+                )
             # Capacity is checked before replace drops anything, so a
             # refused import leaves existing sessions intact and the
             # reported count never claims sessions the cap then prunes.
@@ -2858,6 +2900,8 @@ class UIHub:
             )
             if state is None and expected_incarnation is not None:
                 raise KeyError("session not found")
+            if state is None:
+                self._check_new_session_id(session_id)
             owner = (
                 state.principal_id
                 if state is not None
@@ -3037,6 +3081,7 @@ class UIHub:
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
+                self._check_new_session_id(session_id)
                 state = _SessionState()
             current = self._normalize_tools_state(state.tools_state) or {}
             next_value: dict[str, bool] | None
@@ -3098,6 +3143,7 @@ class UIHub:
                         raise SessionModelIdTooLongError(
                             f"session model id exceeds {MAX_SESSION_MODEL_ID_LENGTH} characters"
                         )
+                    self._check_new_session_id(session_id)
                     state = _SessionState()
                     self._sessions[session_id] = state
             assert state is not None
@@ -3176,6 +3222,7 @@ class UIHub:
                     # Bound write to a foreign/absent successor:
                     # refuse as missing, never recreate the id.
                     raise KeyError("session not found")
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             if state.status_state == normalized:
@@ -3893,6 +3940,7 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             if expected_workflow is not None and not workflow_identity_matches(
@@ -4156,6 +4204,7 @@ class UIHub:
                 # Bound before creating the legacy session, so a
                 # refused oversize append leaves no empty session.
                 _check_message_bounds(normalized_message)
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             existing_message = next(
@@ -4846,6 +4895,7 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
+                self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
             previous_decision = (

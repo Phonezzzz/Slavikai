@@ -3278,6 +3278,32 @@ UI-срезы после merge #503, судьба shim (TD), broker без OS
 FS-границы, T11 acceptance не заявляется. Claim
 `ui.result_delivery` v19->v20 остаётся partial.
 
+**Шестьдесят третий срез.** Bounded session id классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main) и вне
+срезов 88/90/91 (PR #659/#661/#662 влиты раньше; шестьдесят
+первый и шестьдесят второй срезы заняты ими). Census: messages,
+artifacts, files, output, title, model, folders, sessions-count и
+computer_events bounded, `folder_id` existence-checked, а
+client-supplied `session_id` — без cap: probe на main f089c73e
+принял id длиной 1000000 через `get_or_create_session`, прямой
+import и transfer-parse; id персистится ключом хранилища и целиком
+эхоится в каждом session payload, списке, export и заголовке
+ответа. Теперь cap 256 (зеркало message id; серверный id — uuid
+hex 32) классом: создание в `get_or_create_session` после lookup
+(own legacy oversize читается и возвращается, foreign остаётся
+неразличимым missing без length-oracle, absent oversize сессию не
+создаёт), legacy ghost-creation всех unbound write-путей hub тем
+же helper, import отказывается целиком до capacity/replace
+(существующие сессии не трогаются), transfer-parse oversize —
+некорректная запись; отказ typed `SessionIdTooLongError` / HTTP
+400 `session_id_too_long` без truncate (усечённый id указывал бы
+на другую сессию) и без эха id. Честный остаток: legacy oversize
+живёт до удаления сессии; decision_packet/active_plan/active_task/
+auto_state несут легитимно большие payloads чужих контрактов;
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` v20->v21 остаётся partial.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -29,6 +29,10 @@ _MAX_IMPORTED_ATTACHMENT_MIME_CHARS = 128
 _MAX_IMPORTED_MESSAGE_ID_CHARS = 256
 _MAX_IMPORTED_MESSAGE_CONTENT_CHARS = 1_000_000
 _MAX_IMPORTED_CREATED_AT_CHARS = 64
+# Session-id bound aligned with the hub creation bound
+# (MAX_SESSION_ID_LENGTH in server/ui_hub.py). Literal, not an
+# import: ui_hub pulls the hub layer into canonicalization.
+_MAX_IMPORTED_SESSION_ID_CHARS = 256
 
 
 def _serialize_trace_events(
@@ -209,6 +213,8 @@ def _parse_imported_session(
     if not isinstance(session_id_raw, str) or not session_id_raw.strip():
         return None
     session_id = session_id_raw.strip()
+    if len(session_id) > _MAX_IMPORTED_SESSION_ID_CHARS:
+        return None
     created_at_raw = raw.get("created_at")
     updated_at_raw = raw.get("updated_at")
     # Session stamps obey the same 64-char bound as imported message

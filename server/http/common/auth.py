@@ -28,7 +28,7 @@ from server.http.common.singleton_headers import (
 )
 from server.metrics import increment_metric
 from server.observability import log_event
-from server.ui_hub import SessionCapacityError
+from server.ui_hub import MAX_SESSION_ID_LENGTH, SessionCapacityError, SessionIdTooLongError
 from shared.identity import normalize_email, principal_id_for_email
 
 if TYPE_CHECKING:
@@ -734,6 +734,16 @@ async def _resolve_ui_session_id_for_principal(
         )
     except PermissionError:
         return None, _session_not_found_response()
+    except SessionIdTooLongError:
+        return (
+            None,
+            error_response(
+                status=400,
+                message=f"session_id должен быть не длиннее {MAX_SESSION_ID_LENGTH} символов.",
+                error_type="invalid_request_error",
+                code="session_id_too_long",
+            ),
+        )
     except SessionCapacityError:
         # Global budget reached: refuse the new session explicitly
         # instead of evicting another principal's sessions.

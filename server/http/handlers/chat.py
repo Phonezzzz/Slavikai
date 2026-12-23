@@ -50,7 +50,12 @@ from server.http_api import (
     _resolve_provider_api_key,
     _workspace_root_for_session,
 )
-from server.ui_hub import SessionCapacityError, SessionReplacedError
+from server.ui_hub import (
+    MAX_SESSION_ID_LENGTH,
+    SessionCapacityError,
+    SessionIdTooLongError,
+    SessionReplacedError,
+)
 from shared.models import JSONValue
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -259,6 +264,13 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             )
         try:
             await hub.get_or_create_session(explicit_session_id, principal_id=principal_id)
+        except SessionIdTooLongError:
+            return error_response(
+                status=400,
+                message=f"session_id должен быть не длиннее {MAX_SESSION_ID_LENGTH} символов.",
+                error_type="invalid_request_error",
+                code="session_id_too_long",
+            )
         except SessionCapacityError:
             return error_response(
                 status=503,

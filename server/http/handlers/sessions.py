@@ -85,6 +85,7 @@ from server.ui_hub import (
     FolderNameConflictError,
     FolderNameTooLongError,
     SessionCapacityError,
+    SessionIdTooLongError,
     SessionModelIdTooLongError,
     SessionReplacedError,
     SessionTitleTooLongError,
@@ -174,6 +175,13 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
         sessions.append(parsed)
     try:
         imported = await hub.import_sessions(sessions, principal_id=principal_id, mode=mode)
+    except SessionIdTooLongError:
+        return error_response(
+            status=400,
+            message="session_id в импорте слишком длинный; существующие сессии не изменены.",
+            error_type="invalid_request_error",
+            code="session_id_too_long",
+        )
     except SessionCapacityError:
         return error_response(
             status=409,
