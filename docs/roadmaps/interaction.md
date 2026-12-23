@@ -2972,6 +2972,28 @@ session files (как вытесненные messages/artifacts); UI-срезы
 T11 acceptance не заявляется. Claim `ui.result_delivery`
 остаётся v15 partial: v16 не заявляется, она за замороженным
 срезом 84.
+**Пятьдесят восьмой срез.** Bounded session model id классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main).
+Census: каталог моделей режет id на 512 (`MODEL_ID_MAX_CHARS`),
+folder name/title/provider display_name bounded, а session
+`model_id` — нет: probe на main ef1499f6 принял id длиной 1000000
+символов, он персистится, целиком возвращается в payload сессии и
+уходит в SSE-событие `session.model`; ручной ввод для custom
+provider при недоступном каталоге catalog-проверку обходил.
+Теперь cap 512 в `UIHub.set_session_model` после incarnation-check
+и до мутации: own oversize — typed `SessionModelIdTooLongError`,
+оба HTTP-входа (session picker и settings default model) — ранний
+400 `model_id_too_long` до catalog fetch и эха в ошибках, без
+truncate и без изменения прежней модели; foreign/absent остаются
+неразличимыми даже при oversize (не oracle), legacy-путь oversize
+сессию не создаёт. Import модель не переносит; legacy oversize в
+хранилище остаётся читаемым, no-op re-set того же значения
+проходит (runtime override sync), новый oversize отказывается.
+Provider bounded по построению (known/custom-uuid/plan-regex).
+Честный остаток: legacy oversize живёт до ручной смены модели;
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` v15->v16 остаётся partial.
 
 
 **Пятьдесят седьмой срез.** Bounded session output классом —

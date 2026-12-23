@@ -137,6 +137,10 @@ class SessionTitleTooLongError(ValueError):
     """A new session title exceeds MAX_SESSION_TITLE_LENGTH characters."""
 
 
+class SessionModelIdTooLongError(ValueError):
+    """A new session model id exceeds MAX_SESSION_MODEL_ID_LENGTH."""
+
+
 class FolderNameConflictError(ValueError):
     """A rename would collide with another folder of the same principal."""
 
@@ -228,6 +232,15 @@ MAX_SESSION_FILES_TOTAL_CHARS = 1_000_000
 # exception would fail the turn after its assistant message was
 # already appended, and that message keeps the full final.
 MAX_SESSION_OUTPUT_CHARS = 1_000_000
+# Session model ids are persisted, returned whole in session payloads
+# and broadcast in session.model events; the bound mirrors the model
+# catalog cap (MODEL_ID_MAX_CHARS in ui_settings). Manual entry for a
+# custom provider whose catalog is unavailable bypasses the catalog
+# check, so the bound lives at the hub write. A legacy oversize id
+# stays readable and a no-op re-set of the same value still succeeds
+# (the runtime override sync relies on it); only a new oversize id is
+# refused, never truncated.
+MAX_SESSION_MODEL_ID_LENGTH = 512
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 # SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
@@ -2434,10 +2447,18 @@ class UIHub:
             else:
                 state = self._sessions.get(session_id)
                 if state is None:
+                    if len(model_id) > MAX_SESSION_MODEL_ID_LENGTH:
+                        raise SessionModelIdTooLongError(
+                            f"session model id exceeds {MAX_SESSION_MODEL_ID_LENGTH} characters"
+                        )
                     state = _SessionState()
                     self._sessions[session_id] = state
             assert state is not None
             changed = state.model_provider != provider or state.model_id != model_id
+            if changed and len(model_id) > MAX_SESSION_MODEL_ID_LENGTH:
+                raise SessionModelIdTooLongError(
+                    f"session model id exceeds {MAX_SESSION_MODEL_ID_LENGTH} characters"
+                )
             if not changed:
                 if on_commit is not None:
                     on_commit()

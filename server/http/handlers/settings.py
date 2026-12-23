@@ -55,7 +55,7 @@ from server.http.handlers.chatgpt_plan import chatgpt_plan_context
 from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PERSONAL_FIELDS, PreferencesConflictError, PreferencesStore
-from server.ui_hub import UIHub
+from server.ui_hub import MAX_SESSION_MODEL_ID_LENGTH, UIHub
 from shared.models import JSONValue
 from tools.audio_storage import read_audio_bytes
 
@@ -831,6 +831,15 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
                 message="Нужны корректные model.provider и model.model.",
                 error_type="invalid_request_error",
                 code="invalid_request_error",
+            )
+        if len(model_id) > MAX_SESSION_MODEL_ID_LENGTH:
+            return error_response(
+                status=400,
+                message=(
+                    f"model.model должен быть не длиннее {MAX_SESSION_MODEL_ID_LENGTH} символов."
+                ),
+                error_type="invalid_request_error",
+                code="model_id_too_long",
             )
         if ui_settings._load_provider_instance(model_provider) is not None:
             return error_response(

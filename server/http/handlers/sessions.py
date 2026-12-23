@@ -79,11 +79,13 @@ from server.http_api import (
 )
 from server.ui_hub import (
     MAX_FOLDER_NAME_LENGTH,
+    MAX_SESSION_MODEL_ID_LENGTH,
     MAX_SESSION_TITLE_LENGTH,
     FolderCapacityError,
     FolderNameConflictError,
     FolderNameTooLongError,
     SessionCapacityError,
+    SessionModelIdTooLongError,
     SessionReplacedError,
     SessionTitleTooLongError,
     UIHub,
@@ -486,6 +488,13 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if len(model_raw) > MAX_SESSION_MODEL_ID_LENGTH:
+        return error_response(
+            status=400,
+            message=f"model должен быть не длиннее {MAX_SESSION_MODEL_ID_LENGTH} символов.",
+            error_type="invalid_request_error",
+            code="model_id_too_long",
+        )
     plan_provider = is_chatgpt_plan_provider(provider_raw)
     provider = provider_raw if plan_provider else _normalize_provider(provider_raw)
     if provider is None:
@@ -702,6 +711,13 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             )
         except SessionReplacedError:
             return _session_replaced_response()
+        except SessionModelIdTooLongError:
+            return error_response(
+                status=400,
+                message=(f"model должен быть не длиннее {MAX_SESSION_MODEL_ID_LENGTH} символов."),
+                error_type="invalid_request_error",
+                code="model_id_too_long",
+            )
         if not committed:
             return _session_not_found_response()
         if existing is not None:
