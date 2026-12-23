@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,80 @@ from tools.tool_logger import DEFAULT_LOG_PATH as _TOOL_CALLS_LOG
 TRACE_LOG: Path = _TRACE_LOG
 TOOL_CALLS_LOG: Path = _TOOL_CALLS_LOG
 
+# Bounded log reads (slice 96). The writers rotate both logs at
+# 2_000_000 bytes and cut every record to 4096 bytes
+# (core.tracer / tools.tool_logger / shared.sanitize), but this
+# module -- the only reader -- read the whole file unbounded: a
+# legacy, planted or otherwise unrotated log went entirely into
+# memory and into the HTTP response on every trace/tool-calls
+# request (probe: a 42MB trace log yielded 200001 records with a
+# 5_000_000-char message; 200000 tool calls yielded a 421MB JSON
+# body). The reader therefore mirrors the writer contract with
+# headroom: only the newest MAX_LOG_READ_BYTES tail is read (twice
+# the rotation size, so a legitimately rotated file is read whole;
+# older history is already in the rotated backups this reader has
+# never opened), a line past MAX_LOG_LINE_BYTES is skipped whole,
+# never truncated into a different record, and the record/result
+# counts keep the newest entries. A trace whose start fell out of
+# the tail is simply not found, the same answer rotation already
+# gives. Corrupt UTF-8 is decoded strictly and the whole line
+# becomes a gap: replacement decoding would let invalid bytes
+# inside a string field parse as U+FFFD inside structurally
+# valid JSON, silently presenting unreadable evidence as a
+# record (DOT finding on #667).
+MAX_LOG_READ_BYTES = 4 * 1024 * 1024
+MAX_LOG_LINE_BYTES = 64 * 1024
+MAX_TRACE_RECORDS = 10_000
+MAX_TOOL_CALL_RESULTS = 10_000
+
+# A skipped line (oversize, corrupt, wrong shape) inside a trace
+# group could have been the interaction_logged event whose stamp
+# conflicts with or is missing from the rest: dropping it silently
+# would let the surviving stamps "prove" an owner the full log
+# does not. Skips therefore leave this gap record in place, and a
+# group containing one has no provable owner (fail closed, the
+# same answer as a missing or conflicting stamp). The marker is
+# internal: _filter_trace_events never returns it to a reader.
+LOG_GAP_EVENT = "__log_gap__"
+
+
+def _read_log_lines(path: Path) -> list[str | None]:
+    """The bounded newest lines of a JSON-lines log, oldest first.
+
+    An oversize or undecodable line is a ``None`` gap marker in
+    place, not a silent omission: what it held is unknown, and
+    attribution over the surrounding records must fail closed.
+    """
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, 2)
+            start = max(0, size - MAX_LOG_READ_BYTES)
+            at_line_boundary = False
+            if start > 0:
+                handle.seek(start - 1)
+                at_line_boundary = handle.read(1) == b"\n"
+            handle.seek(start)
+            data = handle.read(MAX_LOG_READ_BYTES)
+    except FileNotFoundError:
+        return []
+    if start > 0 and not at_line_boundary:
+        # The tail begins mid-line: drop the partial first line
+        # whole rather than parse a truncated record.
+        newline = data.find(b"\n")
+        if newline < 0:
+            return []
+        data = data[newline + 1 :]
+    lines: list[str | None] = []
+    for line in data.splitlines():
+        if len(line) > MAX_LOG_LINE_BYTES:
+            lines.append(None)
+            continue
+        try:
+            lines.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(None)
+    return lines
+
 
 @dataclass(frozen=True)
 class TraceGroup:
@@ -24,30 +99,33 @@ class TraceGroup:
 
 
 def _parse_trace_log(path: Path) -> list[TraceRecord]:
-    if not path.exists():
-        return []
-    records: list[TraceRecord] = []
+    records: deque[TraceRecord] = deque(maxlen=MAX_TRACE_RECORDS)
     required_keys = {"timestamp", "event", "message"}
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            data = safe_json_loads(line)
-            if not isinstance(data, dict):
-                continue
-            if not required_keys.issubset(data):
-                continue
-            meta = data.get("meta")
-            if meta is not None and not isinstance(meta, dict):
-                continue
-            record: TraceRecord = {
-                "timestamp": str(data.get("timestamp")),
-                "event": str(data.get("event")),
-                "message": str(data.get("message")),
-                "meta": meta or {},
-            }
-            records.append(record)
-    return records
+    gap: TraceRecord = {
+        "timestamp": "",
+        "event": LOG_GAP_EVENT,
+        "message": "",
+        "meta": {},
+    }
+    for line in _read_log_lines(path):
+        if line is not None and not line.strip():
+            continue
+        data = safe_json_loads(line) if line is not None else None
+        if not isinstance(data, dict) or not required_keys.issubset(data):
+            records.append(gap)
+            continue
+        meta = data.get("meta")
+        if meta is not None and not isinstance(meta, dict):
+            records.append(gap)
+            continue
+        record: TraceRecord = {
+            "timestamp": str(data.get("timestamp")),
+            "event": str(data.get("event")),
+            "message": str(data.get("message")),
+            "meta": meta or {},
+        }
+        records.append(record)
+    return list(records)
 
 
 def _trace_log_path() -> Path:
@@ -137,6 +215,11 @@ def _trace_group_owner(group: TraceGroup) -> str | None:
     owners: set[str] = set()
     seen = False
     for record in group.events:
+        if record.get("event") == LOG_GAP_EVENT:
+            # A skipped line inside the group could have carried
+            # the conflicting or missing stamp: attribution over
+            # the survivors alone is not proof.
+            return None
         if record.get("event") != "interaction_logged":
             continue
         seen = True
@@ -161,9 +244,10 @@ def _filter_trace_events(
     are excluded even inside a session-owned group. An empty string
     matches nothing (no stamp is empty).
     """
+    visible = [record for record in events if record.get("event") != LOG_GAP_EVENT]
     if principal_id is None:
-        return list(events)
-    return [record for record in events if _meta_principal_id(record.get("meta")) == principal_id]
+        return visible
+    return [record for record in visible if _meta_principal_id(record.get("meta")) == principal_id]
 
 
 def _last_event_timestamp(events: list[TraceRecord]) -> str | None:
@@ -198,48 +282,45 @@ def _filter_tool_calls(
     # window alone would leak intermixed foreign calls, and legacy
     # unstamped calls are excluded for non-admin readers. The stamp
     # itself is never returned to readers.
-    if not path.exists():
-        return []
     start_dt = _parse_timestamp(start_ts) if start_ts else None
     end_dt = _parse_timestamp(end_ts) if end_ts else None
-    results: list[dict[str, JSONValue]] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            data = safe_json_loads(line)
-            if not isinstance(data, dict):
-                continue
-            ts_raw = data.get("timestamp")
-            if not isinstance(ts_raw, str):
-                continue
-            ts_dt = _parse_timestamp(ts_raw)
-            if ts_dt is None:
-                continue
-            if start_dt and ts_dt < start_dt:
-                continue
-            if end_dt and ts_dt > end_dt:
-                continue
-            meta_raw = data.get("meta")
-            meta: dict[str, JSONValue] = meta_raw if isinstance(meta_raw, dict) else {}
-            if principal_id is not None and _meta_principal_id(meta) != principal_id:
-                continue
-            if instance_id is not None and meta.get("agent_instance_id") != instance_id:
-                continue
-            # The stamp is never returned, including inside a legacy
-            # meta/args truncation preview that embeds it as text.
-            raw_args = data.get("args")
-            results.append(
-                {
-                    "timestamp": ts_raw,
-                    "tool": str(data.get("tool") or ""),
-                    "ok": bool(data.get("ok")),
-                    "error": data.get("error"),
-                    "args": strip_principal_stamp(raw_args) if isinstance(raw_args, dict) else {},
-                    "meta": strip_principal_stamp(meta),
-                }
-            )
-    return results
+    results: deque[dict[str, JSONValue]] = deque(maxlen=MAX_TOOL_CALL_RESULTS)
+    for line in _read_log_lines(path):
+        if line is None or not line.strip():
+            continue
+        data = safe_json_loads(line)
+        if not isinstance(data, dict):
+            continue
+        ts_raw = data.get("timestamp")
+        if not isinstance(ts_raw, str):
+            continue
+        ts_dt = _parse_timestamp(ts_raw)
+        if ts_dt is None:
+            continue
+        if start_dt and ts_dt < start_dt:
+            continue
+        if end_dt and ts_dt > end_dt:
+            continue
+        meta_raw = data.get("meta")
+        meta: dict[str, JSONValue] = meta_raw if isinstance(meta_raw, dict) else {}
+        if principal_id is not None and _meta_principal_id(meta) != principal_id:
+            continue
+        if instance_id is not None and meta.get("agent_instance_id") != instance_id:
+            continue
+        # The stamp is never returned, including inside a legacy
+        # meta/args truncation preview that embeds it as text.
+        raw_args = data.get("args")
+        results.append(
+            {
+                "timestamp": ts_raw,
+                "tool": str(data.get("tool") or ""),
+                "ok": bool(data.get("ok")),
+                "error": data.get("error"),
+                "args": strip_principal_stamp(raw_args) if isinstance(raw_args, dict) else {},
+                "meta": strip_principal_stamp(meta),
+            }
+        )
+    return list(results)
 
 
 def _tool_calls_for_trace_id(
