@@ -1877,7 +1877,13 @@ class UIHub:
                         "updated_at": state.updated_at,
                     },
                 )
-            items.sort(key=lambda item: str(item["updated_at"]), reverse=True)
+            # Sort by instant, not lexicographically: a canonicalized
+            # oversize stamp is UTC while a bounded legacy one may
+            # carry another offset, and string order would invert them.
+            items.sort(
+                key=lambda item: self._parse_session_timestamp(str(item["updated_at"])),
+                reverse=True,
+            )
             return items
 
     def _raise_if_read_only(self) -> None:

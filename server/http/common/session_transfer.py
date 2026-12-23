@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -158,6 +159,37 @@ def _parse_imported_message(
     }
 
 
+_FRACTIONAL_SECONDS = re.compile(r"(\.\d{6})\d+")
+
+
+def _bounded_imported_timestamp(raw: object, *, fallback: str) -> tuple[str, bool]:
+    """Session stamp at the imported bound, mirroring the hub.
+
+    A bounded stamp is kept as written; an oversize stamp that
+    names an instant is canonicalized to that same instant in UTC
+    (fractional seconds past microsecond precision dropped before
+    parsing, range-edge overflow included in the failure set);
+    anything else takes the fallback and reports True so the
+    caller can count the reset in the sanitization report. Same
+    semantics as ``UIHub`` import/restore (``_bounded_timestamp``),
+    kept local like the bound literals above.
+    """
+    if isinstance(raw, str):
+        normalized = raw.strip()
+        if normalized and len(normalized) <= _MAX_IMPORTED_CREATED_AT_CHARS:
+            return normalized, False
+        if normalized:
+            candidate = _FRACTIONAL_SECONDS.sub(r"\1", normalized, count=1)
+            try:
+                parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                return parsed.astimezone(UTC).isoformat(), False
+            except (ValueError, OverflowError):
+                pass
+    return fallback, isinstance(raw, str) and bool(raw.strip())
+
+
 def _parse_imported_session(
     raw: object,
     *,
@@ -180,28 +212,13 @@ def _parse_imported_session(
     created_at_raw = raw.get("created_at")
     updated_at_raw = raw.get("updated_at")
     # Session stamps obey the same 64-char bound as imported message
-    # created_at: an oversize stamp is reset like a missing one,
-    # never persisted and echoed whole in every list and export.
-    # The hub bounds direct import/restore the same way.
-    created_at = (
-        created_at_raw.strip()
-        if isinstance(created_at_raw, str)
-        and created_at_raw.strip()
-        and len(created_at_raw.strip()) <= _MAX_IMPORTED_CREATED_AT_CHARS
-        else utc_iso_fn()
-    )
-    updated_at = (
-        updated_at_raw.strip()
-        if isinstance(updated_at_raw, str)
-        and updated_at_raw.strip()
-        and len(updated_at_raw.strip()) <= _MAX_IMPORTED_CREATED_AT_CHARS
-        else created_at
-    )
-    oversize_stamps = sum(
-        1
-        for raw_stamp in (created_at_raw, updated_at_raw)
-        if isinstance(raw_stamp, str) and len(raw_stamp.strip()) > _MAX_IMPORTED_CREATED_AT_CHARS
-    )
+    # created_at, with the hub semantics: an oversize valid instant
+    # canonicalizes to itself, oversize garbage resets like a
+    # missing stamp (and is reported), never persisted and echoed
+    # whole in every list and export.
+    created_at, created_reset = _bounded_imported_timestamp(created_at_raw, fallback=utc_iso_fn())
+    updated_at, updated_reset = _bounded_imported_timestamp(updated_at_raw, fallback=created_at)
+    oversize_stamps = int(created_reset) + int(updated_reset)
     messages: list[dict[str, JSONValue]] = []
     messages_raw = raw.get("messages")
     if messages_raw is None:

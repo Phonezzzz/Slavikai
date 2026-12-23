@@ -253,3 +253,48 @@ def test_list_sessions_mixed_naive_and_canonicalized_stamps_sort() -> None:
         assert [item["session_id"] for item in listed] == ["long", "naive"]
 
     asyncio.run(run())
+
+
+def test_transfer_parse_canonicalizes_oversize_valid_stamp() -> None:
+    report: dict[str, int] = {}
+    long_stamp = "2020-01-02T03:04:05." + "0" * 65 + "+05:00"
+    parsed = _parse(
+        {"session_id": "s1", "created_at": long_stamp, "updated_at": long_stamp, "messages": []},
+        report,
+    )
+    # Same instant in UTC, not reset to now, and no sanitization note.
+    assert parsed.created_at == "2020-01-01T22:04:05+00:00"
+    assert parsed.updated_at == "2020-01-01T22:04:05+00:00"
+    assert report == {}
+
+
+def test_list_folders_mixed_offset_and_canonicalized_stamps_sort() -> None:
+    async def run() -> None:
+        storage = InMemoryUISessionStorage()
+        # Older folder, bounded stamp in a +05:00 offset (11:00 UTC).
+        storage.save_folder(
+            PersistedFolder(
+                folder_id="older",
+                name="Older",
+                created_at="2026-01-01T16:00:00+05:00",
+                updated_at="2026-01-01T16:00:00+05:00",
+                principal_id=OWNER,
+            )
+        )
+        # Newer folder, oversize stamp in the same offset (12:00 UTC),
+        # canonicalized to UTC on restore: string sort would invert.
+        long_stamp = "2026-01-01T17:00:00." + "0" * 65 + "+05:00"
+        storage.save_folder(
+            PersistedFolder(
+                folder_id="newer",
+                name="Newer",
+                created_at=long_stamp,
+                updated_at=long_stamp,
+                principal_id=OWNER,
+            )
+        )
+        hub = UIHub(storage=storage)
+        folders = await hub.list_folders(OWNER)
+        assert [item["folder_id"] for item in folders] == ["newer", "older"]
+
+    asyncio.run(run())
