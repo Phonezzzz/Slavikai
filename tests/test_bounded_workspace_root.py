@@ -247,3 +247,29 @@ def test_resolve_and_browse_oversize_refused_typed(tmp_path: Path) -> None:
         resolve_workspace_root_candidate(OVERSIZE, policy_profile="yolo", workspace_root=tmp_path)
     with pytest.raises(ValueError, match="слишком длинный"):
         browse_directories(OVERSIZE, policy_profile="yolo", workspace_root=tmp_path)
+
+
+def test_legacy_absent_root_write_uses_hub_legacy_principal() -> None:
+    """Gemini finding on PR #662: with a custom legacy_principal_id
+    the workspace-root policy and the materialized legacy session
+    must name that principal, not the DEFAULT_LEGACY_PRINCIPAL_ID
+    literal restored sessions are normalized away from."""
+
+    async def run() -> None:
+        seen: list[str] = []
+
+        def policy(owner: str, root: str) -> str:
+            seen.append(owner)
+            return root
+
+        hub = UIHub(
+            storage=InMemoryUISessionStorage(),
+            legacy_principal_id="owner-1",
+            workspace_root_policy=policy,
+        )
+        await hub.set_workspace_root("legacy-sid", "/tmp/work")
+        assert seen == ["owner-1"]
+        assert hub._sessions["legacy-sid"].principal_id == "owner-1"
+        assert hub._sessions["legacy-sid"].workspace_root == "/tmp/work"
+
+    asyncio.run(run())
