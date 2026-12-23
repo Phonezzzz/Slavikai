@@ -1635,6 +1635,21 @@ class WorkspaceProcessRegistry:
         )
         self._write_kill_outcome(record, updated)
 
+    def maintenance_records(self) -> tuple[ProcessRecord, ...]:
+        """All durable records, for trusted backend reconciliation only.
+
+        This method is not a model-facing view: it takes no caller and must not
+        be exposed through tools. Backend slot reconciliation and orphan cleanup
+        need the complete durable record set to prove that a container has no
+        active owner.
+        """
+
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM processes ORDER BY created_at, process_id"
+            ).fetchall()
+        return tuple(self._row_to_record(row) for row in rows)
+
     def list_for_run(
         self, caller: ProcessCaller, *, refresh: bool = True
     ) -> tuple[ProcessRecord, ...]:

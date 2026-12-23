@@ -1366,7 +1366,13 @@ class RootlessPodmanProfile:
             result = self.control(["container", "exists", container_id])
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise WorkspaceUnavailable("container existence unavailable") from exc
-        return result.returncode == 0
+        # Podman documents 0 = exists and 1 = does not exist; any other code
+        # (for example 125) is an engine error and proves nothing.
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        raise WorkspaceUnavailable("container existence unavailable")
 
     def start_process_container(self, container_id: str, process_id: str) -> None:
         record = self.inspect_workspace_process_container(container_id, process_id)
@@ -1444,10 +1450,68 @@ class RootlessPodmanProfile:
             return False
 
     def remove_process_container(self, container_id: str, process_id: str) -> bool:
-        """Удалить только свой контейнер, предварительно проверив ownership."""
+        """Удалить только свой контейнер и подтвердить его отсутствие."""
         try:
             self.inspect_workspace_process_container(container_id, process_id)
             result = self.control(["rm", "--force", "--time=1", "--ignore", container_id])
-        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            if result.returncode != 0 or result.stderr:
+                return False
+            return not self.process_container_exists(container_id)
+        except (
+            OSError,
+            ValueError,
+            UnicodeError,
+            subprocess.SubprocessError,
+            WorkspaceUnavailable,
+        ):
             return False
-        return result.returncode == 0 and not result.stderr
+
+    def list_workspace_process_containers(self) -> tuple[tuple[str, str | None], ...]:
+        """Перечислить контейнеры с label ``slavikai.process.id``.
+
+        Возвращает ``(container_id, process_id)``; ``process_id`` равен
+        ``None``, если имя контейнера не соответствует префиксу
+        ``slavikai-workspace-<32 hex>``. Ownership всё равно проверяется
+        отдельным inspect перед любым действием.
+        """
+        try:
+            result = self.control(
+                ["ps", "--all", "--filter", "label=slavikai.process.id", "--format", "json"]
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise WorkspaceUnavailable("workspace process listing unavailable") from exc
+        if result.returncode != 0:
+            raise WorkspaceUnavailable("workspace process listing unavailable")
+        try:
+            records = json.loads(result.stdout.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise WorkspaceUnavailable("workspace process listing invalid") from exc
+        if not isinstance(records, list):
+            raise WorkspaceUnavailable("workspace process listing invalid")
+        found: list[tuple[str, str | None]] = []
+        for item in records:
+            if not isinstance(item, dict):
+                raise WorkspaceUnavailable("workspace process listing invalid")
+            container_id = item.get("Id")
+            if (
+                not isinstance(container_id, str)
+                or len(container_id) != 64
+                or any(character not in "0123456789abcdef" for character in container_id)
+            ):
+                raise WorkspaceUnavailable("workspace process listing invalid")
+            names = item.get("Names")
+            if names is None:
+                names = item.get("Name")
+            if isinstance(names, str):
+                names = [names]
+            process_id: str | None = None
+            if isinstance(names, list) and names and isinstance(names[0], str):
+                name = names[0].lstrip("/")
+                prefix = "slavikai-workspace-"
+                candidate = name[len(prefix) :] if name.startswith(prefix) else ""
+                if len(candidate) == 32 and all(
+                    character in "0123456789abcdef" for character in candidate
+                ):
+                    process_id = candidate
+            found.append((container_id, process_id))
+        return tuple(found)

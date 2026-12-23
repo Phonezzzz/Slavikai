@@ -166,17 +166,48 @@ opt-in live E2E `SLAVIK_RUN_WORKSPACE_PROCESS_E2E=1`). Live E2E выполнен
 rootless Podman 5.7.0: spawn → poll → log → kill → повторный kill → пустой
 census. Статус E04-T05 остаётся `partial`.
 
-**Остаток.** Durable удержание staging slot на lifetime через рестарт и его
-reconciliation, timeout/reaper/orphan cleanup брошенных процессов, проводка
-не-desktop captured Run к STOP-fence в `ToolGateway` и полная приёмка
-E04-T05; реальный Podman restart не проверялся и live не заявляется.
-Осознанно не исправлены в этом срезе: эвристика `_appended_bytes` (сужена
-до монотонности), spool-лог при недоступном движке, отсутствие нижней
-границы `max_log_bytes`, `lost` по identity mismatch оставляет контейнер и
-слот, неподтверждённый `rm` удерживает слот, оборванная последняя запись при
-чтении во время записи conmon принимается как полная и восстанавливается на
-следующем чтении. Backend в `core/`, в
-HTTP-композицию не подключён; регистрация — зона Interaction.
+**Пятый срез (ветка `pr-execution-e04-t05-s5`, база `37240b05`).**
+`core/workspace_process_staging.py` — приватный durable ledger
+`process_id ↔ slot/operation_root/container_id`; запись пишется до старта
+контейнера и снимается только после подтверждённого удаления контейнера и
+освобождения stage. `RootlessStagePool.prepare` исключает слоты,
+удерживаемые ledger; `RootlessPodmanWorkspaceProcessBackend.reconcile_staging`/
+`reap_orphans` восстанавливают связь по реестру (`maintenance_records`,
+только доверенное обслуживание), container id и label/имени
+`slavikai.process.id`, проверяют identity (PID/start ticks/cgroup): живой
+контейнер `adopted` без освобождения слота и без повторного захвата,
+недоказуемая identity — `unconfirmed` со удержанием слота (реестр `lost`/
+`unknown`, не `running`), отсутствие записи реестра или чужой `backend` —
+fail-closed `unconfirmed` без `stop`/`rm`; брошенный `slavikai-workspace-*`
+(терминальная запись своего backend) удаляется только после подтверждённого
+`rm` (`remove_process_container` проверяет отсутствие контейнера, ошибка
+запроса существования — не «нет контейнера»), неподтверждённый `rm` слот
+удерживает, stage освобождается по operation-каталогу из mount и только при
+подтверждённом `release_reconciled`, недоступный Podman даёт `degraded=true`
+без освобождения слотов. Тесты: `tests/test_workspace_podman_process_backend.py`
+— 11 unit с fake podman CLI (живой рестарт-adoption, reaper и повторная
+очистка, identity mismatch, unavailable, живой владелец без ledger/реестра,
+чужой экземпляр backend, `release_reconciled` = False, ошибка exists, сбой
+inspect без дубля, чужой backend, orphan без ledger) плюс opt-in live E2E
+`test_live_rootless_podman_staging_reconcile_and_orphan_reap` (выполнен на
+rootless Podman 5.7.0: adoption живого контейнера, удержание `slot-0`, `slot-1`
+для другого principal, подтверждённый kill/reap).
+Статус E04-T05 остаётся `partial`.
+
+**Остаток.** Полный рестарт процесса сервера с новым staging helper/pool:
+`RootlessStagePool` по E04-T03 fail-closed отказывает в reuse при
+сохранённых mounts, поэтому reconciliation самого pool не входит в срез 5 и
+live не проверялся. Фонового таймера/daemon и timeout-reaper по расписанию
+нет (`reconcile_staging`/`reap_orphans` вызывает доверенный вызывающий);
+проводка не-desktop captured Run к STOP-fence в `ToolGateway`, регистрация
+backend в HTTP-композиции — зона Interaction, полная приёмка E04-T05 не
+выполнена. Осознанно не исправлены: эвристика `_appended_bytes` (сужена до
+монотонности), spool-лог при недоступном движке, отсутствие нижней границы
+`max_log_bytes`, `lost` по identity mismatch не удаляет контейнер без
+вызова `reap_orphans`, оборванная последняя запись при чтении во время
+записи conmon принимается как полная и восстанавливается на следующем
+чтении. Backend в `core/`, в HTTP-композицию не подключён; регистрация —
+зона Interaction.
 
 **Пакет.** `docs/refinement/E04-T05.md`.
 
