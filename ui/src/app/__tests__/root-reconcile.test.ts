@@ -309,6 +309,7 @@ describe('useSessionRuntimeController root reconciliation', () => {
     });
     expect(h.result.current.planCancel).toEqual({
       state: 'unconfirmed', planId: 'P', taskId: 'T',
+      planIdHashed: false, taskIdHashed: false,
       reasonCode: 'settlement_timeout',
     });
   });
