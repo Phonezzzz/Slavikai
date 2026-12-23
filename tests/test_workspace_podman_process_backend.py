@@ -347,6 +347,10 @@ class _RecordingPool:
         self.allocations.pop(bounded.operation_root, None)
         self._discard(bounded)
 
+    def has_allocation(self, operation_root: Path) -> bool:
+        # A refused release means the pool still holds the allocation.
+        return self.refuse_reconcile or operation_root in self.allocations
+
     def release_reconciled(self, operation_root: Path) -> bool:
         if self.refuse_reconcile:
             return False
@@ -696,6 +700,43 @@ def test_logs_parse_rotation_offsets_and_bound(
     assert parse_engine_log(b"bad line\n") == {"stdout": b"", "stderr": b""}
 
 
+def test_repeated_log_tail_after_bounded_cut_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    logpath = Path(container["HostConfig"]["LogConfig"]["Path"])
+    lines = [f"line-{index}-" + "x" * 20 + "\n" for index in range(4)]
+    expected_full = "".join(lines).encode()
+    assert len(expected_full) > 64
+    logpath.write_bytes(b"".join(_engine_log_line("stdout", line.rstrip("\n")) for line in lines))
+
+    first = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    second = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    third = h.backend.log_tail(record, "stdout")
+    assert first.data == second.data == third.tail == expected_full[-64:]
+    assert first.total_bytes == len(expected_full)
+    assert second.total_bytes == len(expected_full)
+    assert third.total_bytes == len(expected_full)
+    expected_retained = len(expected_full) - 64
+    assert first.retained_from == second.retained_from == third.retained_from == expected_retained
+    assert first.truncated is True and second.truncated is True
+
+    # New output beyond the retained tail grows the total only by the new line.
+    new_line = "line-4-" + "y" * 20
+    logpath.write_bytes(
+        b"".join(_engine_log_line("stdout", line.rstrip("\n")) for line in lines)
+        + _engine_log_line("stdout", new_line)
+    )
+    appended = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    expected_total = len(expected_full) + len(new_line.encode()) + 1
+    assert appended.total_bytes == expected_total
+    assert appended.retained_from == expected_total - 64
+    assert appended.data == (expected_full + (new_line + "\n").encode())[-64:]
+
+
 def test_engine_log_partial_records_join_without_inserted_newlines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -952,6 +993,189 @@ def test_orphan_container_reaped_releases_slot_only_after_confirmed_rm(
     assert all(rec["Name"] != f"slavikai-workspace-{second_id}" for rec in h.containers().values())
     assert len(h.pool.released_unpublished) == 2
     assert h.pool.allocations == {}
+
+
+def test_container_missing_probe_and_kill_release_stage_and_record_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    binding = h.backend._stage_ledger.get(process_id)
+    assert binding is not None
+    containers = h.containers()
+    containers.pop(record.identity.container_id)
+    h.containers_path.write_text(json.dumps(containers))
+
+    probed = h.backend.probe(record)
+    assert probed.state == "lost"
+    assert probed.reason_code == "container_missing"
+    assert h.backend._stage_ledger.get(process_id) is None
+    assert len(h.pool.released_unpublished) == 1
+    assert h.pool.allocations == {}
+    assert h.commands("stop") == []
+    polled = h.registry.poll(h.caller, process_id)
+    assert polled.record.state == "lost"
+    assert polled.record.live is False
+
+    # The kill path confirms the same missing container and releases the slot.
+    other_root = tmp_path / "kill-missing"
+    other_root.mkdir(mode=0o700)
+    h2 = _Harness(other_root, monkeypatch)
+    record2 = h2.launch()
+    process_id2 = record2.process_id
+    containers2 = h2.containers()
+    containers2.pop(record2.identity.container_id)
+    h2.containers_path.write_text(json.dumps(containers2))
+    killed = h2.backend.kill(record2)
+    assert killed.state == "lost"
+    assert killed.reason_code == "container_missing"
+    assert h2.backend._stage_ledger.get(process_id2) is None
+    assert len(h2.pool.released_unpublished) == 1
+    assert h2.commands("stop") == []
+
+
+def test_container_exists_engine_error_keeps_stage_held_on_probe_and_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    (h.engine / "fail_inspect").write_text("1")
+    (h.engine / "fail_exists").write_text("1")
+
+    probed = h.backend.probe(record)
+    assert probed.state == "unknown"
+    assert probed.reason_code == "process_inspect_unavailable"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.backend._stage_ledger.held_slots() == frozenset({"slot-0"})
+    assert h.pool.released_unpublished == []
+    assert h.pool.allocations
+
+    killed = h.backend.kill(record)
+    assert killed.state == "unknown"
+    assert killed.reason_code == "process_inspect_unavailable"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.pool.released_unpublished == []
+    assert h.commands("stop") == [] and h.commands("rm") == []
+    assert h.container(process_id)[0] == record.identity.container_id
+
+
+def test_stale_ledger_cleared_after_confirmed_absence_and_slot_is_reusable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    containers = h.containers()
+    containers.pop(record.identity.container_id)
+    h.containers_path.write_text(json.dumps(containers))
+
+    # The stage is released, but the ledger unlink fails (crash window).
+    original_remove = h.backend._stage_ledger.remove
+
+    def failing_remove(_process_id: str) -> bool:
+        raise WorkspaceUnavailable("ledger unlink failed")
+
+    monkeypatch.setattr(h.backend._stage_ledger, "remove", failing_remove)
+    probed = h.backend.probe(record)
+    assert probed.state == "lost"
+    assert h.backend._stage_ledger.get(process_id) is not None
+    assert h.backend._stage_ledger.held_slots() == frozenset({"slot-0"})
+    assert h.pool.allocations == {}
+
+    # The next reconcile clears the stale entry because the container is
+    # proven absent and the pool holds no allocation for it.
+    monkeypatch.setattr(h.backend._stage_ledger, "remove", original_remove)
+    h.mark_record(process_id, "lost")
+    report = h.backend.reap_orphans(h.registry)
+    entry = report.for_process(process_id)
+    assert entry is not None and entry.outcome == "released"
+    assert h.backend._stage_ledger.get(process_id) is None
+    assert h.backend._stage_ledger.held_slots() == frozenset()
+    assert h.pool.allocations == {}
+
+    # The slot is no longer excluded from prepare.
+    second = h.launch()
+    second_binding = h.backend._stage_ledger.get(second.process_id)
+    assert second_binding is not None and second_binding.slot == "slot-0"
+
+
+def test_release_stage_does_not_raise_when_final_ledger_get_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch)
+    record = h.launch()
+    process_id = record.process_id
+    h.mark_record(process_id, "lost")
+    containers = h.containers()
+    containers.pop(record.identity.container_id)
+    h.containers_path.write_text(json.dumps(containers))
+
+    def broken_get(_process_id: str) -> object:
+        raise WorkspaceUnavailable("ledger unreadable")
+
+    monkeypatch.setattr(h.backend._stage_ledger, "get", broken_get)
+    assert h.backend._release_stage(process_id, container_absent=True) is False
+    assert h.pool.released_unpublished != []
+
+
+def test_real_rootless_stage_pool_excluded_slots_and_host_view_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.rootless_staging import RootlessStagePool, StagingLimits
+
+    state = tmp_path / "engine"
+    state.mkdir(mode=0o700)
+    profile = RootlessPodmanProfile(state, os.geteuid(), os.getegid(), "synthetic", (), ())
+    pool = RootlessStagePool(profile, StagingLimits(4096 * 16, 64, 2))
+    pool.root.mkdir(mode=0o700)
+    view = tmp_path / "view" / "bounded-staging"
+    view.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(RootlessStagePool, "check_current", lambda _self: None)
+    pool._view = view
+    pool._revision = "env-rev"
+    slots = []
+    for index in range(2):
+        slot = view / f"slot-{index}"
+        slot.mkdir(mode=0o700)
+        slots.append((slot, (slot.stat().st_dev, slot.stat().st_ino)))
+    pool._slots = tuple(slots)
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="alice")
+    (workspace.root / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    binding = replace(
+        workspace.bind(principal_id="alice", session_id="s1"), environment_revision="env-rev"
+    )
+    snapshot = workspace.capture(binding, limits=WorkspaceLimits(1024, 65536, 50, 8))
+
+    bounded = pool.prepare(workspace, snapshot, excluded_slots={"slot-0"})
+    relative = bounded.operation_root.relative_to(view)
+    assert relative.parts[0] == "slot-1"
+    assert list((view / "slot-0").iterdir()) == []
+    host_operation = pool.root / relative
+    assert pool.has_allocation(host_operation) is True
+    assert pool.has_allocation(bounded.operation_root) is True
+
+    backend = RootlessPodmanWorkspaceProcessBackend(
+        profile,
+        limits=WorkspaceLimits(1024, 65536, 50, 8),
+        staging_pool=pool,
+        workspace=workspace,
+    )
+    assert backend._slot_name_for(bounded) == "slot-1"
+
+    bounded.stage.begin_process()
+    assert pool.release_reconciled(host_operation) is True
+    assert pool.has_allocation(host_operation) is False
+    assert not bounded.operation_root.exists()
+    assert pool.release_reconciled(host_operation) is False
+
+    # After the release the previously excluded slot is usable again.
+    again = pool.prepare(workspace, snapshot)
+    assert again.operation_root.relative_to(view).parts[0] == "slot-0"
 
 
 def test_identity_mismatch_keeps_slot_held_and_outcome_unconfirmed(

@@ -33,6 +33,7 @@ the backend, background reaper timer and full E04-T05 acceptance.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -224,6 +225,39 @@ def _appended_bytes(previous: bytes, current: bytes) -> int:
     return len(current)
 
 
+def _log_growth(
+    previous_tail: bytes,
+    previous_length: int | None,
+    previous_hash: str | None,
+    current: bytes,
+) -> int:
+    """Honest logical growth from the retained bounded tail and window fingerprint.
+
+    A repeated read of an unchanged stream is idempotent even when the full
+    parsed window exceeds ``max_log_bytes``: the stored length and SHA-256 of
+    the previous full window prove that nothing changed. When the retained
+    tail still sits at its old offset, bytes after it are exact new output.
+    Engine rotation is matched by line overlap inside the retained tail. If
+    rotation dropped more than the retained tail holds, the whole current
+    window counts as growth (heuristic, monotone, no invented bytes).
+    """
+    if previous_length is None:
+        return _appended_bytes(previous_tail, current)
+    if previous_length == 0:
+        return len(current)
+    if (
+        len(current) == previous_length
+        and previous_hash is not None
+        and previous_hash == hashlib.sha256(current).hexdigest()
+    ):
+        return 0
+    if len(current) >= previous_length:
+        offset = previous_length - len(previous_tail)
+        if offset >= 0 and previous_tail and current[offset:previous_length] == previous_tail:
+            return len(current) - previous_length
+    return _appended_bytes(previous_tail, current)
+
+
 class RootlessPodmanWorkspaceProcessBackend:
     """``WorkspaceProcessBackend`` over the qualified rootless Podman path."""
 
@@ -409,7 +443,7 @@ class RootlessPodmanWorkspaceProcessBackend:
     def _spool_path(self, process_id: str) -> Path:
         return self._private_log_root() / f"{process_id}.log"
 
-    def _load_log_state(self, process_id: str) -> dict[str, int]:
+    def _load_log_state(self, process_id: str) -> dict[str, dict[str, object]]:
         raw = self._read_private(self._log_state_path(process_id), limit=4096)
         if raw is None:
             return {}
@@ -419,19 +453,28 @@ class RootlessPodmanWorkspaceProcessBackend:
             return {}
         if not isinstance(value, dict):
             return {}
-        state: dict[str, int] = {}
+        state: dict[str, dict[str, object]] = {}
         for stream in ("stdout", "stderr"):
-            total = value.get(stream)
-            if type(total) is int and total >= 0:
-                state[stream] = total
+            entry = value.get(stream)
+            if isinstance(entry, dict):
+                total = entry.get("total")
+                length = entry.get("length")
+                digest = entry.get("hash")
+                if type(total) is int and total >= 0:
+                    state[stream] = {
+                        "total": total,
+                        "length": length if type(length) is int and length >= 0 else None,
+                        "hash": digest if isinstance(digest, str) else None,
+                    }
+            elif type(entry) is int and entry >= 0:
+                # Legacy state stored only the total; fall back to the
+                # retained-tail overlap heuristic until the next save.
+                state[stream] = {"total": entry, "length": None, "hash": None}
         return state
 
-    def _save_log_state(self, process_id: str, state: dict[str, int]) -> None:
+    def _save_log_state(self, process_id: str, state: dict[str, dict[str, object]]) -> None:
         try:
-            payload = json.dumps(
-                {name: value for name, value in state.items() if type(value) is int},
-                separators=(",", ":"),
-            ).encode("ascii")
+            payload = json.dumps(state, separators=(",", ":"), ensure_ascii=True).encode("ascii")
             self._write_private(self._log_state_path(process_id), payload)
         except (OSError, WorkspaceUnavailable):
             logger.warning("workspace process log state was not saved", exc_info=True)
@@ -514,6 +557,64 @@ class RootlessPodmanWorkspaceProcessBackend:
             return False
         return True
 
+    def _binding_absent(self, process_id: str) -> bool:
+        try:
+            return self._stage_ledger.get(process_id) is None
+        except WorkspaceUnavailable:
+            logger.warning(
+                "workspace process stage binding is unreadable during release",
+                exc_info=True,
+            )
+            return False
+
+    def _remove_and_confirm_binding(self, process_id: str) -> bool:
+        if not self._remove_stage_binding(process_id):
+            return False
+        return self._binding_absent(process_id)
+
+    def _has_stage_binding(self, process_id: str) -> bool:
+        try:
+            return self._stage_ledger.get(process_id) is not None
+        except WorkspaceUnavailable:
+            return True
+
+    def _pool_has_allocation(self, operation_root: Path) -> bool | None:
+        checker = getattr(self.staging_pool, "has_allocation", None)
+        if not callable(checker):
+            return None
+        try:
+            return bool(checker(operation_root))
+        except (OSError, WorkspaceUnavailable):
+            logger.warning("workspace process staging allocation check failed", exc_info=True)
+            return None
+
+    def _release_binding(
+        self, process_id: str, binding: StageBinding, *, container_absent: bool = False
+    ) -> bool:
+        release_reconciled = getattr(self.staging_pool, "release_reconciled", None)
+        if not callable(release_reconciled):
+            logger.warning("workspace process reconciled staging slot release is unavailable")
+            return False
+        try:
+            released = release_reconciled(Path(binding.operation_root))
+        except (OSError, WorkspaceUnavailable):
+            logger.warning(
+                "workspace process reconciled staging slot release failed",
+                exc_info=True,
+            )
+            return False
+        if released:
+            return self._remove_and_confirm_binding(process_id)
+        # A failed unlink or a crash between stage removal and ledger removal
+        # leaves a stale binding. When the container is proven absent and the
+        # pool holds no allocation, clear the stale entry so the slot is not
+        # excluded from prepare forever.
+        if container_absent and self._has_stage_binding(process_id):
+            if self._pool_has_allocation(Path(binding.operation_root)) is False:
+                return self._remove_and_confirm_binding(process_id)
+        logger.warning("workspace process reconciled staging slot was not released")
+        return False
+
     def _release_unstarted(self, process_id: str, bounded: BoundedStage) -> bool:
         with self._lock:
             self._stages.pop(process_id, None)
@@ -527,10 +628,9 @@ class RootlessPodmanWorkspaceProcessBackend:
             )
             self._mark_stage_unknown(bounded)
             return False
-        self._remove_stage_binding(process_id)
-        return True
+        return self._remove_and_confirm_binding(process_id)
 
-    def _release_stage(self, process_id: str) -> bool:
+    def _release_stage(self, process_id: str, *, container_absent: bool = False) -> bool:
         with self._lock:
             bounded = self._stages.pop(process_id, None)
         if bounded is None:
@@ -543,26 +643,8 @@ class RootlessPodmanWorkspaceProcessBackend:
                     exc_info=True,
                 )
             if binding is not None:
-                release_reconciled = getattr(self.staging_pool, "release_reconciled", None)
-                if not callable(release_reconciled):
-                    logger.warning(
-                        "workspace process reconciled staging slot release is unavailable"
-                    )
-                    return False
-                try:
-                    released = release_reconciled(Path(binding.operation_root))
-                except (OSError, WorkspaceUnavailable):
-                    logger.warning(
-                        "workspace process reconciled staging slot release failed",
-                        exc_info=True,
-                    )
-                    return False
-                if not released:
-                    logger.warning("workspace process reconciled staging slot was not released")
-                    return False
-            return (
-                self._remove_stage_binding(process_id) or self._stage_ledger.get(process_id) is None
-            )
+                return self._release_binding(process_id, binding, container_absent=container_absent)
+            return self._remove_and_confirm_binding(process_id)
         try:
             if bounded.stage._state == "running":
                 bounded.stage.mark_settled()
@@ -574,8 +656,14 @@ class RootlessPodmanWorkspaceProcessBackend:
             )
             self._mark_stage_unknown(bounded)
             return False
-        self._remove_stage_binding(process_id)
-        return True
+        return self._remove_and_confirm_binding(process_id)
+
+    def _release_missing_stage(self, process_id: str) -> None:
+        """Confirmed container absence frees the slot through the normal path."""
+        if not self._release_stage(process_id, container_absent=True):
+            logger.warning(
+                "workspace process stage release after missing container was not confirmed"
+            )
 
     def _settle_terminal_container(self, process_id: str, container_id: str) -> None:
         """Preserve bounded logs, remove the owned container, release its stage."""
@@ -590,7 +678,7 @@ class RootlessPodmanWorkspaceProcessBackend:
             if self._container_exists(container_id) is not False:
                 logger.warning("workspace process container removal was not confirmed")
                 return
-        self._release_stage(process_id)
+        self._release_stage(process_id, container_absent=True)
 
     # --- WorkspaceProcessBackend protocol ------------------------------------
 
@@ -769,6 +857,7 @@ class RootlessPodmanWorkspaceProcessBackend:
         container, failure = self._inspect(container_id, record.process_id)
         if container is None:
             if failure == "missing":
+                self._release_missing_stage(record.process_id)
                 return ProcessProbe(state="lost", reason_code="container_missing")
             return ProcessProbe(state="unknown", reason_code="process_inspect_unavailable")
         try:
@@ -786,6 +875,7 @@ class RootlessPodmanWorkspaceProcessBackend:
                 current, failure = self._inspect(container_id, record.process_id)
                 if current is None:
                     if failure == "missing":
+                        self._release_missing_stage(record.process_id)
                         return ProcessProbe(state="lost", reason_code="container_missing")
                     return ProcessProbe(state="unknown", reason_code="process_inspect_unavailable")
                 current_status = _state_field(current, "State", "Status")
@@ -822,6 +912,7 @@ class RootlessPodmanWorkspaceProcessBackend:
         container, failure = self._inspect(container_id, record.process_id)
         if container is None:
             if failure == "missing":
+                self._release_missing_stage(record.process_id)
                 return ProcessKillResult(state="lost", reason_code="container_missing")
             return ProcessKillResult(state="unknown", reason_code="process_inspect_unavailable")
         status = _state_field(container, "State", "Status")
@@ -902,27 +993,10 @@ class RootlessPodmanWorkspaceProcessBackend:
             return "unconfirmed", "container_remove_unconfirmed"
         return "released", None
 
-    def _release_reconciled(self, binding: StageBinding) -> bool:
+    def _release_reconciled(self, binding: StageBinding, *, container_absent: bool = False) -> bool:
         if binding.process_id in self._stages:
-            return self._release_stage(binding.process_id)
-        release_reconciled = getattr(self.staging_pool, "release_reconciled", None)
-        if not callable(release_reconciled):
-            logger.warning("workspace process reconciled staging slot release is unavailable")
-            return False
-        try:
-            released = release_reconciled(Path(binding.operation_root))
-        except (OSError, WorkspaceUnavailable):
-            logger.warning(
-                "workspace process reconciled staging slot release failed",
-                exc_info=True,
-            )
-            return False
-        if not released:
-            logger.warning("workspace process reconciled staging slot was not released")
-            return False
-        return self._remove_stage_binding(binding.process_id) or (
-            self._stage_ledger.get(binding.process_id) is None
-        )
+            return self._release_stage(binding.process_id, container_absent=container_absent)
+        return self._release_binding(binding.process_id, binding, container_absent=container_absent)
 
     def _probe_live_identity(
         self, process_id: str, container_id: str, record: ProcessRecord
@@ -1095,7 +1169,7 @@ class RootlessPodmanWorkspaceProcessBackend:
             if verified_container is None:
                 exists = self._container_exists(binding.container_id)
                 if exists is False:
-                    released = self._release_reconciled(binding)
+                    released = self._release_reconciled(binding, container_absent=True)
                     results.append(
                         StageReconcileEntry(
                             process_id,
@@ -1119,7 +1193,7 @@ class RootlessPodmanWorkspaceProcessBackend:
                 process_id, verified_id, verified_container
             )
             if outcome == "released":
-                if not self._release_reconciled(binding):
+                if not self._release_reconciled(binding, container_absent=True):
                     outcome, reap_reason = "unconfirmed", "stage_release_failed"
             results.append(StageReconcileEntry(process_id, outcome, reap_reason, verified_id))
 
@@ -1248,7 +1322,7 @@ class RootlessPodmanWorkspaceProcessBackend:
                         container_name=f"{WORKSPACE_PROCESS_CONTAINER_PREFIX}{listed_process_id}",
                         backend=self.name,
                     )
-                    if not self._release_reconciled(orphan_binding):
+                    if not self._release_reconciled(orphan_binding, container_absent=True):
                         outcome, reason = "unconfirmed", "stage_release_failed"
             results.append(
                 StageReconcileEntry(listed_process_id, outcome, reason, listed_container_id)
@@ -1274,16 +1348,29 @@ class RootlessPodmanWorkspaceProcessBackend:
                 raw = read
         parsed_full = parse_engine_log(raw)[stream]
         state = self._load_log_state(record.process_id)
-        previous_total = state.get(stream, 0)
+        previous_state = state.get(stream, {})
+        previous_total = previous_state.get("total", 0)
+        previous_length = previous_state.get("length")
+        previous_hash = previous_state.get("hash")
         seen_path = self._seen_path(record.process_id, stream)
         previous = self._read_private(seen_path, limit=self.max_log_bytes) or b""
-        total = max(previous_total, 0) + _appended_bytes(previous, parsed_full)
+        growth = _log_growth(
+            previous,
+            previous_length if type(previous_length) is int else None,
+            previous_hash if isinstance(previous_hash, str) else None,
+            parsed_full,
+        )
+        total = (previous_total if type(previous_total) is int else 0) + growth
         parsed = (
             parsed_full[-self.max_log_bytes :]
             if len(parsed_full) > self.max_log_bytes
             else parsed_full
         )
-        state[stream] = total
+        state[stream] = {
+            "total": total,
+            "length": len(parsed_full),
+            "hash": hashlib.sha256(parsed_full).hexdigest(),
+        }
         self._save_log_state(record.process_id, state)
         try:
             self._write_private(seen_path, parsed)

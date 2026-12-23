@@ -381,6 +381,26 @@ class RootlessStagePool:
         """
         self._release(bounded, expected_states=("settled",))
 
+    def _allocation_key(self, operation_root: Path) -> Path | None:
+        if operation_root in self._allocations:
+            return operation_root
+        if self._view is not None:
+            # Container mounts name the host pool path; allocations are keyed
+            # by the helper-namespace view path.
+            try:
+                relative = operation_root.relative_to(self.root)
+            except ValueError:
+                return None
+            candidate = self._view / relative
+            if candidate in self._allocations:
+                return candidate
+        return None
+
+    def has_allocation(self, operation_root: Path) -> bool:
+        """Есть ли в этом pool allocation (host- или view-путь)."""
+        with self._lock:
+            return self._allocation_key(operation_root) is not None
+
     def release_reconciled(self, operation_root: Path) -> bool:
         """Освободить принадлежащий этому pool stage после подтверждённого terminal.
 
@@ -389,16 +409,8 @@ class RootlessStagePool:
         если такой allocation в pool отсутствует.
         """
         with self._lock:
-            bounded = self._allocations.get(operation_root)
-            if bounded is None and self._view is not None:
-                # Container mounts name the host pool path; allocations are
-                # keyed by the helper-namespace view path.
-                try:
-                    relative = operation_root.relative_to(self.root)
-                except ValueError:
-                    relative = None
-                if relative is not None:
-                    bounded = self._allocations.get(self._view / relative)
+            key = self._allocation_key(operation_root)
+            bounded = self._allocations.get(key) if key is not None else None
             if bounded is None:
                 return False
         if bounded.stage._state == "running":
