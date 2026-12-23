@@ -8,7 +8,7 @@ from server.principal_storage import (
     is_foreign_principal_workspace,
     principal_workspace_root,
 )
-from server.ui_hub import UIHub
+from server.ui_hub import MAX_WORKSPACE_ROOT_CHARS, UIHub
 from shared.models import JSONValue
 from shared.sandbox import is_private_runtime_path
 
@@ -79,6 +79,11 @@ def resolve_workspace_root_candidate(
     policy_profile: str,
     workspace_root: Path,
 ) -> Path:
+    if len(path_raw.strip()) > MAX_WORKSPACE_ROOT_CHARS:
+        # Past PATH_MAX the path cannot name a real directory;
+        # refuse typed instead of failing resolve with
+        # ENAMETOOLONG, and never echo the oversize path.
+        raise ValueError("Путь workspace root слишком длинный.")
     candidate = Path(path_raw).expanduser().resolve()
     if is_private_runtime_path(candidate):
         raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
@@ -120,6 +125,8 @@ def browse_directories(
         raise ValueError(f"Неизвестный policy profile: {policy_profile}")
 
     normalized = path_raw.strip()
+    if len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
+        raise ValueError("Путь слишком длинный.")
     candidate = (base / normalized).resolve() if normalized else base
     if is_private_runtime_path(candidate):
         raise ValueError("Путь вне разрешённой области просмотра.")

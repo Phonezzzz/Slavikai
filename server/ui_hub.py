@@ -205,6 +205,22 @@ def _bounded_optional_timestamp(value: object) -> str | None:
     bounded = _bounded_timestamp(value, fallback="")
     return bounded or None
 
+def _bounded_workspace_root(value: object) -> str | None:
+    """Normalize an imported/restored workspace root to the bound.
+
+    Strips, maps empty to None, and drops an oversize root whole --
+    never truncated, which would point the session at a different
+    directory. An oversize root cannot name a real directory (past
+    PATH_MAX), so dropping it fails closed to the principal
+    fallback root instead of resurrecting an unusable stored path.
+    """
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    if not normalized or len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
+        return None
+    return normalized
+
 
 def _decision_expires_at(decision: dict[str, JSONValue]) -> datetime | None:
     """Срок ``expires_at`` decision в UTC (зеркало проверки в session GET)."""
@@ -252,6 +268,10 @@ class SessionTitleTooLongError(ValueError):
 
 class SessionModelIdTooLongError(ValueError):
     """A new session model id exceeds MAX_SESSION_MODEL_ID_LENGTH."""
+
+
+class WorkspaceRootTooLongError(ValueError):
+    """A new workspace root exceeds MAX_WORKSPACE_ROOT_CHARS."""
 
 
 class FolderNameConflictError(ValueError):
@@ -379,6 +399,17 @@ MAX_SESSION_OUTPUT_CHARS = 1_000_000
 # (the runtime override sync relies on it); only a new oversize id is
 # refused, never truncated.
 MAX_SESSION_MODEL_ID_LENGTH = 512
+# Session workspace roots are persisted and returned whole in every
+# session snapshot and export. The cap mirrors the session-file
+# path cap: a root past PATH_MAX cannot name a real directory, so
+# only an unbounded ingress (direct hub caller, a policy returning
+# the selected string as-is, direct import, legacy restore) could
+# store one. A new oversize root is refused typed, never truncated
+# -- a truncated path would silently select a different directory.
+# A legacy oversize root stays readable and a no-op re-set of the
+# same value still succeeds; import/restore drop it whole through
+# _bounded_workspace_root, failing closed to the principal fallback.
+MAX_WORKSPACE_ROOT_CHARS = 4096
 # Live message records are persisted whole and returned whole by
 # get_messages/get_session/export and the message.append event.
 # The bounds mirror the imported-message bounds
@@ -2609,7 +2640,7 @@ class UIHub:
                     model_id=item.model_id,
                     title_override=item.title_override,
                     folder_id=folder_id,
-                    workspace_root=item.workspace_root,
+                    workspace_root=_bounded_workspace_root(item.workspace_root),
                     policy_profile=self._normalize_policy_profile(item.policy_profile),
                     tools_state=(self._normalize_tools_state(item.tools_state)),
                     mode=self._normalize_mode(item.mode),
@@ -2824,19 +2855,29 @@ class UIHub:
             state = self._check_incarnation_locked(
                 self._sessions.get(session_id), principal_id, expected_incarnation
             )
-            if state is None:
-                if expected_incarnation is not None:
-                    raise KeyError("session not found")
-                state = _SessionState()
-                self._sessions[session_id] = state
+            if state is None and expected_incarnation is not None:
+                raise KeyError("session not found")
             policy = self._workspace_root_policy
             if policy is not None and normalized is not None:
-                candidate = policy(state.principal_id, normalized)
+                owner = state.principal_id if state is not None else DEFAULT_LEGACY_PRINCIPAL_ID
+                candidate = policy(owner, normalized)
                 if candidate is None:
                     raise ValueError("workspace root policy returned no candidate")
                 normalized = candidate
-            if state.workspace_root == normalized:
+            current = state.workspace_root if state is not None else None
+            if current == normalized:
                 return
+            if normalized is not None and len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
+                # After the incarnation check and the policy, so
+                # foreign/absent sessions stay indistinguishable
+                # even for an oversize root, and a refused legacy
+                # write creates no session.
+                raise WorkspaceRootTooLongError(
+                    f"workspace root exceeds {MAX_WORKSPACE_ROOT_CHARS} characters"
+                )
+            if state is None:
+                state = _SessionState()
+                self._sessions[session_id] = state
             state.workspace_root = normalized
             state.updated_at = _utc_iso_now()
             if await self._persist_session_locked(session_id):
@@ -5577,7 +5618,7 @@ class UIHub:
                 model_id=restored.model_id,
                 title_override=restored.title_override,
                 folder_id=restored.folder_id,
-                workspace_root=restored.workspace_root,
+                workspace_root=_bounded_workspace_root(restored.workspace_root),
                 policy_profile=self._normalize_policy_profile(restored.policy_profile),
                 tools_state=(self._normalize_tools_state(restored.tools_state)),
                 security_revision=restored.security_revision,

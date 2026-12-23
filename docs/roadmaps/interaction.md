@@ -3133,7 +3133,7 @@ warning сохраняются; cancel-ответ producer-а не меняет�
 decision/plan/task/auto dict-поля и `workspace_root` ещё без
 bound; UI-срезы после merge #503, судьба shim (TD), broker
 без OS FS-границы, T11 acceptance не заявляется. Claim
-`ui.result_delivery` v18->v19 остаётся partial.
+`ui.result_delivery` v19->v20 остаётся partial.
 
 **Шестьдесят четвёртый срез.** Bounded session/folder timestamps
 классом — persisted остаток bounded-класса вне `ui/` (#503 не в
@@ -3246,6 +3246,37 @@ truncate credential и без проброса `UnicodeDecodeError`. Честн�
 судьба shim (TD), broker без OS FS-границы, T11 acceptance не
 заявляется. Claim `ui.result_delivery` остаётся v19 partial: v20
 не заявляется, она за срезом 91.
+
+**Шестьдесят второй срез.** Bounded workspace_root классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main) и вне
+срезов 88 (live browser sessions, PR #659) и 90 (settlement
+facts, PR #661); шестьдесят первый номер занят срезом 90, поэтому
+этот срез — шестьдесят второй; 90 влит раньше (main fcf4d702),
+claim честно перенумерован при rebase. Census:
+messages, artifacts, session files/output/title/model, folders,
+sessions и computer_events bounded, folder_id existence-checked,
+transfer-import workspace_root очищает, а hub
+`set_workspace_root`, прямой import и restore хранили любую
+строку целиком. Probe на main f089c73e: корень из 5000001 символа
+сохранился, snapshot JSON 5000906 байт, export возвращает
+целиком; персистится и едет в каждом snapshot/export. Теперь cap
+4096 (зеркало session file path/PATH_MAX — длиннее не именует
+реальный каталог) на всех ingress: новый oversize отказывается
+целиком typed `WorkspaceRootTooLongError` без truncate (усечённый
+путь указывал бы на другой каталог), проверка после
+incarnation-check и policy — foreign/absent неразличимы KeyError
+даже при oversize, unbound absent сессию не создаёт, legacy
+oversize читается и no-op re-set проходит, очистка None всегда
+проходит; import/restore oversize сбрасывают в None
+(fail-closed на principal fallback, паттерн bounded output);
+HTTP select, candidate resolution и directory browse отказывают
+oversize typed 400/ValueError без эха пути вместо 500
+ENAMETOOLONG на resolve. Честный остаток: decision_packet,
+active_plan, active_task и auto_state по-прежнему без cap
+(легитимно большие payloads чужих семантик, отдельные срезы);
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` v19->v20 остаётся partial.
 
 ### Поддержание E02
 

@@ -1,0 +1,244 @@
+"""Bounded session workspace root: the root is persisted and
+returned whole in every session snapshot and export, so a new root
+is capped like a session file path (4096, PATH_MAX). Transfer
+import already cleared the root, but the hub write, direct import
+and restore stored any string whole. Refusal is typed, never
+truncation (a truncated path would select a different directory);
+foreign/absent sessions stay indistinguishable even for an
+oversize root, a legacy oversize root stays readable with a no-op
+re-set, and import/restore drop an oversize root whole, failing
+closed to the principal fallback.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from config.http_server_config import HttpAuthConfig
+from core.desktop_policy import DesktopPolicyStore
+from server.http.app import create_app
+from server.http.common.request_identity import VerifiedAccessClaims
+from server.ui_hub import (
+    MAX_SESSION_FILE_PATH_CHARS,
+    MAX_WORKSPACE_ROOT_CHARS,
+    UIHub,
+    WorkspaceRootTooLongError,
+)
+from server.ui_session_storage import InMemoryUISessionStorage, PersistedSession
+from shared.identity import principal_id_for_email
+from tests.test_cloudflare_access import StubAccessVerifier
+from tests.ui_api.fakes import DummyAgent
+
+OWNER = principal_id_for_email("owner@example.com")
+MEMBER = principal_id_for_email("member@example.com")
+STAMP = "2026-01-01T00:00:00+00:00"
+OVERSIZE = "/" + "a" * MAX_WORKSPACE_ROOT_CHARS
+
+
+def _persisted(workspace_root: str | None) -> PersistedSession:
+    return PersistedSession(
+        session_id="s1",
+        principal_id=OWNER,
+        created_at=STAMP,
+        updated_at=STAMP,
+        status="ok",
+        decision=None,
+        messages=[],
+        output_text=None,
+        output_updated_at=None,
+        files=[],
+        artifacts=[],
+        artifact_tombstones=[],
+        workspace_root=workspace_root,
+        policy_profile="index",
+        yolo_armed=False,
+        yolo_armed_at=None,
+        tools_state={},
+        mode="ask",
+        active_plan=None,
+        active_task=None,
+        auto_state=None,
+        run_stop=None,
+        plan_cancel=None,
+    )
+
+
+def test_workspace_root_cap_mirrors_session_file_path() -> None:
+    assert MAX_WORKSPACE_ROOT_CHARS == MAX_SESSION_FILE_PATH_CHARS == 4096
+    assert len(OVERSIZE) == MAX_WORKSPACE_ROOT_CHARS + 1
+
+
+def test_own_root_at_cap_ok_over_cap_refused_without_mutation() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        sid = await hub.create_session(OWNER)
+        incarnation = hub._sessions[sid].incarnation_id
+        at_cap = "/" + "a" * (MAX_WORKSPACE_ROOT_CHARS - 1)
+        await hub.set_workspace_root(
+            sid, at_cap, principal_id=OWNER, expected_incarnation=incarnation
+        )
+        assert await hub.get_workspace_root(sid) == at_cap
+        with pytest.raises(WorkspaceRootTooLongError):
+            await hub.set_workspace_root(
+                sid, OVERSIZE, principal_id=OWNER, expected_incarnation=incarnation
+            )
+        assert await hub.get_workspace_root(sid) == at_cap
+        exported = await hub.export_sessions(OWNER)
+        assert exported[0].workspace_root == at_cap
+        # Clearing always succeeds, even from an at-cap root.
+        await hub.set_workspace_root(
+            sid, None, principal_id=OWNER, expected_incarnation=incarnation
+        )
+        assert await hub.get_workspace_root(sid) is None
+
+    asyncio.run(run())
+
+
+def test_foreign_and_absent_oversize_root_stay_missing() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        sid = await hub.create_session(OWNER)
+        incarnation = hub._sessions[sid].incarnation_id
+        with pytest.raises(KeyError):
+            await hub.set_workspace_root(
+                sid, OVERSIZE, principal_id=MEMBER, expected_incarnation=incarnation
+            )
+        with pytest.raises(KeyError):
+            await hub.set_workspace_root(
+                "absent", OVERSIZE, principal_id=OWNER, expected_incarnation=incarnation
+            )
+        assert await hub.get_workspace_root(sid) is None
+        assert "absent" not in hub._sessions
+
+    asyncio.run(run())
+
+
+def test_legacy_oversize_root_readable_noop_ok_new_refused() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        sid = await hub.create_session(OWNER)
+        legacy = "/" + "z" * (MAX_WORKSPACE_ROOT_CHARS + 50)
+        hub._sessions[sid].workspace_root = legacy
+        incarnation = hub._sessions[sid].incarnation_id
+        await hub.set_workspace_root(
+            sid, legacy, principal_id=OWNER, expected_incarnation=incarnation
+        )
+        assert await hub.get_workspace_root(sid) == legacy
+        with pytest.raises(WorkspaceRootTooLongError):
+            await hub.set_workspace_root(
+                sid, OVERSIZE, principal_id=OWNER, expected_incarnation=incarnation
+            )
+        assert await hub.get_workspace_root(sid) == legacy
+        await hub.set_workspace_root(
+            sid, "/tmp/project", principal_id=OWNER, expected_incarnation=incarnation
+        )
+        assert await hub.get_workspace_root(sid) == "/tmp/project"
+
+    asyncio.run(run())
+
+
+def test_legacy_path_oversize_creates_no_session() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        with pytest.raises(WorkspaceRootTooLongError):
+            await hub.set_workspace_root("ghost", OVERSIZE)
+        assert "ghost" not in hub._sessions
+        await hub.set_workspace_root("ghost", "/tmp/project")
+        assert await hub.get_workspace_root("ghost") == "/tmp/project"
+
+    asyncio.run(run())
+
+
+def test_policy_result_is_bounded_too() -> None:
+    async def run() -> None:
+        hub = UIHub(
+            storage=InMemoryUISessionStorage(),
+            workspace_root_policy=lambda _principal, _selected: OVERSIZE,
+        )
+        sid = await hub.create_session(OWNER)
+        with pytest.raises(WorkspaceRootTooLongError):
+            await hub.set_workspace_root(sid, "/tmp/project", principal_id=OWNER)
+        assert hub._sessions[sid].workspace_root is None
+
+    asyncio.run(run())
+
+
+def test_import_oversize_root_not_carried() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        await hub.import_sessions([_persisted(OVERSIZE)], principal_id=OWNER, mode="merge")
+        assert hub._sessions["s1"].workspace_root is None
+        at_cap = "/" + "a" * (MAX_WORKSPACE_ROOT_CHARS - 1)
+        await hub.import_sessions([_persisted(at_cap)], principal_id=OWNER, mode="merge")
+        assert hub._sessions["s1"].workspace_root == at_cap
+
+    asyncio.run(run())
+
+
+def test_restore_oversize_root_not_resurrected() -> None:
+    async def run() -> None:
+        storage = InMemoryUISessionStorage()
+        storage.save_session(_persisted(OVERSIZE))
+        hub = UIHub(storage=storage)
+        assert hub._sessions["s1"].workspace_root is None
+        at_cap = "/" + "a" * (MAX_WORKSPACE_ROOT_CHARS - 1)
+        storage2 = InMemoryUISessionStorage()
+        storage2.save_session(_persisted(at_cap))
+        hub2 = UIHub(storage=storage2)
+        assert hub2._sessions["s1"].workspace_root == at_cap
+
+    asyncio.run(run())
+
+
+def test_workspace_root_select_oversize_refused_without_echo(tmp_path: Path) -> None:
+    async def run() -> None:
+        app = create_app(
+            agent=DummyAgent(),
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(
+                api_token="test-token",
+                browser_auth_mode="cloudflare",
+                cloudflare_access_issuer="https://example.cloudflareaccess.com",
+                cloudflare_access_aud="application-aud",
+                owner_email="owner@example.com",
+            ),
+            cloudflare_access_verifier=StubAccessVerifier(
+                {"owner-token": VerifiedAccessClaims(email="owner@example.com")}
+            ),
+            desktop_policy_store=DesktopPolicyStore(tmp_path / "desktop-approvals.json"),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            hub = client.app["ui_hub"]
+            sid = await hub.create_session(OWNER)
+            headers = {"Cf-Access-Jwt-Assertion": "owner-token"}
+            too_long = await client.post(
+                "/ui/api/workspace/root/select",
+                headers={**headers, "X-Session-Id": sid},
+                json={"root_path": OVERSIZE},
+            )
+            assert too_long.status == 400
+            payload = await too_long.json()
+            assert OVERSIZE not in str(payload)
+            assert hub._sessions[sid].workspace_root is None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_resolve_and_browse_oversize_refused_typed(tmp_path: Path) -> None:
+    from server.http.common.workspace_paths import (
+        browse_directories,
+        resolve_workspace_root_candidate,
+    )
+
+    with pytest.raises(ValueError, match="слишком длинный"):
+        resolve_workspace_root_candidate(OVERSIZE, policy_profile="yolo", workspace_root=tmp_path)
+    with pytest.raises(ValueError, match="слишком длинный"):
+        browse_directories(OVERSIZE, policy_profile="yolo", workspace_root=tmp_path)

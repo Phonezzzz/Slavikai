@@ -66,7 +66,13 @@ from server.http_api import (
 )
 from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
-from server.ui_hub import SessionReplacedError, SessionSecuritySnapshot, UIHub
+from server.ui_hub import (
+    MAX_WORKSPACE_ROOT_CHARS,
+    SessionReplacedError,
+    SessionSecuritySnapshot,
+    UIHub,
+    WorkspaceRootTooLongError,
+)
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.workspace_binding import WorkspaceUnavailable
 from tools.workspace_tools import (
@@ -210,6 +216,16 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if len(path_raw.strip()) > MAX_WORKSPACE_ROOT_CHARS:
+        # Before candidate resolution: an oversize path cannot name
+        # a real directory and resolve would fail with
+        # ENAMETOOLONG instead of a typed refusal.
+        return error_response(
+            status=400,
+            message="Путь workspace root слишком длинный.",
+            error_type="invalid_request_error",
+            code="workspace_root_too_long",
+        )
     _, effective_policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
@@ -268,6 +284,13 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
                 return _session_replaced_response()
             except KeyError:
                 return _session_not_found_response()
+            except WorkspaceRootTooLongError:
+                return error_response(
+                    status=400,
+                    message="Путь workspace root слишком длинный.",
+                    error_type="invalid_request_error",
+                    code="workspace_root_too_long",
+                )
         response = json_response(
             {
                 "session_id": session_id,
