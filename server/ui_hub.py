@@ -2881,10 +2881,11 @@ class UIHub:
                     raise WorkspaceRootTooLongError(
                         f"workspace root exceeds {MAX_WORKSPACE_ROOT_CHARS} characters"
                     )
+            state_created = state is None
             if state is None:
                 state = _SessionState(principal_id=owner)
                 self._sessions[session_id] = state
-            if state.workspace_root == normalized:
+            if not state_created and state.workspace_root == normalized:
                 return
             state.workspace_root = normalized
             state.updated_at = _utc_iso_now()

@@ -334,3 +334,20 @@ def test_browse_directories_refuses_non_string_typed(tmp_path: Path) -> None:
             policy_profile="yolo",
             workspace_root=tmp_path,
         )
+
+
+def test_legacy_absent_clear_persists_created_session() -> None:
+    """Gemini finding on PR #662: a legacy absent-session write
+    with root None materializes the session in memory; the no-op
+    early return must not skip persistence, or the session is
+    lost on restart."""
+
+    async def run() -> None:
+        storage = InMemoryUISessionStorage()
+        hub = UIHub(storage=storage, legacy_principal_id="owner-1")
+        await hub.set_workspace_root("ghost-clear", None)
+        assert "ghost-clear" in hub._sessions
+        persisted = storage.load_sessions()
+        assert any(s.session_id == "ghost-clear" for s in persisted)
+
+    asyncio.run(run())
