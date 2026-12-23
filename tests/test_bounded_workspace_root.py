@@ -149,6 +149,11 @@ def test_legacy_path_oversize_creates_no_session() -> None:
         assert "ghost" not in hub._sessions
         await hub.set_workspace_root("ghost", "/tmp/project")
         assert await hub.get_workspace_root("ghost") == "/tmp/project"
+        # An in-bound clearing write still materializes the legacy
+        # absent session (boot relies on it); only a refused
+        # oversize write creates nothing.
+        await hub.set_workspace_root("ghost-clear", None)
+        assert "ghost-clear" in hub._sessions
 
     asyncio.run(run())
 

@@ -2864,20 +2864,23 @@ class UIHub:
                 if candidate is None:
                     raise ValueError("workspace root policy returned no candidate")
                 normalized = candidate
-            current = state.workspace_root if state is not None else None
-            if current == normalized:
-                return
             if normalized is not None and len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
                 # After the incarnation check and the policy, so
                 # foreign/absent sessions stay indistinguishable
                 # even for an oversize root, and a refused legacy
-                # write creates no session.
-                raise WorkspaceRootTooLongError(
-                    f"workspace root exceeds {MAX_WORKSPACE_ROOT_CHARS} characters"
-                )
+                # write creates no session. The bound check must
+                # not skip the legacy absent-session creation
+                # below for an in-bound (or clearing) write: boot
+                # relies on it materializing the default session.
+                if state is None or state.workspace_root != normalized:
+                    raise WorkspaceRootTooLongError(
+                        f"workspace root exceeds {MAX_WORKSPACE_ROOT_CHARS} characters"
+                    )
             if state is None:
                 state = _SessionState()
                 self._sessions[session_id] = state
+            if state.workspace_root == normalized:
+                return
             state.workspace_root = normalized
             state.updated_at = _utc_iso_now()
             if await self._persist_session_locked(session_id):
