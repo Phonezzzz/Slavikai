@@ -149,6 +149,16 @@ class MessageHistoryConflictError(RuntimeError):
     """Accepted lane history changed before the atomic append."""
 
 
+class MessageTooLargeError(ValueError):
+    """A live message record exceeds the message bounds.
+
+    Raised only after the incarnation check, so a foreign or
+    absent session stays indistinguishable (KeyError) even for an
+    oversize message; the message is refused whole, never
+    truncated into a partial record presented as the original.
+    """
+
+
 class SessionReplacedError(RuntimeError):
     """The session id now names a successor incarnation.
 
@@ -241,6 +251,31 @@ MAX_SESSION_OUTPUT_CHARS = 1_000_000
 # (the runtime override sync relies on it); only a new oversize id is
 # refused, never truncated.
 MAX_SESSION_MODEL_ID_LENGTH = 512
+# Live message records are persisted whole and returned whole by
+# get_messages/get_session/export and the message.append event.
+# The bounds mirror the imported-message bounds
+# (server/http/common/session_transfer.py) and the live chat
+# attachment ingress (server/http/common/chat_payload.py): an
+# imported session was already held to them, but a live append
+# (user content past a raised request-body bound, an assistant
+# final, direct hub callers) was not, so one record could grow
+# storage, every history read and the LLM serialization without
+# limit while the message count stayed bounded. Oversize is
+# refused whole with MessageTooLargeError -- never truncated,
+# which would present a partial message as the original -- and
+# the check runs after the incarnation check so foreign/absent
+# sessions stay indistinguishable. Direct import and restore
+# drop an oversize record through the same bound, exactly as
+# transfer-parse drops it; an idempotent retry of an already
+# stored legacy oversize message still returns the stored copy.
+MAX_MESSAGE_CONTENT_CHARS = 1_000_000
+MAX_MESSAGE_ID_CHARS = 256
+MAX_MESSAGE_CREATED_AT_CHARS = 64
+MAX_MESSAGE_ATTACHMENTS = 8
+MAX_MESSAGE_ATTACHMENT_CHARS = 80_000
+MAX_MESSAGE_ATTACHMENTS_TOTAL_CHARS = 160_000
+MAX_MESSAGE_ATTACHMENT_NAME_CHARS = 255
+MAX_MESSAGE_ATTACHMENT_MIME_CHARS = 128
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 # SSE subscriber budgets (E08 slice 45). The per-subscriber queue was
@@ -412,6 +447,73 @@ def _normalize_message_payload(message: dict[str, JSONValue]) -> dict[str, JSONV
             for item in normalized_attachments
         ],
     }
+
+
+def _message_bounds_violation(message: dict[str, JSONValue]) -> str | None:
+    """Name the first message bound ``message`` exceeds, or None.
+
+    Only string fields are measured: structural validation lives
+    in _normalize_message_payload (live append) and transfer-parse
+    (import), so a legacy record with a malformed field is not
+    dropped here for shape, only for size.
+    """
+    content = message.get("content")
+    if isinstance(content, str) and len(content) > MAX_MESSAGE_CONTENT_CHARS:
+        return f"message content exceeds {MAX_MESSAGE_CONTENT_CHARS} characters"
+    for id_field in ("message_id", "trace_id", "parent_user_message_id"):
+        value = message.get(id_field)
+        if isinstance(value, str) and len(value) > MAX_MESSAGE_ID_CHARS:
+            return f"message {id_field} exceeds {MAX_MESSAGE_ID_CHARS} characters"
+    created_at = message.get("created_at")
+    if isinstance(created_at, str) and len(created_at) > MAX_MESSAGE_CREATED_AT_CHARS:
+        return f"message created_at exceeds {MAX_MESSAGE_CREATED_AT_CHARS} characters"
+    attachments = message.get("attachments")
+    if isinstance(attachments, list):
+        if len(attachments) > MAX_MESSAGE_ATTACHMENTS:
+            return f"message attachments exceed {MAX_MESSAGE_ATTACHMENTS} files"
+        total_chars = 0
+        for item in attachments:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if isinstance(name, str) and len(name) > MAX_MESSAGE_ATTACHMENT_NAME_CHARS:
+                return (
+                    "message attachment name exceeds "
+                    f"{MAX_MESSAGE_ATTACHMENT_NAME_CHARS} characters"
+                )
+            mime = item.get("mime")
+            if isinstance(mime, str) and len(mime) > MAX_MESSAGE_ATTACHMENT_MIME_CHARS:
+                return (
+                    "message attachment mime exceeds "
+                    f"{MAX_MESSAGE_ATTACHMENT_MIME_CHARS} characters"
+                )
+            attachment_content = item.get("content")
+            if isinstance(attachment_content, str):
+                if len(attachment_content) > MAX_MESSAGE_ATTACHMENT_CHARS:
+                    return (
+                        "message attachment content exceeds "
+                        f"{MAX_MESSAGE_ATTACHMENT_CHARS} characters"
+                    )
+                total_chars += len(attachment_content)
+        if total_chars > MAX_MESSAGE_ATTACHMENTS_TOTAL_CHARS:
+            return (
+                "message attachments total exceeds "
+                f"{MAX_MESSAGE_ATTACHMENTS_TOTAL_CHARS} characters"
+            )
+    return None
+
+
+def _check_message_bounds(message: dict[str, JSONValue]) -> None:
+    violation = _message_bounds_violation(message)
+    if violation is not None:
+        raise MessageTooLargeError(violation)
+
+
+def _bounded_messages(
+    messages: Iterable[dict[str, JSONValue]],
+) -> list[dict[str, JSONValue]]:
+    """Drop oversize records on import/restore, as transfer-parse does."""
+    return [dict(message) for message in messages if _message_bounds_violation(message) is None]
 
 
 @dataclass
@@ -1978,7 +2080,7 @@ class UIHub:
                     item.artifacts,
                     item.artifact_tombstones,
                 )
-                imported_messages = [dict(message) for message in item.messages]
+                imported_messages = _bounded_messages(item.messages)
                 imported_output = _bounded_session_output(item.output_text)
                 if (
                     self._max_messages_per_session > 0
@@ -3506,6 +3608,9 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
+                # Bound before creating the legacy session, so a
+                # refused oversize append leaves no empty session.
+                _check_message_bounds(normalized_message)
                 state = _SessionState()
                 self._sessions[session_id] = state
             existing_message = next(
@@ -3523,6 +3628,11 @@ class UIHub:
                 # also makes an append_message_with_history retry safe: the
                 # returned history already contains the message exactly once.
                 return dict(existing_message), self._messages_for_lane(state.messages, lane=lane)
+            # After the incarnation check (foreign/absent stay
+            # KeyError, not an oracle) and the idempotent lookup
+            # (a retry of a stored legacy oversize message returns
+            # the stored copy), before any mutation.
+            _check_message_bounds(normalized_message)
             if (
                 expected_history is not None
                 and self._messages_for_lane(state.messages, lane=lane) != expected_history
@@ -4874,7 +4984,7 @@ class UIHub:
             domains = split_persisted_session_domains(item)
             restored = legacy_session_from_domain_records(domains)
             decision = dict(restored.decision) if restored.decision is not None else None
-            messages = [dict(message) for message in restored.messages]
+            messages = _bounded_messages(restored.messages)
             if (
                 not self._read_only
                 and is_session_end_decision(decision)

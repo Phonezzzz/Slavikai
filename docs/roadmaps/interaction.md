@@ -3021,6 +3021,34 @@ shim (TD), broker без OS FS-границы, T11 acceptance не
 заявляется. Claim `ui.result_delivery` остаётся v15 partial: v16
 не заявляется, она за срезом 84.
 
+**Пятьдесят девятый срез.** Bounded live message record классом —
+persisted остаток bounded-класса вне `ui/` (#503 не в main) и вне
+среза 84 (session model id, смержен #655 в main 0f6d12f5 во время работы, ветка rebase-нута). Census:
+imported message content (1M), id/parent (256), created_at (64) и
+attachments (8/80k/160k, name 255, mime 128) bounded на
+transfer-parse, user content на HTTP ingress — 120k, artifact и
+session output content — 1M, а live append в `UIHub` — нет: probe
+на main 86719ac8 принял user/assistant content 5000000, 20
+attachments по 500000 и message_id/trace_id/created_at по 100000,
+всё персистится и целиком возвращается в get_messages/export и
+событии message.append. Теперь те же bounds классом в `UIHub`
+(content 1000000 — зеркало imported/artifact/output, id/trace/
+parent 256, created_at 64, attachments как chat ingress):
+oversize отказывается целиком typed `MessageTooLargeError` без
+truncate (усечённое сообщение молча выдавало бы частичный текст
+за оригинал), проверка после incarnation-check и idempotent
+lookup — foreign/absent остаются неразличимыми KeyError даже при
+oversize, retry уже сохранённого legacy oversize возвращает
+сохранённую копию, legacy unbound absent не создаёт пустую
+сессию; прямой import и restore дропают oversize запись тем же
+helper, как transfer-parse. Честный остаток: assistant-финал
+длиннее cap не записывается в историю и ход завершается видимой
+ошибкой отказа, а не молчаливой потерей (финал такой длины вне
+output-бюджетов моделей; output/artifact тот же cap уже имели);
+UI-срезы после merge #503, судьба shim (TD), broker без OS
+FS-границы, T11 acceptance не заявляется. Claim
+`ui.result_delivery` v16->v17 остаётся partial.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
