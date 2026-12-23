@@ -9,12 +9,14 @@ and skips with an explicit reason otherwise.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -735,6 +737,180 @@ def test_repeated_log_tail_after_bounded_cut_is_idempotent(
     assert appended.total_bytes == expected_total
     assert appended.retained_from == expected_total - 64
     assert appended.data == (expected_full + (new_line + "\n").encode())[-64:]
+
+
+def test_unavailable_log_snapshot_preserves_offsets_and_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    logpath = Path(container["HostConfig"]["LogConfig"]["Path"])
+    original_log = (
+        _engine_log_line("stdout", "first")
+        + _engine_log_line("stderr", "err")
+        + _engine_log_line("stdout", "second")
+    )
+    logpath.write_bytes(original_log)
+
+    first = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    state_path = h.backend._log_state_path(process_id)
+    seen_path = h.backend._seen_path(process_id, "stdout")
+    state_before = state_path.read_bytes()
+    seen_before = seen_path.read_bytes()
+    assert first.data == b"first\nsecond\n"
+    assert first.total_bytes == len(b"first\nsecond\n")
+
+    # The engine log source disappears temporarily: this is "no snapshot",
+    # not a confirmed empty window.
+    logpath.unlink()
+    try:
+        outage = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+        backend_outage = h.backend.log_tail(record, "stdout")
+    finally:
+        logpath.write_bytes(original_log)
+    assert outage.data == first.data
+    assert outage.next_offset == first.next_offset
+    assert outage.retained_from == first.retained_from
+    assert outage.total_bytes == first.total_bytes
+    assert backend_outage.tail == b"first\nsecond\n"
+    assert backend_outage.total_bytes == first.total_bytes
+    assert backend_outage.retained_from == first.retained_from
+    assert state_path.read_bytes() == state_before
+    assert seen_path.read_bytes() == seen_before
+
+    # After recovery only the genuinely new line is counted, exactly once.
+    logpath.write_bytes(original_log + _engine_log_line("stdout", "third"))
+    recovered = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    assert recovered.total_bytes == first.total_bytes + len(b"third\n")
+    assert recovered.data == b"first\nsecond\nthird\n"
+    repeat = h.registry.log(h.caller, process_id, stream="stdout", offset=0, max_bytes=4096)
+    assert repeat.total_bytes == recovered.total_bytes
+    assert repeat.retained_from == recovered.retained_from
+    assert repeat.data == recovered.data
+
+
+def test_concurrent_poll_and_log_preserve_state_and_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    logpath = Path(container["HostConfig"]["LogConfig"]["Path"])
+    initial_log = _engine_log_line("stdout", "out-1") + _engine_log_line("stderr", "err-1")
+    logpath.write_bytes(initial_log)
+
+    entered = threading.Event()
+    release = threading.Event()
+    first_save_lock = threading.Lock()
+    first_save = [True]
+    original_save = h.backend._save_log_state
+
+    def gated_save(saved_process_id: str, state: dict[str, dict[str, object]]) -> None:
+        block = False
+        with first_save_lock:
+            if first_save[0]:
+                first_save[0] = False
+                block = True
+        if block:
+            entered.set()
+            assert release.wait(5.0)
+        original_save(saved_process_id, state)
+
+    monkeypatch.setattr(h.backend, "_save_log_state", gated_save)
+    results: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def run_log() -> None:
+        try:
+            results["log"] = h.registry.log(
+                h.caller, process_id, stream="stdout", offset=0, max_bytes=4096
+            )
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+
+    def run_poll() -> None:
+        try:
+            results["poll"] = h.registry.poll(h.caller, process_id)
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+
+    log_thread = threading.Thread(target=run_log)
+    log_thread.start()
+    assert entered.wait(5.0)
+    poll_thread = threading.Thread(target=run_poll)
+    poll_thread.start()
+    time.sleep(0.1)
+    release.set()
+    log_thread.join(5.0)
+    poll_thread.join(5.0)
+    assert not log_thread.is_alive() and not poll_thread.is_alive()
+    assert errors == []
+    assert results["log"].data == b"out-1\n"
+    assert results["poll"].stdout.data == b"out-1\n"
+    assert results["poll"].stderr.data == b"err-1\n"
+
+    state_path = h.backend._log_state_path(process_id)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["stdout"]["total"] == len(b"out-1\n")
+    assert state["stderr"]["total"] == len(b"err-1\n")
+
+    # The next output grows both streams exactly once and never rolls back.
+    logpath.write_bytes(
+        initial_log + _engine_log_line("stdout", "out-2") + _engine_log_line("stderr", "err-2")
+    )
+    next_poll = h.registry.poll(
+        h.caller, process_id, stdout_offset=0, stderr_offset=0, max_bytes=4096
+    )
+    assert next_poll.stdout.total_bytes == len(b"out-1\nout-2\n")
+    assert next_poll.stderr.total_bytes == len(b"err-1\nerr-2\n")
+    assert next_poll.stdout.total_bytes >= results["log"].total_bytes
+    assert next_poll.stderr.total_bytes >= results["poll"].stderr.total_bytes
+    repeat = h.registry.poll(h.caller, process_id, stdout_offset=0, stderr_offset=0, max_bytes=4096)
+    assert repeat.stdout.total_bytes == next_poll.stdout.total_bytes
+    assert repeat.stderr.total_bytes == next_poll.stderr.total_bytes
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state["stdout"]["total"] == len(b"out-1\nout-2\n")
+    assert final_state["stderr"]["total"] == len(b"err-1\nerr-2\n")
+
+
+def test_log_state_lock_blocks_another_consumer_until_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(tmp_path, monkeypatch, max_log_bytes=64)
+    record = h.launch()
+    process_id = record.process_id
+    _, container = h.container(process_id)
+    Path(container["HostConfig"]["LogConfig"]["Path"]).write_bytes(
+        _engine_log_line("stdout", "one")
+    )
+    lock_path = h.backend._private_log_root() / f"{process_id}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def read_tail() -> None:
+        try:
+            h.backend.log_tail(record, "stdout")
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion
+            errors.append(exc)
+        finally:
+            done.set()
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        thread = threading.Thread(target=read_tail)
+        thread.start()
+        assert done.wait(0.2) is False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        thread.join(5.0)
+        assert not thread.is_alive()
+        assert done.is_set()
+        assert errors == []
+    finally:
+        os.close(fd)
 
 
 def test_engine_log_partial_records_join_without_inserted_newlines(

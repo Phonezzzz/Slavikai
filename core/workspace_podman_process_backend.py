@@ -33,6 +33,7 @@ the backend, background reaper timer and full E04-T05 acceptance.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -41,7 +42,8 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -479,6 +481,40 @@ class RootlessPodmanWorkspaceProcessBackend:
         except (OSError, WorkspaceUnavailable):
             logger.warning("workspace process log state was not saved", exc_info=True)
 
+    @contextmanager
+    def _log_state_lock(self, process_id: str) -> Iterator[None]:
+        root = self._private_log_root()
+        lock_path = root / f"{process_id}.lock"
+        try:
+            fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+        except OSError as exc:
+            raise WorkspaceUnavailable("process log state is unavailable") from exc
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                info = os.fstat(fd)
+            except OSError as exc:
+                raise WorkspaceUnavailable("process log state is unavailable") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise WorkspaceUnavailable("process log state lock is unqualified")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise WorkspaceUnavailable("process log state lock failed") from exc
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
     def _engine_log_path(self, container_id: str, process_id: str) -> Path | None:
         record, failure = self._inspect(container_id, process_id)
         if record is None:
@@ -500,11 +536,13 @@ class RootlessPodmanWorkspaceProcessBackend:
             return None
         return path
 
-    def _read_engine_log(self, container_id: str, process_id: str) -> bytes | None:
+    def _read_engine_log(self, container_id: str | None, process_id: str) -> bytes | None:
         spool = self._spool_path(process_id)
         spooled = self._read_private(spool, limit=self.max_log_bytes + _MAX_ENGINE_LOG_READ_EXTRA)
         if spooled is not None:
             return spooled
+        if container_id is None:
+            return None
         path = self._engine_log_path(container_id, process_id)
         if path is None:
             return None
@@ -522,10 +560,11 @@ class RootlessPodmanWorkspaceProcessBackend:
 
     def _spool_log(self, container_id: str, process_id: str) -> None:
         try:
-            raw = self._read_engine_log(container_id, process_id)
-            if raw is None:
-                return
-            self._write_private(self._spool_path(process_id), raw)
+            with self._log_state_lock(process_id):
+                raw = self._read_engine_log(container_id, process_id)
+                if raw is None:
+                    return
+                self._write_private(self._spool_path(process_id), raw)
         except (OSError, WorkspaceUnavailable, ProcessLogInvalid):
             logger.warning("workspace process log spool was not preserved", exc_info=True)
 
@@ -1339,13 +1378,36 @@ class RootlessPodmanWorkspaceProcessBackend:
         if stream not in ("stdout", "stderr"):
             raise ProcessLogInvalid("stream must be stdout or stderr")
         self._require_available()
+        with self._log_state_lock(record.process_id):
+            return self._log_tail_locked(record, stream)
+
+    def _unavailable_log_tail(self, record: ProcessRecord, stream: LogStream) -> ProcessLogTail:
+        state = self._load_log_state(record.process_id)
+        previous_state = state.get(stream, {})
+        previous_total = previous_state.get("total", 0)
+        total = previous_total if type(previous_total) is int and previous_total >= 0 else 0
+        seen_path = self._seen_path(record.process_id, stream)
+        previous = self._read_private(seen_path, limit=self.max_log_bytes) or b""
+        if len(previous) > total:
+            previous = previous[-total:] if total else b""
+        retained_from = max(0, total - len(previous))
+        return ProcessLogTail(
+            retained_from=retained_from,
+            total_bytes=retained_from + len(previous),
+            tail=previous,
+            final=record.state in _TERMINAL_STATES,
+        )
+
+    def _log_tail_locked(self, record: ProcessRecord, stream: LogStream) -> ProcessLogTail:
         identity = record.identity
         container_id = identity.container_id if identity is not None else None
-        raw = b""
-        if container_id is not None:
-            read = self._read_engine_log(container_id, record.process_id)
-            if read is not None:
-                raw = read
+        read = self._read_engine_log(container_id, record.process_id)
+        if read is None:
+            # No usable snapshot: a missing/unreadable log source is not a
+            # confirmed empty window and must not move offsets or replace the
+            # retained tail.
+            return self._unavailable_log_tail(record, stream)
+        raw = read
         parsed_full = parse_engine_log(raw)[stream]
         state = self._load_log_state(record.process_id)
         previous_state = state.get(stream, {})
@@ -1371,11 +1433,12 @@ class RootlessPodmanWorkspaceProcessBackend:
             "length": len(parsed_full),
             "hash": hashlib.sha256(parsed_full).hexdigest(),
         }
-        self._save_log_state(record.process_id, state)
         try:
             self._write_private(seen_path, parsed)
         except (OSError, WorkspaceUnavailable):
             logger.warning("workspace process log seen state was not saved", exc_info=True)
+        else:
+            self._save_log_state(record.process_id, state)
         retained_from = max(0, total - len(parsed))
         final = record.state in _TERMINAL_STATES
         # Keep invariant total_bytes - retained_from == len(tail).
