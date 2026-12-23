@@ -182,3 +182,110 @@ def test_cooldown_survives_overflow_and_restart_via_archive(tmp_path: Path) -> N
         cooldown_seconds=3600,
     )
     assert restarted.write_once("a-restart", _draft("candidate a")) is None
+
+
+def test_foreign_markdown_is_not_managed_by_retention(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    archive = tmp_path / "_archive"
+    archive.mkdir()
+    old = (start - timedelta(days=90)).timestamp()
+    foreign_live = tmp_path / "my-notes.md"
+    foreign_live.write_text("# mine\n", encoding="utf-8")
+    os.utime(foreign_live, (old, old))
+    foreign_archive = []
+    for index in range(5):
+        path = archive / f"foreign-{index}.md"
+        path.write_text("# foreign\n", encoding="utf-8")
+        os.utime(path, (old + index, old + index))
+        foreign_archive.append(path)
+    writer = SkillCandidateWriter(
+        tmp_path,
+        now=lambda: start,
+        max_candidates=2,
+        ttl_days=30,
+        cooldown_seconds=1,
+    )
+    assert writer.write_once("key", _draft("new candidate")) is not None
+    # Foreign files are not the writer's retention domain: the old
+    # live note is not archived away and archived foreign files are
+    # not pruned to the candidate cap.
+    assert foreign_live.read_text(encoding="utf-8") == "# mine\n"
+    assert all(path.exists() for path in foreign_archive)
+
+
+def test_cooldown_scan_reads_only_fresh_own_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import core.skills.candidates as candidates_module
+
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    archive = tmp_path / "_archive"
+    archive.mkdir()
+    draft = _draft("bounded candidate")
+    fingerprint = candidates_module._fingerprint(draft)  # noqa: SLF001
+    # Expired own-shaped evidence with a matching name prefix must be
+    # dropped by mtime without being read.
+    expired = archive / f"20260101_000000_bounded-candidate_0123abcd_{fingerprint[:8]}.md"
+    expired.write_text(f"---\nfingerprint: {fingerprint}\n---\n", encoding="utf-8")
+    old = (start - timedelta(days=90)).timestamp()
+    os.utime(expired, (old, old))
+    # Fresh foreign files are never cooldown evidence, even with a
+    # matching front-matter fingerprint.
+    for index in range(20):
+        foreign = archive / f"foreign-{index}.md"
+        foreign.write_text(f"---\nfingerprint: {fingerprint}\n---\n", encoding="utf-8")
+        os.utime(foreign, (start.timestamp(), start.timestamp()))
+    reads: list[Path] = []
+    original = candidates_module._read_fingerprint  # noqa: SLF001
+
+    def counting(path: Path) -> str | None:
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(candidates_module, "_read_fingerprint", counting)
+    writer = SkillCandidateWriter(
+        tmp_path,
+        now=lambda: start,
+        max_candidates=3,
+        ttl_days=30,
+        cooldown_seconds=3600,
+    )
+    assert writer.write_once("key", draft) is not None
+    assert reads == []
+
+
+def test_cooldown_scan_caps_fingerprint_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import core.skills.candidates as candidates_module
+
+    start = datetime(2026, 12, 12, tzinfo=UTC)
+    archive = tmp_path / "_archive"
+    archive.mkdir()
+    draft = _draft("capped candidate")
+    fingerprint = candidates_module._fingerprint(draft)  # noqa: SLF001
+    # Many fresh own-shaped files share the name prefix but carry a
+    # different full fingerprint: reads stay within the retention
+    # bound (2 * max_candidates) instead of scaling with the flood.
+    for index in range(50):
+        path = archive / f"20261212_000000_capped_{index:08x}_{fingerprint[:8]}.md"
+        path.write_text("---\nfingerprint: deadbeef\n---\n", encoding="utf-8")
+        stamp = start.timestamp() + index
+        os.utime(path, (stamp, stamp))
+    reads: list[Path] = []
+    original = candidates_module._read_fingerprint  # noqa: SLF001
+
+    def counting(path: Path) -> str | None:
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(candidates_module, "_read_fingerprint", counting)
+    writer = SkillCandidateWriter(
+        tmp_path,
+        now=lambda: start + timedelta(seconds=100),
+        max_candidates=2,
+        ttl_days=30,
+        cooldown_seconds=3600,
+    )
+    assert writer.write_once("key", draft) is not None
+    assert len(reads) <= 4

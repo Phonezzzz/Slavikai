@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -24,6 +25,15 @@ ENV_CANDIDATES_DIR = "SKILLS_CANDIDATES_DIR"
 _MAX_TEXT_LENGTH = 200
 _ARCHIVE_DIR_NAME = "_archive"
 _FRONT_MATTER_DELIM = "---"
+# Writer-shaped draft name (stable since the writer was introduced):
+# timestamp_slug_uuid8_fingerprint8.md, plus the 6-hex collision
+# suffix _archive_candidate may append. Only files with this shape
+# are the writer's own retention/cooldown domain; any other *.md in
+# the directory is foreign and must not be counted, archived,
+# pruned, or read.
+_CANDIDATE_NAME_RE = re.compile(
+    r"^\d{8}_\d{6}_[a-z0-9-]+_[0-9a-f]{8}_([0-9a-f]{8})(?:_[0-9a-f]{6})?\.md$"
+)
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _URL_RE = re.compile(r"https?://\S+")
@@ -121,11 +131,11 @@ class SkillCandidateWriter:
         archive_dir.mkdir(parents=True, exist_ok=True)
         now = self._now()
         cutoff = now - self._ttl
-        candidates = sorted(self._candidates_dir.glob("*.md"), key=_file_mtime)
+        candidates = sorted(_candidate_files(self._candidates_dir), key=_file_mtime)
         for path in candidates:
             if _file_datetime(path) < cutoff:
                 _archive_candidate(path, archive_dir)
-        candidates = sorted(self._candidates_dir.glob("*.md"), key=_file_mtime)
+        candidates = sorted(_candidate_files(self._candidates_dir), key=_file_mtime)
         # Cleanup runs before the incoming write, so keep one slot free:
         # otherwise the directory settles at max_candidates + 1.
         keep = self._max_candidates - 1
@@ -143,7 +153,9 @@ class SkillCandidateWriter:
         # drafts, but never delete a draft still inside its cooldown
         # window: the archived file is the on-disk cooldown evidence
         # after a restart, so those expire by time before count.
-        archived = sorted(archive_dir.glob("*.md"), key=lambda path: (_file_mtime(path), path.name))
+        archived = sorted(
+            _candidate_files(archive_dir), key=lambda path: (_file_mtime(path), path.name)
+        )
         excess = len(archived) - self._max_candidates
         if excess <= 0:
             return
@@ -176,20 +188,42 @@ class SkillCandidateWriter:
         # Live and archived drafts both carry cooldown evidence: a
         # candidate archived by overflow is still in cooldown, and
         # after a restart the archive may be the only record of it.
-        evidence = [
-            *self._candidates_dir.glob("*.md"),
-            *(self._candidates_dir / _ARCHIVE_DIR_NAME).glob("*.md"),
-        ]
-        for path in evidence:
+        # The scan is bounded before any file is read: foreign names
+        # are skipped streaming, the fingerprint prefix embedded in
+        # the writer-shaped name prefilters, expired evidence is
+        # dropped by mtime unread, and at most the newest
+        # 2 * max_candidates matches (the live + archive retention
+        # bound) are opened. The full fingerprint is still verified
+        # against the front matter, so a name alone never claims
+        # the cooldown.
+        cap = 2 * self._max_candidates
+        newest: list[tuple[float, int, Path]] = []
+        seen = 0
+        for directory in (
+            self._candidates_dir,
+            self._candidates_dir / _ARCHIVE_DIR_NAME,
+        ):
+            for path in _candidate_files(directory):
+                match = _CANDIDATE_NAME_RE.match(path.name)
+                if match is None or match.group(1) != fingerprint[:8]:
+                    continue
+                mtime = _file_mtime(path)
+                if (now - datetime.fromtimestamp(mtime, UTC)).total_seconds() >= (
+                    self._cooldown_seconds
+                ):
+                    continue
+                seen += 1
+                heapq.heappush(newest, (mtime, seen, path))
+                if len(newest) > cap:
+                    heapq.heappop(newest)
+        for mtime, _seen, path in sorted(newest, reverse=True):
             if _read_fingerprint(path) != fingerprint:
                 continue
-            file_time = _file_datetime(path)
-            if (now - file_time).total_seconds() < self._cooldown_seconds:
-                # Anchor to the file time: recording `now` would extend
-                # the cooldown on every check and block the candidate
-                # for as long as it keeps being suggested.
-                self._remember_fingerprint(fingerprint, file_time)
-                return True
+            # Anchor to the file time: recording `now` would extend
+            # the cooldown on every check and block the candidate
+            # for as long as it keeps being suggested.
+            self._remember_fingerprint(fingerprint, datetime.fromtimestamp(mtime, UTC))
+            return True
         return False
 
 
@@ -297,6 +331,28 @@ def _fingerprint(draft: CandidateDraft) -> str:
     }
     data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def _candidate_files(directory: Path) -> list[Path]:
+    # Streaming scandir: foreign entries are filtered by name as
+    # they arrive instead of materializing every *.md path first.
+    # Only the writer's own drafts are collected.
+    own: list[Path] = []
+    try:
+        entries = os.scandir(directory)
+    except OSError:
+        return own
+    with entries:
+        for entry in entries:
+            if _CANDIDATE_NAME_RE.match(entry.name) is None:
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            own.append(Path(entry.path))
+    return own
 
 
 def _file_mtime(path: Path) -> float:
