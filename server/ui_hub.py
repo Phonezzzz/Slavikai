@@ -2858,9 +2858,13 @@ class UIHub:
             )
             if state is None and expected_incarnation is not None:
                 raise KeyError("session not found")
+            owner = (
+                state.principal_id
+                if state is not None
+                else self._normalize_principal_id(principal_id)
+            )
             policy = self._workspace_root_policy
             if policy is not None and normalized is not None:
-                owner = state.principal_id if state is not None else self._legacy_principal_id
                 candidate = policy(owner, normalized)
                 if candidate is None:
                     raise ValueError("workspace root policy returned no candidate")
@@ -2878,7 +2882,7 @@ class UIHub:
                         f"workspace root exceeds {MAX_WORKSPACE_ROOT_CHARS} characters"
                     )
             if state is None:
-                state = _SessionState(principal_id=self._legacy_principal_id)
+                state = _SessionState(principal_id=owner)
                 self._sessions[session_id] = state
             if state.workspace_root == normalized:
                 return

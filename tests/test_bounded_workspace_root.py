@@ -292,3 +292,28 @@ def test_resolve_candidate_uses_stripped_path_and_refuses_non_string(tmp_path: P
             policy_profile="yolo",
             workspace_root=tmp_path,
         )
+
+
+def test_absent_root_write_with_principal_creates_owned_session() -> None:
+    """Gemini finding on PR #662: an absent-session root write with
+    an explicit principal_id must materialize the session under
+    that principal (and judge policy for it), not silently under
+    the legacy principal."""
+
+    async def run() -> None:
+        seen: list[str] = []
+
+        def policy(owner: str, root: str) -> str:
+            seen.append(owner)
+            return root
+
+        hub = UIHub(
+            storage=InMemoryUISessionStorage(),
+            legacy_principal_id="owner-1",
+            workspace_root_policy=policy,
+        )
+        await hub.set_workspace_root("member-sid", "/tmp/work", principal_id=MEMBER)
+        assert seen == [MEMBER]
+        assert hub._sessions["member-sid"].principal_id == MEMBER
+
+    asyncio.run(run())
