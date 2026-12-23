@@ -231,6 +231,16 @@ def test_workspace_root_select_oversize_refused_without_echo(tmp_path: Path) -> 
             payload = await too_long.json()
             assert OVERSIZE not in str(payload)
             assert hub._sessions[sid].workspace_root is None
+            # Gemini finding on PR #662: a policy returning no
+            # candidate refuses typed 400, not an unhandled 500.
+            hub._workspace_root_policy = lambda owner, root: None
+            refused = await client.post(
+                "/ui/api/workspace/root/select",
+                headers={**headers, "X-Session-Id": sid},
+                json={"root_path": str(tmp_path)},
+            )
+            assert refused.status == 400
+            assert hub._sessions[sid].workspace_root is None
         finally:
             await client.close()
 

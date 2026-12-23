@@ -291,6 +291,15 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
                     error_type="invalid_request_error",
                     code="workspace_root_too_long",
                 )
+            except ValueError:
+                # Policy returned no candidate: typed 400, never a
+                # 500, and no echo of the refused path.
+                return error_response(
+                    status=400,
+                    message="Путь workspace root отклонён политикой.",
+                    error_type="invalid_request_error",
+                    code="invalid_request_error",
+                )
         response = json_response(
             {
                 "session_id": session_id,
