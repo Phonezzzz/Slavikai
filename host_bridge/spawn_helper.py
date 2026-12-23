@@ -59,9 +59,11 @@ import ctypes.util
 import errno
 import hashlib
 import json
+import math
 import os
 import select
 import signal
+import stat
 import struct
 import sys
 import time
@@ -863,13 +865,18 @@ def _child_main(spec: dict[str, object], pipes: dict[str, int]) -> None:
             _write_errno(exec_w, errno.EINVAL, "argv")
             os._exit(_SPAWN_FAILED_EXIT)
         try:
-            binary_fd = os.open(binary, os.O_RDONLY | os.O_CLOEXEC)
+            binary_fd = os.open(binary, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError as exc:
             _write_errno(exec_w, exc.errno or errno.EIO, "binary_open")
             os._exit(_SPAWN_FAILED_EXIT)
         try:
             st = os.fstat(binary_fd)
-            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+            if not stat.S_ISREG(st.st_mode) or (
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+            ) != (
                 spec.get("binary_dev"),
                 spec.get("binary_ino"),
                 spec.get("binary_size"),
@@ -1293,6 +1300,141 @@ def _decode_wait_status(status: int) -> tuple[int | None, int | None]:
     return None, None
 
 
+# --- spec ingress (slice 102) -------------------------------------------
+# The spec names argv/env/grants/cwd/timeout, so it is a security
+# document, not a config convenience: it is read through a qualified
+# fd (O_NONBLOCK so a FIFO cannot block the helper before any check,
+# O_NOFOLLOW because the writer only ever creates a regular 0600
+# file, fstat regular-file qualification on the opened object),
+# accumulated under a byte bound (growth after fstat cannot exceed
+# it), and parsed strict -- duplicate keys must not widen grants
+# last-wins, non-finite numbers and lone surrogates are not values
+# the writer can produce. This mirrors llm.strict_json locally: the
+# helper is plain stdlib and imports no repository module.
+_MAX_SPEC_BYTES = 4 * 1024 * 1024
+_MAX_SPEC_DEPTH = 100
+
+
+class _BadSpec(ValueError):
+    """The spec file is not one bounded strict JSON document."""
+
+
+def _spec_object_no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _BadSpec("duplicate key")
+        result[key] = value
+    return result
+
+
+def _spec_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise _BadSpec("non-finite number")
+    return value
+
+
+def _spec_reject_constant(raw: str) -> object:
+    raise _BadSpec("non-finite number")
+
+
+def _check_spec_strings_and_depth(value: object) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, str):
+            if any(0xD800 <= ord(char) <= 0xDFFF for char in current):
+                raise _BadSpec("lone surrogate")
+        elif isinstance(current, dict):
+            if depth >= _MAX_SPEC_DEPTH:
+                raise _BadSpec("too deep")
+            for key, child in current.items():
+                stack.append((key, depth + 1))
+                stack.append((child, depth + 1))
+        elif isinstance(current, list):
+            if depth >= _MAX_SPEC_DEPTH:
+                raise _BadSpec("too deep")
+            stack.extend((child, depth + 1) for child in current)
+
+
+def _read_spec(spec_path: Path) -> object:
+    fd = os.open(spec_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _BadSpec("spec is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_SPEC_BYTES:
+            chunk = os.read(fd, min(1024 * 1024, _MAX_SPEC_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_SPEC_BYTES:
+            raise _BadSpec(f"spec exceeds {_MAX_SPEC_BYTES} bytes")
+    finally:
+        os.close(fd)
+    text = b"".join(chunks).decode("utf-8")
+    try:
+        spec = json.loads(
+            text,
+            object_pairs_hook=_spec_object_no_duplicates,
+            parse_float=_spec_finite_float,
+            parse_constant=_spec_reject_constant,
+        )
+    except _BadSpec:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise _BadSpec("malformed json") from exc
+    _check_spec_strings_and_depth(spec)
+    return spec
+
+
+def _spec_locator_path(spec_path: Path) -> Path:
+    return spec_path.with_name(spec_path.name + ".run_dir")
+
+
+def _read_run_dir_locator(spec_path: Path) -> Path | None:
+    """Trusted run-dir locator written by the broker beside the spec.
+
+    Split mode keeps the spec in the broker-private dir while the
+    daemon waits on ``run_base/<process_id>/status.json``; a spec
+    that fails strict parsing cannot name that run dir itself, so
+    the bad_spec marker used to land in the shared private dir,
+    unbound to any process (DOT P2 on #674). The broker therefore
+    writes ``<spec>.run_dir`` next to the spec before spawning; it
+    is read with the same fd qualification as the spec, bounded,
+    and must name a directory whose basename is the process_id in
+    the spec filename. Absent locator (worker-local layout, where
+    the spec already lives in the run dir) returns None; a present
+    but invalid locator is a bad spec, never a guessed route.
+    """
+    locator_path = _spec_locator_path(spec_path)
+    try:
+        fd = os.open(locator_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _BadSpec("run_dir locator is not a regular file")
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            raise _BadSpec("run_dir locator too large")
+    finally:
+        os.close(fd)
+    candidate = Path(raw.decode("utf-8").strip())
+    name = spec_path.name
+    process_id = (
+        name[len("spec-") : -len(".json")]
+        if name.startswith("spec-") and name.endswith(".json")
+        else ""
+    )
+    if not candidate.is_absolute() or not process_id or candidate.name != process_id:
+        raise _BadSpec("run_dir locator does not name this process run dir")
+    return candidate
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: python -m host_bridge.spawn_helper <spec-path>", file=sys.stderr)
@@ -1300,16 +1442,22 @@ def main(argv: list[str]) -> int:
     spec_path = Path(argv[1])
     run_dir = spec_path.parent
     try:
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        locator = _read_run_dir_locator(spec_path)
+        if locator is not None:
+            run_dir = locator
+        spec = _read_spec(spec_path)
         # Split mode keeps the spec outside the worker-writable run
         # dir; the broker-written spec names the run dir (status/
         # tails) explicitly. Validate shape before trusting it.
-        raw_run_dir = spec.get("run_dir") if isinstance(spec, dict) else None
-        if isinstance(raw_run_dir, str) and raw_run_dir:
-            candidate = Path(raw_run_dir)
-            if candidate.is_absolute() and candidate.name == str(spec.get("process_id", "")):
-                run_dir = candidate
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if isinstance(spec, dict):
+            raw_run_dir = spec.get("run_dir")
+            if isinstance(raw_run_dir, str) and raw_run_dir:
+                candidate = Path(raw_run_dir)
+                if candidate.is_absolute() and candidate.name == str(spec.get("process_id", "")):
+                    if locator is not None and candidate != locator:
+                        raise _BadSpec("spec run_dir does not match broker locator")
+                    run_dir = candidate
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         # The daemon waits on status.json; write a failure marker so it
         # does not hang until the spawn timeout.
         try:
@@ -1333,10 +1481,11 @@ def main(argv: list[str]) -> int:
         except OSError:
             pass
         return 1
-    try:
-        spec_path.unlink()
-    except OSError:
-        pass
+    for consumed in (spec_path, _spec_locator_path(spec_path)):
+        try:
+            consumed.unlink()
+        except OSError:
+            pass
     try:
         supervisor = _Supervisor(spec, run_dir)
     except BaseException:
