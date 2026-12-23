@@ -82,6 +82,10 @@ def resolve_workspace_root_candidate(
     if not isinstance(path_raw, str):
         raise ValueError("Путь workspace root должен быть строкой.")
     normalized = path_raw.strip()
+    if not normalized:
+        # Path("").resolve() is the process CWD: an empty root must
+        # refuse typed, never silently select the working directory.
+        raise ValueError("Путь workspace root не может быть пустым.")
     if len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
         # Past PATH_MAX the path cannot name a real directory;
         # refuse typed instead of failing resolve with

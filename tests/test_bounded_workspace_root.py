@@ -292,6 +292,9 @@ def test_resolve_candidate_uses_stripped_path_and_refuses_non_string(tmp_path: P
             policy_profile="yolo",
             workspace_root=tmp_path,
         )
+    for blank in ("", "   "):
+        with pytest.raises(ValueError):
+            resolve_workspace_root_candidate(blank, policy_profile="yolo", workspace_root=tmp_path)
 
 
 def test_absent_root_write_with_principal_creates_owned_session() -> None:
