@@ -11,6 +11,7 @@ exactly the normal boot's.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 
@@ -29,7 +30,7 @@ from server.http.common.auth import (
     _ui_auth_cookie_value,
 )
 from server.http.effects_gate import EFFECT_ROUTES, READ_ROUTES
-from server.ui_hub import UIHub
+from server.ui_hub import DEFAULT_SESSION_TTL_SECONDS, UIHub
 from server.ui_session_storage import InMemoryUISessionStorage, PersistedSession
 
 TEST_API_TOKEN = "effects-disabled-test-token"
@@ -40,13 +41,32 @@ class _StubAgent:
     pass
 
 
+def _seed_timestamps() -> tuple[str, str]:
+    """Fresh (created_at, updated_at) for a restored-session seed.
+
+    A fixed calendar date is a time bomb: the normal boot prunes
+    sessions older than DEFAULT_SESSION_TTL_SECONDS on create/list,
+    so a hard-coded seed silently expires a week after it is written
+    and the effects-enabled boot test starts failing on a date, not
+    on a code change. The seed must stay fresh relative to now; the
+    TTL cleanup itself is production behaviour and stays tested
+    explicitly below.
+    """
+    now = datetime.now(timezone.utc)  # noqa: UP017
+    return (
+        (now - timedelta(hours=1)).isoformat(),
+        (now - timedelta(minutes=55)).isoformat(),
+    )
+
+
 def _seeded_storage(principal_id: str) -> InMemoryUISessionStorage:
     storage = InMemoryUISessionStorage()
+    created_at, updated_at = _seed_timestamps()
     storage.save_session(
         PersistedSession(
             session_id=SEEDED_SESSION_ID,
-            created_at="2026-12-16T10:00:00+00:00",
-            updated_at="2026-12-16T10:05:00+00:00",
+            created_at=created_at,
+            updated_at=updated_at,
             status="idle",
             decision=None,
             messages=[
@@ -426,11 +446,12 @@ def test_effects_enabled_boot_behaves_as_before(
 
 def test_read_only_hub_skips_startup_recovery_and_migration() -> None:
     storage = InMemoryUISessionStorage()
+    created_at, updated_at = _seed_timestamps()
     storage.save_session(
         PersistedSession(
             session_id="legacy-executing",
-            created_at="2026-12-16T10:00:00+00:00",
-            updated_at="2026-12-16T10:05:00+00:00",
+            created_at=created_at,
+            updated_at=updated_at,
             status="idle",
             decision={
                 "id": "decision-1",
@@ -466,11 +487,12 @@ def test_read_only_hub_skips_startup_recovery_and_migration() -> None:
 
 def test_normal_hub_still_recovers_executing_decision() -> None:
     storage = InMemoryUISessionStorage()
+    created_at, updated_at = _seed_timestamps()
     storage.save_session(
         PersistedSession(
             session_id="legacy-executing",
-            created_at="2026-12-16T10:00:00+00:00",
-            updated_at="2026-12-16T10:05:00+00:00",
+            created_at=created_at,
+            updated_at=updated_at,
             status="idle",
             decision={
                 "id": "decision-1",
@@ -488,6 +510,40 @@ def test_normal_hub_still_recovers_executing_decision() -> None:
     assert persisted.principal_id == "owner-1"
     assert persisted.decision is not None
     assert persisted.decision["status"] == "resolved"
+
+
+def test_normal_hub_prunes_session_past_ttl_but_read_only_keeps_it() -> None:
+    """The fresh-seed fix does not weaken ordinary TTL cleanup.
+
+    A restored session older than the session TTL is still pruned by
+    the normal hub on list; the read-only verification hub still
+    shows the restored set as-is.
+    """
+    stale = (
+        datetime.now(timezone.utc)  # noqa: UP017
+        - timedelta(seconds=DEFAULT_SESSION_TTL_SECONDS + 86_400)
+    ).isoformat()
+
+    def storage_with_stale_session() -> InMemoryUISessionStorage:
+        storage = InMemoryUISessionStorage()
+        storage.save_session(
+            PersistedSession(
+                session_id="stale-session",
+                created_at=stale,
+                updated_at=stale,
+                status="idle",
+                decision=None,
+                messages=[],
+                principal_id="owner-1",
+            )
+        )
+        return storage
+
+    normal = UIHub(storage=storage_with_stale_session())
+    assert asyncio.run(normal.list_sessions("owner-1")) == []
+    read_only = UIHub(storage=storage_with_stale_session(), read_only=True)
+    listed = asyncio.run(read_only.list_sessions("owner-1"))
+    assert [item["session_id"] for item in listed] == ["stale-session"]
 
 
 def test_task_run_server_can_skip_recovery_marking(tmp_path: Path) -> None:
@@ -567,11 +623,12 @@ def test_session_get_does_not_expire_restored_decision(
     """
     owner_principal = _principal_id_from_token(TEST_API_TOKEN)
     storage = InMemoryUISessionStorage()
+    created_at, updated_at = _seed_timestamps()
     storage.save_session(
         PersistedSession(
             session_id=SEEDED_SESSION_ID,
-            created_at="2026-12-16T10:00:00+00:00",
-            updated_at="2026-12-16T10:05:00+00:00",
+            created_at=created_at,
+            updated_at=updated_at,
             status="idle",
             decision={
                 "id": "decision-pending-1",
@@ -622,11 +679,12 @@ def test_workspace_root_resolution_does_not_create_member_root(
 
     def hub_with_member_session(*, read_only: bool) -> UIHub:
         storage = InMemoryUISessionStorage()
+        created_at, updated_at = _seed_timestamps()
         storage.save_session(
             PersistedSession(
                 session_id="member-session",
-                created_at="2026-12-16T10:00:00+00:00",
-                updated_at="2026-12-16T10:05:00+00:00",
+                created_at=created_at,
+                updated_at=updated_at,
                 status="idle",
                 decision=None,
                 messages=[],
