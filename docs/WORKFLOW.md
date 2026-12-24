@@ -124,3 +124,5 @@ scope/approvals/safe-mode, deny precedence, target revalidation),
 fallback, коррелированная verification), security-политики
 `docs/agent/COMMAND_LANE_POLICY.md`, `ROUTING_POLICY.md`,
 `STOP_RESPONSES.md`, `MWV_FLOW.md`.
+
+Не уничтожать данные, ветки и worktrees и не перезаписывать чужую работу без отдельного разрешения и сверки сохранности; секреты не публиковать.
