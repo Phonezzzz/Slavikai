@@ -386,16 +386,130 @@ def _typed_from_status(
     )
 
 
-_CHATGPT_PLAN_CODES: dict[str, tuple[TypedErrorCode, bool]] = {
-    # code -> (typed code, retryable); dispatch_state всегда responded:
-    # upstream ответил явным отказом, генерация не выполнена.
-    "chatgpt_plan_quota": ("quota_exhausted", False),
-    "chatgpt_plan_rate_limit": ("rate_limited", True),
-    "chatgpt_plan_authorization": ("auth_failed", False),
-    "chatgpt_plan_blocked": ("auth_failed", False),
-    "chatgpt_plan_revoked": ("auth_failed", False),
-    "chatgpt_plan_upstream_unavailable": ("provider_unavailable", False),
+# Таблица реальных кодов генерации ChatGPT plan (llm/chatgpt_plan_brain.py
+# _ERRORS/_ADMISSION_ERRORS/_provider_error и llm/chatgpt_plan.py
+# _upstream_error): code -> (typed code, retryable, dispatch_state,
+# outcome_unknown). Admission-отказы и документированные коды провайдера
+# доказывают, что генерация не выполнена (responded, исход известен);
+# interrupted/protocol/incomplete случаются после dispatch — исход
+# неизвестен, повтор и fallback запрещены.
+_CHATGPT_PLAN_CODES: dict[str, tuple[TypedErrorCode, bool, DispatchState, bool]] = {
+    "chatgpt_plan_quota": ("quota_exhausted", False, "responded", False),
+    "subscription_sharing_usage_limit_exceeded": (
+        "quota_exhausted",
+        False,
+        "responded",
+        False,
+    ),
+    "chatgpt_plan_rate_limit": ("rate_limited", True, "responded", False),
+    "chatgpt_plan_authorization": ("auth_failed", False, "responded", False),
+    "chatgpt_plan_blocked": ("auth_failed", False, "responded", False),
+    "chatgpt_plan_revoked": ("auth_failed", False, "responded", False),
+    "chatgpt_plan_disconnected": ("auth_failed", False, "responded", False),
+    "chatgpt_plan_identity": ("auth_failed", False, "responded", False),
+    "subscription_sharing_invalid_user": ("auth_failed", False, "responded", False),
+    "subscription_sharing_user_not_eligible": ("auth_failed", False, "responded", False),
+    "subscription_sharing_route_not_supported": ("auth_failed", False, "responded", False),
+    "chatpass_v2_scope_not_authorized": ("auth_failed", False, "responded", False),
+    "chatpass_v2_invalid_authorization_context": (
+        "auth_failed",
+        False,
+        "responded",
+        False,
+    ),
+    "chatgpt_plan_upstream_unavailable": (
+        "provider_unavailable",
+        False,
+        "responded",
+        False,
+    ),
+    "subscription_sharing_usage_unavailable": (
+        "provider_unavailable",
+        False,
+        "responded",
+        False,
+    ),
+    "subscription_sharing_user_unavailable": (
+        "provider_unavailable",
+        False,
+        "responded",
+        False,
+    ),
+    "chatgpt_plan_storage": ("provider_unavailable", False, "not_sent", False),
+    # Transport поднимается только когда поток не стартовал и фаза
+    # доказуемо до dispatch (chatgpt_plan_brain): not_sent.
+    "chatgpt_plan_transport": ("provider_unavailable", True, "not_sent", False),
+    "subscription_sharing_unsupported_capability": (
+        "provider_error",
+        False,
+        "responded",
+        False,
+    ),
+    "chatgpt_plan_history": ("provider_error", False, "not_sent", False),
+    "chatgpt_plan_route": ("provider_error", False, "not_sent", False),
+    "chatgpt_plan_interrupted": ("outcome_unknown", False, "unknown_sent", True),
+    "chatgpt_plan_protocol": ("outcome_unknown", False, "unknown_sent", True),
+    "chatgpt_plan_incomplete": ("outcome_unknown", False, "unknown_sent", True),
 }
+
+# Admission-отказ без документированного кода: статус доказывает, что
+# запрос не принят к обработке.
+_CHATGPT_PLAN_ADMISSION: dict[int, tuple[TypedErrorCode, bool]] = {
+    401: ("auth_failed", False),
+    403: ("auth_failed", False),
+    429: ("rate_limited", True),
+    503: ("provider_unavailable", False),
+}
+
+
+def _classify_chatgpt_plan_error(exc: ChatGPTPlanError) -> TypedProviderError:
+    status = exc.status if exc.status else None
+    known = _CHATGPT_PLAN_CODES.get(exc.code)
+    if known is not None:
+        code, retryable, dispatch_state, outcome_unknown = known
+        return TypedProviderError(
+            code=code,
+            provider="chatgpt-plan",
+            retryable=retryable,
+            dispatch_state=dispatch_state,
+            outcome_unknown=outcome_unknown,
+            status_code=status,
+            provider_error_code=sanitize_provider_error_code(exc.code)
+            if code in ("quota_exhausted", "auth_failed")
+            else None,
+        )
+    if exc.code == "chatgpt_plan_admission" and status in _CHATGPT_PLAN_ADMISSION:
+        code, retryable = _CHATGPT_PLAN_ADMISSION[status]
+        return TypedProviderError(
+            code=code,
+            provider="chatgpt-plan",
+            retryable=retryable,
+            dispatch_state="responded",
+            outcome_unknown=False,
+            status_code=status,
+        )
+    if status is not None and status in _CHATGPT_PLAN_ADMISSION and status != 503:
+        # Недокументированный код, но статус — явный admission-отказ.
+        code, retryable = _CHATGPT_PLAN_ADMISSION[status]
+        return TypedProviderError(
+            code=code,
+            provider="chatgpt-plan",
+            retryable=retryable,
+            dispatch_state="responded",
+            outcome_unknown=False,
+            status_code=status,
+        )
+    # Всё остальное, включая upstream 408/5xx и неизвестные коды:
+    # fail-closed outcome_unknown. Генерация могла выполниться,
+    # маскировать это provider_error/responded нельзя.
+    return TypedProviderError(
+        code="outcome_unknown",
+        provider="chatgpt-plan",
+        retryable=False,
+        dispatch_state="unknown_sent",
+        outcome_unknown=True,
+        status_code=status,
+    )
 
 
 def classify_provider_error(exc: Exception, *, provider: str = "unknown") -> TypedProviderError:
@@ -415,25 +529,7 @@ def classify_provider_error(exc: Exception, *, provider: str = "unknown") -> Typ
             provider_error_code=sanitize_provider_error_code(exc.provider_error_code),
         )
     if isinstance(exc, ChatGPTPlanError):
-        typed = _CHATGPT_PLAN_CODES.get(exc.code)
-        if typed is not None:
-            code, retryable = typed
-            return TypedProviderError(
-                code=code,
-                provider="chatgpt-plan",
-                retryable=retryable,
-                dispatch_state="responded",
-                outcome_unknown=False,
-                status_code=exc.status if exc.status else None,
-            )
-        return TypedProviderError(
-            code="provider_error",
-            provider="chatgpt-plan",
-            retryable=False,
-            dispatch_state="responded",
-            outcome_unknown=False,
-            status_code=exc.status if exc.status else None,
-        )
+        return _classify_chatgpt_plan_error(exc)
     if isinstance(exc, requests.RequestException):
         failure = _classify_request_error(exc)
         outcome_unknown = failure.dispatch_state == "unknown_sent" or (
@@ -450,8 +546,9 @@ def classify_provider_error(exc: Exception, *, provider: str = "unknown") -> Typ
                 getattr(exc, "provider_error_code", None)
             ),
         )
+    # Неклассифицируемое исключение: фаза не доказана, fail-closed.
     return TypedProviderError(
-        code="provider_error",
+        code="outcome_unknown",
         provider=provider,
         retryable=False,
         dispatch_state="unknown_sent",
@@ -549,6 +646,11 @@ class FallbackPolicy:
         for route in self.routes:
             if not isinstance(route, ModelConfig):
                 raise ValueError("fallback routes must be ModelConfig")
+            if is_chatgpt_plan_provider(route.provider):
+                # ChatGPT plan доступен только owner session; fallback
+                # на него в обход конфига запрещён на уровне политики,
+                # а не только загрузчика конфига.
+                raise ValueError("ChatGPT subscription is available only for an owner session.")
             key = (route.provider, route.model)
             if key in seen:
                 raise ValueError("fallback routes must not repeat provider/model")
@@ -581,6 +683,8 @@ def decide_fallback(
         return None
     tried = {(current.provider, current.model), *attempted}
     for route in policy.routes:
+        if is_chatgpt_plan_provider(route.provider):
+            continue
         if (route.provider, route.model) not in tried:
             return route
     return None

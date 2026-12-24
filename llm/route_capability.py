@@ -79,7 +79,11 @@ class RouteCapabilityReport:
             "pinning_requested_but_unavailable",
             "output_reserve_configured_but_not_sent",
         }
-        return not blocking.intersection(self.discrepancies)
+        if blocking.intersection(self.discrepancies):
+            return False
+        # Неподдерживаемая опция маршрута — тоже несоответствие запросу:
+        # effective не равен requested, маскировать это True нельзя.
+        return not (self.options is not None and self.options.discrepancies)
 
 
 def route_capability_report(

@@ -201,8 +201,8 @@ def test_chatgpt_plan_codes_map_to_typed() -> None:
     auth = classify_provider_error(ChatGPTPlanError("chatgpt_plan_revoked", "x", status=409))
     assert auth.code == "auth_failed"
     other = classify_provider_error(ChatGPTPlanError("chatgpt_plan_protocol", "x"))
-    assert other.code == "provider_error"
-    assert other.outcome_unknown is False
+    assert other.code == "outcome_unknown"
+    assert other.outcome_unknown is True
 
 
 def test_provider_error_code_sanitized() -> None:
@@ -449,3 +449,116 @@ def test_save_main_preserves_fallback_routes(tmp_path: Path) -> None:
     assert load_model_configs(path).model == "new"  # type: ignore[union-attr]
     routes = load_fallback_route_configs(path)
     assert [(r.provider, r.model) for r in routes] == [("openrouter", "m2")]
+
+
+# --- P1 review Muse 1 -------------------------------------------------------
+
+
+def test_matches_configuration_false_on_unsupported_option() -> None:
+    # P1-1: DeepSeek + effort high — discrepancy обязана ломать matches.
+    report = route_capability_report_for_config(
+        _config("deepseek"),
+        session_options=SessionRouteOptions(reasoning_effort="high"),
+    )
+    assert report.options is not None
+    assert report.options.discrepancies == ("effort_requested_but_not_sent",)
+    assert report.matches_configuration is False
+    ok = route_capability_report_for_config(
+        _config("inception"),
+        session_options=SessionRouteOptions(reasoning_effort="high"),
+    )
+    assert ok.matches_configuration is True
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["chatgpt_plan_interrupted", "chatgpt_plan_protocol", "chatgpt_plan_incomplete"],
+)
+def test_chatgpt_plan_post_dispatch_is_outcome_unknown(code: str) -> None:
+    # P1-2: после dispatch исход неизвестен, не provider_error/responded.
+    typed = classify_provider_error(ChatGPTPlanError(code, "x"))
+    assert typed.code == "outcome_unknown"
+    assert typed.outcome_unknown is True
+    assert typed.dispatch_state == "unknown_sent"
+    assert typed.retryable is False
+    # И fallback по такой ошибке запрещён.
+    assert decide_fallback(_policy(), current=_config(), error=typed) is None
+
+
+def test_chatgpt_plan_upstream_5xx_and_unknown_code_outcome_unknown() -> None:
+    for exc in (
+        ChatGPTPlanError("chatgpt_plan_upstream", "x", status=502),
+        ChatGPTPlanError("chatgpt_plan_upstream", "x", status=408),
+        ChatGPTPlanError("some_future_code", "x", status=500),
+        ChatGPTPlanError("some_future_code", "x"),
+    ):
+        typed = classify_provider_error(exc)
+        assert typed.code == "outcome_unknown", exc.code
+        assert typed.outcome_unknown is True
+        assert typed.retryable is False
+
+
+def test_generic_exception_is_outcome_unknown_code() -> None:
+    typed = classify_provider_error(RuntimeError("boom"), provider="deepseek")
+    assert typed.code == "outcome_unknown"
+    assert typed.outcome_unknown is True
+    assert typed.dispatch_state == "unknown_sent"
+
+
+def test_chatgpt_plan_real_generation_signals_map() -> None:
+    # P1-3: документированные коды провайдера из _ERRORS brain'а.
+    quota = classify_provider_error(
+        ChatGPTPlanError("subscription_sharing_usage_limit_exceeded", "x", status=429)
+    )
+    assert quota.code == "quota_exhausted"
+    assert quota.retryable is False
+    assert quota.dispatch_state == "responded"
+    assert usage_visibility(_config(), None, error=quota).quota == "exhausted"
+    for code, status in (
+        ("subscription_sharing_invalid_user", 401),
+        ("subscription_sharing_user_not_eligible", 403),
+        ("subscription_sharing_route_not_supported", 403),
+        ("chatpass_v2_scope_not_authorized", 403),
+    ):
+        typed = classify_provider_error(ChatGPTPlanError(code, "x", status=status))
+        assert typed.code == "auth_failed", code
+        assert typed.outcome_unknown is False
+    unavailable = classify_provider_error(
+        ChatGPTPlanError("subscription_sharing_usage_unavailable", "x", status=503)
+    )
+    assert unavailable.code == "provider_unavailable"
+    assert unavailable.outcome_unknown is False
+
+
+@pytest.mark.parametrize(
+    ("status", "expected", "retryable"),
+    [
+        (401, "auth_failed", False),
+        (403, "auth_failed", False),
+        (429, "rate_limited", True),
+        (503, "provider_unavailable", False),
+    ],
+)
+def test_chatgpt_plan_admission_maps_by_status(status: int, expected: str, retryable: bool) -> None:
+    typed = classify_provider_error(ChatGPTPlanError("chatgpt_plan_admission", "x", status=status))
+    assert typed.code == expected
+    assert typed.retryable is retryable
+    assert typed.dispatch_state == "responded"
+    assert typed.outcome_unknown is False
+
+
+def test_chatgpt_plan_transport_is_not_sent() -> None:
+    typed = classify_provider_error(ChatGPTPlanError("chatgpt_plan_transport", "x"))
+    assert typed.code == "provider_unavailable"
+    assert typed.dispatch_state == "not_sent"
+    assert typed.outcome_unknown is False
+
+
+def test_fallback_policy_rejects_chatgpt_plan_route() -> None:
+    # P1-4: plan-ban на уровне политики, не только загрузчика конфига.
+    with pytest.raises(ValueError):
+        FallbackPolicy(routes=(_config("chatgpt-plan-" + "d" * 32, "gpt"),))
+    with pytest.raises(ValueError):
+        FallbackPolicy(
+            routes=(_config("openrouter", "m2"), _config("chatgpt-plan-" + "e" * 32, "gpt"))
+        )
