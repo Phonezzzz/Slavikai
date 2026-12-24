@@ -1,23 +1,18 @@
 # Docs map
 
-- `architecture/` — runtime canon и текущая архитектура.
-- `agent/` — обязательные правила и runtime policies для агентов.
+Действующий канон:
+
+- [WORKFLOW.md](WORKFLOW.md) — процесс: гейты по риску, батчи, merge.
+- [USABLE.md](USABLE.md) — финиш: 8 сценариев Owner и их владельцы.
+- [roadmaps/](roadmaps/README.md) — страницы остатка трёх двигателей.
+- [SOURCE_OF_TRUTH.md](SOURCE_OF_TRUTH.md) — иерархия источников и
+  binding runtime decisions.
+- [team/orders.md](team/orders.md) — реестр распоряжений Owner.
+- [team/ENGINES.md](team/ENGINES.md) — владение путями, K-1…K-13.
+- `architecture/` — runtime canon, ADR, архитектура.
+- `agent/` — технические инварианты и security-политики.
 - `for-humans/` — пользовательские и эксплуатационные инструкции.
-- `workflow/` — процесс разработки, проверки и contribution workflow.
-- `team/` — организационная модель, три двигателя, промпты участников.
-- `roadmaps/` — объём и порядок работ по двигателям.
-- `history/` — архивные снимки, не действующие правила.
+- `history/` — архивы, не действующие правила. Архив фабрики срезов —
+  `history/2026-12-slice-factory/` с манифестом замены.
 
-## Как выбрать источник
-
-| Вопрос | Первичная запись |
-|---|---|
-| Откуда читать правила | [AGENTS](../AGENTS.md) из сверенного main, для PR дополнительно его точный HEAD |
-| Назначения и статус модели | [TRANSITION §1](team/TRANSITION.md) |
-| Полномочия и владение | [TEAM](team/TEAM.md), [ENGINES](team/ENGINES.md) |
-| Разработка и интеграция | [dev_workflow](workflow/dev_workflow.md) |
-| Объём, порядок, зависимости и остаток | [Карта трёх roadmap](roadmaps/README.md) |
-| Действующие гарантии и доказательства | [SOURCE_OF_TRUTH](SOURCE_OF_TRUTH.md), [реестр](runtime_contract_claims.json), код и тесты на том же SHA |
-| Маршрутизация | [ROUTING_POLICY](agent/ROUTING_POLICY.md) |
-
-Архивы, снимки Research, прежние планы и датированные аудиты, включая [RUNTIME_AUDIT](for-humans/RUNTIME_AUDIT.md), описывают свою базу. Упоминания удалённых исходников и тестов в них не указывают на текущий путь. Refinement сохраняет критерии в пределах действующего roadmap. Старые адресаты эскалаций и инструкции очереди в этих материалах не заменяют TEAM. Статус ADR проверять по самому решению и последующим изменениям.
+`runtime_contract_claims.json` заморожен как архив доказательств.

@@ -1,45 +1,32 @@
-# Source of Truth — contracts and status
+# Source of Truth — иерархия и binding decisions
 
-Этот документ задаёт единую иерархию источников истины. Он не подменяет runtime-код
-пересказом: текущее поведение подтверждается executable checks, а незавершённые решения
-помечаются `partial` или `target` в `docs/runtime_contract_claims.json`.
+Процесс разработки — `docs/WORKFLOW.md`, финиш — `docs/USABLE.md`,
+остаток по двигателям — страницы в `docs/roadmaps/`. Этот документ не
+задаёт процесс и не ведёт статусы: он фиксирует иерархию источников и
+binding runtime decisions ниже. Прежняя версия целиком — в
+`docs/history/2026-12-slice-factory/SOURCE_OF_TRUTH.md`.
 
 ## Иерархия
 
 При расхождении действует следующий порядок:
 
 1. Security/policy enforcement на execution boundary и проверяющие его tests.
-2. Machine-readable schemas, configs, API contracts, Make targets и
-   `docs/runtime_contract_claims.json`.
-3. `docs/architecture/ARCH_CANON.md` — обязательные runtime-инварианты и target design.
-4. `docs/architecture/Architecture.md` — наблюдаемое текущее устройство и legacy paths.
-5. Пользовательские и contributor guides, которые ссылаются на владельца контракта, а не
-   вводят отдельную семантику.
+2. Machine-readable schemas, configs и API contracts.
+3. `docs/architecture/ARCH_CANON.md` — обязательные runtime-инварианты.
+4. Binding runtime decisions этого документа.
+5. `docs/architecture/Architecture.md` — наблюдаемое текущее устройство
+   и legacy paths.
+6. Guides, которые ссылаются на владельца контракта, а не вводят
+   отдельную семантику.
 
-Код не становится правильным только потому, что он существует. Если implementation
-расходится с обязательным security/runtime contract, claim получает `partial`; если пути ещё
-нет — `target`. Исправлять такое расхождение нужно отдельным coherent PR с mechanism tests.
+Код не становится правильным только потому, что он существует. Если
+implementation расходится с обязательным security/runtime contract, это
+открытый риск нарушения границы: он не отменяется сокращением roadmap
+и не уходит в backlog молча (см. `docs/WORKFLOW.md`).
 
-## Порядок разработки и актуальное состояние
-
-[Git workflow](workflow/dev_workflow.md) задаёт процедуру разработки и гейты интеграции;
-[ROADMAP](../ROADMAP.md) — указатель объёма, три roadmap в `docs/roadmaps/` — объём и порядок
-по двигателям; [STATE](../STATE.md) — короткий указатель, а не источник. Исторический roadmap
-и архивная программа не назначают работу. GitHub подтверждает состояние PR/HEAD, но не
-заменяет acceptance и runtime evidence.
-
-Модель и назначения — [TRANSITION §1](team/TRANSITION.md). Полномочия — [TEAM](team/TEAM.md). Владение путями и границы двигателей — [ENGINES](team/ENGINES.md). При расхождении локальной копии и удалённой базы см. [порядок сверки](../AGENTS.md). Датированные аудиты, ранние пакеты refinement и исследовательские снимки описывают свою базу и не переопределяют действующие правила.
-
-## Статусы claims
-
-- `implemented` — путь существует и подтверждён указанной executable проверкой.
-- `partial` — часть механизма существует, но обязательный invariant ещё нарушается.
-- `target` — принятое направление, которое ещё не является shipped behavior.
-- `legacy` — reachable текущее поведение, которое нельзя расширять как целевой путь.
-
-Реестр claims является machine-readable индексом статусов, владельцев и доказательств:
-`docs/runtime_contract_claims.json`. Изменение статуса обязательно меняет доказательства в
-том же PR. Claim без owner/version/source/verification не допускается.
+`docs/runtime_contract_claims.json` заморожен 2026-12-24 как архив
+доказательств. Статусы и версии в нём не обновляются и работу не
+назначают; финиш измеряется сценариями `docs/USABLE.md`.
 
 ## Принятый deployment contract
 
@@ -429,17 +416,10 @@ error или cleanup не изменяет другой чат и не сним�
 
 ## Change protocol
 
-1. Найти claim и его owner в `docs/runtime_contract_claims.json`.
-2. Проверить current execution path и mechanism tests.
-3. Изменить один canonical contract, реализацию и проверку в одном PR либо оставить честный
-   статус `partial`/`target`.
-4. Запустить `make preflight` на чистой новой ветке, targeted tests во время работы,
-   `make check` перед commit (в [очереди автора](workflow/integration.md) до commit
-   достаточно `make candidate-check` и целевых тестов, полный `make check` выполняется внутри
-   `make git-check`), синхронизировать PR-ветку с `origin/main`, push и выполнить
-   `make git-check` последним gate перед merge.
-
-Guides не могут повышать статус claim. Новые compatibility layers, fallback runtime или
+Изменение binding decision или контракта — тяжёлый уровень по
+`docs/WORKFLOW.md`: владелец контракта, механизм и его негативные
+тесты в одном батче, независимый review. Guides не могут отменять
+binding decision. Новые compatibility layers, fallback runtime или
 permission bypass не считаются реализацией контракта.
 
 ## Привязка согласования и запуска плана

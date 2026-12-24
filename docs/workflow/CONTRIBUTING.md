@@ -1,43 +1,21 @@
 # CONTRIBUTING
 
-## Базовые требования
+Процесс, гейты по риску и merge — `docs/WORKFLOW.md`. Финиш —
+`docs/USABLE.md`.
 
-- Python 3.12+.
-- Установленные зависимости из lock-файла `requirements.txt` (source: `requirements.in`).
+## Локальная разработка
 
-## Зависимости (pip-tools)
+- Python 3.12+, зависимости из lock-файлов (`requirements.txt`,
+  `constraints.txt`; source: `requirements.in`).
+- Окружение: `make venv`; запуск: `make run`.
+- Зависимости: `make deps-compile` (обновить lock), `make deps-sync`.
 
-- Source-set: `requirements.in`.
-- Lock/constraints: `requirements.txt`, `constraints.txt` (генерируются из `requirements.in`).
-- Обновление lock-файлов:
-  - `make deps-compile`
-- Синхронизация окружения по lock:
-  - `make deps-sync`
-
-## Локальный старт
-
-- `make venv`
-- `make run`
-
-## Обязательный workflow
-
-Следуй [порядку работы с PR](dev_workflow.md).
-
-## Проверки качества
-
-- `make check` — обязательный прогон перед финализацией.
-- CI: `.github/workflows/check.yml` (запускает `make check`).
-- Dependabot: `.github/dependabot.yml` (pip + npm/ui).
-
-## Правила по инструментам
+## Техника
 
 - Любой новый tool возвращает `ToolResult`.
-- Для рискованных инструментов:
-  - учесть safe-mode (`SAFE_MODE_TOOLS_OFF`),
-  - добавить тесты на блокировку.
-- Пути и файловые операции должны оставаться в sandbox.
-
-## Документация
-
-- Актуальные документы держать синхронизированными с кодом.
-- Не выдавать исторические записи за действующие поручения. Завершённые планы и evidence сохранять как явно помеченную историю. Действующий порядок берётся из dev_workflow, объём и порядок работ — из `docs/roadmaps/`, состояние работ — из GitHub.
+- Для рискованных инструментов: safe-mode (`SAFE_MODE_TOOLS_OFF`) и
+  тесты на блокировку.
+- Пути и файловые операции остаются в sandbox.
+- Проверки батча задаёт его уровень риска в WORKFLOW; CI сейчас гоняет
+  полный `make check` на каждый PR — это отложенное расхождение,
+  зафиксированное в манифесте замены канона.

@@ -7,5 +7,6 @@
 - `ROUTING_POLICY.md` — маршрутизация ask/auto/desktop (MWV удалён в E01-T08).
 - `STOP_RESPONSES.md` — формат остановок.
 - `MWV_FLOW.md` — MWV flow удалён в E01-T08 (stub).
-- `../team/TEAM.md` — роли, полномочия и порядок решений (организационный слой).
+- `../WORKFLOW.md` — процесс, роли и гейты по риску.
+- `../USABLE.md` — сценарии финиша.
 - `../team/ENGINES.md` — три двигателя, владение путями и контракты.

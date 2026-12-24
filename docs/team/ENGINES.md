@@ -1,11 +1,10 @@
 # Три инженерных двигателя
 
-Действующая модель и назначения — [TRANSITION §1](TRANSITION.md). Роли — [TEAM](TEAM.md). Процесс — [dev_workflow](../workflow/dev_workflow.md).
+Действующая модель и назначения — [TRANSITION §1](TRANSITION.md). Роли и процесс — [WORKFLOW](../WORKFLOW.md), финиш — [USABLE](../USABLE.md).
 
 Разработка SlavikAI разделена на три области ответственности. Каждая область имеет одного
-владельца, собственный roadmap и собственное рабочее дерево. Разработчик ведёт свою область
-end-to-end: refinement, декомпозиция, исследования, реализация, тесты, делегирование
-субагентам, review/fix и интеграция своей работы.
+владельца, собственную страницу остатка до usable (`docs/roadmaps/`) и собственное рабочее
+дерево. Разработчик ведёт свою область end-to-end батчами по `docs/WORKFLOW.md`.
 
 ## 1. Execution Engine
 
@@ -91,7 +90,7 @@ retrieval, prompt assembly, skills.
 | Точка вызова компакции в `core/tool_loop.py` | Execution | Intelligence — заказчик seam |
 | STOP: семантика и ownership binding | Execution | Interaction — wiring по browser/host target |
 | `config/api_keys.py` | Intelligence | затронутые владельцы согласуют контракт напрямую. Изменения границ безопасности решает Owner |
-| Общие артефакты и правила | по [dev_workflow](../workflow/dev_workflow.md#governance-изменения) | владельцы соответствующего механизма |
+| Общие артефакты и правила | governance, тяжёлый уровень по [WORKFLOW](../WORKFLOW.md) | владельцы соответствующего механизма |
 
 ## 5. Межкомпонентные контракты
 
@@ -109,7 +108,7 @@ retrieval, prompt assembly, skills.
 | K-8 | Memory split: история Run отдельно от curated memory; vector index — rebuildable derived. **Target** — backup канонических данных по principal в одной согласованной версии с K-7, после restore перестроить производные | Intelligence |
 | K-9 | Compression: preserved set, версионированный формат, стабильность префикса, учёт cache read. **Target** — фиксировать источник лимита, резерв ответа и семантику cache, unknown не равен нулю | Intelligence (эпик), Execution (seam'ы) |
 | K-10 | UI contract: цель, intent, target, действие, approval, effects, verification, STOP, финал. **Target** — server identity, session ownership, reconnect по курсору, честные статусы отмены и неопределённости | Interaction |
-| K-11 | Integration contract: одна ветка → один PR → review точного HEAD → fast-forward, один PR за раз | все разработчики |
+| K-11 | Integration contract: батч одной возможности, гейты по риску, fast-forward, один merge за раз (`docs/WORKFLOW.md`) | все разработчики |
 | K-12 | Unified STOP: новые tool calls после STOP запрещены; ownership binding `(principal_id, run_id)`. **Target** — до ACK закрыть допуск новых эффектов и retry, подтверждать settlement отдельно от запроса отмены | Execution (семантика), Interaction (wiring) |
 | K-13 | Model catalog и brain-интерфейс: сигнатуры согласуют владельцы затронутых контрактов. **Target** — Делегирование ADR-0007 на каждую попытку, deadline, cancel, классификация отправки и полный reported usage | Intelligence / Execution |
 
@@ -123,7 +122,7 @@ retrieval, prompt assembly, skills.
 
 - **K-7.** Только Execution пишет RunState и решает resume. Intelligence формирует
   версионированный checkpoint, Execution сохраняет ограниченную запись или ссылку
-  и связывает её с Run. [Состав проекций и свежесть](../refinement/execution-runstate-seam.md#6-контракт-k-7).
+  и связывает её с Run. [Состав проекций и свежесть](../history/2026-12-slice-factory/refinement/execution-runstate-seam.md#6-контракт-k-7).
 - **K-8.** Перенос в curated memory требует явного подтверждения конкретной записи.
   Предварительная политика класса, рейтинг и сжатие такого права не дают.
 - **K-9 и K-13.** Execution предоставляет преобразование до генерации, Intelligence —
@@ -143,4 +142,4 @@ retrieval, prompt assembly, skills.
 
 ## 6. Общее, что не принадлежит двигателю
 
-Правила для общих файлов — [dev_workflow](../workflow/dev_workflow.md#governance-изменения). Статус и доказательства — [SOURCE_OF_TRUTH](../SOURCE_OF_TRUTH.md).
+Правила для общих файлов — governance по [WORKFLOW](../WORKFLOW.md). Иерархия источников и binding decisions — [SOURCE_OF_TRUTH](../SOURCE_OF_TRUTH.md).

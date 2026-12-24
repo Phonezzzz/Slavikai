@@ -2,7 +2,7 @@
 
 Эти правила фиксируют требования, которые уже отражены в настройках проекта (`pyproject.toml`) и в текущей архитектуре (Agent/Tools/Sandbox/Memory).
 
-Порядок независимого review (Codex Review, Gemini Code Assist, Greptile, Antigravity и DeepSeek Review равноправны; резерв — Freebuff) и обязательные гейты определены в [dev_workflow](../workflow/dev_workflow.md#ci-и-review). Организационные роли и полномочия — в [TEAM](../team/TEAM.md); они не расширяют технические правила этого документа.
+Процесс, гейты по риску и review определены в [WORKFLOW](../WORKFLOW.md); роли — там же. Этот документ задаёт только технику и security-инварианты и процесс не дублирует.
 
 ## Принятие инженерных решений
 
@@ -125,29 +125,20 @@ expected state или correlated follow-up observation.
 - Тесты для индекса должны избегать загрузки real `sentence-transformers` модели (пример: monkeypatch `VectorIndex.load_local_model` в `tests/test_vector_index.py`).
 - Для SQLite в тестах используйте `tmp_path`, не пишите в `memory/*.db`.
 
-## 8) Минимальные требования качества (как сейчас настроено)
+## 8) Качество
 
-- `pytest` + `pytest-cov` с порогом покрытия **>= 80%** (см. `pyproject.toml` → `--cov-fail-under=80`).
-- `ruff check .` — без предупреждений/ошибок.
-- `ruff format --check .` — код должен быть отформатирован.
-- `mypy .` — `strict` без ошибок (в текущей конфигурации tests исключены).
+Проверки задаёт уровень риска батча в `docs/WORKFLOW.md`, а не этот
+документ. Технические пороги (coverage, ruff, mypy strict) живут в
+конфигурации репозитория и этим разделом не дублируются.
 
 ## 9) Репозиторий и артефакты
 
-- В проекте есть runtime-артефакты (`logs/*`, `sandbox/*`, `memory/*.db`) и виртуальная среда. Новые артефакты такого рода **не добавлять** в git. Порядок обращения с ними определён в [dev_workflow.md](../workflow/dev_workflow.md#данные-локальной-разработки).
+- В проекте есть runtime-артефакты (`logs/*`, `sandbox/*`, `memory/*.db`) и виртуальная среда. Новые артефакты такого рода **не добавлять** в git. Runtime-артефакты в git не добавляются.
 
-## 10) Git workflow (режим A)
+## 10) Git workflow
 
-- Работа начинается от актуального `origin/main` в своём worktree: `git switch -c pr-<slug> origin/main`.
-  В `main` и в чужом worktree ветки не переключаются; прямой работы в `main` нет.
-- На новой чистой PR-ветке до изменений запускай `make preflight`; upstream ещё не требуется.
-- Перед merge синхронизируй remote refs. Если `origin/main` продвинулся, rebase PR-ветку,
-  повтори `make check`, push и review нового HEAD; затем запускай `make git-check`.
-- Merge после всех gates — fast-forward из своего worktree: `git push origin <pr-branch>:refs/heads/main`.
-  Force-push в `main` запрещён; non-fast-forward — STOP, а не обход.
-- Перед финализацией изменений запускай `make check`.
-- Нельзя продолжать новую фичу в старой ветке.
-- Полный порядок и исключения — [dev_workflow](../workflow/dev_workflow.md).
+Процесс, гейты по риску, батчи и merge — `docs/WORKFLOW.md`. Здесь
+процесс не дублируется.
 
 ## 11) Memory Companion: инварианты (policies-first, без auto-changes)
 
@@ -159,13 +150,16 @@ expected state или correlated follow-up observation.
 
 ## 12) Документация как источник истины
 
-- `docs/SOURCE_OF_TRUTH.md`, `docs/runtime_contract_claims.json`, `AGENTS.md` и документы
-  из его раздела **Canonical rules** обязательны для любой задачи.
-- `docs/architecture/ARCH_CANON.md` задаёт обязательные runtime-инварианты;
-  `docs/architecture/Architecture.md` описывает наблюдаемое current/legacy устройство.
-- Claim нельзя называть implemented без указанной executable проверки. Расхождение current
-  кода с каноном получает статус `partial`, а не скрывается переписыванием guide.
-- Действующие указатели ведут к владельцам правил. Архивы, датированные аудиты, предыдущие планы и обоснования решений сохраняются как свидетельства своего среза. Они не назначают работу и не отменяют действующие правила.
+- Процесс — `docs/WORKFLOW.md`, финиш — `docs/USABLE.md`, иерархия
+  источников и binding decisions — `docs/SOURCE_OF_TRUTH.md`.
+- `docs/architecture/ARCH_CANON.md` задаёт обязательные
+  runtime-инварианты; `docs/architecture/Architecture.md` описывает
+  наблюдаемое current/legacy устройство.
+- `docs/runtime_contract_claims.json` заморожен как архив
+  доказательств: статусы не ведутся, расхождение кода с инвариантом не
+  скрывается переписыванием guide.
+- Архивы и датированные аудиты — свидетельства своей базы; они не
+  назначают работу и не отменяют действующие правила.
 
 ## Anti-pseudo audit
 
