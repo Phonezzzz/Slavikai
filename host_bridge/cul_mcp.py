@@ -125,7 +125,6 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
-import hashlib
 import json
 import os
 import queue
@@ -163,6 +162,7 @@ from host_bridge.desktop import (
     _is_portal_coordinate_unmapped,
     _is_portal_denied,
     _node_from_raw,
+    _open_and_hash_pinned_binary,
     _route_from_message,
     _window_from_raw,
     desktop_subprocess_env,
@@ -170,7 +170,7 @@ from host_bridge.desktop import (
     send_indicator_announce,
 )
 from host_bridge.fs import CancelToken
-from host_bridge.protocol import RequestTimeoutError
+from host_bridge.protocol import BridgeConfigError, RequestTimeoutError
 
 # JSON-RPC protocol version offered at initialize (accepted live by
 # the pinned binary, 2026-12-02).
@@ -655,26 +655,12 @@ class CulMcpBackend(DesktopBackend):
         """
         binary = str(self.config.binary)
         try:
-            fd = os.open(binary, os.O_RDONLY)
-        except OSError as exc:
+            fd, actual = _open_and_hash_pinned_binary(self.config.binary)
+        except (OSError, BridgeConfigError) as exc:
             raise DesktopError(
                 "desktop_unavailable",
                 f"desktop backend binary is unreadable: {binary} ({exc})",
             ) from exc
-        try:
-            digest = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        except OSError as exc:
-            os.close(fd)
-            raise DesktopError(
-                "desktop_unavailable",
-                f"desktop backend binary is unreadable: {binary} ({exc})",
-            ) from exc
-        actual = digest.hexdigest()
         if actual != self.config.sha256:
             os.close(fd)
             raise DesktopError(

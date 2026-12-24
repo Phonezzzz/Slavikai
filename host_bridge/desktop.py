@@ -62,6 +62,7 @@ Design points (schema §4.1-§4.12, ADR-0013 amendment ADR-A1..ADR-A14):
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -796,6 +797,49 @@ def _root_id_for_path(registry: RootsRegistry, path: Path) -> str | None:
     return None
 
 
+def _open_and_hash_pinned_binary(binary: Path) -> tuple[int, str]:
+    """Open the pinned binary qualified and SHA-256 it over that fd.
+
+    Qualified streaming hash (slice 102): O_NONBLOCK so a FIFO (or a
+    symlink to one, or /dev/zero) cannot block or feed the check
+    forever, regular-file qualification on the opened object, and
+    exactly the fstat size is hashed in chunks -- the whole binary
+    never materializes in memory, and a file that grows or shrinks
+    during the check is refused instead of hashing a moving target.
+    A symlink to a regular binary stays legitimate operator config;
+    the opened object is what is qualified, hashed, and (for the
+    spawn paths) exec'd. O_NONBLOCK is cleared before return so the
+    fd handed to fexecve carries its original status flags.
+
+    Returns (fd, hexdigest); the caller owns the fd. Raises
+    BridgeConfigError for a non-regular or size-changing file,
+    OSError for open/read failures; the fd is closed on failure.
+    """
+    fd = os.open(binary, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BridgeConfigError(f"desktop backend binary is not a regular file: {binary}")
+        hasher = hashlib.sha256()
+        remaining = info.st_size
+        while remaining > 0:
+            chunk = os.read(fd, min(1024 * 1024, remaining))
+            if not chunk:
+                raise BridgeConfigError(
+                    f"desktop backend binary changed size during check: {binary}"
+                )
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        if os.read(fd, 1):
+            raise BridgeConfigError(f"desktop backend binary changed size during check: {binary}")
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+        return fd, hasher.hexdigest()
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _check_binary(config: DesktopConfig) -> None:
     """Verify the pinned CUL binary exists and matches its SHA-256.
 
@@ -803,11 +847,14 @@ def _check_binary(config: DesktopConfig) -> None:
     a hash mismatch is a config error, never a silent fallback.
     """
     try:
-        digest = hashlib.sha256(config.binary.read_bytes()).hexdigest()
+        fd, digest = _open_and_hash_pinned_binary(config.binary)
+    except BridgeConfigError:
+        raise
     except OSError as exc:
         raise BridgeConfigError(
             f"desktop backend binary is unreadable: {config.binary} ({exc})"
         ) from exc
+    os.close(fd)
     if digest != config.sha256:
         raise BridgeConfigError(
             f"desktop backend binary SHA-256 mismatch: {config.binary} "

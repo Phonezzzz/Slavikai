@@ -3371,6 +3371,43 @@ FS-границы, T11 acceptance не заявляется. Claim
 `ui.result_delivery` остаётся v21 partial (v21 — срез 92, этот
 срез версию не двигает и не дублирует).
 
+**Срез 102.** Bounded+qualified host-bridge local file ingress
+классом — остаток bounded-класса вне `ui/` (#503 не в main) и вне
+файлов срезов 97/98/101. Census: два security-читателя локальных
+файлов без квалификации fd. Spawn spec (argv/env/grants/cwd/
+timeout) читался plain `json.loads(read_text())`: probe на main
+`b9a8759f` — duplicate grants ro->rw и timeout 5->9999 приняты
+last-wins, NaN timeout принят, spec 64MB прочитан целиком, FIFO
+блокировал helper >3 с. Pinned desktop binary при загрузке
+хэшировался `read_bytes()` целиком (sparse 512MiB — 526 MiB RSS,
+FIFO//dev/zero не возвращались), а две spawn-time перепроверки
+(cul_mcp, broker) стримили, но открывали blocking без
+regular-qualification и без границы роста. Теперь spec — один
+квалифицированный fd (`O_NONBLOCK|O_NOFOLLOW`, fstat regular на
+открытом объекте; writer создаёт только regular 0600),
+accumulation cap 4MiB (рост после fstat границу не обходит),
+strict JSON локальным зеркалом `llm.strict_json` (helper — plain
+stdlib без импортов репозитория): duplicate/non-finite/depth/
+lone-surrogate — `bad_spec` status без запуска и без unlink
+отказанного spec; в split-режиме отказ маршрутизируется не в
+общий приватный каталог spec, а в настоящий run dir по trusted
+locator sidecar, который broker пишет рядом со spec до spawn
+(O_EXCL 0600, квалифицированное чтение, basename = process_id;
+spec, называющий другой run dir, отказывается в locator, DOT P2
+по #674). Binary — общий `_open_and_hash_pinned_binary`
+для всех трёх читателей: `O_NONBLOCK`, regular-qualification
+открытого объекта (symlink на regular binary остаётся легитимной
+operator-конфигурацией), streaming SHA-256 ровно по fstat-размеру
+чанками, рост/усадка во время проверки — typed отказ, а не хэш
+движущейся цели; `O_NONBLOCK` снимается перед возвратом fd для
+fexecve. Spawn child открывает binary тем же `O_NONBLOCK` +
+regular-check до identity-сверки. Честный остаток: хэш по-прежнему
+читает весь легитимный binary (IO пропорционален размеру, память
+— нет); parent-directory квалификация spec/binary пути не
+заявляется; UI-срезы после merge #503, broker без OS FS-границы,
+T11 acceptance не заявляется. Claim-версии не двигаются и не
+дублируются (daemon v47 — срез 101).
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
