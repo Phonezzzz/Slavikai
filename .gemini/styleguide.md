@@ -9,7 +9,7 @@ does not override them or grant additional permissions.
 
 - Review the PR against its actual base branch and current published HEAD.
 - Inspect affected reachable execution paths, dependencies and callers, not only modified lines.
-- Evaluate changes against AGENTS.md, applicable architecture contracts and docs/runtime_contract_claims.json.
+- Evaluate changes against AGENTS.md, applicable architecture contracts, the risk gates in docs/WORKFLOW.md and the scenarios in docs/USABLE.md; treat docs/runtime_contract_claims.json as a frozen evidence archive, not a source of current status, and judge status by the actual code.
 - Do not treat successful CI or PR descriptions as proof of architectural correctness.
 
 ## Correctness and security

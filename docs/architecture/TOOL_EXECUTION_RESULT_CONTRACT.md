@@ -1,8 +1,10 @@
 # Контракт результата выполнения инструмента
 
-Статусы реализации определяются `docs/runtime_contract_claims.json`. Этот контракт
-разделяет authoritative execution outcome и представления результата для потребителей.
-Он не объявляет существующий `ToolResult` полным durable canonical result.
+Статус реализации определяется фактическим кодом и сценариями
+`docs/USABLE.md`; `docs/runtime_contract_claims.json` заморожен как архив
+доказательств. Этот контракт разделяет authoritative execution outcome и
+представления результата для потребителей. Он не объявляет существующий
+`ToolResult` полным durable canonical result.
 
 ## Outcome — контракт generic process results; Sandbox execution недоступен
 

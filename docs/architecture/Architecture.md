@@ -1,8 +1,10 @@
 # Architecture — SlavikAI current runtime
 
 Здесь описаны действующие пути. Упоминания прежних PR фиксируют этапы развития.
-Иерархия источников истины определена в `docs/SOURCE_OF_TRUTH.md`, статусы claims — в
-`docs/runtime_contract_claims.json`, а обязательные runtime-инварианты и target design — в
+Иерархия источников истины определена в `docs/SOURCE_OF_TRUTH.md`, финиш и
+статусы — фактическим кодом и сценариями `docs/USABLE.md`
+(`docs/runtime_contract_claims.json` — замороженный архив доказательств),
+а обязательные runtime-инварианты и target design — в
 `docs/architecture/ARCH_CANON.md`.
 Product direction (personal agent computer, роли Chat/Computer, backends) — `ARCH_CANON.md §9`.
 Computer Mode product invariant ("not a manual IDE", live agent execution surface, primary vs secondary surfaces) — `ARCH_CANON.md §9`.

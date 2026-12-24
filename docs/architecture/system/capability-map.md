@@ -79,4 +79,6 @@ state и историю своих изменений. [ADR-0006](../decisions/A
 не делает общий event bus владельцем фактов. Подробные границы — в
 [boundaries.md](boundaries.md), потоки — в [data-flows.md](data-flows.md),
 зависимости — в [dependencies.md](dependencies.md). Ни одна строка этой карты
-не повышает статус в `docs/runtime_contract_claims.json`.
+не является доказательством готовности: финиш и статусы определяются
+сценариями [USABLE](../../USABLE.md) и фактическим кодом;
+`docs/runtime_contract_claims.json` заморожен как архив доказательств.

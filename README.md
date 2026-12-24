@@ -81,14 +81,18 @@ make ui-ci
 make check
 ```
 
-Работа ведётся только через PR-ветки. На чистой новой ветке используется `make preflight`,
-после push перед merge — `make git-check`. Правила:
+Работа ведётся только через PR-ветки. На чистой новой ветке используется `make preflight`.
+Проверки перед merge — по уровню риска из [`docs/WORKFLOW.md`](docs/WORKFLOW.md):
+лёгкий docs-батч — без полного check и независимого review; `make git-check`
+с полным canonical check — для уровней, где полный check обязателен. Правила:
 [`docs/workflow/CONTRIBUTING.md`](docs/workflow/CONTRIBUTING.md).
 
-Иерархия контрактов и честные статусы current/partial/target описаны в
-[`docs/SOURCE_OF_TRUTH.md`](docs/SOURCE_OF_TRUTH.md). Архитектура и поведение agent runtime —
-в [`docs/architecture`](docs/architecture) и [`docs/agent`](docs/agent).
+Иерархия контрактов описана в [`docs/SOURCE_OF_TRUTH.md`](docs/SOURCE_OF_TRUTH.md),
+процесс и гейты по риску — в [`docs/WORKFLOW.md`](docs/WORKFLOW.md), финиш и статусы —
+по сценариям [`docs/USABLE.md`](docs/USABLE.md) и фактическому коду, не по
+замороженному архиву `docs/runtime_contract_claims.json`. Архитектура и поведение
+agent runtime — в [`docs/architecture`](docs/architecture) и [`docs/agent`](docs/agent).
 
 ## Статус beta
 
-Beta предназначена для контролируемого self-hosted использования. Origin проверяет Cloudflare Access JWT. Сессии, состояние агента и хранилища памяти разделены по субъекту в объёме [проверенного механизма](docs/runtime_contract_claims.json) `identity.principal_isolation`. До закрытия [оставшихся проверок](docs/roadmaps/interaction.md) не открывай экземпляр нескольким внешним пользователям. Ограничивай доступ к критичным workspace и секретам через approvals и права пользователя ОС.
+Beta предназначена для контролируемого self-hosted использования. Origin проверяет Cloudflare Access JWT. Сессии, состояние агента и хранилища памяти разделены по субъекту; текущий объём разделения определяется фактическим кодом и проверками, а не замороженным архивом доказательств `docs/runtime_contract_claims.json` (`identity.principal_isolation` — историческая запись в нём). До закрытия [оставшихся проверок](docs/roadmaps/interaction.md) не открывай экземпляр нескольким внешним пользователям. Ограничивай доступ к критичным workspace и секретам через approvals и права пользователя ОС.

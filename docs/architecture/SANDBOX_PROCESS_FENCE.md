@@ -1,8 +1,10 @@
 # Sandbox process execution: I0 fence
 
-Статус и evidence: `docs/runtime_contract_claims.json`, claim
-`runtime.sandbox.process_execution_fence`. Это containment отказа в запуске,
-не реализованный isolated backend и не полная security qualification приложения.
+Историческое evidence: замороженный архив `docs/runtime_contract_claims.json`,
+claim `runtime.sandbox.process_execution_fence`; текущий статус определяется
+фактическим кодом, проверяющими tests и сценариями `docs/USABLE.md`. Это
+containment отказа в запуске, не реализованный isolated backend и не полная
+security qualification приложения.
 
 ## Текущий обязательный контракт
 

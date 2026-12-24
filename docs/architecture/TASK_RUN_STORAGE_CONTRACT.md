@@ -395,8 +395,9 @@ request-local и не добавляется в wire payload или durable stor
 возвращает request-local envelope, Error и один Done вместо потери result через outer catch.
 `ApprovalRequired` проходит через sync/stream Ask наружу к существующему approval handler;
 это policy control signal, а не `provider_model_error`. До подтверждения tool не выполняется.
-Эта ограниченная current-гарантия зарегистрирована как
-`runtime.agent.request_local_response` version 9 в `docs/runtime_contract_claims.json`.
+Эта ограниченная current-гарантия исторически зарегистрирована как
+`runtime.agent.request_local_response` version 9 в замороженном архиве
+`docs/runtime_contract_claims.json`; текущий статус — по фактическому коду и тестам.
 
 Это volatile boundary, **не full canonical capture или durable evidence**. LLMResult и
 вложенные collections не immutable. При provider exception во время создания или чтения
@@ -724,7 +725,9 @@ permissions/root — принятым snapshot через typed Agent setters. �
 сохраняет owned run binding, но публичного `/v1` confirmation/recovery API этот срез не добавляет.
 Result byte capture, terminal acceptance и durable recovery остаются target.
 Task terminal acceptance/final, evidence references, recovery controller, full capture,
-retention/GC и user-visible run inspection остаются обязательными следующими срезами.
+retention/GC и user-visible run inspection остаются обязательным остатком
+до usable и берутся батчами по [WORKFLOW](../WORKFLOW.md); приоритет — по
+сценариям [USABLE](../USABLE.md) и проблемам при использовании, не по claims.
 
 Schema v1 storage primitive не имел production consumers; v2 требует request fingerprint.
 Existing v1 DB отклоняется, без implicit migration/delete. Тесты нового production пути:
@@ -761,7 +764,7 @@ HTTP resume сверяет точный RunScope и текущую state/version
 и вызова native resume. Следующее approval переносит тот же binding; typed final result
 переходит в result_submitted исходного run до presentation. Это не terminal acceptance,
 полный durable execution context или restart recovery. Прочие entrypoints и capture
-остаются отдельными обязательными срезами.
+остаются в обязательном остатке до usable и берутся батчами по [WORKFLOW](../WORKFLOW.md).
 
 Auto root approval сохраняет исходную durable request identity ещё до admission и передаёт её
 из сохранённого checkpoint при confirm. HTTP decision request не заменяет identity исходного

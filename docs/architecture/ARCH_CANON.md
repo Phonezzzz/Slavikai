@@ -1,14 +1,16 @@
 # ARCH_CANON — runtime canon Ask/Plan/Act/Auto
 
 Этот документ задаёт обязательные runtime-инварианты и target design в иерархии
-`docs/SOURCE_OF_TRUTH.md`. Точный статус каждого claim находится только в
-`docs/runtime_contract_claims.json`. `docs/architecture/Architecture.md` описывает текущее
+`docs/SOURCE_OF_TRUTH.md`. `docs/runtime_contract_claims.json` заморожен как
+архив доказательств; статус и финиш определяются фактическим кодом и
+сценариями `docs/USABLE.md`. `docs/architecture/Architecture.md` описывает текущее
 фактическое устройство и обязано называть legacy-пути legacy, а не целевым поведением.
 
 ## 0) Статус канона
 
-- **Status registry**: `docs/runtime_contract_claims.json`; `partial` и `target` нельзя
-  интерпретировать как shipped guarantee.
+- **Status**: фактический код и сценарии `docs/USABLE.md`;
+  `docs/runtime_contract_claims.json` — замороженный архив доказательств.
+  `partial` и `target` нельзя интерпретировать как shipped guarantee.
 - **Target runtime**: строгие Ask / Plan / Act и Auto FSM, описанные ниже.
 - **Implemented baseline**: tool-calling типы, `AgentToolLoop`, read-only chat tool-loop
   integration, explicit `PlanStep.tool_args`, debug-only command lane, единый chat send

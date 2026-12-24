@@ -25,7 +25,7 @@
 | Communication delivery → semantic Communication + channel authorization | Stable artifact ID, audience, replay/correction cursor | Повторная доставка не создаёт новый final или task transition |
 | Recovery protocol → owner-local canonical state + Lifecycle + Tool Execution + Policy | State/history, lease/epoch, pending effect, current grant | Restart не должен повторять неизвестный side effect и оживлять stale approval |
 | Concurrent owners/clients → authoritative revision/epoch checks | Expected state version, ownership/cancellation epoch и durable transition history | Поздний result или replay не может перезаписать новый task/approval/artifact факт |
-| Schema/contract evolution → owner + Source of Truth/claims | Versioned canonical state, explicit migration/read compatibility и rollback evidence | Legacy projection/adapter не объявляется новым Target; изменение claim требует executable proof |
+| Schema/contract evolution → owner + Source of Truth | Versioned canonical state, explicit migration/read compatibility и rollback evidence | Legacy projection/adapter не объявляется новым Target; статус доказывается фактическим кодом и сценариями [USABLE](../../USABLE.md), а не замороженным архивом claims |
 | Deployment/Operations → Identity/Policy + Configuration + owner health | Auth lane, secret injection, process/engine readiness, rollback plan | Успешный boot не заменяет проверку capability/entitlement/effect safety |
 
 Сквозная dependency для всех строк: **canonical persistence → recovery →
@@ -44,8 +44,10 @@ facts; общий transport не получает authority ([ADR-0006](../decis
 2. До section 4 contract/runtime: согласовать terminal mapping, authoritative
    acceptance, action-effect identity и recovery. Нельзя переносить snapshot
    `6040640` как готовый contract.
-3. До каждого runtime PR: выбрать один проверяемый срез, сверить claims registry
-   и реальный execution path, выполнить проверки соответствующего раздела.
+3. Работа — батчами по [WORKFLOW](../../WORKFLOW.md): одна ветка — одна
+   возможность; перед merge сверить реальный execution path и выполнить
+   проверки уровня риска батча. Финиш — сценарии [USABLE](../../USABLE.md),
+   а не claims registry: он заморожен как архив доказательств.
 
 Порядок 20 разделов в [рабочем плане](../roadmap/master-roadmap.md) остаётся
 зависимым от этих gates; этот граф не объявляет ни один раздел реализованным.

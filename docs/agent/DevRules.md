@@ -60,8 +60,9 @@
 - Request/session/runtime/Memory/vector/approval state должен сохранять principal ownership
   через весь execution path.
 - Browser Access identity нельзя смешивать с Bearer auth для `/v1` automation.
-- Пока claim отмечен `partial` или `target` в `docs/runtime_contract_claims.json`, нельзя
-  документировать его как shipped security guarantee.
+- Нельзя документировать security guarantee как shipped без фактического
+  кода и проверки; замороженный `docs/runtime_contract_claims.json` статус
+  не задаёт (см. §12).
 - Compatibility и migration layers не добавляются «на всякий случай». Перенос существующих
   данных к owner требует отдельного explicit design и mechanism tests.
 
@@ -73,7 +74,9 @@
 - Конвенция проекта: если инструмент возвращает человекочитаемый текст, кладите его в `data["output"]`.
 
 - Outcome и целевой canonical capture определены в
-  `docs/architecture/TOOL_EXECUTION_RESULT_CONTRACT.md`; текущий статус — в registry claims.
+  `docs/architecture/TOOL_EXECUTION_RESULT_CONTRACT.md`; текущий статус —
+  по фактическому коду и сценариям `docs/USABLE.md`, не по замороженному
+  registry claims.
 
 ## 4) Sandbox restrictions (обязательные)
 
