@@ -45,23 +45,25 @@ interface ArtifactsSidebarProps {
 const defaultArtifacts: Artifact[] = [];
 const defaultContentItems: ContentItem[] = [];
 
+// Artifact types stay achromatic: the type label is plain zinc for
+// every kind, no rainbow coding.
 const typeColorMap: Record<string, string> = {
-  MD: "text-blue-400",
-  PY: "text-yellow-400",
-  JS: "text-yellow-300",
-  TS: "text-blue-300",
-  JSON: "text-green-400",
-  TXT: "text-gray-400",
-  HTML: "text-orange-400",
-  CSS: "text-purple-400",
-  SH: "text-emerald-400",
+  MD: "text-zinc-400",
+  PY: "text-zinc-400",
+  JS: "text-zinc-400",
+  TS: "text-zinc-400",
+  JSON: "text-zinc-400",
+  TXT: "text-zinc-400",
+  HTML: "text-zinc-400",
+  CSS: "text-zinc-400",
+  SH: "text-zinc-400",
 };
 
 const categoryIconMap: Record<string, React.ReactNode> = {
-  Document: <FileText className="w-5 h-5 text-gray-400" />,
-  Code: <Code className="w-5 h-5 text-gray-400" />,
-  Config: <File className="w-5 h-5 text-gray-400" />,
-  Script: <Code className="w-5 h-5 text-gray-400" />,
+  Document: <FileText className="w-5 h-5 text-zinc-400" />,
+  Code: <Code className="w-5 h-5 text-zinc-400" />,
+  Config: <File className="w-5 h-5 text-zinc-400" />,
+  Script: <Code className="w-5 h-5 text-zinc-400" />,
 };
 
 export function ArtifactsSidebar({
@@ -79,23 +81,25 @@ export function ArtifactsSidebar({
 
   return (
     <div
-      className={`flex h-full w-full flex-col bg-zinc-950 ${className}`}
+      className={`flex h-full w-full flex-col bg-sidebar ${className}`}
     >
       {/* Header */}
       <div className="flex items-center justify-between px-5 py-4">
         <h3 className="text-zinc-200 text-[15px]">Artifacts</h3>
         <div className="flex items-center gap-3">
+          {artifacts.length > 0 ? (
           <button
             onClick={onDownloadAll}
-            className="flex items-center gap-1.5 text-[13px] text-zinc-400 hover:text-[#ccc] transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Download all
           </button>
+          ) : null}
           {onClose && (
             <button
               onClick={onClose}
-              className="text-zinc-500 hover:text-[#ccc] transition-colors cursor-pointer"
+              className="text-zinc-500 hover:text-zinc-200 transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -107,19 +111,19 @@ export function ArtifactsSidebar({
         <div className="p-4 space-y-2">
           {/* Artifacts List */}
           {artifacts.length === 0 ? (
-            <div className="rounded-xl bg-zinc-900 p-4 text-[13px] text-zinc-500">
+            <div className="px-1 py-2 text-[13px] text-zinc-500">
               Нет артефактов.
             </div>
           ) : (
             artifacts.map((artifact) => (
               <div
                 key={artifact.id}
-                className="group flex items-center gap-3 p-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 transition-all cursor-pointer"
+                className="group flex items-center gap-3 p-3 rounded-xl hover:bg-zinc-800/60 transition-colors cursor-pointer"
                 onMouseEnter={() => setHoveredArtifact(artifact.id)}
                 onMouseLeave={() => setHoveredArtifact(null)}
                 onClick={() => onArtifactClick?.(artifact)}
               >
-                <div className="flex items-center justify-center w-10 h-10 rounded-lg bg-zinc-800">
+                <div className="flex items-center justify-center w-10 h-10 rounded-lg bg-zinc-800/60">
                   {categoryIconMap[artifact.category]}
                 </div>
                 <div className="flex-1 min-w-0">
@@ -132,7 +136,7 @@ export function ArtifactsSidebar({
                     </span>
                     <span className="text-[12px] text-zinc-500">-</span>
                     <span
-                      className={`text-[12px] ${typeColorMap[artifact.type] || "text-gray-400"}`}
+                      className={`text-[12px] ${typeColorMap[artifact.type] || "text-zinc-400"}`}
                     >
                       {artifact.type}
                     </span>
@@ -143,7 +147,7 @@ export function ArtifactsSidebar({
                     e.stopPropagation();
                     onDownloadArtifact?.(artifact.id);
                   }}
-                  className={`text-zinc-500 hover:text-[#ccc] transition-all ${
+                  className={`text-zinc-500 hover:text-zinc-200 transition-all ${
                     hoveredArtifact === artifact.id
                       ? "opacity-100"
                       : "opacity-0 group-hover:opacity-100"

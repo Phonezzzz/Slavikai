@@ -8,16 +8,17 @@
   display: grid;
   place-items: center;
   padding: 24px;
-  background: var(--color-bg, #0d0f12);
-  color: var(--color-text, #f4f5f7);
+  background: var(--background, #121212);
+  color: var(--foreground, #ECECEC);
+  font-family: var(--font-stack-sans);
 }
 
 .auth-card {
   width: min(100%, 380px);
   padding: 28px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid var(--border, #383838);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--sidebar, #191919);
 }
 
 .auth-card form {
@@ -29,15 +30,23 @@
 .auth-card button {
   min-height: 44px;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid var(--border, #383838);
   padding: 0 12px;
+  font: inherit;
+}
+
+.auth-card input {
+  background: var(--input-background, #191919);
+  color: var(--foreground, #ECECEC);
 }
 
 .auth-card button {
   cursor: pointer;
   font-weight: 700;
+  background: var(--primary, #ECECEC);
+  color: var(--primary-foreground, #121212);
 }
 
 .auth-error {
-  color: #ff7d7d;
+  color: var(--color-error, #E5534B);
 }

@@ -1,1 +1,14 @@
-/* Local placeholder to satisfy style imports in the migrated new UI. */
+/*
+ * Font stacks. No webfonts: the UI uses the platform sans so it stays
+ * compact and native on every OS. theme.css maps Tailwind's font-sans /
+ * font-mono utilities onto these stacks.
+ */
+:root {
+  --font-stack-sans: system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+  --font-stack-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Fira Code",
+    Menlo, Consolas, "Liberation Mono", monospace;
+
+  --messages-font-family: var(--font-stack-sans);
+  --messages-code-font-family: var(--font-stack-mono);
+}

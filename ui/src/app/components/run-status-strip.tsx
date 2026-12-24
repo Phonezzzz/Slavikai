@@ -38,10 +38,10 @@ export function RunStatusStrip({
   return (
     <section
       aria-label="Статус работы"
-      className="my-4 rounded-xl border border-zinc-700 bg-zinc-900 p-4 text-sm text-zinc-200"
+      className="my-2 py-1 text-sm text-zinc-200"
     >
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="font-semibold">Работа агента</h2>
+        <h2 className="text-[13px] font-medium text-zinc-300">Работа агента</h2>
         <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
         {status.updatedAtLabel ? (
           <span className="text-xs text-zinc-500">{status.updatedAtLabel}</span>

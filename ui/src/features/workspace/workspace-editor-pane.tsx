@@ -129,7 +129,7 @@ export function WorkspaceEditorPane({
       <div className="flex-1 min-h-0 bg-zinc-950">
         {activeTab ? (
           <Editor
-            theme="vs-dark"
+            theme="slavikai-achromatic"
             language={monacoLanguageFromPath(activeTab.path)}
             value={activeTab.content}
             onChange={(value) => onEditorChange(value ?? '')}

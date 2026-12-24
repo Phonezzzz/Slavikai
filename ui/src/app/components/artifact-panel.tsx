@@ -49,7 +49,9 @@ export function ArtifactPanel({
     }
   }, [artifacts, selectedArtifact]);
 
-  if (!isOpen) return null;
+  // An empty artifacts panel is never shown, even if the caller
+  // left it open while the last artifact disappeared.
+  if (!isOpen || artifacts.length === 0) return null;
 
   const handleArtifactClick = (artifact: Artifact) => {
     setSelectedArtifact(artifact);
@@ -70,7 +72,7 @@ export function ArtifactPanel({
   if (view === "viewer" && selectedArtifact) {
     return (
       <div
-        className={`h-full min-h-0 w-[40vw] min-w-[360px] max-w-[720px] flex-shrink-0 border-l border-zinc-800 bg-zinc-950 max-md:w-[88vw] max-md:min-w-0 ${className}`}
+        className={`h-full min-h-0 w-[40vw] min-w-[360px] max-w-[720px] flex-shrink-0 border-l border-zinc-800 bg-sidebar max-md:w-[88vw] max-md:min-w-0 ${className}`}
       >
         <DocumentViewer
           title={selectedArtifact.name}
@@ -89,7 +91,7 @@ export function ArtifactPanel({
 
   return (
     <div
-      className={`h-full min-h-0 w-[20vw] min-w-[280px] max-w-[420px] flex-shrink-0 border-l border-zinc-800 bg-zinc-950 max-md:w-[88vw] max-md:min-w-0 ${className}`}
+      className={`h-full min-h-0 w-[20vw] min-w-[280px] max-w-[420px] flex-shrink-0 border-l border-zinc-800 bg-sidebar max-md:w-[88vw] max-md:min-w-0 ${className}`}
     >
       <ArtifactsSidebar
         artifacts={artifacts}

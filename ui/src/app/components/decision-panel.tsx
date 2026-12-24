@@ -123,8 +123,8 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
   };
 
   return (
-    <div className="border-t border-zinc-800 bg-zinc-900 px-4 py-3">
-      <div className="mx-auto max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-3">
+    <div className="px-4 py-2">
+      <div className="mx-auto w-full max-w-3xl rounded-2xl border border-zinc-800 bg-zinc-900 px-4 py-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-zinc-200">
@@ -162,7 +162,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
           <button
             type="button"
             onClick={() => setDetailsOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-xs text-zinc-500 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-300"
             title="Show details"
             aria-label="Show details"
           >
@@ -172,7 +172,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
         </div>
 
         {detailsOpen ? (
-          <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-900 p-3">
+          <div className="mt-3 rounded-xl bg-zinc-950/60 p-3">
             <pre className="overflow-auto text-[11px] leading-relaxed text-zinc-300">
               {JSON.stringify(decision.proposed_action ?? {}, null, 2)}
             </pre>
@@ -180,7 +180,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
         ) : null}
 
         {isMemorySave ? (
-          <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-900 p-3">
+          <div className="mt-3 rounded-xl bg-zinc-950/60 p-3">
             <div className="text-xs font-medium text-zinc-300">Будет сохранено</div>
             <p className="mt-1 whitespace-pre-wrap text-sm text-zinc-200">
               {proposedMemoryText}
@@ -201,7 +201,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
               value={editValue}
               onChange={(event) => setEditValue(event.target.value)}
               rows={isMemorySave ? 4 : 6}
-              className={`w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-300 outline-none focus:border-zinc-700 ${isMemorySave ? 'text-sm' : 'font-mono text-[12px]'}`}
+              className={`w-full rounded-xl border-0 bg-zinc-950/60 px-3 py-2 text-zinc-200 outline-none ring-1 ring-zinc-800 focus:ring-zinc-700 ${isMemorySave ? 'text-sm' : 'font-mono text-[12px]'}`}
               disabled={busy}
             />
             {editError ? <p className="text-xs text-rose-300">{editError}</p> : null}
@@ -211,7 +211,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
         {error ? <p className="mt-3 text-xs text-rose-300">{error}</p> : null}
 
         {!isExpired && !isUnreadable && !isExecuting && !optionsUnreadable ? (
-        <div className="mt-3 flex items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           {decision.options.map((option) => {
             const action = option.action;
             const isEditAction = action === 'edit_and_approve'
@@ -222,8 +222,8 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
               || action === 'approve_session'
               || action === 'always_allow'
               || action === 'confirm'
-                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                : 'border border-zinc-700 text-zinc-300 hover:bg-zinc-800';
+                ? 'bg-zinc-100 text-zinc-900 hover:bg-white'
+                : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700';
             const icon = action === 'reject' || action === 'abort'
               ? <X className="h-3.5 w-3.5" />
               : isEditAction
@@ -247,7 +247,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
                 type="button"
                 onClick={onClick}
                 disabled={busy}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 ${baseClass}`}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${baseClass}`}
                 title={option.title}
                 aria-label={option.title}
               >

@@ -18,7 +18,7 @@ export function DecisionBlock({
   onRespond,
 }: DecisionBlockProps) {
   return (
-    <div className="message-decision-block">
+    <div className="message-decision-block w-full">
       <DecisionPanel
         decision={decision}
         busy={busy}

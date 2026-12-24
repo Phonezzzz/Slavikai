@@ -1,3 +1,5 @@
+import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -74,3 +76,67 @@ def test_concurrent_writers_preserve_principal_isolation(tmp_path: Path) -> None
             for p in ["a", "b"]
         ]
         assert [f.result().value.system_prompt for f in futures] == ["a", "b"]
+
+
+def test_appearance_theme_and_user_message_color(tmp_path: Path) -> None:
+    store = PreferencesStore(tmp_path / "preferences.db")
+    first = store.get("owner")
+    assert first.value.theme == "default"
+    assert first.value.user_message_color == "graphite"
+    updated = store.update(
+        "owner",
+        expected_etag=first.etag,
+        payload={"appearance": {"theme": "warm", "user_message_color": "burgundy"}},
+    )
+    assert updated.value.theme == "warm"
+    assert updated.value.user_message_color == "burgundy"
+    assert updated.value.to_dict()["appearance"] == {
+        "theme": "warm",
+        "user_message_color": "burgundy",
+    }
+    # A partial appearance patch keeps the other field.
+    recolored = store.update(
+        "owner",
+        expected_etag=updated.etag,
+        payload={"appearance": {"user_message_color": "olive"}},
+    )
+    assert recolored.value.theme == "warm"
+    assert recolored.value.user_message_color == "olive"
+    for payload in (
+        {"appearance": {"theme": "sepia"}},
+        {"appearance": {"user_message_color": "#3A2A20"}},
+        {"appearance": {"user_message_color": "blue"}},
+    ):
+        with pytest.raises(ValueError):
+            store.update("owner", expected_etag=recolored.etag, payload=payload)
+    assert store.get("owner") == recolored
+
+
+def test_legacy_payload_without_user_message_color_is_readable(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    legacy = Preferences(theme="oled").to_dict()
+    del legacy["appearance"]["user_message_color"]  # type: ignore[index]
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO preferences VALUES (?, ?, ?)",
+            ("owner", 3, json.dumps(legacy)),
+        )
+    restored = store.get("owner")
+    assert restored.revision == 3
+    assert restored.value.theme == "oled"
+    assert restored.value.user_message_color == "graphite"
+    # The next update rewrites the row in canonical form.
+    updated = store.update(
+        "owner",
+        expected_etag=restored.etag,
+        payload={"appearance": {"user_message_color": "brown"}},
+    )
+    assert store.get("owner") == updated
+    with sqlite3.connect(path) as conn:
+        stored = json.loads(
+            conn.execute("SELECT payload FROM preferences WHERE principal_id = 'owner'").fetchone()[
+                0
+            ]
+        )
+    assert stored == updated.value.to_dict()

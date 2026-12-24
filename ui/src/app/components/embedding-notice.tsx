@@ -108,12 +108,12 @@ export function EmbeddingNotice() {
     || (snapshot && (snapshot.provider !== 'local' || (snapshot.state === 'ready' && snapshot.runtimeReady)))) return null;
 
   return (
-    <aside aria-label={t("Semantic search availability")} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1 text-xs text-zinc-400">
+    <aside aria-label={t("Semantic search availability")} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 text-[11px] leading-4 text-zinc-500">
       {snapshot?.state === 'package_missing' && !error ? (
         <div className="flex flex-wrap items-baseline gap-2">
           <span role="status">{t('Semantic search is off. Chat remains available.')}</span>
           <details>
-            <summary className="cursor-pointer text-zinc-200">{t('Why?')}</summary>
+            <summary className="cursor-pointer text-zinc-300 transition-colors hover:text-zinc-100">{t('Why?')}</summary>
             <p className="max-w-prose py-2 leading-5">
               {language === 'ru' ? 'На сервере нет библиотеки поиска.' : 'The local embeddings library is missing.'}{' '}
               {t('The server administrator can install the local embeddings dependencies with')}{' '}
@@ -138,13 +138,13 @@ export function EmbeddingNotice() {
       <div className="flex flex-wrap items-center gap-2">
         {snapshot && ((snapshot.canDownload && ['missing', 'error'].includes(snapshot.state))
           || (snapshot.state === 'ready' && snapshot.canActivate)) ? (
-          <button type="button" className="rounded-md bg-zinc-100 px-3 py-1.5 text-zinc-950 hover:bg-white disabled:opacity-40" disabled={busy} onClick={() => { void download(); }}>
+          <button type="button" className="rounded-full bg-zinc-800 px-2.5 py-1 text-zinc-100 transition-colors hover:bg-zinc-700 disabled:opacity-40" disabled={busy} onClick={() => { void download(); }}>
             {busy ? t("Starting model setup…") : snapshot.state === 'ready'
               ? t("Activate local model") : snapshot.state === 'error' ? t("Retry model setup") : t("Download model to server")}
           </button>
         ) : null}
-        <button type="button" className="rounded-lg px-2 py-1.5 hover:bg-zinc-800 disabled:opacity-40" disabled={busy} onClick={() => setRevision((value) => value + 1)}>{t("Recheck semantic search")}</button>
-        <button type="button" className="px-2 py-1.5 text-zinc-400 hover:text-zinc-200" onClick={() => setDismissed(true)}>{t("Dismiss notice")}</button>
+        <button type="button" className="rounded-full px-2 py-1 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40" disabled={busy} onClick={() => setRevision((value) => value + 1)}>{t("Recheck semantic search")}</button>
+        <button type="button" className="rounded-full px-2 py-1 text-zinc-500 transition-colors hover:text-zinc-300" onClick={() => setDismissed(true)}>{t("Dismiss notice")}</button>
       </div>
     </aside>
   );

@@ -1,118 +1,458 @@
 @custom-variant dark (&:is(.dark *));
 
+/*
+ * SlavikAI achromatic theme.
+ *
+ * Strictly neutral base: every surface/text/border/accent token is a pure
+ * gray (R = G = B). No blue, teal or violet undertone anywhere, including
+ * links, focus rings, selection, gradients and shadows. The only chromatic
+ * colors are functional (error / warning / success) and they lean warm:
+ * success is a warm olive green (G > R > B), never emerald/teal.
+ *
+ * The component layer is built on Tailwind zinc-* utilities, so the zinc
+ * scale itself is redefined below in @theme; gray/neutral and every cold
+ * scale (slate, blue, sky, cyan, teal, indigo, violet, purple, fuchsia)
+ * are remapped onto the same neutral values, and the functional scales
+ * (emerald/green/lime, red/rose/pink, amber/yellow/orange) onto warm
+ * equivalents. Tailwind v4 utilities resolve through var(--color-*), so
+ * the oled/warm variants only override those variables on the
+ * [data-ui-theme] root and the whole subtree follows.
+ */
+
 :root {
   color-scheme: dark;
   --font-size: 16px;
-  --background: #090b0f;
-  --foreground: oklch(0.92 0 0);
-  --card: #12151b;
-  --card-foreground: oklch(0.92 0 0);
-  --popover: #12151b;
-  --popover-foreground: oklch(0.92 0 0);
-  --primary: #e4e4e7;
-  --primary-foreground: #090b0f;
-  --secondary: #20242d;
-  --secondary-foreground: #e4e4e7;
-  --muted: #1a1e27;
-  --muted-foreground: #a1a1aa;
-  --accent: #252a35;
-  --accent-foreground: #e4e4e7;
-  --destructive: #d4183d;
-  --destructive-foreground: #ffffff;
-  --border: rgba(228, 228, 231, 0.12);
-  --input: transparent;
-  --input-background: #12151b;
-  --switch-background: #3f3f46;
+
+  /* Neutral palette (Owner reference values). */
+  --background: #121212;
+  --foreground: #ECECEC;
+  --card: #242424;
+  --card-foreground: #ECECEC;
+  --popover: #242424;
+  --popover-foreground: #ECECEC;
+  --primary: #ECECEC;
+  --primary-foreground: #121212;
+  --secondary: #303030;
+  --secondary-foreground: #ECECEC;
+  --muted: #191919;
+  --muted-foreground: #A0A0A0;
+  --accent: #303030;
+  --accent-foreground: #ECECEC;
+  --destructive: #C94F42;
+  --destructive-foreground: #F5F5F5;
+  --border: #383838;
+  --border-subtle: #2A2A2A;
+  --input: #383838;
+  --input-background: #191919;
+  --switch-background: #383838;
+  --ring: #A0A0A0;
+
+  /* Functional colors only; all warm-leaning. */
+  --color-error: #E5534B;
+  --color-warning: #D9A441;
+  --color-success: #8FAE5D;
+
+  /* Chart series: gray ramp, distinguished by lightness only. */
+  --chart-1: #DEDEDE;
+  --chart-2: #A0A0A0;
+  --chart-3: #7A7A7A;
+  --chart-4: #C8C8C8;
+  --chart-5: #5A5A5A;
+
+  --radius: 0.75rem;
+
+  --sidebar: #191919;
+  --sidebar-foreground: #ECECEC;
+  --sidebar-primary: #ECECEC;
+  --sidebar-primary-foreground: #121212;
+  --sidebar-accent: #303030;
+  --sidebar-accent-foreground: #ECECEC;
+  --sidebar-border: #383838;
+  --sidebar-ring: #A0A0A0;
+
+  /* Message surface tokens (consumed by messages.css). */
+  --user-message-bg: #303030;
+  --code-bg: #1A1A1A;
+  --inline-code-bg: #242424;
+  --panel-bg: #1C1C1C;
+  --selection-bg: #383838;
+  --selection-fg: #ECECEC;
+
   --font-weight-medium: 500;
   --font-weight-normal: 400;
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --radius: 0.625rem;
-  --sidebar: #12151b;
-  --sidebar-foreground: oklch(0.92 0 0);
-  --sidebar-primary: #e4e4e7;
-  --sidebar-primary-foreground: #090b0f;
-  --sidebar-accent: #20242d;
-  --sidebar-accent-foreground: oklch(0.92 0 0);
-  --sidebar-border: #2b313d;
-  --sidebar-ring: oklch(0.708 0 0);
-  --messages-font-family: "Segoe UI", "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont,
-    "Helvetica Neue", sans-serif;
-  --messages-code-font-family: "JetBrains Mono", "Fira Code", "SFMono-Regular", Menlo, Monaco,
-    Consolas, "Liberation Mono", monospace;
   --messages-chat-line-height: 1.6;
   --messages-workspace-line-height: 1.45;
 }
 
-.dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.145 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.145 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.985 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.396 0.141 25.723);
-  --destructive-foreground: oklch(0.637 0.237 25.331);
-  --border: oklch(0.269 0 0);
-  --input: oklch(0.269 0 0);
-  --ring: oklch(0.439 0 0);
-  --font-weight-medium: 500;
-  --font-weight-normal: 400;
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(0.269 0 0);
-  --sidebar-ring: oklch(0.439 0 0);
-}
-
+/* OLED: true black base, same neutral text ramp. */
 [data-ui-theme="oled"] {
   --background: #000000;
-  --card: #050505;
-  --popover: #050505;
-  --muted: #101010;
-  --accent: #171717;
-  --border: rgba(228, 228, 231, 0.10);
-  --input-background: #111113;
+  --card: #101010;
+  --popover: #101010;
+  --secondary: #1A1A1A;
+  --muted: #050505;
+  --accent: #1A1A1A;
+  --border: #262626;
+  --border-subtle: #1F1F1F;
+  --input: #262626;
+  --input-background: #0A0A0A;
+  --switch-background: #262626;
   --sidebar: #000000;
-  --sidebar-accent: #111111;
-  --sidebar-border: #181818;
+  --sidebar-accent: #1A1A1A;
+  --sidebar-border: #262626;
+  --user-message-bg: #1A1A1A;
+  --code-bg: #0A0A0A;
+  --inline-code-bg: #1A1A1A;
+  --panel-bg: #0D0D0D;
+  --selection-bg: #303030;
   background-color: #000000;
+  --color-zinc-50: #F5F5F5;
+  --color-zinc-100: #ECECEC;
+  --color-zinc-200: #DEDEDE;
+  --color-zinc-300: #C8C8C8;
+  --color-zinc-400: #A0A0A0;
+  --color-zinc-500: #7A7A7A;
+  --color-zinc-600: #262626;
+  --color-zinc-700: #1A1A1A;
+  --color-zinc-800: #101010;
+  --color-zinc-900: #050505;
+  --color-zinc-950: #000000;
 }
 
-[data-ui-theme="oled"] .bg-zinc-950,
-[data-ui-theme="oled"] .bg-black {
-  background-color: #000000;
+/* Warm: brown-graphite dark surfaces, R >= G >= B throughout. */
+[data-ui-theme="warm"] {
+  --background: #161310;
+  --foreground: #EFE9E1;
+  --card: #2A251F;
+  --card-foreground: #EFE9E1;
+  --popover: #2A251F;
+  --popover-foreground: #EFE9E1;
+  --primary: #EFE9E1;
+  --primary-foreground: #161310;
+  --secondary: #38312A;
+  --secondary-foreground: #EFE9E1;
+  --muted: #1E1A16;
+  --muted-foreground: #A79B8C;
+  --accent: #38312A;
+  --accent-foreground: #EFE9E1;
+  --border: #453D34;
+  --border-subtle: #332B23;
+  --input: #453D34;
+  --input-background: #1E1A16;
+  --switch-background: #453D34;
+  --ring: #A79B8C;
+  --sidebar: #1E1A16;
+  --sidebar-foreground: #EFE9E1;
+  --sidebar-primary: #EFE9E1;
+  --sidebar-primary-foreground: #161310;
+  --sidebar-accent: #38312A;
+  --sidebar-accent-foreground: #EFE9E1;
+  --sidebar-border: #453D34;
+  --sidebar-ring: #A79B8C;
+  --user-message-bg: #38312A;
+  --code-bg: #211C17;
+  --inline-code-bg: #2A251F;
+  --panel-bg: #241E18;
+  --selection-bg: #453D34;
+  --selection-fg: #EFE9E1;
+  background-color: #161310;
+  --color-zinc-50: #F7F3EE;
+  --color-zinc-100: #EFE9E1;
+  --color-zinc-200: #E2D9CE;
+  --color-zinc-300: #C9BBA9;
+  --color-zinc-400: #A79B8C;
+  --color-zinc-500: #7D7264;
+  --color-zinc-600: #453D34;
+  --color-zinc-700: #38312A;
+  --color-zinc-800: #2A251F;
+  --color-zinc-900: #1E1A16;
+  --color-zinc-950: #161310;
 }
 
-[data-ui-theme="oled"] .bg-zinc-900 {
-  background-color: #0a0a0a;
-}
+@theme {
+  /* Neutral scale: zinc/gray/neutral plus every cold scale remapped. */
+  /* Neutral base scale (Owner palette). */
+  --color-zinc-50: #F5F5F5;
+  --color-zinc-100: #ECECEC;
+  --color-zinc-200: #DEDEDE;
+  --color-zinc-300: #C8C8C8;
+  --color-zinc-400: #A0A0A0;
+  --color-zinc-500: #7A7A7A;
+  --color-zinc-600: #383838;
+  --color-zinc-700: #303030;
+  --color-zinc-800: #242424;
+  --color-zinc-900: #191919;
+  --color-zinc-950: #121212;
 
-[data-ui-theme="oled"] .bg-zinc-800 {
-  background-color: #141414;
+  /* Functional scales, warm-leaning. Success green: G > R > B. */
+  --color-emerald-50: #F2F5EC;
+  --color-emerald-100: #E3EBD5;
+  --color-emerald-200: #C9D9B0;
+  --color-emerald-300: #A9C284;
+  --color-emerald-400: #8FAE5D;
+  --color-emerald-500: #74924A;
+  --color-emerald-600: #5B7539;
+  --color-emerald-700: #46592C;
+  --color-emerald-800: #334021;
+  --color-emerald-900: #232D17;
+  --color-emerald-950: #151D0E;
+
+  --color-red-50: #FBF0EE;
+  --color-red-100: #F6DDD9;
+  --color-red-200: #EEB8B1;
+  --color-red-300: #E58A7E;
+  --color-red-400: #DE6A5E;
+  --color-red-500: #C94F42;
+  --color-red-600: #A93E33;
+  --color-red-700: #863028;
+  --color-red-800: #5F231D;
+  --color-red-900: #3D1713;
+  --color-red-950: #260E0B;
+
+  --color-amber-50: #FBF4E4;
+  --color-amber-100: #F6E7C3;
+  --color-amber-200: #EFD08A;
+  --color-amber-300: #E4B85C;
+  --color-amber-400: #D9A441;
+  --color-amber-500: #C08A2D;
+  --color-amber-600: #9C6E22;
+  --color-amber-700: #78541B;
+  --color-amber-800: #543B14;
+  --color-amber-900: #37260E;
+  --color-amber-950: #221808;
+
+  /* Functional tokens as utilities (text-error, bg-success, ...). */
+  --color-error: #E5534B;
+  --color-warning: #D9A441;
+  --color-success: #8FAE5D;
 }
 
 @theme inline {
+  --font-sans: var(--font-stack-sans);
+  --font-mono: var(--font-stack-mono);
+
+  /*
+   * Every other Tailwind color scale is aliased onto the neutral or warm
+   * functional scales above. Inline aliases resolve var(--color-zinc-*)
+   * on the element itself, so oled/warm overrides of the zinc scale carry
+   * these along, and no cold hue can leak back through a stray utility.
+   */
+  --color-gray-50: var(--color-zinc-50);
+  --color-gray-100: var(--color-zinc-100);
+  --color-gray-200: var(--color-zinc-200);
+  --color-gray-300: var(--color-zinc-300);
+  --color-gray-400: var(--color-zinc-400);
+  --color-gray-500: var(--color-zinc-500);
+  --color-gray-600: var(--color-zinc-600);
+  --color-gray-700: var(--color-zinc-700);
+  --color-gray-800: var(--color-zinc-800);
+  --color-gray-900: var(--color-zinc-900);
+  --color-gray-950: var(--color-zinc-950);
+
+  --color-neutral-50: var(--color-zinc-50);
+  --color-neutral-100: var(--color-zinc-100);
+  --color-neutral-200: var(--color-zinc-200);
+  --color-neutral-300: var(--color-zinc-300);
+  --color-neutral-400: var(--color-zinc-400);
+  --color-neutral-500: var(--color-zinc-500);
+  --color-neutral-600: var(--color-zinc-600);
+  --color-neutral-700: var(--color-zinc-700);
+  --color-neutral-800: var(--color-zinc-800);
+  --color-neutral-900: var(--color-zinc-900);
+  --color-neutral-950: var(--color-zinc-950);
+
+  --color-stone-50: var(--color-zinc-50);
+  --color-stone-100: var(--color-zinc-100);
+  --color-stone-200: var(--color-zinc-200);
+  --color-stone-300: var(--color-zinc-300);
+  --color-stone-400: var(--color-zinc-400);
+  --color-stone-500: var(--color-zinc-500);
+  --color-stone-600: var(--color-zinc-600);
+  --color-stone-700: var(--color-zinc-700);
+  --color-stone-800: var(--color-zinc-800);
+  --color-stone-900: var(--color-zinc-900);
+  --color-stone-950: var(--color-zinc-950);
+
+  --color-slate-50: var(--color-zinc-50);
+  --color-slate-100: var(--color-zinc-100);
+  --color-slate-200: var(--color-zinc-200);
+  --color-slate-300: var(--color-zinc-300);
+  --color-slate-400: var(--color-zinc-400);
+  --color-slate-500: var(--color-zinc-500);
+  --color-slate-600: var(--color-zinc-600);
+  --color-slate-700: var(--color-zinc-700);
+  --color-slate-800: var(--color-zinc-800);
+  --color-slate-900: var(--color-zinc-900);
+  --color-slate-950: var(--color-zinc-950);
+
+  --color-blue-50: var(--color-zinc-50);
+  --color-blue-100: var(--color-zinc-100);
+  --color-blue-200: var(--color-zinc-200);
+  --color-blue-300: var(--color-zinc-300);
+  --color-blue-400: var(--color-zinc-400);
+  --color-blue-500: var(--color-zinc-500);
+  --color-blue-600: var(--color-zinc-600);
+  --color-blue-700: var(--color-zinc-700);
+  --color-blue-800: var(--color-zinc-800);
+  --color-blue-900: var(--color-zinc-900);
+  --color-blue-950: var(--color-zinc-950);
+
+  --color-sky-50: var(--color-zinc-50);
+  --color-sky-100: var(--color-zinc-100);
+  --color-sky-200: var(--color-zinc-200);
+  --color-sky-300: var(--color-zinc-300);
+  --color-sky-400: var(--color-zinc-400);
+  --color-sky-500: var(--color-zinc-500);
+  --color-sky-600: var(--color-zinc-600);
+  --color-sky-700: var(--color-zinc-700);
+  --color-sky-800: var(--color-zinc-800);
+  --color-sky-900: var(--color-zinc-900);
+  --color-sky-950: var(--color-zinc-950);
+
+  --color-cyan-50: var(--color-zinc-50);
+  --color-cyan-100: var(--color-zinc-100);
+  --color-cyan-200: var(--color-zinc-200);
+  --color-cyan-300: var(--color-zinc-300);
+  --color-cyan-400: var(--color-zinc-400);
+  --color-cyan-500: var(--color-zinc-500);
+  --color-cyan-600: var(--color-zinc-600);
+  --color-cyan-700: var(--color-zinc-700);
+  --color-cyan-800: var(--color-zinc-800);
+  --color-cyan-900: var(--color-zinc-900);
+  --color-cyan-950: var(--color-zinc-950);
+
+  --color-teal-50: var(--color-zinc-50);
+  --color-teal-100: var(--color-zinc-100);
+  --color-teal-200: var(--color-zinc-200);
+  --color-teal-300: var(--color-zinc-300);
+  --color-teal-400: var(--color-zinc-400);
+  --color-teal-500: var(--color-zinc-500);
+  --color-teal-600: var(--color-zinc-600);
+  --color-teal-700: var(--color-zinc-700);
+  --color-teal-800: var(--color-zinc-800);
+  --color-teal-900: var(--color-zinc-900);
+  --color-teal-950: var(--color-zinc-950);
+
+  --color-indigo-50: var(--color-zinc-50);
+  --color-indigo-100: var(--color-zinc-100);
+  --color-indigo-200: var(--color-zinc-200);
+  --color-indigo-300: var(--color-zinc-300);
+  --color-indigo-400: var(--color-zinc-400);
+  --color-indigo-500: var(--color-zinc-500);
+  --color-indigo-600: var(--color-zinc-600);
+  --color-indigo-700: var(--color-zinc-700);
+  --color-indigo-800: var(--color-zinc-800);
+  --color-indigo-900: var(--color-zinc-900);
+  --color-indigo-950: var(--color-zinc-950);
+
+  --color-violet-50: var(--color-zinc-50);
+  --color-violet-100: var(--color-zinc-100);
+  --color-violet-200: var(--color-zinc-200);
+  --color-violet-300: var(--color-zinc-300);
+  --color-violet-400: var(--color-zinc-400);
+  --color-violet-500: var(--color-zinc-500);
+  --color-violet-600: var(--color-zinc-600);
+  --color-violet-700: var(--color-zinc-700);
+  --color-violet-800: var(--color-zinc-800);
+  --color-violet-900: var(--color-zinc-900);
+  --color-violet-950: var(--color-zinc-950);
+
+  --color-purple-50: var(--color-zinc-50);
+  --color-purple-100: var(--color-zinc-100);
+  --color-purple-200: var(--color-zinc-200);
+  --color-purple-300: var(--color-zinc-300);
+  --color-purple-400: var(--color-zinc-400);
+  --color-purple-500: var(--color-zinc-500);
+  --color-purple-600: var(--color-zinc-600);
+  --color-purple-700: var(--color-zinc-700);
+  --color-purple-800: var(--color-zinc-800);
+  --color-purple-900: var(--color-zinc-900);
+  --color-purple-950: var(--color-zinc-950);
+
+  --color-fuchsia-50: var(--color-zinc-50);
+  --color-fuchsia-100: var(--color-zinc-100);
+  --color-fuchsia-200: var(--color-zinc-200);
+  --color-fuchsia-300: var(--color-zinc-300);
+  --color-fuchsia-400: var(--color-zinc-400);
+  --color-fuchsia-500: var(--color-zinc-500);
+  --color-fuchsia-600: var(--color-zinc-600);
+  --color-fuchsia-700: var(--color-zinc-700);
+  --color-fuchsia-800: var(--color-zinc-800);
+  --color-fuchsia-900: var(--color-zinc-900);
+  --color-fuchsia-950: var(--color-zinc-950);
+
+  --color-green-50: var(--color-emerald-50);
+  --color-green-100: var(--color-emerald-100);
+  --color-green-200: var(--color-emerald-200);
+  --color-green-300: var(--color-emerald-300);
+  --color-green-400: var(--color-emerald-400);
+  --color-green-500: var(--color-emerald-500);
+  --color-green-600: var(--color-emerald-600);
+  --color-green-700: var(--color-emerald-700);
+  --color-green-800: var(--color-emerald-800);
+  --color-green-900: var(--color-emerald-900);
+  --color-green-950: var(--color-emerald-950);
+
+  --color-lime-50: var(--color-emerald-50);
+  --color-lime-100: var(--color-emerald-100);
+  --color-lime-200: var(--color-emerald-200);
+  --color-lime-300: var(--color-emerald-300);
+  --color-lime-400: var(--color-emerald-400);
+  --color-lime-500: var(--color-emerald-500);
+  --color-lime-600: var(--color-emerald-600);
+  --color-lime-700: var(--color-emerald-700);
+  --color-lime-800: var(--color-emerald-800);
+  --color-lime-900: var(--color-emerald-900);
+  --color-lime-950: var(--color-emerald-950);
+
+  --color-rose-50: var(--color-red-50);
+  --color-rose-100: var(--color-red-100);
+  --color-rose-200: var(--color-red-200);
+  --color-rose-300: var(--color-red-300);
+  --color-rose-400: var(--color-red-400);
+  --color-rose-500: var(--color-red-500);
+  --color-rose-600: var(--color-red-600);
+  --color-rose-700: var(--color-red-700);
+  --color-rose-800: var(--color-red-800);
+  --color-rose-900: var(--color-red-900);
+  --color-rose-950: var(--color-red-950);
+
+  --color-pink-50: var(--color-red-50);
+  --color-pink-100: var(--color-red-100);
+  --color-pink-200: var(--color-red-200);
+  --color-pink-300: var(--color-red-300);
+  --color-pink-400: var(--color-red-400);
+  --color-pink-500: var(--color-red-500);
+  --color-pink-600: var(--color-red-600);
+  --color-pink-700: var(--color-red-700);
+  --color-pink-800: var(--color-red-800);
+  --color-pink-900: var(--color-red-900);
+  --color-pink-950: var(--color-red-950);
+
+  --color-yellow-50: var(--color-amber-50);
+  --color-yellow-100: var(--color-amber-100);
+  --color-yellow-200: var(--color-amber-200);
+  --color-yellow-300: var(--color-amber-300);
+  --color-yellow-400: var(--color-amber-400);
+  --color-yellow-500: var(--color-amber-500);
+  --color-yellow-600: var(--color-amber-600);
+  --color-yellow-700: var(--color-amber-700);
+  --color-yellow-800: var(--color-amber-800);
+  --color-yellow-900: var(--color-amber-900);
+  --color-yellow-950: var(--color-amber-950);
+
+  --color-orange-50: var(--color-amber-50);
+  --color-orange-100: var(--color-amber-100);
+  --color-orange-200: var(--color-amber-200);
+  --color-orange-300: var(--color-amber-300);
+  --color-orange-400: var(--color-amber-400);
+  --color-orange-500: var(--color-amber-500);
+  --color-orange-600: var(--color-amber-600);
+  --color-orange-700: var(--color-amber-700);
+  --color-orange-800: var(--color-amber-800);
+  --color-orange-900: var(--color-amber-900);
+  --color-orange-950: var(--color-amber-950);
+
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -158,65 +498,133 @@
     @apply border-border outline-ring/50;
   }
 
-  body {
-    @apply bg-background text-foreground;
-  }
-
-  /**
-  * Default typography styles for HTML elements (h1-h4, p, label, button, input).
-  * These are in @layer base, so Tailwind utility classes (like text-sm, text-lg) automatically override them.
-  */
-
   html {
     font-size: var(--font-size);
+    color-scheme: dark;
   }
 
+  body {
+    @apply bg-background text-foreground;
+    font-family: var(--font-stack-sans);
+    accent-color: var(--muted-foreground);
+    caret-color: var(--foreground);
+  }
+
+  ::selection {
+    background-color: var(--selection-bg);
+    color: var(--selection-fg);
+  }
+
+  /* Neutral, clearly visible keyboard focus. :where() keeps specificity
+     at zero so component focus utilities still win. */
+  :where(:focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  :where(a) {
+    color: var(--foreground);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    text-decoration-color: var(--muted-foreground);
+  }
+
+  :where(a:hover) {
+    text-decoration-color: var(--foreground);
+  }
+
+  /*
+   * Default typography for bare HTML elements. In @layer base, so Tailwind
+   * utilities (text-sm, text-lg, ...) override these.
+   */
   h1 {
     font-size: var(--text-2xl);
-    font-weight: var(--font-weight-medium);
-    line-height: 1.5;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
   }
 
   h2 {
     font-size: var(--text-xl);
-    font-weight: var(--font-weight-medium);
-    line-height: 1.5;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
   }
 
   h3 {
     font-size: var(--text-lg);
-    font-weight: var(--font-weight-medium);
-    line-height: 1.5;
+    font-weight: 600;
+    line-height: 1.4;
   }
 
   h4 {
     font-size: var(--text-base);
-    font-weight: var(--font-weight-medium);
-    line-height: 1.5;
+    font-weight: 600;
+    line-height: 1.45;
   }
 
   label {
-    font-size: var(--text-base);
+    font-size: var(--text-sm);
     font-weight: var(--font-weight-medium);
     line-height: 1.5;
   }
 
   button {
-    font-size: var(--text-base);
+    font-size: var(--text-sm);
     font-weight: var(--font-weight-medium);
     line-height: 1.5;
   }
 
-  input {
-    font-size: var(--text-base);
+  input,
+  textarea,
+  select {
+    font-size: var(--text-sm);
     font-weight: var(--font-weight-normal);
     line-height: 1.5;
+    caret-color: var(--foreground);
   }
 
   select,
   option {
-    background-color: #0f1115;
-    color: #e4e4e7;
+    background-color: var(--input-background);
+    color: var(--foreground);
+  }
+
+  /* Neutral scrollbars everywhere; data-scrollbar rules below refine. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(140, 140, 140, 0.45) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: rgba(140, 140, 140, 0.45);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(170, 170, 170, 0.65);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
 
@@ -274,7 +682,7 @@
 
   .composer-textarea {
     scrollbar-width: thin;
-    scrollbar-color: rgba(110, 110, 115, 0.55) rgba(20, 20, 24, 0.85);
+    scrollbar-color: rgba(110, 110, 110, 0.55) rgba(20, 20, 20, 0.85);
   }
 
   .composer-textarea::-webkit-scrollbar {
@@ -282,18 +690,18 @@
   }
 
   .composer-textarea::-webkit-scrollbar-track {
-    background: rgba(20, 20, 24, 0.85);
+    background: rgba(20, 20, 20, 0.85);
     border-radius: 999px;
   }
 
   .composer-textarea::-webkit-scrollbar-thumb {
-    background: rgba(110, 110, 115, 0.55);
+    background: rgba(110, 110, 110, 0.55);
     border-radius: 999px;
-    border: 2px solid rgba(20, 20, 24, 0.85);
+    border: 2px solid rgba(20, 20, 20, 0.85);
   }
 
   .composer-textarea::-webkit-scrollbar-thumb:hover {
-    background: rgba(145, 145, 150, 0.7);
+    background: rgba(145, 145, 145, 0.7);
   }
 
   @keyframes stt-mic-pulse {
@@ -317,7 +725,7 @@
     position: absolute;
     inset: -6px;
     border-radius: 9999px;
-    border: 1px solid rgba(251, 113, 133, 0.7);
+    border: 1px solid rgba(229, 83, 75, 0.7);
     animation: stt-mic-pulse 1.2s ease-out infinite;
     pointer-events: none;
   }

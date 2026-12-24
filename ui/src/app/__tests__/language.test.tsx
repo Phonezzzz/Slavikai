@@ -77,7 +77,7 @@ it('keeps Canvas composer banners, actions and placeholders consistent in EN and
       longPasteThresholdChars={1000}
     />,
   );
-  const textarea = screen.getByPlaceholderText('Type your message... (Shift+Enter for new line)');
+  const textarea = screen.getByPlaceholderText('Ask anything');
   fireEvent.paste(textarea, {
     clipboardData: {
       items: [],
@@ -87,13 +87,14 @@ it('keeps Canvas composer banners, actions and placeholders consistent in EN and
   expect(screen.getByText('Long pasted text was saved as a file.')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Send' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy();
-  expect(screen.getByText('YOU')).toBeTruthy();
+  expect(screen.queryByText('YOU')).toBeNull();
 
   act(() => { setLanguage('ru'); });
   expect(screen.getByText('Вставка длинного текста сохранена как файл.')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Отправить' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Копировать' })).toBeTruthy();
-  expect(screen.getByText('ВЫ')).toBeTruthy();
+  expect(screen.queryByText('ВЫ')).toBeNull();
+  expect(screen.getByPlaceholderText('Спросите что-нибудь')).toBeTruthy();
 
   rerender(
     <Canvas

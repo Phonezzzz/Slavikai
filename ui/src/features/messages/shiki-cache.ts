@@ -27,14 +27,14 @@ type LanguageKey =
   | 'html'
   | 'css';
 
-type ThemeKey = 'github-dark-dimmed' | 'one-dark-pro';
+type ThemeKey = 'slavikai-neutral';
 
 const FALLBACK_LANGUAGE = 'text';
-const FALLBACK_THEME: ThemeKey = 'github-dark-dimmed';
+const FALLBACK_THEME: ThemeKey = 'slavikai-neutral';
 
 const THEME_BY_CONTEXT: Record<MessageRenderContext, ThemeKey> = {
-  chat: 'github-dark-dimmed',
-  workspace: 'one-dark-pro',
+  chat: 'slavikai-neutral',
+  workspace: 'slavikai-neutral',
 };
 
 const ALLOWED_HIGHLIGHT_LANGS: readonly LanguageKey[] = [
@@ -52,7 +52,7 @@ const ALLOWED_HIGHLIGHT_LANGS: readonly LanguageKey[] = [
   'css',
 ] as const;
 
-const AVAILABLE_THEMES: readonly ThemeKey[] = ['github-dark-dimmed', 'one-dark-pro'] as const;
+const AVAILABLE_THEMES: readonly ThemeKey[] = ['slavikai-neutral'] as const;
 
 const ALLOWED_LANGUAGE_SET = new Set<string>([
   ...ALLOWED_HIGHLIGHT_LANGS,
@@ -89,11 +89,163 @@ const LANGUAGE_LOADERS: Record<LanguageKey, () => Promise<LanguageDefinition>> =
   css: () => import('@shikijs/langs/css').then((module) => module.default),
 };
 
+
+// Custom achromatic syntax theme: gray ramp for structure, warm amber for
+// keywords/constants and warm olive for strings. No blue, teal or violet
+// token colors anywhere; red appears only for diff deletions / invalid
+// code. Replaces the previous bundled themes, whose blue/violet
+// tokens broke the neutral UI and needed CSS recolor hacks in
+// messages.css. Background matches the --code-bg token in theme.css;
+// messages.css still forces the <pre> background transparent so the
+// oled/warm variants show through.
+const SLAVIKAI_NEUTRAL_THEME: ThemeRegistrationAny = {
+  name: 'slavikai-neutral',
+  type: 'dark',
+  colors: {
+    'editor.background': '#1A1A1A',
+    'editor.foreground': '#DEDEDE',
+    'editorLineNumber.foreground': '#5A5A5A',
+    'editorLineNumber.activeForeground': '#A0A0A0',
+    'editorCursor.foreground': '#ECECEC',
+    'editor.selectionBackground': '#383838',
+    'editor.lineHighlightBackground': '#242424',
+    'editorIndentGuide.background1': '#2A2A2A',
+    'editorIndentGuide.activeBackground1': '#383838',
+    'diffEditor.insertedTextBackground': '#232D17',
+    'diffEditor.removedTextBackground': '#3D1713',
+  },
+  tokenColors: [
+    {
+      scope: ['comment', 'punctuation.definition.comment'],
+      settings: { foreground: '#7A7A7A', fontStyle: 'italic' },
+    },
+    {
+      scope: [
+        'keyword',
+        'keyword.control',
+        'keyword.operator.new',
+        'keyword.operator.expression',
+        'storage',
+        'storage.type',
+        'storage.modifier',
+        'entity.name.tag',
+        'support.type.property-name.css',
+      ],
+      settings: { foreground: '#D9A441' },
+    },
+    {
+      scope: [
+        'string',
+        'string.quoted',
+        'string.template',
+        'markup.inline.raw.string.markdown',
+      ],
+      settings: { foreground: '#A9C284' },
+    },
+    {
+      scope: [
+        'constant.numeric',
+        'constant.language',
+        'constant.character.escape',
+        'support.constant',
+        'variable.language',
+      ],
+      settings: { foreground: '#E4B85C' },
+    },
+    {
+      scope: [
+        'entity.name.function',
+        'support.function',
+        'meta.function-call.generic',
+        'variable.function',
+      ],
+      settings: { foreground: '#F5F5F5', fontStyle: 'bold' },
+    },
+    {
+      scope: [
+        'entity.name.type',
+        'entity.name.class',
+        'entity.name.namespace',
+        'support.type',
+        'support.class',
+        'entity.other.inherited-class',
+      ],
+      settings: { foreground: '#C8C8C8' },
+    },
+    {
+      scope: [
+        'variable',
+        'variable.other',
+        'variable.parameter',
+        'meta.definition.variable',
+      ],
+      settings: { foreground: '#DEDEDE' },
+    },
+    {
+      scope: [
+        'variable.other.property',
+        'support.variable.property',
+        'entity.other.attribute-name',
+        'meta.object-literal.key',
+        'support.type.property-name',
+      ],
+      settings: { foreground: '#C8C8C8' },
+    },
+    {
+      scope: [
+        'keyword.operator',
+        'punctuation',
+        'punctuation.definition',
+        'punctuation.separator',
+        'meta.brace',
+      ],
+      settings: { foreground: '#A0A0A0' },
+    },
+    {
+      scope: ['string.regexp', 'constant.other.character-class.regexp'],
+      settings: { foreground: '#E58A7E' },
+    },
+    {
+      scope: ['invalid', 'invalid.illegal', 'markup.deleted', 'markup.deleted.diff'],
+      settings: { foreground: '#E5534B' },
+    },
+    {
+      scope: ['markup.inserted', 'markup.inserted.diff'],
+      settings: { foreground: '#8FAE5D' },
+    },
+    {
+      scope: ['markup.changed', 'markup.changed.diff'],
+      settings: { foreground: '#D9A441' },
+    },
+    {
+      scope: [
+        'markup.heading',
+        'entity.name.section.markdown',
+        'markup.heading.markdown',
+      ],
+      settings: { foreground: '#F5F5F5', fontStyle: 'bold' },
+    },
+    {
+      scope: ['markup.bold'],
+      settings: { foreground: '#ECECEC', fontStyle: 'bold' },
+    },
+    {
+      scope: ['markup.italic'],
+      settings: { foreground: '#DEDEDE', fontStyle: 'italic' },
+    },
+    {
+      scope: ['markup.underline.link', 'string.other.link'],
+      settings: { foreground: '#DEDEDE', fontStyle: 'underline' },
+    },
+    {
+      scope: ['markup.quote'],
+      settings: { foreground: '#A0A0A0', fontStyle: 'italic' },
+    },
+  ],
+};
+
 const THEME_LOADERS: Record<ThemeKey, () => Promise<ThemeRegistrationAny>> = {
-  'github-dark-dimmed': () =>
-    import('@shikijs/themes/github-dark-dimmed').then((module) => module.default),
-  'one-dark-pro': () =>
-    import('@shikijs/themes/one-dark-pro').then((module) => module.default),
+  'slavikai-neutral': async () => SLAVIKAI_NEUTRAL_THEME,
 };
 
 const stableHash = (value: string): string => {

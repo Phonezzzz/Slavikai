@@ -43,7 +43,7 @@ export function MobileNavigationPanel({ open, onClose, children }: {
       aria-modal={open ? true : undefined}
       aria-label={open ? t('Chat navigation') : undefined}
       className={open
-        ? 'fixed inset-y-0 left-0 z-40 block h-full w-[260px] max-w-[85vw] shrink-0 shadow-2xl md:static md:z-auto md:w-[260px] md:shadow-none'
+        ? 'fixed inset-y-0 left-0 z-40 block h-full w-[260px] max-w-[85vw] shrink-0 shadow-2xl md:static md:z-auto md:w-auto md:shadow-none'
         : 'hidden h-full shrink-0 md:block'}
     >
       {children}

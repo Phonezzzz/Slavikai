@@ -30,9 +30,26 @@ export type ComposerUiSettings = {
   longPasteThresholdChars: number;
 };
 
-export type UiTheme = 'default' | 'oled';
+export type UiTheme = 'default' | 'oled' | 'warm';
 
 export const DEFAULT_UI_THEME: UiTheme = 'default';
+
+// Curated dark tones for the user's own message bubbles; the value is
+// exposed on the app root as --user-message-bg. Text stays #ECECEC.
+export type UserMessageColor = 'graphite' | 'brown' | 'warm-gray' | 'olive' | 'burgundy';
+
+export const USER_MESSAGE_COLOR_HEX: Record<UserMessageColor, string> = {
+  graphite: '#303030',
+  brown: '#3A2A20',
+  'warm-gray': '#2E2A26',
+  olive: '#2A2E22',
+  burgundy: '#352227',
+};
+
+export const DEFAULT_USER_MESSAGE_COLOR: UserMessageColor = 'graphite';
+
+export const isUserMessageColor = (value: unknown): value is UserMessageColor =>
+  typeof value === 'string' && value in USER_MESSAGE_COLOR_HEX;
 
 export type SessionArtifactRecord = {
   id: string;
@@ -476,7 +493,23 @@ export const parseUiTheme = (value: unknown): UiTheme => {
     return DEFAULT_UI_THEME;
   }
   const theme = (appearance as { theme?: unknown }).theme;
-  return theme === 'oled' ? 'oled' : DEFAULT_UI_THEME;
+  return theme === 'oled' || theme === 'warm' ? theme : DEFAULT_UI_THEME;
+};
+
+export const parseUserMessageColor = (value: unknown): UserMessageColor => {
+  if (!value || typeof value !== 'object') {
+    return DEFAULT_USER_MESSAGE_COLOR;
+  }
+  const settings = (value as { settings?: unknown }).settings;
+  if (!settings || typeof settings !== 'object') {
+    return DEFAULT_USER_MESSAGE_COLOR;
+  }
+  const appearance = (settings as { appearance?: unknown }).appearance;
+  if (!appearance || typeof appearance !== 'object') {
+    return DEFAULT_USER_MESSAGE_COLOR;
+  }
+  const color = (appearance as { user_message_color?: unknown }).user_message_color;
+  return isUserMessageColor(color) ? color : DEFAULT_USER_MESSAGE_COLOR;
 };
 
 export const parseSelectedModel = (value: unknown): SelectedModel | null => {

@@ -106,18 +106,18 @@ function highlightToken(
     return null;
   }
   if (keywords.has(token)) {
-    return <span key={`${keyPrefix}-kw-${tokenIndex}`} className="text-[#c792ea]">{token}</span>;
+    return <span key={`${keyPrefix}-kw-${tokenIndex}`} className="text-[#d8c9a3]">{token}</span>;
   }
   if (/^["'`].*["'`]$/.test(token) || token.startsWith("'") || token.startsWith('"')) {
-    return <span key={`${keyPrefix}-str-${tokenIndex}`} className="text-[#c3e88d]">{token}</span>;
+    return <span key={`${keyPrefix}-str-${tokenIndex}`} className="text-[#b7c99b]">{token}</span>;
   }
   if (/^\d+(\.\d+)?$/.test(token)) {
-    return <span key={`${keyPrefix}-num-${tokenIndex}`} className="text-[#f78c6c]">{token}</span>;
+    return <span key={`${keyPrefix}-num-${tokenIndex}`} className="text-[#e2a65a]">{token}</span>;
   }
   if (/^[{}()[\].,:;=+\-*/<>!&|]+$/.test(token)) {
-    return <span key={`${keyPrefix}-sym-${tokenIndex}`} className="text-[#89ddff]">{token}</span>;
+    return <span key={`${keyPrefix}-sym-${tokenIndex}`} className="text-[#a8a29e]">{token}</span>;
   }
-  return <span key={`${keyPrefix}-txt-${tokenIndex}`} className="text-[#cfd8dc]">{token}</span>;
+  return <span key={`${keyPrefix}-txt-${tokenIndex}`} className="text-[#d6d3d1]">{token}</span>;
 }
 
 function renderHighlightedCodeBlock(
@@ -129,8 +129,8 @@ function renderHighlightedCodeBlock(
   const keywords = keywordSet(lang);
   const lines = code.replace(/\r\n/g, "\n").split("\n");
   return (
-    <div key={`${keyPrefix}-code`} className="my-3 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900">
-      <div className="border-b border-zinc-800 bg-zinc-900 px-3 py-1.5 text-[11px] uppercase tracking-wide text-[#7f8a9a]">
+    <div key={`${keyPrefix}-code`} className="my-3 overflow-hidden rounded-xl bg-zinc-900/70 ring-1 ring-zinc-800/60">
+      <div className="bg-zinc-900/60 px-3 py-1.5 text-[11px] uppercase tracking-wide text-[#a8a29e]">
         {lang || "text"}
       </div>
       <pre className="overflow-x-auto px-3 py-3 text-[13px] leading-relaxed font-mono">
@@ -145,12 +145,12 @@ function renderHighlightedCodeBlock(
           const tokens = codePart.split(/(\s+|[{}()[\].,:;=+\-*/<>!&|]+)/).filter((token) => token.length > 0);
           return (
             <div key={`${keyPrefix}-line-${lineIndex}`} className="flex">
-              <span className="mr-4 inline-block w-7 select-none text-right text-[#5a6578]">
+              <span className="mr-4 inline-block w-7 select-none text-right text-[#57534e]">
                 {lineIndex + 1}
               </span>
               <span>
                 {tokens.map((token, tokenIndex) => highlightToken(token, keywords, tokenIndex, `${keyPrefix}-${lineIndex}`))}
-                {commentPart ? <span className="text-[#6a9955]">{commentPart}</span> : null}
+                {commentPart ? <span className="italic text-[#78716c]">{commentPart}</span> : null}
               </span>
             </div>
           );
@@ -241,7 +241,7 @@ export function DocumentViewer({
                   {tableHeaders.map((h, i) => (
                     <th
                       key={i}
-                      className="text-left px-3 py-2 bg-zinc-900 text-zinc-400 border border-zinc-800"
+                      className="text-left px-3 py-2 bg-zinc-900/60 text-zinc-400 border border-zinc-800/60"
                     >
                       {h.trim()}
                     </th>
@@ -254,7 +254,7 @@ export function DocumentViewer({
                     {row.map((cell, ci) => (
                       <td
                         key={ci}
-                        className="px-3 py-2 text-zinc-300 border border-zinc-800"
+                        className="px-3 py-2 text-zinc-300 border border-zinc-800/60"
                       >
                         {cell.trim()}
                       </td>
@@ -310,7 +310,7 @@ export function DocumentViewer({
           return (
             <code
               key={i}
-              className="px-1.5 py-0.5 rounded bg-zinc-800 text-[#e8a0bf] text-[12px] font-mono"
+              className="px-1.5 py-0.5 rounded bg-zinc-800 text-[#e7c8a0] text-[12px] font-mono"
             >
               {part.slice(1, -1)}
             </code>
@@ -399,7 +399,7 @@ export function DocumentViewer({
         elements.push(
             <hr
               key={`hr-${i}`}
-              className="border-zinc-800 my-4"
+              className="border-zinc-800/60 my-4"
             />
         );
         continue;
@@ -422,7 +422,7 @@ export function DocumentViewer({
         elements.push(
           <h3
             key={`h3-${i}`}
-            className="text-[14px] text-[#ccc] mt-4 mb-1.5"
+            className="text-[14px] text-zinc-300 mt-4 mb-1.5"
           >
             {line.slice(4)}
           </h3>
@@ -470,7 +470,7 @@ export function DocumentViewer({
           )}
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-zinc-400" />
-            <span className="text-[13px] text-[#ccc]">{title}</span>
+            <span className="text-[13px] text-zinc-300">{title}</span>
             <span className="text-[11px] text-zinc-500 bg-zinc-800 px-1.5 py-0.5 rounded">
               {type}
             </span>
@@ -483,8 +483,8 @@ export function DocumentViewer({
           >
             {copied ? (
               <>
-                <Check className="w-3.5 h-3.5 text-green-400" />
-                <span className="text-green-400">Copied</span>
+                <Check className="w-3.5 h-3.5 text-lime-400" />
+                <span className="text-lime-400">Copied</span>
               </>
             ) : (
               <>
@@ -507,13 +507,13 @@ export function DocumentViewer({
             </button>
             {showDownloadMenu && (
               <div
-                className="absolute right-0 top-full mt-1 rounded-lg bg-zinc-900 border border-zinc-800 shadow-xl shadow-black/40 py-1 min-w-[120px] z-10"
+                className="absolute right-0 top-full mt-1 rounded-xl bg-zinc-900 shadow-xl shadow-black/50 ring-1 ring-zinc-800/60 py-1 min-w-[120px] z-10"
               >
                 {downloadFormats.map((format) => (
                   <button
                     key={format}
                     onClick={() => handleDownload(format)}
-                    className="flex items-center gap-2 w-full px-3 py-2 text-[12px] text-[#ccc] hover:bg-zinc-800 transition-colors cursor-pointer"
+                    className="flex items-center gap-2 w-full px-3 py-2 text-[12px] text-zinc-300 hover:bg-zinc-800 transition-colors cursor-pointer"
                   >
                     <Download className="w-3 h-3 text-zinc-500" />
                     {artifactKind === "file" && fileName ? fileName : `.${format.toLowerCase()}`}
@@ -525,7 +525,7 @@ export function DocumentViewer({
           {onClose && (
             <button
               onClick={onClose}
-              className="text-zinc-500 hover:text-[#ccc] transition-colors p-1 cursor-pointer"
+              className="text-zinc-500 hover:text-zinc-300 transition-colors p-1 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>

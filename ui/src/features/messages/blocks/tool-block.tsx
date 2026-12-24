@@ -76,7 +76,7 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
           const result = call.result;
 
           return (
-            <div key={`${traceId}-${index}`} className="message-diagnostic-entry">
+            <div key={`${traceId}-${index}`} className="message-diagnostic-entry border-0 bg-transparent p-0 shadow-none">
               <div className="message-diagnostic-entry-title">{title}</div>
               {command !== undefined ? (
                 <pre className="message-diagnostic-pre">{JSON.stringify(command, null, 2)}</pre>
@@ -101,14 +101,14 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
         })}
 
         {report ? (
-          <div className="message-diagnostic-entry">
+          <div className="message-diagnostic-entry border-0 bg-transparent p-0 shadow-none">
             <div className="message-diagnostic-entry-title">{t('MWV report')}</div>
             <pre className="message-diagnostic-pre">{JSON.stringify(report, null, 2)}</pre>
           </div>
         ) : null}
 
         {events.length > 0 ? (
-          <div className="message-diagnostic-entry">
+          <div className="message-diagnostic-entry border-0 bg-transparent p-0 shadow-none">
             <div className="message-diagnostic-entry-title">{t('Trace events')}</div>
             <pre className="message-diagnostic-pre">{JSON.stringify(events, null, 2)}</pre>
           </div>
@@ -121,13 +121,13 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
     if (!activity) return null;
     switch (activity.status) {
       case 'running':
-        return <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />;
+        return <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" />;
       case 'success':
-        return <CheckCircle2 className="h-3.5 w-3.5 text-green-400" />;
+        return <CheckCircle2 className="h-3.5 w-3.5 text-[#9db38a]" />;
       case 'error':
-        return <XCircle className="h-3.5 w-3.5 text-red-400" />;
+        return <XCircle className="h-3.5 w-3.5 text-rose-400" />;
       case 'approval_required':
-        return <AlertTriangle className="h-3.5 w-3.5 text-yellow-400" />;
+        return <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />;
       case 'unknown':
         return <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />;
       default:
@@ -156,9 +156,11 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
   if (neutral) {
     return (
       <div>
-        <button type="button" className="message-diagnostic-toggle" title={t(summary)}
+        <button type="button" className="inline-flex items-center gap-1 px-0 py-0.5 text-[11px] text-zinc-500 transition-colors duration-150 hover:text-zinc-300" title={t(summary)}
           aria-label={t(summary)} aria-expanded={open} onClick={onToggle}>
-          <Info className="h-3.5 w-3.5" aria-hidden="true" />
+          <Info className="h-3 w-3" aria-hidden="true" />
+          <span>{t(summary)}</span>
+          <ChevronDown className={`h-3 w-3 transition-transform duration-150 ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
         </button>
         <DetailsPanel open={open}>{detailBody}</DetailsPanel>
       </div>
@@ -167,8 +169,8 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
 
   if (activity) {
     return (
-      <div className="message-diagnostic message-diagnostic--tool message-diagnostic--compact">
-        <div className="message-diagnostic-summary">
+      <div className="message-diagnostic message-diagnostic--tool message-diagnostic--compact border-0 bg-transparent shadow-none">
+        <div className="message-diagnostic-summary flex items-center justify-between gap-2 px-0 py-1 text-[13px] text-zinc-400">
           <div className="message-diagnostic-left">
             {statusIcon}
             <span className="message-diagnostic-tool-name">{activity.toolName}</span>
@@ -187,11 +189,10 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
             <button
               type="button"
               onClick={onToggle}
-              className="message-diagnostic-toggle"
+              className="message-diagnostic-toggle inline-flex shrink-0 items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-300"
               aria-expanded={open}
               aria-label={t(open ? 'Hide tool details' : 'Show tool details')}
             >
-              <span>{t('Details')}</span>
               <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
             </button>
           ) : null}
@@ -202,8 +203,8 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
   }
 
   return (
-    <div className="message-diagnostic message-diagnostic--tool">
-      <div className="message-diagnostic-summary">
+    <div className="message-diagnostic message-diagnostic--tool border-0 bg-transparent shadow-none">
+      <div className="message-diagnostic-summary flex items-center justify-between gap-2 px-0 py-1 text-[13px] text-zinc-400">
         <div className="message-diagnostic-left">
           <Wrench className="h-3.5 w-3.5" />
           <span>{t('Execution')}</span>
@@ -213,11 +214,10 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
         <button
           type="button"
           onClick={onToggle}
-          className="message-diagnostic-toggle"
+          className="message-diagnostic-toggle inline-flex shrink-0 items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-300"
           aria-expanded={open}
           aria-label={t(open ? 'Hide tool details' : 'Show tool details')}
         >
-          <span>{t('Details')}</span>
           <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>
       </div>

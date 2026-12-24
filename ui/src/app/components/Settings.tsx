@@ -28,6 +28,11 @@ import { MemoryItems, type MemoryWrites } from './memory-items';
 import { StatusBadge, type StatusTone } from './ui/status-badge';
 import { ToggleSwitch } from './ui/toggle-switch';
 import { useFocusTrap } from '../use-focus-trap';
+import {
+  USER_MESSAGE_COLOR_HEX,
+  isUserMessageColor,
+  type UserMessageColor,
+} from '../session-payload';
 
 interface SettingsProps {
   isOpen: boolean;
@@ -44,7 +49,7 @@ type ApiKeySource = 'env' | 'file' | 'missing';
 type EmbeddingsProvider = 'local' | 'openai';
 type EmbeddingDownloadState = 'missing' | 'package_missing' | 'downloading' | 'ready' | 'error';
 type ImportMode = 'replace' | 'merge';
-type AppearanceTheme = 'default' | 'oled';
+type AppearanceTheme = 'default' | 'oled' | 'warm';
 
 type ProviderSettings = {
   provider: ApiKeyProvider;
@@ -102,6 +107,7 @@ type ParsedSettings = {
   tone: string;
   systemPrompt: string;
   appearanceTheme: AppearanceTheme;
+  userMessageColor: UserMessageColor;
   longPasteToFileEnabled: boolean;
   longPasteThresholdChars: number;
   memorySettingsProvided: boolean;
@@ -238,7 +244,33 @@ const APPEARANCE_THEME_OPTIONS: Array<{
     label: 'OLED',
     description: 'Pure black app and chat background for OLED screens.',
   },
+  {
+    value: 'warm',
+    label: 'Warm',
+    description: 'Warm dark tones instead of neutral gray.',
+  },
 ];
+
+const DEFAULT_USER_MESSAGE_COLOR: UserMessageColor = 'graphite';
+const USER_MESSAGE_COLOR_OPTIONS: Array<{ value: UserMessageColor; label: string }> = [
+  { value: 'graphite', label: 'Graphite' },
+  { value: 'brown', label: 'Brown' },
+  { value: 'warm-gray', label: 'Warm gray' },
+  { value: 'olive', label: 'Olive' },
+  { value: 'burgundy', label: 'Burgundy' },
+];
+
+// Live appearance preview: the app root carries data-ui-theme and
+// --user-message-bg, so a click restyles the whole UI immediately.
+// Persistence still goes through Save; closing without saving rolls
+// the root back to the last saved values.
+const applyAppearancePreview = (theme: AppearanceTheme, color: UserMessageColor): void => {
+  const root = document.querySelector('[data-ui-theme]');
+  if (root instanceof HTMLElement) {
+    root.dataset.uiTheme = theme;
+    root.style.setProperty('--user-message-bg', USER_MESSAGE_COLOR_HEX[color]);
+  }
+};
 const DEFAULT_EMBEDDINGS_PROVIDER: EmbeddingsProvider = 'local';
 const DEFAULT_EMBEDDINGS_LOCAL_MODEL = 'all-MiniLM-L6-v2';
 const DEFAULT_EMBEDDINGS_OPENAI_MODEL = 'text-embedding-3-small';
@@ -396,6 +428,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     tone: 'balanced',
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     appearanceTheme: DEFAULT_APPEARANCE_THEME,
+    userMessageColor: DEFAULT_USER_MESSAGE_COLOR,
     longPasteToFileEnabled: DEFAULT_LONG_PASTE_TO_FILE_ENABLED,
     longPasteThresholdChars: DEFAULT_LONG_PASTE_THRESHOLD_CHARS,
     memorySettingsProvided: false,
@@ -425,6 +458,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
   }
 
   let appearanceTheme = defaults.appearanceTheme;
+  let userMessageColor = defaults.userMessageColor;
   let defaultModelProvider = defaults.defaultModelProvider;
   let defaultModelId = defaults.defaultModelId;
   const defaultModelRaw = (settings as { model?: unknown }).model;
@@ -441,8 +475,12 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
   const appearance = (settings as { appearance?: unknown }).appearance;
   if (appearance && typeof appearance === 'object') {
     const themeRaw = (appearance as { theme?: unknown }).theme;
-    if (themeRaw === 'oled' || themeRaw === 'default') {
+    if (themeRaw === 'oled' || themeRaw === 'default' || themeRaw === 'warm') {
       appearanceTheme = themeRaw;
+    }
+    const colorRaw = (appearance as { user_message_color?: unknown }).user_message_color;
+    if (isUserMessageColor(colorRaw)) {
+      userMessageColor = colorRaw;
     }
   }
 
@@ -624,6 +662,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     tone,
     systemPrompt,
     appearanceTheme,
+    userMessageColor,
     longPasteToFileEnabled,
     longPasteThresholdChars,
     memorySettingsProvided,
@@ -757,9 +796,9 @@ function ScopeBadge({ children, tone: explicitTone }: ScopeBadgeProps) {
   );
   return (
     <span
-      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-[0.14em] ${
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] ${
         tone === 'waiting'
-          ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+          ? 'border-zinc-700 bg-zinc-800/60 text-zinc-400'
           : tone === 'error'
             ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
             : 'border-zinc-700 bg-zinc-800/60 text-zinc-400'
@@ -918,6 +957,14 @@ export function Settings({
   const [appearanceTheme, setAppearanceTheme] = useState<AppearanceTheme>(
     DEFAULT_APPEARANCE_THEME,
   );
+  const [userMessageColor, setUserMessageColor] = useState<UserMessageColor>(
+    DEFAULT_USER_MESSAGE_COLOR,
+  );
+  const savedAppearance = useRef<{ theme: AppearanceTheme; color: UserMessageColor }>({
+    theme: DEFAULT_APPEARANCE_THEME,
+    color: DEFAULT_USER_MESSAGE_COLOR,
+  });
+  const previewApplied = useRef(false);
   const [showInputAdvanced, setShowInputAdvanced] = useState(false);
   const [longPasteToFileEnabled, setLongPasteToFileEnabled] = useState(DEFAULT_LONG_PASTE_TO_FILE_ENABLED);
   const [longPasteThresholdChars, setLongPasteThresholdChars] = useState(DEFAULT_LONG_PASTE_THRESHOLD_CHARS);
@@ -967,6 +1014,14 @@ export function Settings({
   const presetIsCustom = !THRESHOLD_PRESETS.includes(longPasteThresholdChars);
 
   useFocusTrap(isOpen, modalRef);
+
+  // Unmounting with an unsaved preview must not leave it applied.
+  useEffect(() => () => {
+    if (previewApplied.current) {
+      previewApplied.current = false;
+      applyAppearancePreview(savedAppearance.current.theme, savedAppearance.current.color);
+    }
+  }, []);
 
   const invalidateDiagnostics = (credentialsChanged = true): void => {
     if (credentialsChanged) {
@@ -1032,7 +1087,7 @@ export function Settings({
     setCanManageInstallation(parsed.canManageInstallation);
     setChatGptPlanAvailable(parsed.chatGptPlanAvailable);
     setChatGptPlanUnavailableReason(parsed.chatGptPlanUnavailableReason);
-    const privateDirty = ['tone', 'systemPrompt', 'appearanceTheme', 'longPasteToFileEnabled', 'longPasteThresholdChars'].some((key) => dirtyFields.current.has(key));
+    const privateDirty = ['tone', 'systemPrompt', 'appearanceTheme', 'userMessageColor', 'longPasteToFileEnabled', 'longPasteThresholdChars'].some((key) => dirtyFields.current.has(key));
     if (!preserveDraft || !privateDirty) preferencesEtag.current = parsed.preferencesEtag;
     applyCredentialSnapshot(parsed);
     setProviderInstances((current) => {
@@ -1049,6 +1104,14 @@ export function Settings({
     if (!preserveDraft || !dirtyFields.current.has('tone')) setTone(parsed.tone);
     if (!preserveDraft || !dirtyFields.current.has('systemPrompt')) setSystemPrompt(parsed.systemPrompt);
     if (!preserveDraft || !dirtyFields.current.has('appearanceTheme')) setAppearanceTheme(parsed.appearanceTheme);
+    if (!preserveDraft || !dirtyFields.current.has('userMessageColor')) setUserMessageColor(parsed.userMessageColor);
+    savedAppearance.current = { theme: parsed.appearanceTheme, color: parsed.userMessageColor };
+    if (!preserveDraft
+      || (!dirtyFields.current.has('appearanceTheme') && !dirtyFields.current.has('userMessageColor'))) {
+      // Server truth and the visible preview agree again (load or save).
+      previewApplied.current = false;
+      applyAppearancePreview(parsed.appearanceTheme, parsed.userMessageColor);
+    }
     if (!preserveDraft || !dirtyFields.current.has('longPasteToFileEnabled')) setLongPasteToFileEnabled(parsed.longPasteToFileEnabled);
     if (!preserveDraft || !dirtyFields.current.has('longPasteThresholdChars')) setLongPasteThresholdChars(parsed.longPasteThresholdChars);
     if (!preserveDraft || !dirtyFields.current.has('memoryInboxMaxItems')) setMemoryInboxMaxItems(parsed.memoryInboxMaxItems);
@@ -1244,6 +1307,11 @@ export function Settings({
       setTone('balanced');
       setSystemPrompt(DEFAULT_SYSTEM_PROMPT);
       setAppearanceTheme(DEFAULT_APPEARANCE_THEME);
+      setUserMessageColor(DEFAULT_USER_MESSAGE_COLOR);
+      if (previewApplied.current) {
+        previewApplied.current = false;
+        applyAppearancePreview(savedAppearance.current.theme, savedAppearance.current.color);
+      }
       setLongPasteToFileEnabled(DEFAULT_LONG_PASTE_TO_FILE_ENABLED);
       setLongPasteThresholdChars(DEFAULT_LONG_PASTE_THRESHOLD_CHARS);
       setApiKeys({ ...EMPTY_API_KEYS });
@@ -1558,9 +1626,6 @@ export function Settings({
           tone: tone.trim() || 'balanced',
           system_prompt: systemPrompt,
         },
-        appearance: {
-          theme: appearanceTheme,
-        },
         composer: {
           long_paste_to_file_enabled: longPasteToFileEnabled,
           long_paste_threshold_chars: Math.max(1000, Math.min(80000, longPasteThresholdChars)),
@@ -1582,7 +1647,10 @@ export function Settings({
       const changed = (fields: string[]) => fields.some((field) => dirtyFields.current.has(field));
       const personal: Record<string, unknown> = {};
       if (changed(['tone', 'systemPrompt'])) personal.personalization = payload.personalization;
-      if (changed(['appearanceTheme'])) personal.appearance = payload.appearance;
+      const appearancePayload: Record<string, unknown> = {};
+      if (changed(['appearanceTheme'])) appearancePayload.theme = appearanceTheme;
+      if (changed(['userMessageColor'])) appearancePayload.user_message_color = userMessageColor;
+      if (Object.keys(appearancePayload).length > 0) personal.appearance = appearancePayload;
       if (changed(['longPasteToFileEnabled', 'longPasteThresholdChars'])) personal.composer = payload.composer;
       const installation: Record<string, unknown> = {};
       if (changed(['defaultModelProvider', 'defaultModelId'])) installation.model = payload.model;
@@ -1806,7 +1874,7 @@ export function Settings({
             }}
           >
             <div className="mx-auto flex h-full w-full max-w-[1320px] flex-col overflow-hidden bg-zinc-950">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-4 md:px-8">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/70 px-4 py-4 md:px-8">
                 <div className="min-w-0">
                   <h2 className="text-xl font-semibold text-zinc-100">{t("Settings")}</h2>
                 </div>
@@ -1841,7 +1909,7 @@ export function Settings({
               </div>
 
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-white/10 p-3 md:block md:w-72 md:border-r md:border-b-0 md:p-5" data-scrollbar="auto">
+                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-zinc-800/70 p-3 md:block md:w-72 md:border-r md:border-b-0 md:p-5" data-scrollbar="auto">
                   <div className="flex gap-1 md:flex-col">
                     {TAB_ITEMS.filter((tab) => (canManageInstallation || tab.id !== 'api') && (tab.id !== 'developer' || developerView)).map((tab) => (
                       <button
@@ -2079,7 +2147,7 @@ export function Settings({
                                   {provider.last_check_error}
                                 </div>
                               ) : provider.api_key_valid === true ? (
-                                <div className="mt-1.5 text-xs text-emerald-300">
+                                <div className="mt-1.5 text-xs text-zinc-300">
                                   {t("The saved key passed provider validation.")}
                                 </div>
                               ) : null}
@@ -2265,7 +2333,7 @@ export function Settings({
                         description={t("Private instructions for your next browser chat request. System policy and approvals still apply.")}
                       >
                         <div className="mt-4 space-y-3">
-                          <div className="rounded-xl border border-amber-500/30 bg-amber-950/10 px-4 py-3 text-xs text-amber-100/90">
+                          <div className="rounded-xl bg-zinc-900 px-4 py-3 text-xs text-zinc-300">
                             {t("These instructions apply to your browser chats, below system policy. They do not grant tool permissions or replace task approvals.")}
                           </div>
                           <label className="block">
@@ -2302,14 +2370,19 @@ export function Settings({
                         title={t("Theme")}
                         description={t("Choose the app background style.")}
                       >
-                        <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900 p-0.5">
+                        <div className="inline-flex rounded-md bg-zinc-900 p-0.5">
                           {APPEARANCE_THEME_OPTIONS.map((option) => (
                             <button
                               key={option.value}
                               type="button"
                               data-edits-settings
                               data-settings-field="appearanceTheme"
-                              onClick={() => setAppearanceTheme(option.value)}
+                              aria-pressed={appearanceTheme === option.value}
+                              onClick={() => {
+                                setAppearanceTheme(option.value);
+                                previewApplied.current = true;
+                                applyAppearancePreview(option.value, userMessageColor);
+                              }}
                               className={`rounded px-3 py-1.5 text-[13px] transition-colors ${
                                 appearanceTheme === option.value
                                   ? 'bg-zinc-700 text-zinc-100'
@@ -2327,6 +2400,49 @@ export function Settings({
                             )?.description ?? '')
                           }
                         </p>
+                      </SectionCard>
+                      <SectionCard
+                        title={t("Your messages")}
+                        description={t("Background color of your own message bubbles. Applies immediately as a preview; Save keeps it.")}
+                      >
+                        <div className="flex items-center gap-2.5">
+                          {USER_MESSAGE_COLOR_OPTIONS.map((option) => (
+                            <button
+                              key={option.value}
+                              type="button"
+                              data-edits-settings
+                              data-settings-field="userMessageColor"
+                              aria-label={t(option.label)}
+                              aria-pressed={userMessageColor === option.value}
+                              title={t(option.label)}
+                              onClick={() => {
+                                setUserMessageColor(option.value);
+                                previewApplied.current = true;
+                                applyAppearancePreview(appearanceTheme, option.value);
+                              }}
+                              style={{ backgroundColor: USER_MESSAGE_COLOR_HEX[option.value] }}
+                              className={`h-9 w-9 rounded-full transition-shadow ${
+                                userMessageColor === option.value
+                                  ? 'ring-2 ring-zinc-200 ring-offset-2 ring-offset-zinc-950'
+                                  : 'ring-1 ring-white/10 hover:ring-zinc-500'
+                              }`}
+                            />
+                          ))}
+                          <span className="ml-1 text-[13px] text-zinc-400">
+                            {t(USER_MESSAGE_COLOR_OPTIONS.find(
+                              (option) => option.value === userMessageColor,
+                            )?.label ?? '')}
+                          </span>
+                        </div>
+                        <div
+                          className="mt-4 w-fit max-w-full rounded-2xl px-4 py-2.5 text-sm"
+                          style={{
+                            backgroundColor: USER_MESSAGE_COLOR_HEX[userMessageColor],
+                            color: '#ECECEC',
+                          }}
+                        >
+                          {t("Your message")}
+                        </div>
                       </SectionCard>
                     </div>
                   ) : null}
@@ -2664,7 +2780,7 @@ export function Settings({
                         </div>
 
                         {importMode === 'replace' ? (
-                          <label className="mt-3 flex items-start gap-2 text-xs text-amber-200">
+                          <label className="mt-3 flex items-start gap-2 text-xs text-zinc-300">
                             <input type="checkbox" checked={replaceImportConfirmed} disabled={!importPayloadText || importingChats}
                               onChange={(event) => setReplaceImportConfirmed(event.target.checked)} />
                             {t("I understand that Replace removes my existing chats before importing this file. Export a backup first if needed.")}

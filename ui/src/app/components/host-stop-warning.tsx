@@ -11,7 +11,7 @@ export function HostStopWarningBanner({ message }: { message: string | null }) {
   return (
     <div
       role="alert"
-      className="border-b border-amber-900/60 bg-amber-950/40 px-4 py-2 text-xs text-amber-200"
+      className="bg-amber-950/30 px-4 py-1.5 text-[11px] leading-4 text-amber-200/90"
     >
       {message}
     </div>

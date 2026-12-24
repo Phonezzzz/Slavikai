@@ -25,7 +25,8 @@ const statusLabels = {
   unknown: 'Статус неизвестен', draft: 'Черновик', approved: 'Согласован', running: 'Выполняется', completed: 'Завершён', failed: 'Ошибка', cancelled: 'Отменён',
 };
 const stepLabels = { unknown: 'Статус неизвестен', todo: 'Ожидает', doing: 'Выполняется', waiting_approval: 'Ждёт подтверждения', blocked: 'Заблокирован', done: 'Готово', failed: 'Ошибка' };
-const buttonClass = 'rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs text-zinc-200 disabled:opacity-50';
+const buttonClass = 'rounded-full bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50';
+const primaryButtonClass = 'rounded-full bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-900 transition-colors duration-150 hover:bg-white disabled:cursor-not-allowed disabled:opacity-50';
 
 export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy, cancelling, blocked, error, onDraft, onApprove, onExecute, onCancel }: PlanPanelProps) {
   const [goal, setGoal] = useState('');
@@ -65,7 +66,7 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
     ['Входит в задачу', plan.scope_in], ['Вне задачи', plan.scope_out], ['Допущения', plan.assumptions],
     ['Нужны данные', plan.inputs_needed], ['Условия завершения', plan.exit_criteria],
   ] as const : [];
-  return <section aria-label="Карточка плана" className="my-4 rounded-xl border border-zinc-700 bg-zinc-900 p-4 text-sm text-zinc-200">
+  return <section aria-label="Карточка плана" className="my-2 py-2 text-sm text-zinc-200">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold">План задачи</h2>
       {plan ? <span role="status" className="text-xs text-zinc-400">{statusLabels[plan.status]} · {revisionUnknown ? 'Версия неизвестна' : `Версия ${plan.plan_revision}`}{freshness ? ` · ${freshness}` : ''}</span> : null}
@@ -82,7 +83,7 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
         <h3 className="text-xs font-medium text-zinc-400">{title}</h3>
         <ul className="ml-5 list-disc text-xs">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
       </div> : null)}
-      <ol className="space-y-2" aria-label="Шаги плана">{plan.steps.map((step, index) => <li key={step.step_id} className="rounded-lg border border-zinc-800 p-3">
+      <ol className="space-y-2" aria-label="Шаги плана">{plan.steps.map((step, index) => <li key={step.step_id} className="border-l border-zinc-800 py-1 pl-3">
         <div className="flex flex-wrap justify-between gap-2"><span>{index + 1}. {step.title}</span><span className="text-xs text-zinc-400">{stepLabels[step.status]}</span></div>
         <p className="mt-1 whitespace-pre-wrap text-xs text-zinc-400">{step.description}</p>
         {step.allowed_tool_kinds.length ? <p className="mt-1 text-xs text-zinc-400">Действия: {step.allowed_tool_kinds.join(', ')}</p> : null}
@@ -93,12 +94,12 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
     </div> : null}
     {mode === 'plan' && !running ? <form className="mt-4 flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); if (goal.trim() && !disabled) void onDraft(goal.trim()); }}>
       <input aria-label="Цель плана" value={goal} onChange={(event) => setGoal(event.target.value)} disabled={disabled}
-        placeholder={plan ? 'Цель нового плана' : 'Что нужно сделать?'} className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs" />
+        placeholder={plan ? 'Цель нового плана' : 'Что нужно сделать?'} className="min-w-0 flex-1 rounded-full border-0 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none ring-1 ring-zinc-800 focus:ring-zinc-700" />
       <button type="submit" className={buttonClass} disabled={disabled || !goal.trim()}>Подготовить план</button>
     </form> : null}
     <div className="mt-3 flex flex-wrap gap-2">
-      {plan?.status === 'draft' && mode === 'plan' ? <button type="button" className={buttonClass} disabled={disabled || revisionUnknown || contentUnreadable} onClick={() => { void onApprove(plan); }}>Согласовать план</button> : null}
-      {plan?.status === 'approved' ? <button type="button" className={buttonClass} title={freshTransitions?.targets.act.message ?? undefined}
+      {plan?.status === 'draft' && mode === 'plan' ? <button type="button" className={primaryButtonClass} disabled={disabled || revisionUnknown || contentUnreadable} onClick={() => { void onApprove(plan); }}>Согласовать план</button> : null}
+      {plan?.status === 'approved' ? <button type="button" className={primaryButtonClass} title={freshTransitions?.targets.act.message ?? undefined}
         disabled={disabled || revisionUnknown || contentUnreadable || !canExecute} onClick={() => { void onExecute(plan); }}>Выполнить план</button> : null}
       {running ? <button type="button" className={buttonClass} disabled={cancelling} onClick={() => { void onCancel(); }}>{cancelling ? 'Останавливаем…' : 'Остановить план'}</button> : null}
     </div>

@@ -15,6 +15,12 @@ from shared.models import JSONValue
 
 PERSONAL_FIELDS = frozenset({"personalization", "appearance", "composer", "reset_preferences"})
 
+APPEARANCE_THEMES = ("default", "oled", "warm")
+# Curated dark bubble tones for the user's own messages; the UI maps
+# each name to its hex value and exposes it as --user-message-bg.
+USER_MESSAGE_COLORS = ("graphite", "brown", "warm-gray", "olive", "burgundy")
+DEFAULT_USER_MESSAGE_COLOR = "graphite"
+
 # The store holds every principal's personal system prompt in one
 # SQLite file under ``.run/``.  It is opened by pathname on every
 # get/update, so the pathname itself is part of the trust boundary:
@@ -55,13 +61,17 @@ class Preferences:
     tone: str = "balanced"
     system_prompt: str = ""
     theme: str = "default"
+    user_message_color: str = DEFAULT_USER_MESSAGE_COLOR
     long_paste_to_file_enabled: bool = True
     long_paste_threshold_chars: int = 12_000
 
     def to_dict(self) -> dict[str, JSONValue]:
         return {
             "personalization": {"tone": self.tone, "system_prompt": self.system_prompt},
-            "appearance": {"theme": self.theme},
+            "appearance": {
+                "theme": self.theme,
+                "user_message_color": self.user_message_color,
+            },
             "composer": {
                 "long_paste_to_file_enabled": self.long_paste_to_file_enabled,
                 "long_paste_threshold_chars": self.long_paste_threshold_chars,
@@ -81,7 +91,7 @@ class Preferences:
                 raise ValueError(f"{group} должен быть объектом.")
             fields = {
                 "personalization": {"tone", "system_prompt"},
-                "appearance": {"theme"},
+                "appearance": {"theme", "user_message_color"},
                 "composer": {"long_paste_to_file_enabled", "long_paste_threshold_chars"},
             }[group]
             if not value or set(value) - fields:
@@ -96,9 +106,17 @@ class Preferences:
                         raise ValueError("system_prompt должен быть строкой до 32000 символов.")
                     result = replace(result, system_prompt=item)
                 elif name == "theme":
-                    if item not in ("default", "oled"):
-                        raise ValueError("theme должен быть default или oled.")
+                    if item not in APPEARANCE_THEMES:
+                        raise ValueError("theme должен быть default, oled или warm.")
                     result = replace(result, theme=cast(str, item))
+                elif name == "user_message_color":
+                    if item not in USER_MESSAGE_COLORS:
+                        raise ValueError(
+                            "user_message_color должен быть одним из: "
+                            + ", ".join(USER_MESSAGE_COLORS)
+                            + "."
+                        )
+                    result = replace(result, user_message_color=cast(str, item))
                 elif name == "long_paste_to_file_enabled":
                     if not isinstance(item, bool):
                         raise ValueError("long_paste_to_file_enabled должен быть bool.")
@@ -268,9 +286,26 @@ def _parse_stored_payload(raw: object) -> Preferences:
         raise PreferencesStorageError("Повреждены сохранённые личные настройки.") from None
     # Only the canonical document update() writes is data; a partial
     # patch, a reset marker, or a value patched() would normalize
-    # (unstripped tone) was not written by this store.
+    # (unstripped tone) was not written by this store.  One legacy
+    # shape stays readable: profiles written before user_message_color
+    # existed carry appearance without it and read back with the
+    # default; the next update rewrites them in canonical form.
     if value.to_dict() != parsed:
-        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+        appearance = parsed.get("appearance")
+        legacy = (
+            isinstance(appearance, dict)
+            and "user_message_color" not in appearance
+            and value.to_dict()
+            == {
+                **parsed,
+                "appearance": {
+                    **appearance,
+                    "user_message_color": DEFAULT_USER_MESSAGE_COLOR,
+                },
+            }
+        )
+        if not legacy:
+            raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
     return value
 
 

@@ -132,11 +132,11 @@ export function RepositoryPanel({
 
   const statusClass =
     submitState === 'error'
-      ? 'text-red-300 border-red-900/60 bg-red-950/40'
+      ? 'text-red-300 border-red-900/40 bg-red-950/40'
       : submitState === 'pending'
-        ? 'text-amber-200 border-amber-800/60 bg-amber-950/30'
+        ? 'text-amber-200 border-amber-800/40 bg-amber-950/30'
         : submitState === 'done'
-          ? 'text-emerald-200 border-emerald-900/60 bg-emerald-950/30'
+          ? 'text-lime-200 border-lime-900/40 bg-lime-950/30'
           : 'text-zinc-300 border-zinc-800 bg-zinc-900/70';
 
   return (
@@ -145,10 +145,10 @@ export function RepositoryPanel({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="w-full max-w-xl overflow-hidden rounded-2xl bg-zinc-950 shadow-2xl shadow-black/60 ring-1 ring-zinc-800/60"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+        <div className="flex items-center justify-between border-b border-zinc-800/50 px-5 py-3">
           <div>
             <h2 className="text-sm font-semibold text-zinc-100">Repository</h2>
             <p className="text-xs text-zinc-400">
@@ -157,7 +157,7 @@ export function RepositoryPanel({
           </div>
           <button
             onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
             aria-label="Close repository panel"
             title="Close"
           >
@@ -179,7 +179,7 @@ export function RepositoryPanel({
               value={repositoryUrl}
               onChange={(event) => setRepositoryUrl(event.target.value)}
               placeholder="https://github.com/org/repo.git"
-              className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-indigo-500"
+              className="w-full rounded-lg border border-transparent bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors placeholder:text-zinc-500 focus:border-zinc-600"
             />
           </label>
 
@@ -189,7 +189,7 @@ export function RepositoryPanel({
               value={branch}
               onChange={(event) => setBranch(event.target.value)}
               placeholder="main"
-              className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-indigo-500"
+              className="w-full rounded-lg border border-transparent bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors placeholder:text-zinc-500 focus:border-zinc-600"
             />
           </label>
 
@@ -199,7 +199,7 @@ export function RepositoryPanel({
                 void handleImport();
               }}
               disabled={submitState === 'submitting'}
-              className="inline-flex items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex items-center gap-2 rounded-full bg-zinc-100 px-3.5 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
             >
               {submitState === 'submitting' ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -216,7 +216,7 @@ export function RepositoryPanel({
           </div>
 
           {statusMessage ? (
-            <div className={`rounded-md border px-3 py-2 text-xs ${statusClass}`}>
+            <div className={`rounded-xl border px-3 py-2 text-xs ${statusClass}`}>
               {statusMessage}
             </div>
           ) : null}

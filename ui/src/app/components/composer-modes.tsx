@@ -34,21 +34,21 @@ export function ComposerModes({ sessionId, mode, transitions, busy, decision = n
   const reason = (target: KnownSessionMode) => fresh?.targets[target]?.message
     ?? fresh?.targets[target]?.reasonCode ?? undefined;
   return <div className="flex flex-wrap items-center gap-1.5" aria-label={t("Working mode")}>
-    <div className="inline-flex items-center rounded-full border border-zinc-800 bg-zinc-900/80 p-0.5" role="group" aria-label={t("Chat mode")}>
+    <div className="inline-flex items-center rounded-full bg-zinc-900 p-0.5" role="group" aria-label={t("Chat mode")}>
       {(['ask', 'auto', 'plan'] as const).map((target) => <button
         key={target} type="button" aria-pressed={mode === target}
         title={environment === 'computer' ? t('Select the Chat environment to use chat modes.') : reason(target)}
         disabled={disabled || environment === 'computer' || !fresh?.targets[target]?.allowed}
         onClick={() => { void onChangeMode(target); }}
-        className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${mode === target
-          ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'} disabled:opacity-50`}
+        className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${mode === target
+          ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-200'} disabled:opacity-50`}
       >{t(MODE_LABELS[target])}</button>)}
     </div>
     <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
       <span className="sr-only">{t("Working environment")}</span>
       <select aria-label={t("Working environment")} value={environment} disabled={disabled}
         onChange={(event) => { void onChangeMode(event.target.value === 'computer' ? 'desktop' : 'ask'); }}
-        className="max-w-full rounded-full border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 text-xs text-zinc-200 disabled:opacity-50">
+        className="max-w-full rounded-full border-0 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 transition-colors duration-150 [field-sizing:content] hover:text-zinc-100 disabled:opacity-50">
         {environment === 'unknown' ? <option value="unknown" disabled>{t("Unknown")}</option> : null}
         <option value="chat" disabled={environment !== 'chat' && !fresh?.targets.ask.allowed}>{t("Chat")}</option>
         <option value="computer" disabled={environment !== 'computer' && !fresh?.targets.desktop.allowed}>{t("This computer")}</option>

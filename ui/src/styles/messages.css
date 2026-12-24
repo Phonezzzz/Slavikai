@@ -1,3 +1,10 @@
+/*
+ * Message rendering styles. Achromatic: pure grays plus the theme tokens
+ * from theme.css (--user-message-bg, --code-bg, --panel-bg, ...), so the
+ * oled/warm variants recolor messages by overriding variables only.
+ * The only chromatic color is the functional error token.
+ */
+
 .message-renderer {
   display: flex;
   width: 100%;
@@ -27,14 +34,14 @@
   border: 0;
   background: transparent;
   box-shadow: none;
-  color: #d7d9e3;
+  color: var(--foreground, #ECECEC);
   padding: 0;
 }
 
 .message-renderer--chat .message-card {
   margin-block: 0.75rem;
   font-size: 1rem;
-  color: #ececf0;
+  color: var(--foreground, #ECECEC);
 }
 
 .message-renderer--workspace .message-card {
@@ -46,14 +53,18 @@
 }
 
 .message-renderer--user .message-card {
-  background: rgba(255, 255, 255, 0.025);
-  color: #d9dbe4;
+  background: var(--user-message-bg, #303030);
+  color: var(--foreground, #ECECEC);
   padding: 0.55rem 0.7rem;
   border-radius: 10px;
 }
 
 .message-renderer--chat.message-renderer--user .message-card {
-  max-width: min(76%, 760px);
+  max-width: min(88%, 42rem);
+  padding: 0.7rem 1rem;
+  background: var(--user-message-bg, #303030);
+  color: var(--foreground, #ECECEC);
+  border-radius: 1.25rem;
   text-align: left;
   overflow-wrap: anywhere;
 }
@@ -79,7 +90,11 @@
   height: 3.5rem;
   pointer-events: none;
   content: "";
-  background: linear-gradient(to bottom, rgba(21, 21, 24, 0), rgba(21, 21, 24, 0.96));
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--user-message-bg, #303030) 0%, transparent),
+    var(--user-message-bg, #303030)
+  );
 }
 
 .message-user-expand {
@@ -89,22 +104,14 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: #b9bcc8;
+  color: var(--muted-foreground, #A0A0A0);
   font: inherit;
   font-size: 0.78rem;
   cursor: pointer;
 }
 
-.message-renderer--chat.message-renderer--user .message-card {
-  max-width: min(88%, 42rem);
-  padding: 0.7rem 1rem;
-  background: #26262b;
-  border-radius: 1.25rem;
-  overflow-wrap: anywhere;
-}
-
 .message-user-expand:hover {
-  color: #eef0f7;
+  color: var(--foreground, #ECECEC);
 }
 
 .message-markdown {
@@ -151,24 +158,27 @@
 .message-markdown h2,
 .message-markdown h3,
 .message-markdown h4 {
-  color: #f0f2fb;
+  color: #F5F5F5;
   font-weight: 600;
+  line-height: 1.35;
 }
 
 .message-markdown h1 {
-  font-size: 1.2rem;
+  font-size: 1.375rem;
+  letter-spacing: -0.01em;
 }
 
 .message-markdown h2 {
-  font-size: 1.08rem;
+  font-size: 1.1875rem;
+  letter-spacing: -0.01em;
 }
 
 .message-markdown h3 {
-  font-size: 0.98rem;
+  font-size: 1.0625rem;
 }
 
 .message-markdown h4 {
-  font-size: 0.92rem;
+  font-size: 0.9375rem;
 }
 
 .message-markdown p,
@@ -176,7 +186,7 @@
 .message-markdown td,
 .message-markdown th {
   font-size: 0.9375rem;
-  color: #e4e4e7;
+  color: var(--foreground, #ECECEC);
 }
 
 .message-markdown--workspace p,
@@ -184,7 +194,7 @@
 .message-markdown--workspace td,
 .message-markdown--workspace th {
   font-size: 0.85rem;
-  color: #d0d3df;
+  color: #DEDEDE;
 }
 
 .message-markdown ul,
@@ -192,39 +202,53 @@
   padding-left: 1.15rem;
 }
 
+/* Tailwind preflight resets list-style; restore visible markers. */
+.message-markdown ul {
+  list-style-type: disc;
+}
+
+.message-markdown ol {
+  list-style-type: decimal;
+}
+
+.message-markdown li::marker {
+  color: var(--muted-foreground, #A0A0A0);
+}
+
 .message-markdown a {
-  color: #8cb7ff;
+  color: var(--foreground, #ECECEC);
   text-decoration: underline;
   text-underline-offset: 2px;
+  text-decoration-color: var(--muted-foreground, #A0A0A0);
 }
 
 .message-markdown a:hover {
-  color: #a7c8ff;
+  text-decoration-color: var(--foreground, #ECECEC);
 }
 
 .message-markdown blockquote {
   margin-left: 0;
   padding-left: 0.8rem;
-  border-left: 2px solid rgba(125, 130, 153, 0.45);
-  color: #aeb3c6;
+  border-left: 2px solid var(--border, #383838);
+  color: var(--muted-foreground, #A0A0A0);
 }
 
 .message-markdown-inline-code {
   font-family: var(--messages-code-font-family);
   font-size: 0.84rem;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #18181b;
-  color: #d4d4d8;
+  border: 1px solid var(--border-subtle, #2A2A2A);
+  background: var(--inline-code-bg, #242424);
+  color: var(--foreground, #ECECEC);
   border-radius: 6px;
   padding: 0.08rem 0.34rem;
 }
 
 .message-markdown-pre {
   overflow-x: auto;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 8px;
-  background: #050505;
-  color: #858585;
+  border: 1px solid var(--border-subtle, #2A2A2A);
+  border-radius: var(--radius, 0.75rem);
+  background: var(--code-bg, #1A1A1A);
+  color: #C8C8C8;
   padding: 0.6rem 0.75rem;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
 }
@@ -241,14 +265,14 @@
 
 .message-markdown-table th,
 .message-markdown-table td {
-  border: 1px solid rgba(103, 107, 128, 0.5);
+  border: 1px solid var(--border-subtle, #2A2A2A);
   padding: 0.35rem 0.5rem;
   text-align: left;
 }
 
 .message-markdown-table th {
-  background: rgba(42, 45, 61, 0.5);
-  color: #e3e8fa;
+  background: var(--card, #242424);
+  color: var(--foreground, #ECECEC);
   font-weight: 600;
 }
 
@@ -256,9 +280,9 @@
   position: relative;
   margin-top: 0.5rem;
   margin-bottom: 0.5rem;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 8px;
-  background: #050505;
+  border: 1px solid var(--border-subtle, #2A2A2A);
+  border-radius: var(--radius, 0.75rem);
+  background: var(--code-bg, #1A1A1A);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
   overflow: hidden;
 }
@@ -274,8 +298,8 @@
   height: 1.8rem;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.09);
-  background: rgba(5, 5, 5, 0.86);
-  color: #8b8b8b;
+  background: rgba(0, 0, 0, 0.55);
+  color: var(--muted-foreground, #A0A0A0);
   opacity: 0;
   transition: opacity 140ms ease, color 140ms ease;
 }
@@ -286,7 +310,7 @@
 }
 
 .message-code-copy:hover {
-  color: #23d33c;
+  color: var(--foreground, #ECECEC);
 }
 
 .message-code-html,
@@ -297,7 +321,7 @@
   font-family: var(--messages-code-font-family);
   font-size: 0.79rem;
   line-height: 1.45;
-  background: #050505;
+  background: var(--code-bg, #1A1A1A);
 }
 
 .message-code-content {
@@ -314,23 +338,15 @@
   background: transparent !important;
 }
 
-.message-renderer--chat .message-code-html pre.shiki span[style*="#6CB6FF" i] {
-  color: #8ddb8c !important;
-}
-
-.message-renderer--chat .message-code-html pre.shiki span[style*="#96D0FF" i] {
-  color: #adbac7 !important;
-}
-
 .message-code-plain {
-  color: #858585;
+  color: #C8C8C8;
 }
 
 .message-diagnostic {
-  border: 1px solid rgba(90, 95, 118, 0.46);
-  border-radius: 9px;
+  border: 1px solid var(--border-subtle, #2A2A2A);
+  border-radius: var(--radius, 0.75rem);
   margin-bottom: 0.45rem;
-  background: rgba(15, 17, 26, 0.75);
+  background: var(--panel-bg, #1C1C1C);
 }
 
 .message-diagnostic-summary {
@@ -340,7 +356,7 @@
   gap: 0.5rem;
   padding: 0.42rem 0.55rem;
   font-size: 0.74rem;
-  color: #c6ccdf;
+  color: #DEDEDE;
 }
 
 .message-diagnostic-left {
@@ -351,7 +367,7 @@
 }
 
 .message-diagnostic-text {
-  color: #b2b8ce;
+  color: var(--muted-foreground, #A0A0A0);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -360,27 +376,27 @@
 .message-diagnostic-divider {
   width: 1px;
   height: 0.9em;
-  background: rgba(120, 124, 146, 0.55);
+  background: var(--border, #383838);
 }
 
 .message-diagnostic-toggle {
   display: inline-flex;
   align-items: center;
   gap: 0.22rem;
-  border: 1px solid rgba(99, 103, 124, 0.48);
+  border: 1px solid var(--border, #383838);
   border-radius: 999px;
-  background: rgba(26, 28, 40, 0.88);
-  color: #d4daef;
+  background: var(--card, #242424);
+  color: #DEDEDE;
   padding: 0.16rem 0.45rem;
   font-size: 0.7rem;
 }
 
 .message-diagnostic-toggle:hover {
-  background: rgba(39, 42, 58, 0.93);
+  background: var(--secondary, #303030);
 }
 
 .message-details-panel {
-  border-top: 1px solid rgba(89, 94, 116, 0.42);
+  border-top: 1px solid var(--border-subtle, #2A2A2A);
   padding: 0.5rem;
 }
 
@@ -391,15 +407,15 @@
 }
 
 .message-diagnostic-entry {
-  border: 1px solid rgba(77, 81, 102, 0.46);
+  border: 1px solid var(--border-subtle, #2A2A2A);
   border-radius: 8px;
-  background: rgba(9, 10, 15, 0.88);
+  background: var(--code-bg, #1A1A1A);
   padding: 0.45rem 0.5rem;
 }
 
 .message-diagnostic-entry-title {
   font-size: 0.72rem;
-  color: #d7dcf0;
+  color: var(--foreground, #ECECEC);
   margin-bottom: 0.24rem;
 }
 
@@ -409,17 +425,17 @@
   font-family: var(--messages-code-font-family);
   font-size: 0.74rem;
   line-height: 1.42;
-  color: #cfd6ec;
+  color: #C8C8C8;
 }
 
 .message-details-empty {
   font-size: 0.75rem;
-  color: #9ba3bc;
+  color: var(--muted-foreground, #A0A0A0);
 }
 
 .message-details-error {
   font-size: 0.75rem;
-  color: #f4a8ad;
+  color: var(--color-error, #E5534B);
 }
 
 .message-attachments-row {
@@ -434,9 +450,9 @@
   align-items: center;
   gap: 0.3rem;
   border-radius: 7px;
-  border: 1px solid rgba(84, 88, 106, 0.52);
-  background: rgba(24, 25, 35, 0.85);
-  color: #bfc6dd;
+  border: 1px solid var(--border, #383838);
+  background: var(--card, #242424);
+  color: #C8C8C8;
   padding: 0.2rem 0.43rem;
   font-size: 0.71rem;
   max-width: min(320px, 100%);

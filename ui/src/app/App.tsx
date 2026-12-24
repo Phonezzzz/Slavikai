@@ -3,7 +3,7 @@ import { useLanguage } from './language';
 import { PlanPanel } from './components/plan-panel';
 import { RunStatusStrip } from './components/run-status-strip';
 import { LoaderCircle } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import type { Artifact } from './components/artifacts-sidebar';
 import { ChatSessionScreen } from './components/chat-session-screen';
@@ -30,10 +30,13 @@ import {
   parseProviderModels,
   parseSessions,
   parseUiTheme,
+  parseUserMessageColor,
   sortSessionsByUpdated,
   triggerBrowserDownload,
+  USER_MESSAGE_COLOR_HEX,
   type ComposerUiSettings,
   type UiTheme,
+  type UserMessageColor,
 } from './session-payload';
 import {
   loadWorkspaceExplorerVisible,
@@ -84,6 +87,7 @@ export default function App() {
     DEFAULT_COMPOSER_SETTINGS,
   );
   const [uiTheme, setUiTheme] = useState<UiTheme>('default');
+  const [userMessageColor, setUserMessageColor] = useState<UserMessageColor>('graphite');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [streamWarning, setStreamWarning] = useState<string | null>(null);
   const [settingsVersion, setSettingsVersion] = useState(0);
@@ -186,6 +190,7 @@ export default function App() {
     const parsed = parseComposerSettings(payload);
     setComposerSettings(parsed);
     setUiTheme(parseUiTheme(payload));
+    setUserMessageColor(parseUserMessageColor(payload));
     setSettingsVersion((value) => value + 1);
     return parsed;
   };
@@ -609,10 +614,11 @@ export default function App() {
 
   return (
     <div
-      className={`flex h-screen overflow-hidden text-foreground ${
-        uiTheme === 'oled' ? 'bg-black' : 'bg-zinc-950'
-      }`}
+      // bg-zinc-950 is remapped per data-ui-theme (oled: #000,
+      // warm: #161310), so theme preview needs no class swap.
+      className="flex h-screen overflow-hidden text-foreground bg-zinc-950"
       data-ui-theme={uiTheme}
+      style={{ '--user-message-bg': USER_MESSAGE_COLOR_HEX[userMessageColor] } as CSSProperties}
     >
       <MobileNavigationPanel open={mobileSidebarOpen} onClose={() => setMobileSidebarOpen(false)}>
       <HistorySidebar

@@ -1,5 +1,6 @@
 import { useLanguage } from '../language';
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -10,7 +11,8 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
-  Send,
+  ArrowDown,
+  ArrowUp,
   Copy,
   Edit2,
   RefreshCcw,
@@ -32,7 +34,6 @@ import {
   Menu,
 } from "lucide-react";
 
-import BrainLogo from "../../assets/brain.png";
 import { MessageRenderer } from "../../features/messages";
 import type { RenderableMessage } from "../../features/messages";
 import { TtsAudioPlayer, useTtsAudioPlayer } from "../../features/audio";
@@ -127,34 +128,22 @@ interface CanvasProps {
 
 // ====== Sub Components ======
 
-function MessageBubble({ message }: { message: CanvasMessage }) {
-  const { t } = useLanguage();
+const MessageBubble = memo(function MessageBubble({ message }: { message: CanvasMessage }) {
   const renderable: RenderableMessage = {
     kind: "message",
     message,
     meta: message.runtimeMeta ?? null,
     toolActivity: message.toolActivity ?? null,
   };
-
+  const isUser = message.role === "user";
   return (
-    <div className={`flex gap-3 ${message.role === "user" ? "flex-row-reverse" : ""}`}>
-      <div className="w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center bg-zinc-800 border border-zinc-700">
-        {message.role === "assistant" ? (
-          <img
-            src={BrainLogo}
-            alt="SlavikAI"
-            className="w-4 h-4 object-contain"
-          />
-        ) : (
-          <span className="text-[11px] font-semibold text-zinc-400">{t("YOU")}</span>
-        )}
-      </div>
-      <div className="flex-1 min-w-0">
+    <div className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}>
+      <div className={`min-w-0 ${isUser ? "max-w-[85%]" : "w-full"}`}>
         <MessageRenderer context="chat" message={renderable} />
       </div>
     </div>
   );
-}
+});
 
 function MessageActions({
   message,
@@ -190,10 +179,10 @@ function MessageActions({
   const { t } = useLanguage();
   const isUser = message.role === "user";
   const baseClass =
-    "rounded-md p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40";
+    "rounded-md p-1 text-zinc-500 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40";
 
   return (
-    <div className={`mt-2 flex items-center gap-1 ${isUser ? "justify-end" : "justify-start"}`}>
+    <div className={`mt-1 flex items-center gap-1 transition-opacity duration-150 ${isUser ? "justify-end" : "justify-start"} ${copied || feedbackRating ? "opacity-100" : "opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-60"}`}>
       <button
         type="button"
         onClick={onCopy}
@@ -201,7 +190,7 @@ function MessageActions({
         title={t("Copy")}
         aria-label={t("Copy")}
       >
-        {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+        {copied ? <Check className="h-3.5 w-3.5 text-zinc-100" /> : <Copy className="h-3.5 w-3.5" />}
       </button>
 
       {isUser ? (
@@ -241,7 +230,7 @@ function MessageActions({
             type="button"
             onClick={onLike}
             disabled={!canFeedback || feedbackBusy}
-            className={`${baseClass} ${feedbackRating === "good" ? "text-emerald-300" : ""}`}
+            className={`${baseClass} ${feedbackRating === "good" ? "bg-zinc-800 text-zinc-100" : ""}`}
             title={t(canFeedback ? "Like" : "Like unavailable")}
             aria-label={t("Like")}
           >
@@ -251,7 +240,7 @@ function MessageActions({
             type="button"
             onClick={onDislike}
             disabled={!canFeedback || feedbackBusy}
-            className={`${baseClass} ${feedbackRating === "bad" ? "text-rose-300" : ""}`}
+            className={`${baseClass} ${feedbackRating === "bad" ? "bg-zinc-800 text-rose-300" : ""}`}
             title={t(canFeedback ? "Dislike" : "Dislike unavailable")}
             aria-label={t("Dislike")}
           >
@@ -315,7 +304,11 @@ export function Canvas({
   const [webSearchNext, setWebSearchNext] = useState(false);
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const { t } = useLanguage();
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const prevPendingIdRef = useRef<string | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const { t, language } = useLanguage();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -338,9 +331,42 @@ export function Canvas({
     [messages],
   );
 
+  // Stick-to-bottom: follow the stream only while the user is at
+  // the bottom; a new own (pending) message re-engages following.
+  // Instant jumps, never smooth, so streaming tokens do not lag.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (pendingMessage && pendingMessage.id !== prevPendingIdRef.current) {
+      stickToBottomRef.current = true;
+      setShowScrollDown(false);
+    }
+    prevPendingIdRef.current = pendingMessage?.id ?? null;
+  }, [pendingMessage]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (el && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [displayMessages]);
+
+  const handleMessagesScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) {
+      return;
+    }
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollDown(!nearBottom);
+  };
+
+  const scrollToBottom = () => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      stickToBottomRef.current = true;
+      setShowScrollDown(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -386,12 +412,13 @@ export function Canvas({
   const decisionState = getDecisionDisplayState(decision, decisionBusy, decisionError);
   const composerBlocked = decisionState.isBlocking;
   const webSearchAvailable = modelProvider !== null && modelProvider.trim().length > 0;
-  const actionsDisabled = generationActive || isTranscribing || composerBlocked;
+  const actionsDisabled = composerBlocked;
   const isCanvasStatus =
     typeof statusMessage === "string"
     && /canvas/i.test(statusMessage)
     && /(result|результат|сформирован|открыт)/i.test(statusMessage);
   const visibleStatusMessage = isCanvasStatus ? null : statusMessage;
+  const isEmptyChat = displayMessages.length === 0 && !workflowPanel && !decisionState.shouldRender;
 
   const toComposerAttachments = (
     items: Array<{ name: string; mime: string; content: string }> | undefined,
@@ -678,7 +705,7 @@ export function Canvas({
   };
 
   const handleToggleRecording = async () => {
-    if (!canUseMediaRecorder || generationActive || isTranscribing) {
+    if (!canUseMediaRecorder || isTranscribing) {
       return;
     }
     if (isRecording) {
@@ -790,173 +817,9 @@ export function Canvas({
     setPasteUndo((prev) => (prev?.attachmentId === attachmentId ? null : prev));
   };
 
-  return (
-    <div
-      className={`flex h-full min-h-0 flex-col bg-transparent ${className}`}
-    >
-      {/* Chat header */}
-      <div className="flex items-center justify-between gap-3 border-b border-white/5 px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          {onOpenMobileSidebar ? (
-            <button
-              type="button"
-              onClick={onOpenMobileSidebar}
-              aria-label={t("Open navigation")}
-              aria-controls="chat-navigation-panel"
-              aria-haspopup="dialog"
-              title={t("Open navigation")}
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition-colors hover:bg-zinc-800 md:hidden"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-          ) : null}
-          <span className="truncate text-sm font-medium text-zinc-200">
-            {sessionTitle || "SlavikAI"}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {onOpenArtifactPanel ? (
-            <button
-              type="button"
-              onClick={onOpenArtifactPanel}
-              title={t("Open Artifacts")}
-              aria-label={t("Open Artifacts")}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
-            >
-              <PanelRight className="h-3.5 w-3.5 text-zinc-400" />
-              {artifactsCount > 0 ? <span>{artifactsCount}</span> : null}
-            </button>
-          ) : null}
-          {onOpenSessionDrawer ? (
-            <button
-              type="button"
-              onClick={onOpenSessionDrawer}
-              className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
-              <span>{t("Chat access")}</span>
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Messages area */}
-      <div className="min-h-0 flex-1 overflow-y-auto" data-scrollbar="auto">
-        {workflowPanel ? <div className="mx-auto max-w-5xl px-4">{workflowPanel}</div> : null}
-        {displayMessages.length === 0 && !workflowPanel ? (
-          <div className="flex min-h-full flex-col items-center justify-center gap-3 px-6 py-12 text-center">
-            <img
-              src={BrainLogo}
-              alt="SlavikAI"
-              className="h-12 w-12 object-contain opacity-50"
-            />
-            <div className="text-[15px] text-zinc-300">{t("Start a conversation")}</div>
-            <p className="max-w-sm text-[12px] leading-5 text-zinc-500">
-              {t('Ask a question or describe a task. SlavikAI answers here, and the Computer panel shows what a running task is doing.')}
-            </p>
-          </div>
-        ) : (
-          <div className="max-w-5xl mx-auto px-6 py-6 space-y-8">
-            {displayMessages.map((msg) => {
-            const isSavedMessage = !msg.transient;
-            const canFeedback =
-              !!onSendFeedback
-              && msg.role === "assistant"
-              && typeof msg.traceId === "string"
-              && msg.traceId.trim().length > 0;
-            const feedbackRating = feedbackByMessageId[msg.messageId] ?? null;
-            return (
-              <div key={msg.id}>
-                <MessageBubble message={msg} />
-                {isSavedMessage ? (
-                  <MessageActions
-                    message={msg}
-                    copied={copiedMessageId === msg.messageId}
-                    speaking={
-                      ttsPlayer.state.activeMessageId === msg.messageId
-                      && ttsPlayer.state.status === "playing"
-                    }
-                    feedbackRating={feedbackRating}
-                    feedbackBusy={feedbackBusyMessageId === msg.messageId}
-                    generationActive={generationActive}
-                    canRefresh={
-                      msg.role === "assistant"
-                      && !!msg.parentUserMessageId
-                      && msg.messageId === latestAssistantMessageId
-                    }
-                    canFeedback={canFeedback}
-                    onCopy={() => {
-                      void handleCopyMessage(msg);
-                    }}
-                    onEdit={() => handleEditMessage(msg)}
-                    onRefresh={() => handleRefreshMessage(msg)}
-                    onListenToggle={() => {
-                      void ttsPlayer.toggle(msg.messageId, msg.content);
-                    }}
-                    onLike={() => {
-                      void handleFeedback(msg, "good");
-                    }}
-                    onDislike={() => {
-                      void handleFeedback(msg, "bad");
-                    }}
-                  />
-                ) : null}
-                {msg.role === "assistant" && ttsPlayer.state.activeMessageId === msg.messageId ? (
-                  <TtsAudioPlayer
-                    playback={ttsPlayer.state}
-                    onPlayPause={() => {
-                      void ttsPlayer.toggle(msg.messageId, msg.content);
-                    }}
-                    onSeek={ttsPlayer.seek}
-                    onStop={ttsPlayer.stop}
-                  />
-                ) : null}
-              </div>
-              );
-            })}
-            {generationActive && !streamingAssistantMessage && !composerControls ? (
-              <div className="flex gap-3">
-                <div className="w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center bg-zinc-800 border border-zinc-700">
-                  <img
-                    src={BrainLogo}
-                    alt="SlavikAI"
-                    className="w-4 h-4 object-contain"
-                  />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-sm text-zinc-400">
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                    <span>
-                      {t(runtimeMode === 'auto' || runtimeMode === 'act'
-                        ? 'Agent is working…'
-                        : 'SlavikAI is thinking…')}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            ) : null}
-            <div ref={messagesEndRef} />
-          </div>
-        )}
-      </div>
-
-      {decisionState.shouldRender && decisionState.decision ? (
-        <DecisionPanel
-          decision={decisionState.decision}
-          busy={decisionState.busy}
-          error={decisionState.error}
-          onRespond={(choice, editedAction) => {
-            if (!onDecisionRespond) {
-              return;
-            }
-            void onDecisionRespond(choice, editedAction);
-          }}
-        />
-      ) : null}
-
-      {/* Input area */}
-      <div className="px-4 py-3">
-        <div className="max-w-5xl mx-auto">
+  const composerBlock = (
+      <div className="w-full px-4 py-3">
+        <div className="mx-auto w-full max-w-3xl">
           {visibleStatusMessage ? (
             <div className="mb-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300">
               {visibleStatusMessage}
@@ -979,12 +842,24 @@ export function Canvas({
               </button>
             </div>
           ) : null}
+          {composerControls ? <div className="mb-2 px-1">{composerControls}</div> : null}
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="hidden"
+            multiple
+            accept="image/*,.txt,.md,.markdown,.json,.yaml,.yml,.toml,.csv,.log,.py,.ts,.tsx,.js,.jsx,.css,.scss,.html,.xml,.sh,.bash,.zsh,.ini,.cfg,.conf,.sql,.env"
+            onChange={(event) => {
+              void handleAttachFiles(event);
+            }}
+          />
+          <div className="flex flex-col gap-2 rounded-[24px] bg-zinc-900 ring-1 ring-zinc-800 focus-within:ring-zinc-700 transition-shadow duration-150 px-3 py-3">
           {composerAttachments.length > 0 ? (
-            <div className="mb-2 flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-1.5 px-1 pt-1">
               {composerAttachments.map((attachment) => (
                 <div
                   key={attachment.id}
-                  className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[12px] text-zinc-300"
+                  className="inline-flex items-center gap-2 rounded-full bg-zinc-800 px-2.5 py-1 text-[12px] text-zinc-300"
                 >
                   <FileText className="h-3.5 w-3.5 text-zinc-400" />
                   <span className="max-w-[260px] truncate">{attachment.name}</span>
@@ -1001,22 +876,47 @@ export function Canvas({
               ))}
             </div>
           ) : null}
-          {composerControls}
-          <input
-            ref={fileInputRef}
-            type="file"
-            className="hidden"
-            multiple
-            accept="image/*,.txt,.md,.markdown,.json,.yaml,.yml,.toml,.csv,.log,.py,.ts,.tsx,.js,.jsx,.css,.scss,.html,.xml,.sh,.bash,.zsh,.ini,.cfg,.conf,.sql,.env"
-            onChange={(event) => {
-              void handleAttachFiles(event);
-            }}
-          />
-          <div className="flex items-end gap-2 rounded-[24px] bg-zinc-900 ring-1 ring-white/10 focus-within:ring-white/30 transition-shadow px-4 py-4">
+            {(webSearchNext && webSearchAvailable) || forceCanvasNext ? (
+              <div className="flex flex-wrap gap-1.5 px-1 pt-1">
+                {webSearchNext && webSearchAvailable ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1 text-[12px] text-zinc-200">
+                    <Globe2 className="h-3.5 w-3.5 text-zinc-400" />
+                    {t("Web search")}
+                    <button
+                      type="button"
+                      onClick={handleToggleWebSearch}
+                      className="rounded-full p-0.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-700 hover:text-zinc-200"
+                      title={t("Web search")}
+                      aria-label={t("Web search")}
+                      aria-pressed={true}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </span>
+                ) : null}
+                {forceCanvasNext ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1 text-[12px] text-zinc-200">
+                    <PanelRight className="h-3.5 w-3.5 text-zinc-400" />
+                    {t("Canvas")}
+                    <button
+                      type="button"
+                      onClick={handleToggleCanvasNext}
+                      className="rounded-full p-0.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-700 hover:text-zinc-200"
+                      title={t("Canvas")}
+                      aria-label={t("Canvas")}
+                      aria-pressed={true}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="flex items-end gap-2 px-1">
             {/* Composer actions */}
             <div className="relative flex-shrink-0 pb-0.5">
               {actionsMenuOpen ? (
-                <div className="absolute bottom-8 left-0 z-20 min-w-[160px] rounded-lg border border-zinc-800 bg-zinc-900 py-1 shadow-xl shadow-black/40">
+                <div className="absolute bottom-8 left-0 z-20 min-w-[160px] rounded-xl border border-zinc-800 bg-zinc-900 py-1 shadow-xl shadow-black/40">
                   <button
                     type="button"
                     onClick={handleOpenFilePicker}
@@ -1032,7 +932,7 @@ export function Canvas({
                     disabled={!webSearchAvailable}
                     className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] transition-colors disabled:cursor-not-allowed disabled:text-zinc-500 ${
                       webSearchNext && webSearchAvailable
-                        ? "bg-[#173124] text-[#9fe3b8]"
+                        ? "bg-zinc-800 text-zinc-100"
                         : "text-zinc-300 hover:bg-zinc-800"
                     }`}
                     title={t("Web search")}
@@ -1046,7 +946,7 @@ export function Canvas({
                     onClick={handleToggleCanvasNext}
                     className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] transition-colors ${
                       forceCanvasNext
-                        ? "bg-[#173124] text-[#9fe3b8]"
+                        ? "bg-zinc-800 text-zinc-100"
                         : "text-zinc-300 hover:bg-zinc-800"
                     }`}
                     title={t("Canvas")}
@@ -1061,7 +961,7 @@ export function Canvas({
                 type="button"
                 onClick={() => setActionsMenuOpen((prev) => !prev)}
                 disabled={actionsDisabled}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-400 cursor-pointer disabled:cursor-not-allowed disabled:text-zinc-600"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer disabled:cursor-not-allowed disabled:text-zinc-600"
                 title={t("Actions")}
                 aria-label={t("Actions")}
                 aria-expanded={actionsMenuOpen}
@@ -1110,12 +1010,14 @@ export function Canvas({
               placeholder={
                 composerBlocked
                   ? t("Resolve the approval request before sending.")
-                  : t("Type your message... (Shift+Enter for new line)")
+                  : language === "ru"
+                    ? "Спросите что-нибудь"
+                    : "Ask anything"
               }
               rows={1}
-              className="composer-textarea min-w-0 flex-1 bg-transparent text-base text-zinc-100 placeholder-zinc-400 resize-none outline-none min-h-[24px] max-h-[120px]"
+              className="composer-textarea min-w-0 flex-1 bg-transparent py-1 text-base text-zinc-100 placeholder-zinc-500 resize-none outline-none min-h-[24px] max-h-[120px]"
               style={{ lineHeight: "24px" }}
-              disabled={generationActive || isTranscribing || composerBlocked}
+              disabled={composerBlocked}
               data-scrollbar="always"
             />
 
@@ -1125,14 +1027,14 @@ export function Canvas({
               onClick={() => {
                 void handleToggleRecording();
               }}
-              disabled={!canUseMediaRecorder || generationActive || isTranscribing || composerBlocked}
-              className={`relative transition-colors pb-0.5 cursor-pointer ${
+              disabled={!canUseMediaRecorder || isTranscribing || composerBlocked}
+              className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-zinc-800 cursor-pointer ${
                 !canUseMediaRecorder
                   ? "text-zinc-600"
                   : isRecording
                     ? "text-rose-300"
                     : isTranscribing
-                      ? "text-amber-300"
+                      ? "text-zinc-300"
                       : "text-zinc-500 hover:text-zinc-400"
               }`}
               title={t(
@@ -1171,10 +1073,10 @@ export function Canvas({
                     || isTranscribing
                     || composerBlocked
               }
-              className={`p-1.5 rounded-lg transition-all cursor-pointer ${
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed ${
                 generationActive
                   ? canCancelGeneration
-                    ? "bg-rose-600 hover:bg-rose-500 text-white"
+                    ? "bg-zinc-800 text-rose-300 ring-1 ring-zinc-700 hover:bg-zinc-700"
                     : "bg-zinc-800 text-zinc-500"
                   : (inputValue.trim() || composerAttachments.length > 0)
                     && !isTranscribing
@@ -1204,14 +1106,198 @@ export function Canvas({
                   <Square className="w-4 h-4 fill-current" />
                 )
               ) : (
-                <Send className="w-4 h-4" />
+                <ArrowUp className="h-4 w-4" strokeWidth={2.5} />
               )}
             </button>
+            </div>
           </div>
 
 
         </div>
       </div>
+  );
+
+  return (
+    <div
+      className={`flex h-full min-h-0 flex-col bg-transparent ${className}`}
+    >
+      {/* Chat header */}
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {onOpenMobileSidebar ? (
+            <button
+              type="button"
+              onClick={onOpenMobileSidebar}
+              aria-label={t("Open navigation")}
+              aria-controls="chat-navigation-panel"
+              aria-haspopup="dialog"
+              title={t("Open navigation")}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-300 transition-colors duration-150 hover:bg-zinc-800 md:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+          ) : null}
+          <span className="truncate text-sm font-medium text-zinc-200">
+            {sessionTitle || "SlavikAI"}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {onOpenArtifactPanel ? (
+            <button
+              type="button"
+              onClick={onOpenArtifactPanel}
+              title={t("Open Artifacts")}
+              aria-label={t("Open Artifacts")}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            >
+              <PanelRight className="h-3.5 w-3.5 text-zinc-400" />
+              {artifactsCount > 0 ? <span>{artifactsCount}</span> : null}
+            </button>
+          ) : null}
+          {onOpenSessionDrawer ? (
+            <button
+              type="button"
+              onClick={onOpenSessionDrawer}
+              className="inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+              <span>{t("Chat access")}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {isEmptyChat ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center">
+          <h1 className="px-4 pb-6 text-center text-[28px] font-normal leading-tight text-zinc-100">
+            {language === "ru" ? "Чем могу помочь?" : "How can I help?"}
+          </h1>
+          {generationActive && !composerControls ? (
+            <div className="flex items-center gap-2 px-4 pb-4 text-sm text-zinc-500" role="status">
+              <LoaderCircle className="h-4 w-4 animate-spin" />
+              <span>
+                {t(runtimeMode === 'auto' || runtimeMode === 'act'
+                  ? 'Agent is working…'
+                  : 'SlavikAI is thinking…')}
+              </span>
+            </div>
+          ) : null}
+          {composerBlock}
+        </div>
+      ) : (
+        <>
+      {/* Messages area */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleMessagesScroll}
+          className="min-h-0 flex-1 overflow-y-auto"
+          data-scrollbar="auto"
+        >
+          {workflowPanel ? (
+            <div className="mx-auto w-full max-w-3xl px-4 pt-4">{workflowPanel}</div>
+          ) : null}
+          <div className="mx-auto w-full max-w-3xl px-4 py-6 space-y-6">
+            {displayMessages.map((msg) => {
+            const isSavedMessage = !msg.transient;
+            const canFeedback =
+              !!onSendFeedback
+              && msg.role === "assistant"
+              && typeof msg.traceId === "string"
+              && msg.traceId.trim().length > 0;
+            const feedbackRating = feedbackByMessageId[msg.messageId] ?? null;
+            return (
+              <div key={msg.id} className="group/message">
+                <MessageBubble message={msg} />
+                {isSavedMessage ? (
+                  <MessageActions
+                    message={msg}
+                    copied={copiedMessageId === msg.messageId}
+                    speaking={
+                      ttsPlayer.state.activeMessageId === msg.messageId
+                      && ttsPlayer.state.status === "playing"
+                    }
+                    feedbackRating={feedbackRating}
+                    feedbackBusy={feedbackBusyMessageId === msg.messageId}
+                    generationActive={generationActive}
+                    canRefresh={
+                      msg.role === "assistant"
+                      && !!msg.parentUserMessageId
+                      && msg.messageId === latestAssistantMessageId
+                    }
+                    canFeedback={canFeedback}
+                    onCopy={() => {
+                      void handleCopyMessage(msg);
+                    }}
+                    onEdit={() => handleEditMessage(msg)}
+                    onRefresh={() => handleRefreshMessage(msg)}
+                    onListenToggle={() => {
+                      void ttsPlayer.toggle(msg.messageId, msg.content);
+                    }}
+                    onLike={() => {
+                      void handleFeedback(msg, "good");
+                    }}
+                    onDislike={() => {
+                      void handleFeedback(msg, "bad");
+                    }}
+                  />
+                ) : null}
+                {msg.role === "assistant" && ttsPlayer.state.activeMessageId === msg.messageId ? (
+                  <TtsAudioPlayer
+                    playback={ttsPlayer.state}
+                    onPlayPause={() => {
+                      void ttsPlayer.toggle(msg.messageId, msg.content);
+                    }}
+                    onSeek={ttsPlayer.seek}
+                    onStop={ttsPlayer.stop}
+                  />
+                ) : null}
+              </div>
+              );
+            })}
+            {generationActive && !streamingAssistantMessage && !composerControls ? (
+              <div className="flex items-center gap-2 text-sm text-zinc-500" role="status">
+                <LoaderCircle className="h-4 w-4 animate-spin" />
+                <span>
+                  {t(runtimeMode === 'auto' || runtimeMode === 'act'
+                    ? 'Agent is working…'
+                    : 'SlavikAI is thinking…')}
+                </span>
+              </div>
+            ) : null}
+            <div ref={messagesEndRef} />
+          </div>
+        </div>
+        {showScrollDown ? (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            aria-label={language === "ru" ? "Вниз" : "Scroll to bottom"}
+            title={language === "ru" ? "Вниз" : "Scroll to bottom"}
+            className="absolute bottom-3 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-zinc-700 bg-zinc-800 text-zinc-200 shadow-lg shadow-black/40 transition-colors duration-150 hover:bg-zinc-700 cursor-pointer"
+          >
+            <ArrowDown className="h-4 w-4" />
+          </button>
+        ) : null}
+      </div>
+
+      {decisionState.shouldRender && decisionState.decision ? (
+        <DecisionPanel
+          decision={decisionState.decision}
+          busy={decisionState.busy}
+          error={decisionState.error}
+          onRespond={(choice, editedAction) => {
+            if (!onDecisionRespond) {
+              return;
+            }
+            void onDecisionRespond(choice, editedAction);
+          }}
+        />
+      ) : null}
+
+          {composerBlock}
+        </>
+      )}
     </div>
   );
 }

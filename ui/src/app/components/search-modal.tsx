@@ -114,7 +114,7 @@ export function SearchModal({
         role="dialog"
         aria-modal="true"
         aria-label={t("Search")}
-        className="relative w-[min(780px,calc(100vw-24px))] max-h-[75vh] bg-zinc-900 rounded-2xl border border-zinc-800 shadow-2xl shadow-black/50 overflow-hidden flex"
+        className={`relative ${selectedChat ? "w-[min(780px,calc(100vw-24px))]" : "w-[min(560px,calc(100vw-24px))]"} max-h-[75vh] bg-zinc-900 rounded-2xl border border-zinc-800 shadow-2xl shadow-black/50 overflow-hidden flex`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left side - search & list */}
@@ -145,7 +145,7 @@ export function SearchModal({
           {/* Actions */}
           {!query && (
             <div className="px-4 py-2 border-b border-zinc-800">
-              <p className="text-[11px] text-zinc-500 uppercase tracking-wider px-2 mb-1">
+              <p className="text-[12px] text-zinc-500 px-2 mb-1">
                 {t("Actions")}
               </p>
               <button
@@ -154,7 +154,7 @@ export function SearchModal({
                   onNewChat?.();
                   onClose();
                 }}
-                className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-[#ccc] hover:bg-zinc-800 transition-colors cursor-pointer"
+                className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-zinc-200 hover:bg-zinc-800 transition-colors cursor-pointer"
               >
                 <Edit3 className="w-4 h-4 text-zinc-400" />
                 {t("Start a new conversation")}
@@ -166,7 +166,7 @@ export function SearchModal({
                     onNewNote();
                     onClose();
                   }}
-                  className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-[#ccc] hover:bg-zinc-800 transition-colors cursor-pointer"
+                  className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-zinc-200 hover:bg-zinc-800 transition-colors cursor-pointer"
                 >
                   <FileText className="w-4 h-4 text-zinc-400" />
                   {t("Create a new note")}
@@ -180,7 +180,7 @@ export function SearchModal({
             <div className="px-4 py-2">
               {groups.map((group) => (
                 <div key={group.label} className="mb-3">
-                  <p className="text-[11px] text-zinc-500 uppercase tracking-wider px-2 mb-1">
+                  <p className="text-[12px] text-zinc-500 px-2 mb-1">
                     {t(group.label)}
                   </p>
                   {group.chats.map((chat) => (
@@ -193,11 +193,11 @@ export function SearchModal({
                       }}
                       className={`flex items-center justify-between w-full px-3 py-2.5 rounded-lg text-left transition-colors cursor-pointer ${
                         selectedId === chat.id
-                          ? "bg-zinc-800"
-                          : "hover:bg-zinc-900"
+                          ? "bg-zinc-700"
+                          : "hover:bg-zinc-800"
                       }`}
                     >
-                      <span className="text-[13px] text-[#ccc] truncate flex-1 mr-3">
+                      <span className="text-[13px] text-zinc-200 truncate flex-1 mr-3">
                         {chat.title}
                       </span>
                       <span className="text-[11px] text-zinc-500 flex-shrink-0 whitespace-nowrap">

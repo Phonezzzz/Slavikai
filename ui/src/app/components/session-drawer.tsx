@@ -295,7 +295,7 @@ export function SessionDrawer({
           />
           <motion.aside
             ref={panelRef}
-            className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[520px] flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+            className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[520px] flex-col border-l border-zinc-800/50 bg-zinc-950 shadow-2xl shadow-black/60"
             role="dialog"
             aria-modal="true"
             aria-label={t("Session controls")}
@@ -304,7 +304,7 @@ export function SessionDrawer({
             exit={{ x: '100%' }}
             transition={{ type: 'spring', damping: 30, stiffness: 240 }}
           >
-            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+            <div className="flex items-center justify-between border-b border-zinc-800/50 px-5 py-4">
               <div>
                 <div className="flex items-center gap-2 text-xs uppercase tracking-[0.18em] text-zinc-500">
                   <Shield className="h-3.5 w-3.5" />
@@ -318,7 +318,7 @@ export function SessionDrawer({
               <button
                 type="button"
                 onClick={onClose}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
                 aria-label={t("Close session controls")}
               >
                 <X className="h-4 w-4" />
@@ -326,7 +326,7 @@ export function SessionDrawer({
             </div>
 
             <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5" data-scrollbar="auto">
-              <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+              <section className="space-y-4 rounded-2xl bg-zinc-900/40 p-4">
                 <div className="space-y-1">
                   <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Session")}</div>
                   <div className="text-sm font-medium text-zinc-100">{modelLabel}</div>
@@ -344,7 +344,7 @@ export function SessionDrawer({
               </section>
 
               {ready ? <fieldset disabled={saving} className="contents">
-              <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+              <section className="space-y-4 rounded-2xl bg-zinc-900/40 p-4">
                 <div className="space-y-1">
                   <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Safety")}</div>
                   <div className="text-sm font-medium text-zinc-100">{t("Session safety level")}</div>
@@ -359,7 +359,7 @@ export function SessionDrawer({
                       key={option.value}
                       type="button"
                       onClick={() => setPolicyProfile(option.value)}
-                      className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-left transition-colors ${
+                      className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
                         policyProfile === option.value
                           ? 'bg-zinc-800/70'
                           : 'hover:bg-zinc-900'
@@ -387,7 +387,7 @@ export function SessionDrawer({
                 </div>
 
                 {policyProfile === 'yolo' ? (
-                  <div className="space-y-3 rounded-lg border border-amber-700/50 bg-amber-950/20 p-3">
+                  <div className="space-y-3 rounded-xl bg-amber-950/25 p-3 ring-1 ring-amber-700/30">
                     <div className="text-sm font-medium text-amber-200">{t("Danger zone")}</div>
                     <div className="text-xs text-amber-100/80">
                       {t("This session will run with reduced safeguards. Type")} <span className="font-mono">YOLO</span> {t("and confirm to continue.")}
@@ -396,7 +396,7 @@ export function SessionDrawer({
                       value={dangerConfirmText}
                       onChange={(event) => setDangerConfirmText(event.target.value)}
                       placeholder="YOLO"
-                      className="w-full rounded-md border border-amber-700/50 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none"
+                      className="w-full rounded-lg border border-amber-700/40 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-600/60"
                     />
                     <label className="flex items-start gap-2 text-xs text-amber-100/80">
                       <input
@@ -411,7 +411,7 @@ export function SessionDrawer({
                 ) : null}
               </section>
 
-              <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+              <section className="space-y-4 rounded-2xl bg-zinc-900/40 p-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Tool access")}</div>
@@ -423,7 +423,7 @@ export function SessionDrawer({
                   <button
                     type="button"
                     onClick={handleResetPreset}
-                    className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-900"
+                    className="rounded-full bg-zinc-800/70 px-3 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
                   >
                     {t("Reset to safety preset")}
                   </button>
@@ -431,7 +431,7 @@ export function SessionDrawer({
 
                 <div className="text-xs text-zinc-400">
                   {t("Safe mode:")}{' '}
-                  <span className={safeModeEnabled ? 'text-amber-300' : 'text-emerald-300'}>
+                  <span className={safeModeEnabled ? 'text-lime-300' : 'text-amber-300'}>
                     {t(safeModeEnabled ? 'ON' : 'OFF')}
                   </span>
                   <span className="text-zinc-500">
@@ -448,7 +448,7 @@ export function SessionDrawer({
                     return (
                       <div
                         key={tool}
-                        className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-3"
+                        className="flex items-center justify-between gap-3 rounded-xl bg-zinc-950/50 px-3 py-3"
                       >
                         <div>
                           <div className="text-sm font-medium text-zinc-100">{t(TOOL_LABELS[tool])}</div>
@@ -475,9 +475,9 @@ export function SessionDrawer({
               </fieldset> : <p className="text-sm text-zinc-400">{t(loading ? 'Loading session access settings...' : 'Session access settings are unavailable. Close and reopen this panel to retry.')}</p>}
             </div>
 
-            <div className="border-t border-zinc-800 px-5 py-4">
+            <div className="border-t border-zinc-800/50 px-5 py-4">
               {status ? (
-                <div className="mb-3 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
+                <div className="mb-3 rounded-xl bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
                   {t(status)}
                 </div>
               ) : null}
@@ -493,7 +493,7 @@ export function SessionDrawer({
                   <button
                     type="button"
                     onClick={onClose}
-                    className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
+                    className="rounded-full bg-zinc-900 px-3.5 py-2 text-sm text-zinc-200 transition-colors hover:bg-zinc-800"
                   >
                     {t("Close")}
                   </button>
@@ -503,7 +503,7 @@ export function SessionDrawer({
                       void handleSave();
                     }}
                     disabled={saving || loading || !ready}
-                    className="rounded-md border border-zinc-700 bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-950 hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+                    className="rounded-full bg-zinc-100 px-3.5 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {t(saving ? 'Saving...' : 'Save session controls')}
                   </button>

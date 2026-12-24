@@ -37,7 +37,7 @@ it('shows Send and an enabled composer when no generation is active', () => {
   });
   expect(screen.queryByRole('button', { name: 'Stop generation' })).toBeNull();
   const composer = screen.getByPlaceholderText(
-    'Type your message... (Shift+Enter for new line)',
+    'Ask anything',
   ) as HTMLTextAreaElement;
   expect(composer.disabled).toBe(false);
   fireEvent.change(composer, { target: { value: 'hello' } });
@@ -53,9 +53,9 @@ it('shows Stop instead of Send for a restored generation and cancels on click', 
   });
   expect(screen.queryByRole('button', { name: 'Send' })).toBeNull();
   const composer = screen.getByPlaceholderText(
-    'Type your message... (Shift+Enter for new line)',
+    'Ask anything',
   ) as HTMLTextAreaElement;
-  expect(composer.disabled).toBe(true);
+  expect(composer.disabled).toBe(false);
   const stop = screen.getByRole('button', {
     name: 'Stop generation',
   }) as HTMLButtonElement;

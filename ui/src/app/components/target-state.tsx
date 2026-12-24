@@ -81,7 +81,7 @@ export function TargetStateNotice() {
     return null;
   }
   if (load.kind === 'loading') {
-    return <p className="w-full text-xs text-zinc-400">Состояние компьютера: проверяю…</p>;
+    return <p className="w-full text-[11px] leading-4 text-zinc-500">Состояние компьютера: проверяю…</p>;
   }
   const now = new Date();
   const lines = load.kind === 'failed'
@@ -96,7 +96,7 @@ export function TargetStateNotice() {
   return <>
     {lines.map((line) => <p
       key={line.text}
-      className={`w-full text-xs ${line.tone === 'warn' ? 'text-amber-200' : 'text-zinc-400'}`}
+      className={`w-full text-[11px] leading-4 ${line.tone === 'warn' ? 'text-amber-200/90' : 'text-zinc-500'}`}
     >{line.text}</p>)}
   </>;
 }

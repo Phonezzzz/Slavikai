@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { FileText } from 'lucide-react';
 
 import { buildMessageBlocks } from './block-factory';
@@ -45,7 +45,7 @@ const isRenderableSkillBlock = (
   return block.kind === 'skill';
 };
 
-export function MessageRenderer({
+export const MessageRenderer = memo(function MessageRenderer({
   context,
   message,
   decisionBusy = false,
@@ -93,7 +93,7 @@ export function MessageRenderer({
         isUser ? 'message-renderer--user' : 'message-renderer--assistant'
       }`}
     >
-      <div className="message-card">
+      <div className={`message-card min-w-0 ${context === 'chat' && !isUser ? 'w-full' : ''}`}>
         <div
           className={`message-card-content ${
             userContentCollapsed ? 'message-card-content--collapsed' : ''
@@ -157,11 +157,11 @@ export function MessageRenderer({
           })}
 
           {attachments.length > 0 ? (
-            <div className="message-attachments-row">
+            <div className="message-attachments-row flex flex-wrap gap-1.5">
               {attachments.map((attachment, index) => (
                 <div
                   key={`${attachment.name}-${index}`}
-                  className="message-attachment"
+                  className="message-attachment inline-flex max-w-full items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300"
                   title={`${attachment.name} (${attachment.mime})`}
                 >
                   <FileText className="h-3.5 w-3.5" />
@@ -184,7 +184,7 @@ export function MessageRenderer({
         {collapseUserMessage ? (
           <button
             type="button"
-            className="message-user-expand"
+            className="message-user-expand text-xs text-zinc-400 transition-colors duration-150 hover:text-zinc-200"
             aria-expanded={userMessageExpanded}
             onClick={() => setUserMessageExpanded((expanded) => !expanded)}
           >
@@ -194,4 +194,4 @@ export function MessageRenderer({
       </div>
     </div>
   );
-}
+});
