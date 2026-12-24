@@ -83,7 +83,7 @@ def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
         )
         if not isinstance(data, dict):
             raise ValueError("model config file must contain an object")
-        unknown = set(data) - {"main"}
+        unknown = set(data) - {"main", "fallback_routes"}
         if unknown:
             raise ValueError(f"unknown model config file keys: {sorted(unknown)}")
         if "main" in data:
@@ -102,12 +102,74 @@ def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
         raise
 
 
+def load_fallback_route_configs(
+    path: Path = MODEL_CONFIG_PATH,
+) -> tuple[ModelConfig, ...]:
+    """Явный список маршрутов fallback из конфига; нет списка — нет fallback.
+
+    ``fallback_routes`` — список полных объектов маршрута в порядке
+    перехода. Отсутствие ключа и пустой список одинаково означают
+    «fallback выключен». Битый список — ValueError, а не тихий
+    fallback на что попало и не молчаливое отключение: оператор
+    должен видеть, что его список не применился. Дубли provider/model
+    и chatgpt-plan маршруты отклоняются (plan доступен только owner
+    session, как и main).
+    """
+    if not path.exists():
+        return ()
+    try:
+        data = loads_strict(
+            read_bounded_text_file(path, encoding="utf-8-sig"),
+            duplicate_key_prefix="duplicate model config key",
+        )
+        if not isinstance(data, dict):
+            raise ValueError("model config file must contain an object")
+        unknown = set(data) - {"main", "fallback_routes"}
+        if unknown:
+            raise ValueError(f"unknown model config file keys: {sorted(unknown)}")
+        raw_routes = data.get("fallback_routes", [])
+        if not isinstance(raw_routes, list):
+            raise ValueError("fallback_routes must be a list of route objects")
+        routes: list[ModelConfig] = []
+        seen: set[tuple[str, str]] = set()
+        for item in raw_routes:
+            if not isinstance(item, dict):
+                raise ValueError("fallback_routes entries must be route objects")
+            route = model_config_from_dict(item)
+            if is_chatgpt_plan_provider(route.provider):
+                raise ValueError("ChatGPT subscription is available only for an owner session.")
+            key = (route.provider, route.model)
+            if key in seen:
+                raise ValueError("fallback_routes must not repeat provider/model")
+            seen.add(key)
+            routes.append(route)
+        return tuple(routes)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        logger.warning(
+            "model config file %s fallback_routes unusable (%s)",
+            path,
+            type(exc).__name__,
+        )
+        if isinstance(exc, ValueError):
+            raise
+        # Единый тип отказа для вызывающих: битый список — ValueError,
+        # детали полей оператора в сообщение не попадают.
+        raise ValueError("fallback_routes in model config is unusable") from exc
+
+
 def save_model_configs(main: ModelConfig | None, path: Path = MODEL_CONFIG_PATH) -> None:
     payload: dict[str, Any] = {}
     if main:
         if is_chatgpt_plan_provider(main.provider):
             raise ValueError("ChatGPT subscription is available only for an owner session.")
         payload["main"] = model_config_to_dict(main)
+    # Явный список fallback оператора не теряется при сохранении main:
+    # save переписывает файл целиком, поэтому существующий список
+    # переносится как есть. Битый существующий файл не затирается
+    # молча — ошибка чтения пробрасывается вызывающему.
+    existing_routes = load_fallback_route_configs(path)
+    if existing_routes:
+        payload["fallback_routes"] = [model_config_to_dict(route) for route in existing_routes]
     write_private_json(path, payload)
 
 

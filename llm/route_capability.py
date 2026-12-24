@@ -25,15 +25,16 @@ cache control не отправляет ни один brain, pinning отсут�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from llm.capabilities import ProviderCacheCapability, cache_capability_for
+from llm.route_contract import EffectiveRouteOptions, SessionRouteOptions, effective_route_options
 from llm.route_limits import RouteContextBudget, route_context_budget
 from llm.types import ModelConfig
 
 #: Версия контракта отчёта configured/effective.
-ROUTE_CAPABILITY_VERSION = 2
+ROUTE_CAPABILITY_VERSION = 3
 
 Discrepancy = Literal[
     "unknown_provider",
@@ -60,6 +61,9 @@ class RouteCapabilityReport:
     effective_pinning: bool
     discrepancies: tuple[Discrepancy, ...]
     context_budget: RouteContextBudget | None = None
+    # Опции маршрута (effort/thinking/summary) requested vs effective;
+    # заполняется только из полной конфигурации, не из provider/model.
+    options: EffectiveRouteOptions | None = None
 
     @property
     def matches_configuration(self) -> bool:
@@ -147,12 +151,15 @@ def route_capability_report_for_config(
     *,
     configured_cache_control: bool = False,
     configured_pinning: bool = False,
+    session_options: SessionRouteOptions | None = None,
 ) -> RouteCapabilityReport:
-    """Отчёт по конфигурации маршрута, включая бюджет контекста K-13."""
-    return route_capability_report(
+    """Отчёт по конфигурации маршрута, включая бюджет контекста K-13
+    и опции маршрута requested vs effective (effort — опция сессии)."""
+    report = route_capability_report(
         provider=config.provider,
         model=config.model,
         configured_cache_control=configured_cache_control,
         configured_pinning=configured_pinning,
         context_budget=route_context_budget(config),
     )
+    return replace(report, options=effective_route_options(config, session_options))

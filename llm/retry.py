@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -53,6 +54,8 @@ class ProviderRequestError(RuntimeError):
         retryable: bool,
         attempts: int,
         dispatch_state: DispatchState = "unknown_sent",
+        retry_after_seconds: float | None = None,
+        provider_error_code: str | None = None,
     ) -> None:
         self.provider = provider
         self.kind = kind
@@ -60,6 +63,11 @@ class ProviderRequestError(RuntimeError):
         self.retryable = retryable
         self.attempts = attempts
         self.dispatch_state = dispatch_state
+        # Доказательства от провайдера для типизированного контракта UI
+        # (llm.route_contract): Retry-After как дал провайдер и машинный
+        # код ошибки из тела отказа. Отсутствие — честный None.
+        self.retry_after_seconds = retry_after_seconds
+        self.provider_error_code = provider_error_code
         super().__init__(self.user_message)
 
     @property
@@ -111,6 +119,7 @@ class RetryPolicy:
         random_value: Callable[[], float] = random.random,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         stop_requested: Callable[[], bool] | None = None,
+        final_failure_hook: Callable[[requests.RequestException], None] | None = None,
     ) -> T:
         attempts = max(1, self.max_attempts)
         for attempt in range(1, attempts + 1):
@@ -138,6 +147,11 @@ class RetryPolicy:
                     )
                     raise GenerationCancelled("Provider request cancelled before retry") from exc
                 if not failure.retryable or attempt >= attempts:
+                    if final_failure_hook is not None:
+                        # Только финальный отказ: ретраящийся admission
+                        # отказ тело не читает (Slice 127), код ошибки
+                        # провайдера нужен типизации финальной ошибки.
+                        final_failure_hook(exc)
                     logger.error(
                         "provider_request_failed",
                         extra={
@@ -157,6 +171,8 @@ class RetryPolicy:
                         retryable=failure.retryable,
                         attempts=attempt,
                         dispatch_state=failure.dispatch_state,
+                        retry_after_seconds=_retry_after_seconds(exc, now=now),
+                        provider_error_code=getattr(exc, "provider_error_code", None),
                     ) from exc
                 retry_after = _retry_after_seconds(exc, now=now)
                 delay = (
@@ -464,6 +480,76 @@ def reject_redirect(response: requests.Response) -> None:
         raise requests.HTTPError("Provider redirect rejected", response=response)
 
 
+_PROVIDER_CODE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,127}")
+
+
+def sanitize_provider_error_code(raw: object) -> str | None:
+    """Код ошибки провайдера как доказательство, а не свободный текст.
+
+    Принимается только короткий машинный идентификатор; всё остальное
+    (сообщения, эхо промпта, surrogates) — None, в UI и логи не едет.
+    """
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip().lower()
+    if _PROVIDER_CODE_PATTERN.fullmatch(normalized) is None:
+        return None
+    return normalized
+
+
+# Статусы, где машинный код ошибки провайдера меняет типизацию для UI
+# (quota vs rate limit, context vs общий отказ, auth). Для остальных
+# тело отказа не читается вовсе.
+_ERROR_CODE_STATUSES = frozenset({400, 401, 403, 413, 422, 429})
+_MAX_ERROR_BODY_BYTES = 16 * 1024
+
+
+def _extract_provider_error_code(response: requests.Response) -> str | None:
+    """Машинный код ошибки из bounded начала тела отказа, или None.
+
+    Читается не больше ``_MAX_ERROR_BODY_BYTES`` и только поле
+    ``error.code``/``error.type``/``code`` строгим JSON-парсером;
+    сообщение провайдера (может эхо-отражать промпт) не извлекается.
+    Любая проблема чтения/парсинга — None: классификация по статусу
+    честнее выдуманной причины, а отказ уже классифицирован.
+    """
+    if response.status_code not in _ERROR_CODE_STATUSES:
+        return None
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=4096):
+            if not chunk:
+                continue
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_ERROR_BODY_BYTES:
+                return None
+        raw = b"".join(chunks)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        from llm.strict_json import loads_strict
+
+        data = loads_strict(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    candidates: list[object] = []
+    error = data.get("error")
+    if isinstance(error, dict):
+        candidates.extend([error.get("code"), error.get("type")])
+    candidates.append(data.get("code"))
+    for candidate in candidates:
+        code = sanitize_provider_error_code(candidate)
+        if code is not None:
+            return code
+    return None
+
+
 def request_with_retry(
     operation: Callable[[], requests.Response],
     *,
@@ -472,9 +558,17 @@ def request_with_retry(
     stop_requested: Callable[[], bool] | None = None,
 ) -> requests.Response:
     dispatches = 0
+    refused: list[requests.Response] = []
+
+    def _close_refused() -> None:
+        while refused:
+            refused.pop().close()
 
     def checked_request() -> requests.Response:
         nonlocal dispatches
+        # Предыдущий отказ, после которого retry продолжился, закрывается
+        # без чтения тела: admission refusal не скачивает error body.
+        _close_refused()
         dispatches += 1
         response = operation()
         try:
@@ -485,7 +579,11 @@ def request_with_retry(
             response.raise_for_status()
             reject_redirect(response)
         except requests.HTTPError:
-            response.close()
+            # Тело отказа не читается здесь: машинный код ошибки
+            # провайдера извлекается bounded только на финальном
+            # отказе (final_failure_hook), ретраящиеся попытки тело
+            # не трогают.
+            refused.append(response)
             raise
         # Carry the real dispatch count to the body-parse boundary:
         # an unknown outcome after admission retries must not
@@ -496,8 +594,21 @@ def request_with_retry(
             pass
         return response
 
-    return (policy or RetryPolicy()).run(
-        checked_request,
-        provider=provider,
-        stop_requested=stop_requested,
-    )
+    def _final_failure(exc: requests.RequestException) -> None:
+        if refused:
+            code = _extract_provider_error_code(refused[-1])
+            if code is not None:
+                exc.provider_error_code = code  # type: ignore[attr-defined]
+        _close_refused()
+
+    try:
+        return (policy or RetryPolicy()).run(
+            checked_request,
+            provider=provider,
+            stop_requested=stop_requested,
+            final_failure_hook=_final_failure,
+        )
+    finally:
+        # Отмена в backoff и любой другой выход не оставляют тело
+        # отказа открытым.
+        _close_refused()
