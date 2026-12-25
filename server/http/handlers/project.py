@@ -102,8 +102,8 @@ def _workspace_inception_runtime_config(config: ModelConfig) -> ModelConfig:
         return config
     return replace(
         config,
-        reasoning_effort="instant",
-        reasoning_summary=True,
+        reasoning_effort=config.reasoning_effort or "instant",
+        reasoning_summary=True if config.reasoning_summary is None else config.reasoning_summary,
         reasoning_summary_wait=False,
         diffusing=True,
     )

@@ -17,7 +17,14 @@ import type {
   PlanEnvelope,
   PlanStepStatus,
   ProviderModels,
+  LastUsage,
+  ReasoningEffort,
+  RouteOptions,
+  RouteOptionsState,
+  RouteOptionState,
   SelectedModel,
+  TypedProviderErrorCode,
+  TypedProviderErrorInfo,
   SessionMode,
   SessionSummary,
   SkillRunReportUi,
@@ -521,6 +528,141 @@ export const parseSelectedModel = (value: unknown): SelectedModel | null => {
     return null;
   }
   return { provider: candidate.provider, model: candidate.model };
+};
+
+const REASONING_EFFORTS: readonly string[] = ['instant', 'low', 'medium', 'high'];
+const ROUTE_OPTION_STATES: readonly string[] = ['sent', 'prompt_injected', 'not_sent', 'unknown'];
+
+const parseEffort = (value: unknown): ReasoningEffort | null =>
+  typeof value === 'string' && REASONING_EFFORTS.includes(value)
+    ? (value as ReasoningEffort) : null;
+
+const parseOptionState = (value: unknown): RouteOptionState =>
+  typeof value === 'string' && ROUTE_OPTION_STATES.includes(value)
+    ? (value as RouteOptionState) : 'unknown';
+
+const parseNullableBool = (value: unknown): boolean | null =>
+  typeof value === 'boolean' ? value : null;
+
+export const parseRouteOptions = (value: unknown): RouteOptions | null => {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as Record<string, unknown>;
+  const options: RouteOptions = {
+    reasoning_effort: parseEffort(candidate.reasoning_effort),
+    thinking_enabled: parseNullableBool(candidate.thinking_enabled),
+    reasoning_summary: parseNullableBool(candidate.reasoning_summary),
+  };
+  return options.reasoning_effort === null
+    && options.thinking_enabled === null
+    && options.reasoning_summary === null ? null : options;
+};
+
+export const parseRouteOptionsState = (value: unknown): RouteOptionsState | null => {
+  if (!value || typeof value !== 'object') return null;
+  const body = value as Record<string, unknown>;
+  const effective = (body.effective ?? {}) as Record<string, unknown>;
+  const capabilities = (body.capabilities ?? {}) as Record<string, unknown>;
+  const usage = (body.usage ?? {}) as Record<string, unknown>;
+  const fallback = (body.fallback ?? {}) as Record<string, unknown>;
+  const routes = Array.isArray(fallback.routes)
+    ? fallback.routes.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const route = item as Record<string, unknown>;
+      return typeof route.provider === 'string' && typeof route.model === 'string'
+        ? [{ provider: route.provider, model: route.model }] : [];
+    })
+    : [];
+  return {
+    provider: typeof body.provider === 'string' ? body.provider : null,
+    model: typeof body.model === 'string' ? body.model : null,
+    requested: parseRouteOptions(body.requested),
+    effective: {
+      reasoning_effort: parseEffort(effective.reasoning_effort),
+      thinking: parseOptionState(effective.thinking),
+      reasoning_summary: parseNullableBool(effective.reasoning_summary),
+    },
+    capabilities: {
+      effort: parseOptionState(capabilities.effort),
+      thinking: parseOptionState(capabilities.thinking),
+      summary: parseOptionState(capabilities.summary),
+      effort_default: parseEffort(capabilities.effort_default),
+      summary_default: parseNullableBool(capabilities.summary_default),
+    },
+    discrepancies: Array.isArray(body.discrepancies)
+      ? body.discrepancies.filter((item): item is string => typeof item === 'string')
+      : [],
+    matchesRequest: body.matches_request === true,
+    quota: typeof usage.quota === 'string' ? usage.quota : 'unknown',
+    fallbackEnabled: fallback.enabled === true,
+    fallbackRoutes: routes,
+  };
+};
+
+const TYPED_PROVIDER_ERROR_CODES: readonly string[] = [
+  'quota_exhausted', 'rate_limited', 'auth_failed', 'context_too_long',
+  'provider_unavailable', 'outcome_unknown', 'provider_error',
+];
+
+// Only a code the producer already typed counts; message text is
+// never classified on the frontend.
+export const parseTypedProviderError = (value: unknown): TypedProviderErrorInfo | null => {
+  if (!value || typeof value !== 'object') return null;
+  const body = value as Record<string, unknown>;
+  const nested = body.typed_error;
+  const source = nested && typeof nested === 'object'
+    ? (nested as Record<string, unknown>) : body;
+  const code = source.code;
+  if (typeof code !== 'string' || !TYPED_PROVIDER_ERROR_CODES.includes(code)) return null;
+  return {
+    code: code as TypedProviderErrorCode,
+    provider: typeof source.provider === 'string' ? source.provider : undefined,
+    retryable: typeof source.retryable === 'boolean' ? source.retryable : undefined,
+    retryAfterSeconds: typeof source.retry_after_seconds === 'number'
+      ? source.retry_after_seconds : undefined,
+    statusCode: typeof source.status_code === 'number' ? source.status_code : undefined,
+  };
+};
+
+export const TYPED_ERROR_LABELS: Record<TypedProviderErrorCode, string> = {
+  quota_exhausted: 'Provider quota exhausted.',
+  rate_limited: 'Provider rate limit reached.',
+  auth_failed: 'Provider authentication failed.',
+  context_too_long: 'Context is too long for this model.',
+  provider_unavailable: 'Provider is unavailable.',
+  outcome_unknown: 'Generation outcome is unknown; it may have completed. Do not resend blindly.',
+  provider_error: 'Provider rejected the request.',
+};
+
+export const formatTypedProviderError = (
+  info: TypedProviderErrorInfo,
+  t: (text: string) => string,
+  message?: string | null,
+): string => {
+  const parts = [t(TYPED_ERROR_LABELS[info.code])];
+  if (info.retryAfterSeconds !== undefined) {
+    parts.push(`${t('Retry after')} ${Math.ceil(info.retryAfterSeconds)} ${t('seconds')}.`);
+  } else if (info.retryable === true) {
+    parts.push(t('You can retry.'));
+  } else if (info.retryable === false && info.code !== 'outcome_unknown') {
+    parts.push(t('Retrying unchanged will not help.'));
+  }
+  const detail = message?.trim();
+  if (detail && !parts.join(' ').includes(detail)) parts.push(detail);
+  return parts.join(' ');
+};
+
+export const parseLastUsage = (value: unknown): LastUsage | null => {
+  if (!value || typeof value !== 'object') return null;
+  const body = value as Record<string, unknown>;
+  const num = (item: unknown): number | null =>
+    typeof item === 'number' && Number.isFinite(item) ? item : null;
+  const usage: LastUsage = {
+    promptTokens: num(body.prompt_tokens),
+    completionTokens: num(body.completion_tokens),
+    totalTokens: num(body.total_tokens),
+  };
+  return usage.promptTokens === null && usage.completionTokens === null
+    && usage.totalTokens === null ? null : usage;
 };
 
 export const parseWorkspaceRoot = (value: unknown): string => {

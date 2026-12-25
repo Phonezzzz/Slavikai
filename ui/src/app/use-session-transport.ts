@@ -1,4 +1,5 @@
 import { useBrowserSubject } from './browser-subject';
+import { translate, useLanguage } from './language';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { PendingSendConflict, acknowledgeClientSend, markClientSendRegenerated, prepareClientSend } from './client-send-request';
@@ -27,8 +28,11 @@ import {
   parseRunStopStreamId,
   UNCONFIRMED_HOST_STOP_MESSAGE,
   mergeSessionArtifact,
+  formatTypedProviderError,
+  parseLastUsage,
   parseMessages,
   parseSessionArtifacts,
+  parseTypedProviderError,
   removeSessionArtifactsById,
   parseSessionFiles,
   parseTraceId,
@@ -41,6 +45,7 @@ import { saveLastSessionId } from './session-storage';
 import type {
   ChatAttachment,
   ChatMessage,
+  LastUsage,
   MessageLane,
   MessageRuntimeMeta,
   SessionSummary,
@@ -93,6 +98,7 @@ export type SessionTransportResult = {
   pendingSessionId: string | null;
   chatStreamingState: ChatStreamState | null;
   hostStopWarning: string | null;
+  lastUsage: LastUsage | null;
   activeGeneration: { streamId: string; cancelling: boolean } | null;
   canvasMessages: CanvasMessage[];
   pendingCanvasMessage: CanvasMessage | null;
@@ -271,7 +277,10 @@ export const createStreamingAssistantMessage = (
   };
 };
 
-const extractGenerationErrorMessage = (payload: unknown): string | null => {
+const extractGenerationErrorMessage = (
+  payload: unknown,
+  t: (text: string) => string,
+): string | null => {
   if (!payload || typeof payload !== 'object') {
     return null;
   }
@@ -280,7 +289,10 @@ const extractGenerationErrorMessage = (payload: unknown): string | null => {
     return null;
   }
   const message = (generationError as { message?: unknown }).message;
-  return typeof message === 'string' && message.trim() ? message.trim() : null;
+  const text = typeof message === 'string' && message.trim() ? message.trim() : null;
+  const typed = parseTypedProviderError(generationError);
+  if (typed) return formatTypedProviderError(typed, t, text);
+  return text;
 };
 
 export function useSessionTransport({
@@ -298,6 +310,10 @@ export function useSessionTransport({
   setArtifactViewerArtifactId,
   loadSessions,
 }: UseSessionTransportOptions): SessionTransportResult {
+  const { language } = useLanguage();
+  const languageRef = useRef(language);
+  languageRef.current = language;
+  const t = (text: string) => translate(text, languageRef.current);
   const browserSubject = useBrowserSubject();
   const selectedConversationRef = useRef(selectedConversation);
   selectedConversationRef.current = selectedConversation;
@@ -367,6 +383,7 @@ export function useSessionTransport({
   // counter lets a resync snapshot that predates a local cancel
   // avoid resurrecting or erasing it.
   const [hostStopWarning, setHostStopWarning] = useState<string | null>(null);
+  const [lastUsage, setLastUsage] = useState<LastUsage | null>(null);
   // Server-reported live generation from the resync snapshot
   // (active_generation): a tab that missed stream.start (reload,
   // second tab) still knows which generation is active and whether
@@ -829,6 +846,7 @@ export function useSessionTransport({
     setPendingUserMessage(null);
     setPendingSessionId(null);
     setChatStreamingState(null);
+    setLastUsage(null);
     replaceToolActivity([]);
     cancellingRef.current = false;
     setCancelling(false);
@@ -1382,6 +1400,12 @@ export function useSessionTransport({
         message_ids?: unknown;
         artifact?: unknown;
         artifact_ids?: unknown;
+        message_text?: unknown;
+        code?: unknown;
+        typed_error?: unknown;
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        total_tokens?: unknown;
       };
       const lane: MessageLane = payload.lane === 'workspace' ? 'workspace' : 'chat';
       if (lane === 'workspace') {
@@ -1478,7 +1502,21 @@ export function useSessionTransport({
         });
         return;
       }
+      if (envelope.type === 'chat.stream.usage') {
+        const usage = parseLastUsage(payload);
+        if (usage) setLastUsage(usage);
+        return;
+      }
       if (envelope.type === 'chat.stream.done' || envelope.type === 'chat.stream.error') {
+        if (envelope.type === 'chat.stream.error') {
+          // The SSE error text must reach the user; a typed code
+          // renders its honest label, never a guessed one.
+          const rawMessage = typeof (payload as { message?: unknown }).message === 'string'
+            ? ((payload as { message?: unknown }).message as string).trim() : '';
+          const typed = parseTypedProviderError(payload);
+          if (typed) onStatusMessage(formatTypedProviderError(typed, t, rawMessage || null));
+          else if (rawMessage) onStatusMessage(rawMessage);
+        }
         const streamId =
           typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
         const closedStreamId = streamId || currentStreamIdRef.current || '';
@@ -1854,7 +1892,7 @@ export function useSessionTransport({
       // A cancel that landed while this send was in flight may have
       // raised the unconfirmed host-stop warning; it lives in its own
       // state, so the send's clean status cannot erase it.
-      onStatusMessage(extractGenerationErrorMessage(responsePayload));
+      onStatusMessage(extractGenerationErrorMessage(responsePayload, t));
       if (forceCanvasForRequest) {
         consumeForceCanvasNext();
       }
@@ -2101,6 +2139,7 @@ export function useSessionTransport({
     pendingSessionId,
     chatStreamingState,
     hostStopWarning,
+    lastUsage,
     activeGeneration,
     canvasMessages,
     pendingCanvasMessage,

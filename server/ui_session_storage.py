@@ -23,8 +23,9 @@ MessageLane = Literal["chat", "workspace"]
 # schema, ordered atomic steps migrate it, unknown schemas fail closed.
 # v1 is the pre-existing ad-hoc schema, normalized additively; v2 adds the
 # global monotonic message sequence (DB-04/DB-05) and the meta table; v3
-# adds artifact_tombstones_json (bounded evicted-artifact identity).
-SCHEMA_VERSION_CURRENT = 3
+# adds artifact_tombstones_json (bounded evicted-artifact identity);
+# v4 adds route_options_json (session route options, nullable).
+SCHEMA_VERSION_CURRENT = 4
 _MESSAGE_SEQ_KEY = "message_seq"
 
 _V1_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -91,6 +92,37 @@ _V3_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     **_V2_TABLE_COLUMNS,
     "ui_sessions": (*_V2_TABLE_COLUMNS["ui_sessions"], "artifact_tombstones_json"),
 }
+
+_V4_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V3_TABLE_COLUMNS,
+    "ui_sessions": (*_V3_TABLE_COLUMNS["ui_sessions"], "route_options_json"),
+}
+
+ROUTE_OPTION_EFFORTS = frozenset({"instant", "low", "medium", "high"})
+
+
+def bounded_route_options(value: object) -> dict[str, JSONValue] | None:
+    """Canonical session route options, or None when nothing is set.
+
+    Only the three contract fields survive, each validated; an
+    all-null object is the inherit state and stores as None. Used
+    at every ingress (storage decode, import, hub) so a malformed
+    snapshot cannot persist options the contract would reject.
+    """
+    if not isinstance(value, dict):
+        return None
+    effort = value.get("reasoning_effort")
+    thinking = value.get("thinking_enabled")
+    summary = value.get("reasoning_summary")
+    result: dict[str, JSONValue] = {
+        "reasoning_effort": effort if effort in ROUTE_OPTION_EFFORTS else None,
+        "thinking_enabled": thinking if isinstance(thinking, bool) else None,
+        "reasoning_summary": summary if isinstance(summary, bool) else None,
+    }
+    if all(item is None for item in result.values()):
+        return None
+    return result
+
 
 # Canonical v1 DDL for the message tables (no seq; seq arrives with v2).
 _MESSAGE_TABLE_DDL_V1 = """
@@ -193,6 +225,7 @@ class PersistedSession:
     principal_id: str | None = None
     model_provider: str | None = None
     model_id: str | None = None
+    route_options: dict[str, JSONValue] | None = None
     title_override: str | None = None
     folder_id: str | None = None
     output_text: str | None = None
@@ -225,6 +258,7 @@ class PersistedChatThreadRecord:
     messages: list[dict[str, JSONValue]]
     model_provider: str | None = None
     model_id: str | None = None
+    route_options: dict[str, JSONValue] | None = None
     title_override: str | None = None
     folder_id: str | None = None
     output_text: str | None = None
@@ -291,6 +325,7 @@ def split_persisted_session_domains(session: PersistedSession) -> PersistedSessi
             messages=chat_messages,
             model_provider=session.model_provider,
             model_id=session.model_id,
+            route_options=bounded_route_options(session.route_options),
             title_override=session.title_override,
             folder_id=session.folder_id,
             output_text=session.output_text,
@@ -345,6 +380,7 @@ def legacy_session_from_domain_records(records: PersistedSessionDomainRecords) -
         messages=messages,
         model_provider=chat.model_provider,
         model_id=chat.model_id,
+        route_options=bounded_route_options(chat.route_options),
         title_override=chat.title_override,
         folder_id=chat.folder_id,
         output_text=chat.output_text,
@@ -526,6 +562,7 @@ class InMemoryUISessionStorage:
             messages=messages,
             model_provider=session.model_provider,
             model_id=session.model_id,
+            route_options=bounded_route_options(session.route_options),
             title_override=session.title_override,
             folder_id=session.folder_id,
             output_text=session.output_text,
@@ -611,7 +648,7 @@ class SQLiteUISessionStorage:
                     , workspace_root, policy_profile, yolo_armed, yolo_armed_at
                     , tools_state_json, security_revision
                     , mode, active_plan_json, active_task_json, auto_state_json
-                    , run_stop_json, plan_cancel_json, artifact_tombstones_json
+                    , run_stop_json, plan_cancel_json, artifact_tombstones_json, route_options_json
                 FROM ui_sessions
                 """,
             ).fetchall()
@@ -633,6 +670,7 @@ class SQLiteUISessionStorage:
                         messages=messages,
                         model_provider=_optional_str(row["model_provider"]),
                         model_id=_optional_str(row["model_id"]),
+                        route_options=self._decode_route_options(row["route_options_json"]),
                         title_override=_optional_str(row["title_override"]),
                         folder_id=_optional_str(row["folder_id"]),
                         output_text=_optional_str(row["output_text"]),
@@ -712,11 +750,12 @@ class SQLiteUISessionStorage:
                     auto_state_json,
                     run_stop_json,
                     plan_cancel_json,
-                    artifact_tombstones_json
+                    artifact_tombstones_json,
+                    route_options_json
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id)
                 DO UPDATE SET
@@ -745,7 +784,8 @@ class SQLiteUISessionStorage:
                     auto_state_json=excluded.auto_state_json,
                     run_stop_json=excluded.run_stop_json,
                     plan_cancel_json=excluded.plan_cancel_json,
-                    artifact_tombstones_json=excluded.artifact_tombstones_json
+                    artifact_tombstones_json=excluded.artifact_tombstones_json,
+                    route_options_json=excluded.route_options_json
                 """,
                 (
                     session.session_id,
@@ -775,6 +815,7 @@ class SQLiteUISessionStorage:
                     self._encode_json_object(session.run_stop),
                     self._encode_json_object(session.plan_cancel),
                     self._encode_artifacts(session.artifact_tombstones),
+                    self._encode_route_options(session.route_options),
                 ),
             )
             # MEM-01: delta writes. Only removed messages are deleted, only
@@ -1102,6 +1143,11 @@ class SQLiteUISessionStorage:
         if version == 3:
             self._ensure_v3_schema(conn)
             self._validate_v3_schema(conn)
+            self._upgrade_to_v4(conn)
+            version = 4
+        if version == 4:
+            self._ensure_v4_schema(conn)
+            self._validate_v4_schema(conn)
             return
         raise _UnsupportedSchemaError(f"Unsupported UI session storage schema version: {version}")
 
@@ -1284,6 +1330,29 @@ class SQLiteUISessionStorage:
         self._ensure_tombstone_column(conn)
         conn.execute("PRAGMA user_version = 3")
 
+    def _ensure_route_options_column(self, conn: sqlite3.Connection) -> None:
+        columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(ui_sessions)").fetchall()
+            if isinstance(row, sqlite3.Row)
+        }
+        if "route_options_json" not in columns:
+            conn.execute("ALTER TABLE ui_sessions ADD COLUMN route_options_json TEXT")
+
+    def _ensure_v4_schema(self, conn: sqlite3.Connection) -> None:
+        """Additive healing of a v4 database (dropped options column)."""
+        self._ensure_v3_schema(conn)
+        self._ensure_route_options_column(conn)
+
+    def _upgrade_to_v4(self, conn: sqlite3.Connection) -> None:
+        """v3 -> v4: nullable session route options.
+
+        Additive and idempotent like the v3 upgrade; existing rows
+        load with no options (inherit), never an invented default.
+        """
+        self._ensure_route_options_column(conn)
+        conn.execute("PRAGMA user_version = 4")
+
     def _backfill_message_seq(self, conn: sqlite3.Connection) -> None:
         """Assign one global seq order from (created_at, rowid, lane).
 
@@ -1343,6 +1412,19 @@ class SQLiteUISessionStorage:
             if f"idx_{table_name}_session_seq" not in indexes:
                 raise _UnsupportedSchemaError(
                     f"UI session storage v2 schema is missing index idx_{table_name}_session_seq"
+                )
+
+    def _validate_v4_schema(self, conn: sqlite3.Connection) -> None:
+        self._validate_schema_sets(conn, _V4_TABLE_COLUMNS, "v4")
+        for table_name in ("chat_messages", "workspace_messages"):
+            indexes = {
+                str(row["name"])
+                for row in conn.execute(f"PRAGMA index_list({table_name})").fetchall()
+                if isinstance(row, sqlite3.Row) and row["name"] is not None
+            }
+            if f"idx_{table_name}_session_seq" not in indexes:
+                raise _UnsupportedSchemaError(
+                    f"UI session storage v4 schema is missing index idx_{table_name}_session_seq"
                 )
 
     def _validate_schema_sets(
@@ -1523,6 +1605,17 @@ class SQLiteUISessionStorage:
         if not isinstance(value, str):
             return None
         return bounded_tools_state(safe_json_loads(value))
+
+    def _decode_route_options(self, value: object) -> dict[str, JSONValue] | None:
+        if not isinstance(value, str):
+            return None
+        return bounded_route_options(safe_json_loads(value))
+
+    def _encode_route_options(self, value: dict[str, JSONValue] | None) -> str | None:
+        normalized = bounded_route_options(value)
+        if normalized is None:
+            return None
+        return json.dumps(normalized, ensure_ascii=False)
 
     def _encode_tools_state(self, value: dict[str, bool] | None) -> str | None:
         normalized = bounded_tools_state(value)

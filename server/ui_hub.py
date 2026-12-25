@@ -32,6 +32,7 @@ from server.ui_session_storage import (
     PersistedFolder,
     PersistedSession,
     UISessionStorage,
+    bounded_route_options,
     bounded_tools_state,
     legacy_session_from_domain_records,
     split_persisted_session_domains,
@@ -244,6 +245,8 @@ SessionMode = Literal["ask", "plan", "act", "auto", "desktop"]
 SessionAccess = Literal["owned", "forbidden", "missing"]
 _ActionResult = TypeVar("_ActionResult")
 _UNSET: object = object()
+# Distinguishes "options absent, preserve" from explicit None (reset).
+_ROUTE_OPTIONS_UNSET: object = object()
 DEFAULT_LEGACY_PRINCIPAL_ID = "legacy"
 
 
@@ -793,6 +796,7 @@ class _SessionState:
     status_state: SessionStatus = "ok"
     model_provider: str | None = None
     model_id: str | None = None
+    route_options: dict[str, JSONValue] | None = None
     title_override: str | None = None
     folder_id: str | None = None
     workspace_root: str | None = None
@@ -2536,6 +2540,7 @@ class UIHub:
                         messages=[dict(message) for message in state.messages],
                         model_provider=state.model_provider,
                         model_id=state.model_id,
+                        route_options=bounded_route_options(state.route_options),
                         title_override=state.title_override,
                         folder_id=state.folder_id,
                         output_text=state.output_text,
@@ -2681,6 +2686,7 @@ class UIHub:
                     status_state=self._normalize_status(item.status),
                     model_provider=item.model_provider,
                     model_id=item.model_id,
+                    route_options=bounded_route_options(item.route_options),
                     title_override=item.title_override,
                     folder_id=folder_id,
                     workspace_root=_bounded_workspace_root(item.workspace_root),
@@ -2784,6 +2790,7 @@ class UIHub:
                 "artifacts": [dict(item) for item in state.artifacts],
                 "decision": decision,
                 "selected_model": selected_model,
+                "route_options": bounded_route_options(state.route_options),
                 "title_override": state.title_override,
                 "folder_id": state.folder_id,
                 "workspace_root": state.workspace_root,
@@ -3108,6 +3115,7 @@ class UIHub:
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
         on_commit: Callable[[], None] | None = None,
+        route_options: dict[str, JSONValue] | None | object = _ROUTE_OPTIONS_UNSET,
     ) -> bool:
         """Set the session model, optionally bound to an incarnation.
 
@@ -3147,7 +3155,20 @@ class UIHub:
                     state = _SessionState()
                     self._sessions[session_id] = state
             assert state is not None
-            changed = state.model_provider != provider or state.model_id != model_id
+            # Absent options preserve the session's stored options
+            # (a model switch recalculates discrepancies, it does
+            # not reset the owner's explicit choice); an explicit
+            # dict replaces them, explicit None resets to inherit.
+            next_options = (
+                bounded_route_options(state.route_options)
+                if route_options is _ROUTE_OPTIONS_UNSET
+                else bounded_route_options(route_options)
+            )
+            changed = (
+                state.model_provider != provider
+                or state.model_id != model_id
+                or bounded_route_options(state.route_options) != next_options
+            )
             if changed and len(model_id) > MAX_SESSION_MODEL_ID_LENGTH:
                 raise SessionModelIdTooLongError(
                     f"session model id exceeds {MAX_SESSION_MODEL_ID_LENGTH} characters"
@@ -3156,16 +3177,27 @@ class UIHub:
                 if on_commit is not None:
                     on_commit()
                 return True
-            previous = (state.model_provider, state.model_id, state.updated_at)
+            previous = (
+                state.model_provider,
+                state.model_id,
+                state.route_options,
+                state.updated_at,
+            )
             state.model_provider = provider
             state.model_id = model_id
+            state.route_options = next_options
             state.updated_at = _utc_iso_now()
             try:
                 cancelled = await self._persist_session_locked(session_id)
             except BaseException:
                 # Write refused: memory must not keep a model SQLite
                 # never stored, and nothing is published.
-                state.model_provider, state.model_id, state.updated_at = previous
+                (
+                    state.model_provider,
+                    state.model_id,
+                    state.route_options,
+                    state.updated_at,
+                ) = previous
                 raise
             self._prune_sessions_locked(keep_session_id=session_id)
             if on_commit is not None:
@@ -3174,6 +3206,7 @@ class UIHub:
             payload: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "selected_model": selected_model,
+                "route_options": bounded_route_options(state.route_options),
             }
             subscribers = list(state.subscribers.values())
             event = self._build_event("session.model", payload)
@@ -3200,6 +3233,36 @@ class UIHub:
             if not isinstance(provider, str) or not isinstance(model_id, str):
                 return None
             return {"provider": provider, "model": model_id}
+
+    async def get_session_model_and_options(
+        self,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        expected_incarnation: str | None = None,
+    ) -> tuple[dict[str, str] | None, dict[str, JSONValue] | None] | None:
+        """Selected model + route options from one lock section.
+
+        ``None`` means absent/foreign (no oracle); a same-principal
+        successor raises :class:`SessionReplacedError`, matching the
+        other incarnation-bound reads. A tuple with ``(None,
+        options)`` is a real session with options but no selected
+        model yet.
+        """
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                return None
+            payload = self._selected_model_payload(state)
+            model: dict[str, str] | None = None
+            if payload is not None:
+                provider = payload.get("provider")
+                model_id = payload.get("model")
+                if isinstance(provider, str) and isinstance(model_id, str):
+                    model = {"provider": provider, "model": model_id}
+            return model, bounded_route_options(state.route_options)
 
     async def set_session_status(
         self,
@@ -5675,6 +5738,7 @@ class UIHub:
                 status_state=self._normalize_status(restored.status),
                 model_provider=restored.model_provider,
                 model_id=restored.model_id,
+                route_options=bounded_route_options(restored.route_options),
                 title_override=restored.title_override,
                 folder_id=restored.folder_id,
                 workspace_root=_bounded_workspace_root(restored.workspace_root),
@@ -5797,6 +5861,7 @@ class UIHub:
             messages=[dict(message) for message in state.messages],
             model_provider=state.model_provider,
             model_id=state.model_id,
+            route_options=bounded_route_options(state.route_options),
             title_override=state.title_override,
             folder_id=state.folder_id,
             output_text=state.output_text,

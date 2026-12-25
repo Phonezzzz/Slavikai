@@ -172,6 +172,7 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
     ("GET", "/ui/api/settings/chats/export"): frozenset({}),
     ("POST", "/ui/api/settings/chats/import"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/model/capabilities"): frozenset({}),
+    ("GET", "/ui/api/sessions/{session_id}/route-options"): frozenset({}),
     ("POST", "/ui/api/sessions/{session_id}/model/qualify"): frozenset({}),
     ("GET", "/ui/api/models"): frozenset(
         {

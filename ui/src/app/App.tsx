@@ -15,6 +15,7 @@ import { MobileNavigationPanel } from './components/mobile-navigation-panel';
 import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
 import { ComposerModes } from './components/composer-modes';
+import { RouteOptionsControl } from './components/route-options-control';
 import { SessionModelPicker } from './components/session-model-picker';
 import { SessionControlShell } from './components/session-control-shell';
 import { WorkspaceSessionScreen } from './components/workspace-session-screen';
@@ -709,6 +710,15 @@ export default function App() {
                     onStartLocalOllama={startLocalOllama}
                     onSelectModel={(provider, model) => { void runtime.handleSetModel(provider, model); }}
                   />
+                  <RouteOptionsControl
+                    state={runtime.routeOptionsState}
+                    busy={runtime.modeBusy || transport.generationActive || transport.generationCancelling || runtime.decisionBusy
+                      || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
+                      || runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'}
+                    saving={runtime.savingRouteOptions || runtime.savingModel}
+                    hasModel={runtime.selectedModel !== null}
+                    onChange={(options) => { void runtime.handleSetRouteOptions(options); }}
+                  />
                   <ComposerModes
                     sessionId={runtime.selectedConversation}
                     mode={runtime.sessionMode}
@@ -720,6 +730,15 @@ export default function App() {
                     onChangeMode={runtime.handleChangeMode}
                   />
                 </div>
+                {transport.lastUsage ? (
+                  <span role="status" className="text-xs text-zinc-500">
+                    {t('Tokens')}: {transport.lastUsage.totalTokens ?? '—'}
+                    {transport.lastUsage.promptTokens !== null || transport.lastUsage.completionTokens !== null
+                      ? ` (${transport.lastUsage.promptTokens ?? '—'} + ${transport.lastUsage.completionTokens ?? '—'})`
+                      : ''}
+                    {' · '}{t('Quota unknown')}
+                  </span>
+                ) : null}
                 {transport.generationActive || transport.generationCancelling || runtime.activeTask?.status === 'running' ? (
                   <span role="status" className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
                     <LoaderCircle className="h-3.5 w-3.5 animate-spin text-zinc-300" aria-hidden="true" />

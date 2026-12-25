@@ -16,6 +16,21 @@ from server.ui_hub import SessionReplacedError
 from shared.models import JSONValue
 
 CHAT_STREAM_CHUNK_SIZE = 80
+
+# llm/route_contract TypedErrorCode values (literal mirror: this
+# module must not classify, only forward a code already typed by
+# the producer).
+_TYPED_PROVIDER_ERROR_CODES = frozenset(
+    {
+        "quota_exhausted",
+        "rate_limited",
+        "auth_failed",
+        "context_too_long",
+        "provider_unavailable",
+        "outcome_unknown",
+        "provider_error",
+    }
+)
 CHAT_STREAM_WARMUP_CHARS = 96
 
 
@@ -220,6 +235,12 @@ async def _publish_chat_protocol_event(
     elif isinstance(event, Error):
         event_type = "chat.stream.error"
         payload.update({"message": event.message, "code": event.code})
+        # Typed contract codes travel as a typed block so the UI
+        # renders quota/rate/auth/context/unavailable/outcome
+        # honestly; any other code stays a plain message -- the
+        # frontend must not invent a classification from text.
+        if event.code in _TYPED_PROVIDER_ERROR_CODES:
+            payload["typed_error"] = {"code": event.code}
     else:
         raise TypeError(f"Unsupported auxiliary stream event: {type(event).__name__}")
     await _publish_bound(

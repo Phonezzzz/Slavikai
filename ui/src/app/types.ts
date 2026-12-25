@@ -286,6 +286,62 @@ export type SelectedModel = {
   model: string;
 };
 
+export type ReasoningEffort = 'instant' | 'low' | 'medium' | 'high';
+
+export type RouteOptions = {
+  reasoning_effort: ReasoningEffort | null;
+  thinking_enabled: boolean | null;
+  reasoning_summary: boolean | null;
+};
+
+export type RouteOptionState = 'sent' | 'prompt_injected' | 'not_sent' | 'unknown';
+
+export type RouteOptionsState = {
+  provider: string | null;
+  model: string | null;
+  requested: RouteOptions | null;
+  effective: {
+    reasoning_effort: ReasoningEffort | null;
+    thinking: RouteOptionState;
+    reasoning_summary: boolean | null;
+  };
+  capabilities: {
+    effort: RouteOptionState;
+    thinking: RouteOptionState;
+    summary: RouteOptionState;
+    effort_default: ReasoningEffort | null;
+    summary_default: boolean | null;
+  };
+  discrepancies: string[];
+  matchesRequest: boolean;
+  quota: string;
+  fallbackEnabled: boolean;
+  fallbackRoutes: Array<{ provider: string; model: string }>;
+};
+
+export type TypedProviderErrorCode =
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'auth_failed'
+  | 'context_too_long'
+  | 'provider_unavailable'
+  | 'outcome_unknown'
+  | 'provider_error';
+
+export type TypedProviderErrorInfo = {
+  code: TypedProviderErrorCode;
+  provider?: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+  statusCode?: number;
+};
+
+export type LastUsage = {
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+};
+
 export type ProviderModels = {
   provider: string;
   displayName?: string;

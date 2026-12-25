@@ -186,6 +186,10 @@ def register_routes(app: web.Application) -> None:
     )
     app.router.add_post("/ui/api/session-model", sessions.handle_ui_session_model)
     app.router.add_get(
+        "/ui/api/sessions/{session_id}/route-options",
+        sessions.handle_ui_session_route_options,
+    )
+    app.router.add_get(
         "/ui/api/session/paused-model-request", sessions.handle_ui_paused_model_request
     )
     app.router.add_get("/ui/api/session/security", workspace.handle_ui_session_security_get)

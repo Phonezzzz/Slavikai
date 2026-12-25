@@ -37,6 +37,14 @@ from server.http.common.query_params import (
     single_query_value,
 )
 from server.http.common.responses import download_response, error_response, json_response
+from server.http.common.route_options import (
+    InvalidRouteOptionsError,
+    apply_route_options,
+    options_from_dict,
+    options_to_dict,
+    parse_route_options_payload,
+    route_options_payload,
+)
 from server.http.common.runtime_contract import (
     AgentProtocol,
     RuntimeModelStateProtocol,
@@ -487,6 +495,18 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
     if payload_error is not None:
         return payload_error
     assert payload is not None
+    options_present = "options" in payload
+    try:
+        requested_options = (
+            parse_route_options_payload(payload.get("options")) if options_present else None
+        )
+    except InvalidRouteOptionsError as exc:
+        return error_response(
+            status=400,
+            message=str(exc),
+            error_type="invalid_request_error",
+            code="invalid_route_options",
+        )
     provider_raw = str(payload.get("provider") or "").strip()
     model_raw = str(payload.get("model") or "").strip()
     if not provider_raw or not model_raw:
@@ -542,6 +562,17 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
     if isinstance(captured, web.Response):
         return captured
     principal_id, incarnation = captured
+    try:
+        existing_state = await hub.get_session_model_and_options(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if existing_state is None:
+        return _session_not_found_response()
+    effective_options = (
+        requested_options if options_present else options_from_dict(existing_state[1])
+    )
     model_lock = _agent_lock_for_request(request, session_id)
     generations = cast(ChatCancellationRegistry, request.app["chat_cancellation_registry"])
     plans = cast(PlanCancellationRegistry, request.app["plan_cancellation_registry"])
@@ -631,7 +662,9 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             code="model_not_found",
             details=details,
         )
-    model_config = api._build_model_config(provider, model_raw)
+    model_config = apply_route_options(
+        api._build_model_config(provider, model_raw), effective_options
+    )
     if model_lock.locked():
         return error_response(
             status=409,
@@ -707,6 +740,9 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         # qualification is cleared only after the commit, on the
         # agent object captured for this incarnation.
         try:
+            commit_kwargs: dict[str, object] = {}
+            if options_present:
+                commit_kwargs["route_options"] = options_to_dict(requested_options)
             committed = await hub.set_session_model(
                 session_id,
                 provider,
@@ -716,6 +752,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                 on_commit=lambda: runtime_model_state.set_session_override_now(
                     session_id, model_config
                 ),
+                **commit_kwargs,
             )
         except SessionReplacedError:
             return _session_replaced_response()
@@ -731,10 +768,65 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         if existing is not None:
             existing.set_native_tool_qualification(None)
     response = json_response(
-        {"session_id": session_id, "selected_model": {"provider": provider, "model": model_raw}}
+        {
+            "session_id": session_id,
+            "selected_model": {"provider": provider, "model": model_raw},
+            "route_options": options_to_dict(effective_options),
+            "route": route_options_payload(
+                session_id=session_id, config=model_config, options=effective_options
+            ),
+        }
     )
     response.headers[UI_SESSION_HEADER] = session_id
     return response
+
+
+async def handle_ui_session_route_options(request: web.Request) -> web.Response:
+    """Requested vs effective route options for one owned session.
+
+    Ownership is the session's, not owner-only: a member reads (and
+    via session-model writes) options for their own session. Foreign
+    and absent sessions refuse identically (404, no oracle).
+    """
+    hub: UIHub = request.app["ui_hub"]
+    session_id = request.match_info.get("session_id", "").strip()
+    if not session_id:
+        return error_response(
+            status=400,
+            message="session_id обязателен.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        state = await hub.get_session_model_and_options(
+            session_id, principal_id=principal_id, expected_incarnation=incarnation
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    if state is None:
+        return _session_not_found_response()
+    selected, options_dict = state
+    options = options_from_dict(options_dict)
+    config = None
+    if selected is not None:
+        try:
+            config = api._build_model_config(selected["provider"], selected["model"])
+        except ValueError:
+            config = None
+    if config is None:
+        # No selected model: the runtime default (if any) is the
+        # route generation would take, options applied on top.
+        config = await _resolve_runtime_main_for_session(request, session_id)
+        refusal = await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+        if refusal is not None:
+            return refusal
+    payload = route_options_payload(session_id=session_id, config=config, options=options)
+    payload["selected_model"] = selected
+    return json_response(payload)
 
 
 async def handle_ui_sessions_list(request: web.Request) -> web.Response:

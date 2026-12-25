@@ -96,6 +96,7 @@ from server.http.common.request_identity import (
     CloudflareAccessVerifier,
 )
 from server.http.common.responses import error_response
+from server.http.common.route_options import apply_route_options
 from server.http.common.run_stop import RunStopCaller
 from server.http.common.runtime_contract import AgentProtocol, SessionApprovalStore
 from server.http.common.runtime_model_state import (
@@ -1649,16 +1650,25 @@ def create_app(
 
     async def _load_session_model(session_id: str) -> ModelConfig | None:
         hub = cast(UIHub, app["ui_hub"])
-        selected = await hub.get_session_model(session_id)
-        if selected is None:
+        state = await hub.get_session_model_and_options(session_id)
+        if state is None:
             return None
+        selected, options = state
         default = await runtime_model_state.get_global_main()
+        if selected is None:
+            # Options without a selected model still apply to the
+            # default route generation would take.
+            if default is not None and options is not None:
+                return apply_route_options(default, options)
+            return None
         if default is not None and (default.provider, default.model) == (
             selected["provider"],
             selected["model"],
         ):
-            return default
-        return api._build_model_config(selected["provider"], selected["model"])
+            return apply_route_options(default, options)
+        return apply_route_options(
+            api._build_model_config(selected["provider"], selected["model"]), options
+        )
 
     app["runtime_model_resolver"] = RuntimeModelResolver(
         runtime_model_state, load_session_model=_load_session_model

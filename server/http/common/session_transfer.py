@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from core.tracer import TraceRecord
 from server.artifact_records import normalize_artifact_state
-from server.ui_session_storage import PersistedSession, bounded_tools_state
+from server.ui_session_storage import PersistedSession, bounded_route_options, bounded_tools_state
 from shared.models import JSONValue
 from shared.sanitize import strip_principal_stamp
 
@@ -335,6 +335,10 @@ def _parse_imported_session(
         artifacts_raw,
         tombstones_raw,
     )
+    route_options_raw = raw.get("route_options")
+    route_options = bounded_route_options(route_options_raw)
+    if route_options_raw is not None and route_options is None:
+        _note("route_options_dropped")
     return PersistedSession(
         session_id=session_id,
         principal_id=principal_id,
@@ -350,6 +354,7 @@ def _parse_imported_session(
         yolo_armed=False,
         yolo_armed_at=None,
         tools_state=normalize_tools_state_payload_fn(raw.get("tools_state")),
+        route_options=route_options,
         mode=mode,
         active_plan=active_plan,
         active_task=None,
@@ -402,6 +407,7 @@ def _serialize_persisted_session(
         "artifact_tombstones": exported_tombstones,
         "decision": dict(session.decision) if session.decision is not None else None,
         "selected_model": selected_model,
+        "route_options": bounded_route_options(session.route_options),
         "title_override": session.title_override,
         "folder_id": session.folder_id,
         "workspace_root": session.workspace_root,

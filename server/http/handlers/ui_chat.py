@@ -308,10 +308,13 @@ def _generation_error_kind(code: str) -> str:
 def _inception_runtime_config_for_lane(config: ModelConfig, lane: MessageLane) -> ModelConfig:
     if config.provider != "inception":
         return config
+    # Lane defaults fill only unset fields: an explicit session
+    # route option (already applied to the config) wins over the
+    # instant/summary hardcode; without one behaviour is unchanged.
     return replace(
         config,
-        reasoning_effort="instant",
-        reasoning_summary=True,
+        reasoning_effort=config.reasoning_effort or "instant",
+        reasoning_summary=True if config.reasoning_summary is None else config.reasoning_summary,
         reasoning_summary_wait=False,
         diffusing=(lane == "workspace"),
     )

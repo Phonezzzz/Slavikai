@@ -1,0 +1,195 @@
+import { useLanguage } from '../language';
+import type {
+  ReasoningEffort,
+  RouteOptions,
+  RouteOptionsState,
+  RouteOptionState,
+} from '../types';
+
+type RouteOptionsControlProps = {
+  state: RouteOptionsState | null;
+  busy: boolean;
+  saving?: boolean;
+  hasModel: boolean;
+  onChange: (options: RouteOptions | null) => void;
+};
+
+const EFFORTS: Array<{ value: ReasoningEffort | ''; label: string }> = [
+  { value: '', label: 'Auto' },
+  { value: 'instant', label: 'Instant' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+];
+
+const EMPTY: RouteOptions = {
+  reasoning_effort: null,
+  thinking_enabled: null,
+  reasoning_summary: null,
+};
+
+const stateNote = (capability: RouteOptionState, t: (text: string) => string): string => {
+  if (capability === 'not_sent') return t('Not sent to this provider');
+  if (capability === 'prompt_injected') return t('Via prompt, not a provider parameter');
+  if (capability === 'unknown') return t('Support unknown');
+  return '';
+};
+
+const DISCREPANCY_LABELS: Record<string, string> = {
+  effort_requested_but_not_sent: 'Effort is requested but not sent to this provider.',
+  thinking_requested_but_not_sent: 'Thinking is requested but not sent to this provider.',
+  summary_requested_but_not_sent: 'Summary is requested but not sent to this provider.',
+  option_capability_unknown: 'Whether these options reach the provider is unknown.',
+};
+
+const nextToggle = (value: boolean | null): boolean | null =>
+  value === null ? true : value ? false : null;
+
+const toggleLabel = (value: boolean | null, t: (text: string) => string): string =>
+  value === null ? t('Auto') : value ? t('On') : t('Off');
+
+export function RouteOptionsControl({
+  state,
+  busy,
+  saving = false,
+  hasModel,
+  onChange,
+}: RouteOptionsControlProps) {
+  const { t } = useLanguage();
+  const requested = state?.requested ?? EMPTY;
+  const capabilities = state?.capabilities ?? {
+    effort: 'unknown' as RouteOptionState,
+    thinking: 'unknown' as RouteOptionState,
+    summary: 'unknown' as RouteOptionState,
+    effort_default: null,
+    summary_default: null,
+  };
+  const disabled = busy || saving || !hasModel;
+  // not_sent blocks enabling an option the provider never receives;
+  // clearing an already-requested one stays possible so a model
+  // switch cannot trap the session with an unsent request.
+  const effortBlocked = capabilities.effort === 'not_sent';
+  const thinkingBlocked = capabilities.thinking === 'not_sent'
+    && requested.thinking_enabled !== true;
+  const summaryBlocked = capabilities.summary === 'not_sent'
+    && requested.reasoning_summary !== true;
+
+  const emit = (patch: Partial<RouteOptions>) => {
+    const next = { ...requested, ...patch };
+    onChange(
+      next.reasoning_effort === null
+        && next.thinking_enabled === null
+        && next.reasoning_summary === null
+        ? null
+        : next,
+    );
+  };
+
+  const pill = (
+    label: string,
+    value: boolean | null,
+    capability: RouteOptionState,
+    blocked: boolean,
+    apply: (next: boolean | null) => void,
+  ) => (
+    <button
+      type="button"
+      aria-pressed={value === true}
+      aria-label={`${t(label)}: ${toggleLabel(value, t)}`}
+      title={stateNote(capability, t) || undefined}
+      disabled={disabled || blocked}
+      onClick={() => apply(nextToggle(value))}
+      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+        value === true
+          ? 'bg-zinc-100 text-zinc-950'
+          : value === false
+            ? 'bg-zinc-800 text-zinc-400'
+            : 'bg-zinc-900 text-zinc-300 hover:text-zinc-100'
+      } disabled:opacity-50`}
+    >
+      <span>{t(label)}</span>
+      <span className="text-[11px] opacity-70">{toggleLabel(value, t)}</span>
+      {capability === 'prompt_injected' ? (
+        <span className="text-[11px] opacity-70">{t('via prompt')}</span>
+      ) : null}
+      {capability === 'unknown' ? (
+        <span className="text-[11px] opacity-70">{t('unknown')}</span>
+      ) : null}
+    </button>
+  );
+
+  const effective = state?.effective;
+  const effectiveText = state && effective
+    ? [
+      `${t('Effective')}: ${effective.reasoning_effort ?? t('no effort')}`,
+      `${t('Thinking')} ${effective.thinking === 'prompt_injected'
+        ? t('via prompt')
+        : effective.thinking === 'sent'
+          ? t('sent')
+          : effective.thinking === 'not_sent'
+            ? t('not sent')
+            : t('unknown')}`,
+      `${t('Summary')} ${effective.reasoning_summary === null
+        ? t('unknown')
+        : effective.reasoning_summary ? t('On') : t('Off')}`,
+    ].join(' · ')
+    : null;
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label={t('Route options')}>
+      <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+        <span>{t('Effort')}</span>
+        <select
+          aria-label={t('Reasoning effort')}
+          title={stateNote(capabilities.effort, t) || undefined}
+          value={requested.reasoning_effort ?? ''}
+          disabled={disabled || (effortBlocked && requested.reasoning_effort === null)}
+          onChange={(event) => emit({
+            reasoning_effort: (event.target.value || null) as ReasoningEffort | null,
+          })}
+          className="rounded-full border-0 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 transition-colors [field-sizing:content] hover:text-zinc-50 disabled:opacity-50"
+        >
+          {EFFORTS.map((option) => (
+            <option
+              key={option.label}
+              value={option.value}
+              disabled={effortBlocked && option.value !== ''}
+            >
+              {t(option.label)}
+            </option>
+          ))}
+        </select>
+        {capabilities.effort === 'unknown' ? (
+          <span className="text-[11px] text-zinc-500">{t('unknown')}</span>
+        ) : null}
+        {effortBlocked ? (
+          <span className="text-[11px] text-zinc-500">{t('not sent')}</span>
+        ) : null}
+      </label>
+      {pill('Thinking', requested.thinking_enabled, capabilities.thinking, thinkingBlocked,
+        (next) => emit({ thinking_enabled: next }))}
+      {pill('Summary', requested.reasoning_summary, capabilities.summary, summaryBlocked,
+        (next) => emit({ reasoning_summary: next }))}
+      {!hasModel ? (
+        <span className="text-[11px] text-zinc-500">{t('Select a model first')}</span>
+      ) : null}
+      {state && !state.matchesRequest && state.discrepancies.length > 0 ? (
+        <span role="status" className="w-full text-[11px] leading-4 text-amber-200">
+          {state.discrepancies
+            .map((item) => t(DISCREPANCY_LABELS[item] ?? item))
+            .join(' ')}
+          {effectiveText ? ` ${effectiveText}.` : ''}
+        </span>
+      ) : effectiveText && state?.requested ? (
+        <span className="w-full text-[11px] leading-4 text-zinc-500">{effectiveText}.</span>
+      ) : null}
+      {state?.fallbackEnabled ? (
+        <span className="w-full text-[11px] leading-4 text-zinc-500">
+          {t('Fallback')}: {state.fallbackRoutes
+            .map((route) => `${route.provider}/${route.model}`)
+            .join(' → ')}
+        </span>
+      ) : null}
+    </div>
+  );
+}

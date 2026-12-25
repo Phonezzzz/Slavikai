@@ -66,6 +66,7 @@ _READ_GET_ROUTES: frozenset[str] = frozenset(
         "/ui/api/embeddings/status",
         "/ui/api/settings/chats/export",
         "/ui/api/sessions/{session_id}/model/capabilities",
+        "/ui/api/sessions/{session_id}/route-options",
         "/ui/api/folders",
         "/ui/api/sessions",
         "/ui/api/sessions/{session_id}/runs/recovery",

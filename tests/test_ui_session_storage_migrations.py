@@ -18,7 +18,7 @@ from server.ui_session_storage import SQLiteUISessionStorage
 # The current schema version the migration chain must stamp. Written as a
 # literal on purpose: the test asserts the number, it does not parrot the
 # production constant (which would make the check tautological).
-EXPECTED_VERSION = 3
+EXPECTED_VERSION = 4
 
 _V1_SESSION_DDL = """
     CREATE TABLE ui_sessions (
@@ -665,6 +665,7 @@ def test_v2_database_upgrades_to_v3_keeping_sessions(tmp_path: Path) -> None:
     # Rewind to a v2-shaped database: no tombstone column, stamp 2.
     with sqlite3.connect(path) as conn:
         conn.execute("ALTER TABLE ui_sessions DROP COLUMN artifact_tombstones_json")
+        conn.execute("ALTER TABLE ui_sessions DROP COLUMN route_options_json")
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
     upgraded = SQLiteUISessionStorage(path)

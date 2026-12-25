@@ -79,6 +79,7 @@ BODYLESS_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/ui/api/memory/pinned"),
         ("GET", "/ui/api/settings/chats/export"),
         ("GET", "/ui/api/sessions/{session_id}/model/capabilities"),
+        ("GET", "/ui/api/sessions/{session_id}/route-options"),
         ("GET", "/ui/api/models"),
         ("POST", "/ui/api/local/ollama/start"),
         ("GET", "/ui/api/folders"),

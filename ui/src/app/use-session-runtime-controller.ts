@@ -13,6 +13,8 @@ import {
   parseModeTransitions,
   parsePlanCancel,
   parsePlanEnvelope,
+  parseRouteOptions,
+  parseRouteOptionsState,
   parseSelectedModel,
   parseSessionArtifacts,
   parseSessionFiles,
@@ -42,6 +44,8 @@ import type {
   ModeTransitionsContract,
   PlanEnvelope,
   ProviderModels,
+  RouteOptions,
+  RouteOptionsState,
   SelectedModel,
   SessionMode,
   SessionSummary,
@@ -86,6 +90,8 @@ export type SessionRuntimeControllerResult = {
   selectedConversation: string | null;
   selectedModel: SelectedModel | null;
   savingModel: boolean;
+  routeOptionsState: RouteOptionsState | null;
+  savingRouteOptions: boolean;
   sessionMode: SessionMode;
   activePlan: PlanEnvelope | null;
   activeTask: TaskExecutionState | null;
@@ -105,6 +111,7 @@ export type SessionRuntimeControllerResult = {
   handleCreateConversation: () => Promise<void>;
   handleDeleteConversation: (sessionId: string) => Promise<void>;
   handleSetModel: (provider: string, model: string) => Promise<boolean>;
+  handleSetRouteOptions: (options: RouteOptions | null) => Promise<boolean>;
   handleChangeMode: (mode: KnownSessionMode) => Promise<void>;
   handlePlanDraft: (goal: string) => Promise<void>;
   handlePlanApprove: (plan: PlanEnvelope) => Promise<void>;
@@ -169,21 +176,40 @@ const setSessionModelRemote = async (
   sessionHeader: string,
   provider: string,
   model: string,
-): Promise<SelectedModel | null> => {
+  options?: RouteOptions | null,
+): Promise<{ model: SelectedModel; route: RouteOptionsState | null }> => {
   const response = await fetch('/ui/api/session-model', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       [sessionHeader]: sessionId,
     },
-    body: JSON.stringify({ provider, model }),
+    body: JSON.stringify(
+      options === undefined ? { provider, model } : { provider, model, options },
+    ),
   });
   const payload: unknown = await response.json();
   if (!response.ok) {
     throw new Error(extractErrorMessage(payload, 'Failed to set model.'));
   }
   const parsed = parseSelectedModel((payload as { selected_model?: unknown }).selected_model);
-  return parsed || { provider, model };
+  return {
+    model: parsed || { provider, model },
+    route: parseRouteOptionsState((payload as { route?: unknown }).route),
+  };
+};
+
+const loadRouteOptionsRemote = async (
+  sessionId: string,
+): Promise<RouteOptionsState | null> => {
+  const response = await fetch(
+    `/ui/api/sessions/${encodeURIComponent(sessionId)}/route-options`,
+  );
+  const payload: unknown = await response.json();
+  if (!response.ok) {
+    throw new Error(extractErrorMessage(payload, 'Failed to load route options.'));
+  }
+  return parseRouteOptionsState(payload);
 };
 
 const setSessionModeRemote = async (
@@ -389,8 +415,13 @@ export function useSessionRuntimeController({
   const [selectedConversation, setSelectedConversation] = useState<string | null>(null);
   const securitySessionRef = useRef(selectedConversation);
   securitySessionRef.current = selectedConversation;
+  const selectedConversationRef = useRef<string | null>(null);
+  selectedConversationRef.current = selectedConversation;
   const [selectedModel, setSelectedModel] = useState<SelectedModel | null>(null);
   const [savingModel, setSavingModel] = useState(false);
+  const [routeOptionsState, setRouteOptionsState] = useState<RouteOptionsState | null>(null);
+  const [savingRouteOptions, setSavingRouteOptions] = useState(false);
+  const routeOptionsRequestRef = useRef<symbol | null>(null);
   const modelRequestRef = useRef<symbol | null>(null);
   const workflowRequestRef = useRef<symbol | null>(null);
   const decisionRequestRef = useRef<symbol | null>(null);
@@ -427,6 +458,9 @@ export function useSessionRuntimeController({
     setModeBusy(false);
     setModeError(null);
     setSavingModel(false);
+    setRouteOptionsState(null);
+    setSavingRouteOptions(false);
+    routeOptionsRequestRef.current = null;
     return reconcileGuardRef.current.begin();
   };
   const [pendingDecision, setPendingDecision] = useState<UiDecision | null>(null);
@@ -630,6 +664,7 @@ export function useSessionRuntimeController({
     const body = payload as {
       decision?: unknown;
       selected_model?: unknown;
+      route_options?: unknown;
       mode?: unknown;
       active_plan?: unknown;
       active_task?: unknown;
@@ -668,6 +703,16 @@ export function useSessionRuntimeController({
     if (parsedModel) {
       setSelectedModel(parsedModel);
       saveLastModel(browserSubject, parsedModel);
+    }
+    if (body.route_options !== undefined) {
+      const requested = parseRouteOptions(body.route_options);
+      setRouteOptionsState((current) => (current
+        ? { ...current, requested }
+        : current));
+      const sessionId = selectedConversationRef.current;
+      if (sessionId) {
+        void refreshRouteOptions(sessionId, reconcileGuardRef.current.snapshot());
+      }
     }
     if (body.mode !== undefined && !stalePlanGroup) {
       observeWorkflow('mode', parseSessionMode(body.mode));
@@ -714,6 +759,27 @@ export function useSessionRuntimeController({
       if (reconcileGuardRef.current.isCurrent(generation) && securityRequestRef.current === request) setSessionSecuritySummary(summary);
     } finally {
       if (securityRequestRef.current === request) securityRequestRef.current = null;
+    }
+  };
+
+  const refreshRouteOptions = async (
+    sessionId: string,
+    generation: number,
+  ): Promise<void> => {
+    const request = Symbol();
+    routeOptionsRequestRef.current = request;
+    try {
+      const state = await loadRouteOptionsRemote(sessionId);
+      if (routeOptionsRequestRef.current !== request
+        || !reconcileGuardRef.current.isCurrent(generation)) return;
+      if (state) setRouteOptionsState(state);
+    } catch {
+      // Requested options from the session payload stay visible;
+      // capabilities remain honestly unknown until a later load.
+    } finally {
+      if (routeOptionsRequestRef.current === request) {
+        routeOptionsRequestRef.current = null;
+      }
     }
   };
 
@@ -809,6 +875,27 @@ export function useSessionRuntimeController({
     );
     const parsedSelectedModel = parseSelectedModel(session?.selected_model);
     setSelectedModel(parsedSelectedModel);
+    const requested = parseRouteOptions(
+      (session as { route_options?: unknown } | undefined)?.route_options,
+    );
+    setRouteOptionsState((current) => (current && current.requested === requested
+      ? current
+      : {
+        provider: parsedSelectedModel?.provider ?? null,
+        model: parsedSelectedModel?.model ?? null,
+        requested,
+        effective: { reasoning_effort: null, thinking: 'unknown', reasoning_summary: null },
+        capabilities: {
+          effort: 'unknown', thinking: 'unknown', summary: 'unknown',
+          effort_default: null, summary_default: null,
+        },
+        discrepancies: [],
+        matchesRequest: true,
+        quota: 'unknown',
+        fallbackEnabled: false,
+        fallbackRoutes: [],
+      }));
+    void refreshRouteOptions(sessionId, generation);
     return parsedSelectedModel;
   };
 
@@ -890,6 +977,7 @@ export function useSessionRuntimeController({
       parseComputerEvents((session as { computer_events?: unknown } | undefined)?.computer_events),
     );
     setSelectedModel(sessionModel);
+    if (nextSession) void refreshRouteOptions(nextSession, generation);
     if (securityRequestRef.current === securityRequest) setSessionSecuritySummary(securitySummary);
     return { generation, sessionId: nextSession, selectedModel: sessionModel };
   };
@@ -904,10 +992,12 @@ export function useSessionRuntimeController({
     const isCurrent = () => modelRequestRef.current === request
       && reconcileGuardRef.current.isCurrent(generation);
     try {
-      const nextModel = await setSessionModelRemote(sessionId, sessionHeader, provider, model);
+      const result = await setSessionModelRemote(sessionId, sessionHeader, provider, model);
       if (!isCurrent()) return false;
-      setSelectedModel(nextModel);
-      saveLastModel(browserSubject, nextModel);
+      setSelectedModel(result.model);
+      if (result.route) setRouteOptionsState(result.route);
+      else void refreshRouteOptions(sessionId, generation);
+      saveLastModel(browserSubject, result.model);
       onStatusMessage(null);
       return true;
     } catch (error) {
@@ -1165,6 +1255,39 @@ export function useSessionRuntimeController({
   const handleSetModel = async (provider: string, model: string): Promise<boolean> => {
     if (!selectedConversation || savingModel) return false;
     return applySessionModel(selectedConversation, reconcileGuardRef.current.snapshot(), provider, model);
+  };
+
+  const handleSetRouteOptions = async (options: RouteOptions | null): Promise<boolean> => {
+    if (!selectedConversation || !selectedModel || savingModel || savingRouteOptions) {
+      return false;
+    }
+    const sessionId = selectedConversation;
+    const generation = reconcileGuardRef.current.snapshot();
+    const request = Symbol();
+    routeOptionsRequestRef.current = request;
+    setSavingRouteOptions(true);
+    const isCurrent = () => routeOptionsRequestRef.current === request
+      && reconcileGuardRef.current.isCurrent(generation);
+    try {
+      const result = await setSessionModelRemote(
+        sessionId, sessionHeader, selectedModel.provider, selectedModel.model, options,
+      );
+      if (!isCurrent()) return false;
+      setSelectedModel(result.model);
+      if (result.route) setRouteOptionsState(result.route);
+      else await refreshRouteOptions(sessionId, generation);
+      onStatusMessage(null);
+      return true;
+    } catch (error) {
+      if (!isCurrent()) return false;
+      onStatusMessage(error instanceof Error ? error.message : 'Failed to set route options.');
+      return false;
+    } finally {
+      if (isCurrent()) {
+        routeOptionsRequestRef.current = null;
+        setSavingRouteOptions(false);
+      }
+    }
   };
 
   const applyWorkflowSnapshot = (snapshot: WorkflowSnapshot) => {
@@ -1505,6 +1628,8 @@ export function useSessionRuntimeController({
     selectedConversation,
     selectedModel,
     savingModel,
+    routeOptionsState,
+    savingRouteOptions,
     sessionMode,
     activePlan,
     activeTask,
@@ -1524,6 +1649,7 @@ export function useSessionRuntimeController({
     handleCreateConversation,
     handleDeleteConversation,
     handleSetModel,
+    handleSetRouteOptions,
     handleChangeMode,
     handlePlanDraft,
     handlePlanApprove,
