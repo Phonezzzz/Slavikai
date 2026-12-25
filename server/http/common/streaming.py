@@ -12,6 +12,7 @@ from llm.stream_model import (
     ToolCallStarted,
     Usage,
 )
+from server.http.common.plan_quota import bounded_typed_error_payload
 from server.ui_hub import SessionReplacedError
 from shared.models import JSONValue
 
@@ -239,24 +240,12 @@ async def _publish_chat_protocol_event(
         # renders quota/rate/auth/context/unavailable/outcome
         # honestly; any other code stays a plain message -- the
         # frontend must not invent a classification from text.
-        typed = event.typed_error if isinstance(event.typed_error, dict) else None
+        typed = bounded_typed_error_payload(event.typed_error)
         if typed is not None and typed.get("code") in _TYPED_PROVIDER_ERROR_CODES:
-            # Producer-typed block, forwarded as-is (bounded to the
-            # contract fields the UI parses).
-            payload["typed_error"] = {
-                key: typed[key]
-                for key in (
-                    "code",
-                    "provider",
-                    "retryable",
-                    "dispatch_state",
-                    "outcome_unknown",
-                    "status_code",
-                    "retry_after_seconds",
-                    "provider_error_code",
-                )
-                if key in typed and type(typed[key]) in (str, bool, int, float)
-            }
+            # Producer-typed block, forwarded bounded to the contract
+            # fields the UI parses (key allowlist, string lengths and
+            # finite numbers enforced in plan_quota).
+            payload["typed_error"] = typed
         elif event.code in _TYPED_PROVIDER_ERROR_CODES:
             payload["typed_error"] = {"code": event.code}
     else:

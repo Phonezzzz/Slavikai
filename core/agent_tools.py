@@ -1754,6 +1754,12 @@ class AgentToolsMixin:
         ):
             self._native_tool_qualification = None
             self.brain = self._build_brain()
+        summarizer = getattr(self, "_session_summarizer", None)
+        if summarizer is not None:
+            summarizer.brain = self.brain
+        extractor = getattr(self, "_claim_extractor", None)
+        if extractor is not None:
+            extractor._brain = self.brain
         if persist:
             save_model_configs(self.main_config)
         self.tracer.log("brain_reconfigured", "Мозг переинициализирован")

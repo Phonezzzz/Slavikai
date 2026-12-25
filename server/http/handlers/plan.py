@@ -10,6 +10,7 @@ from aiohttp import web
 from core.mwv.verifier_runtime import canonical_check_command, has_canonical_repo_verifier
 from core.plan_compiler import PlanCompilationError
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.route_contract import classify_provider_error
 from server.http.common.auth import _request_principal_id
 from server.http.common.idempotency import (
     IdempotencyStore,
@@ -26,6 +27,11 @@ from server.http.common.json_body import (
 from server.http.common.json_numbers import is_json_int
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.plan_cancellation import PlanCancellationRegistry
+from server.http.common.plan_quota import (
+    plan_quota_is_locked,
+    plan_quota_locked_response,
+    record_plan_quota_outcome,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
@@ -214,6 +220,8 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
             return _model_not_selected_response()
         if expected_model is not None:
             await _validate_chatgpt_plan_grant(request, expected_model.provider)
+            if await plan_quota_is_locked(hub, principal_id, expected_model.provider):
+                return plan_quota_locked_response(expected_model.provider)
         root = await _workspace_root_for_session(hub, session_id)
         async with _agent_lock_for_request(request, session_id):
             if (
@@ -250,6 +258,10 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
                 ),
             )
             steps = await asyncio.to_thread(agent.compile_plan_steps, goal_raw.strip(), audit_log)
+            if expected_model is not None:
+                await record_plan_quota_outcome(
+                    hub, principal_id, expected_model.provider, proven_success=True
+                )
             verifier: dict[str, JSONValue] = {}
             if has_canonical_repo_verifier(root):
                 verifier = {"command": canonical_check_command(), "cwd": str(root)}
@@ -295,6 +307,13 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
             code=exc.code,
         )
     except ChatGPTPlanError as exc:
+        if expected_model is not None:
+            await record_plan_quota_outcome(
+                hub,
+                principal_id,
+                expected_model.provider,
+                typed_error=classify_provider_error(exc).to_ui_dict(),
+            )
         return chatgpt_plan_error(exc)
     except Exception as exc:  # noqa: BLE001
         return error_response(
@@ -818,6 +837,10 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="mode_not_act",
         )
+    if decision_model is not None and await plan_quota_is_locked(
+        hub, principal_id, decision_model.provider
+    ):
+        return plan_quota_locked_response(decision_model.provider)
 
     act_fingerprint: str = fingerprint_json_payload(
         {

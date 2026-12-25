@@ -10,6 +10,9 @@ from aiohttp import web
 
 from core.decision.memory_save import build_memory_save_packet
 from core.decision.session_end import build_session_end_packet, is_session_end_decision
+from llm.chatgpt_plan import ChatGPTPlanError
+from llm.route_contract import classify_provider_error
+from memory.session_summarizer import SessionSummaryError
 from server.agent_provider import ScopedAgentProvider
 from server.http.common.chat_cancellation import (
     ChatCancellationRegistry,
@@ -17,6 +20,12 @@ from server.http.common.chat_cancellation import (
 )
 from server.http.common.chat_payload import _ui_messages_to_llm
 from server.http.common.mode_transitions import auto_run_active
+from server.http.common.plan_quota import (
+    PLAN_QUOTA_LOCKED_CODE,
+    plan_quota_is_locked,
+    plan_quota_locked_details,
+    record_plan_quota_outcome,
+)
 from server.http.common.runtime_contract import (
     AgentProtocol,
     _agent_lock_for_request,
@@ -259,13 +268,37 @@ async def resolve_session_end(
                 history = [
                     message for message in history if message.get("message_id") != command_id
                 ]
+                summary_config = await request.app["runtime_model_resolver"].resolve_main(
+                    session_id
+                )
+                summary_principal = await hub.get_session_principal_id(session_id) or ""
+                if summary_config is not None and await plan_quota_is_locked(
+                    hub, summary_principal, summary_config.provider
+                ):
+                    return {
+                        **result,
+                        "error": PLAN_QUOTA_LOCKED_CODE,
+                        "details": plan_quota_locked_details(summary_config.provider),
+                    }
                 try:
                     preview = await asyncio.to_thread(
                         agent.prepare_session_summary,
                         _ui_messages_to_llm(history),
                         cancellation_token=generation.token,
                     )
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    if summary_config is not None:
+                        typed_error: object = None
+                        if isinstance(exc, SessionSummaryError):
+                            typed_error = exc.typed_error
+                        elif isinstance(exc, ChatGPTPlanError):
+                            typed_error = classify_provider_error(exc).to_ui_dict()
+                        await record_plan_quota_outcome(
+                            hub,
+                            summary_principal,
+                            summary_config.provider,
+                            typed_error=typed_error,
+                        )
                     log_event(
                         request.app["http_api_logger"],
                         logging.ERROR,
@@ -282,6 +315,13 @@ async def resolve_session_end(
                     return {**result, "error": "session_end_cancelled"}
                 if preview is None:
                     return {**result, "error": "session_summary_empty"}
+                if summary_config is not None:
+                    await record_plan_quota_outcome(
+                        hub,
+                        summary_principal,
+                        summary_config.provider,
+                        proven_success=True,
+                    )
                 packet = build_memory_save_packet(preview).to_dict()
                 packet["context"] = {"source_endpoint": "session.end"}
                 packet["summary"] = (

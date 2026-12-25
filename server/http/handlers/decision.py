@@ -33,6 +33,13 @@ from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import build_mode_transitions
+from server.http.common.plan_quota import (
+    PLAN_QUOTA_LOCKED_CODE,
+    PLAN_QUOTA_LOCKED_MESSAGE,
+    plan_quota_is_locked,
+    plan_quota_locked_details,
+    plan_quota_locked_response,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import AgentProtocol, ApprovalStoreCapacityError
 from server.http.common.session_end import resolve_session_end
@@ -867,6 +874,17 @@ async def _complete_ui_decision(
                     "error": "approval_continuation_unavailable",
                     "resume_started": False,
                 }
+            runner_config = await request.app["runtime_model_resolver"].resolve_main(session_id)
+            if runner_config is not None and await plan_quota_is_locked(
+                hub, principal_id, runner_config.provider
+            ):
+                return {
+                    "ok": False,
+                    "error": PLAN_QUOTA_LOCKED_CODE,
+                    "details": plan_quota_locked_details(runner_config.provider),
+                    "source_endpoint": source_endpoint,
+                    "resume_started": False,
+                }
             await _recheck()
             started = await _run_plan_runner(
                 app=request.app,
@@ -1384,12 +1402,15 @@ async def _complete_ui_decision(
             # A delegation refusal from the resumed send is retryable:
             # propagate its code so the decision is restored to
             # pending instead of being resolved as a failed resume.
-            if error_raw.get("code") == ProviderKeyDelegationRequired.code:
+            if error_raw.get("code") in {
+                ProviderKeyDelegationRequired.code,
+                PLAN_QUOTA_LOCKED_CODE,
+            }:
                 details_raw = error_raw.get("details")
                 return {
                     "ok": False,
                     "source_endpoint": source_endpoint,
-                    "error": ProviderKeyDelegationRequired.code,
+                    "error": str(error_raw.get("code")),
                     "details": details_raw if isinstance(details_raw, dict) else {},
                     "resume_started": False,
                 }
@@ -1642,6 +1663,15 @@ async def _complete_ui_decision(
         # chat delegation the decision stays pending (restored by the
         # dispatch wrapper) instead of a started-then-failed plan.
         plan_main_config = await request.app["runtime_model_resolver"].resolve_main(session_id)
+        if plan_main_config is not None and await plan_quota_is_locked(
+            hub, principal_id, plan_main_config.provider
+        ):
+            return {
+                "ok": False,
+                "error": PLAN_QUOTA_LOCKED_CODE,
+                "details": plan_quota_locked_details(plan_main_config.provider),
+                "resume_started": False,
+            }
         if plan_main_config is not None:
             _resolve_provider_api_key(
                 plan_main_config.provider,
@@ -1783,6 +1813,8 @@ async def _complete_ui_decision(
             "provider": str(saved_model_raw["provider"]),
             "model": str(saved_model_raw["model"]),
         }
+        if await plan_quota_is_locked(hub, principal_id, saved_model["provider"]):
+            return plan_quota_locked_response(saved_model["provider"])
         root_raw = resume_payload.get("root_path")
         if not isinstance(root_raw, str) or not root_raw.strip():
             return error_response(
@@ -2375,6 +2407,7 @@ async def _complete_ui_decision(
         # can be retried once capacity frees.
         "approval_capacity_exceeded",
         "invalid_desktop_approval_scope",
+        PLAN_QUOTA_LOCKED_CODE,
     }
     resume_error_code: str | None = None
     if isinstance(resume, dict):
@@ -2436,6 +2469,7 @@ async def _complete_ui_decision(
             "invalid_desktop_approval_scope": (
                 "Область подтверждения слишком велика для сохранения."
             ),
+            PLAN_QUOTA_LOCKED_CODE: PLAN_QUOTA_LOCKED_MESSAGE,
         }
         details_raw = resume.get("details")
         details = details_raw if isinstance(details_raw, dict) else None

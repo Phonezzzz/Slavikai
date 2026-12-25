@@ -24,6 +24,12 @@ from server.http.common.chat_payload import (
 )
 from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
+from server.http.common.plan_quota import (
+    plan_quota_is_locked,
+    plan_quota_locked_response,
+    proven_provider_success,
+    record_plan_quota_outcome,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
@@ -303,6 +309,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
             return _model_not_selected_response()
         agent_lock = _agent_lock_for_request(request, session_id)
         selected_model = _selected_model_snapshot(selected_main_config)
+        if command != "github_import" and await plan_quota_is_locked(
+            hub, principal_id, selected_model["provider"]
+        ):
+            return plan_quota_locked_response(selected_model["provider"])
         async with agent_lock:
             await _recheck()
             if (
@@ -688,6 +698,17 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
             # installed meanwhile is not responded to.
             await _recheck()
             agent_response = agent.respond(llm_messages)
+            await record_plan_quota_outcome(
+                hub,
+                principal_id,
+                selected_model["provider"],
+                typed_error=(
+                    agent_response.failure.typed_error
+                    if agent_response.failure is not None
+                    else None
+                ),
+                proven_success=proven_provider_success(agent_response),
+            )
             response_text, mwv_report = _project_agent_response(agent_response)
             await _activity("agent.respond.end", "project")
             trace_id = getattr(agent, "last_chat_interaction_id", None)

@@ -28,6 +28,12 @@ from server.http.common.idempotency import (
     read_idempotency_key_header,
 )
 from server.http.common.json_body import json_object_or_error
+from server.http.common.plan_quota import (
+    plan_quota_is_locked,
+    plan_quota_locked_response,
+    proven_provider_success,
+    record_plan_quota_outcome,
+)
 from server.http.common.proxy_model import PUBLIC_PROXY_MODEL_ID
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -385,6 +391,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 return refusal
             if execution_config is None:
                 return _model_not_selected_response()
+            if await plan_quota_is_locked(hub, scope.principal_id, execution_config.provider):
+                return plan_quota_locked_response(execution_config.provider)
             try:
                 _require_scoped_provider_access(
                     request, execution_config.provider, execution_config
@@ -580,6 +588,17 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                     )
                 else:
                     agent_response = agent.respond(parsed.messages)
+            await record_plan_quota_outcome(
+                hub,
+                scope.principal_id,
+                execution_config.provider,
+                typed_error=(
+                    agent_response.failure.typed_error
+                    if agent_response.failure is not None
+                    else None
+                ),
+                proven_success=proven_provider_success(agent_response),
+            )
             # The agent effect is committed on the captured
             # incarnation. An own successor is reported the result
             # without successor state and without inviting a

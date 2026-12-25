@@ -1736,6 +1736,8 @@ class UIHub:
         await asyncio.to_thread(self._storage.set_plan_quota_lock, normalized, provider, locked_at)
 
     async def clear_plan_quota_lock(self, principal_id: str, provider: str) -> None:
+        if self._read_only:
+            return
         normalized = self._normalize_principal_id(principal_id)
         await asyncio.to_thread(self._storage.clear_plan_quota_lock, normalized, provider)
 

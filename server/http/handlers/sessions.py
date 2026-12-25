@@ -907,7 +907,8 @@ async def handle_ui_plan_quota_lock_clear(request: web.Request) -> web.Response:
             code="unauthorized",
         )
     await hub.clear_plan_quota_lock(principal_id, provider)
-    return json_response({"provider": provider, "quota_locked": False})
+    still_locked = await hub.get_plan_quota_lock(principal_id, provider) is not None
+    return json_response({"provider": provider, "quota_locked": still_locked})
 
 
 async def handle_ui_sessions_list(request: web.Request) -> web.Response:

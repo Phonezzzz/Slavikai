@@ -43,6 +43,7 @@ from core.run_outcome import TerminalReason
 from core.tool_gateway import ToolGateway
 from llm.brain_base import Brain
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
+from llm.route_contract import classify_provider_error
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common.approval_store import ApprovalStoreCapacityError
@@ -52,6 +53,13 @@ from server.http.common.key_delegation import (
     ProviderKeyDelegationRequired,
 )
 from server.http.common.plan_cancellation import PlanCancellationRegistry
+from server.http.common.plan_quota import (
+    PLAN_QUOTA_LOCKED_CODE,
+    bounded_typed_error_payload,
+    plan_quota_is_locked,
+    plan_quota_locked_details,
+    record_plan_quota_outcome,
+)
 from server.http.common.ui_settings import _provider_key_handle, _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
 from server.metrics import increment_metric
@@ -132,6 +140,12 @@ class WorkflowHubProtocol(Protocol):
     ) -> bool: ...
 
     async def get_workspace_root(self, session_id: str) -> str | None: ...
+
+    async def get_plan_quota_lock(self, principal_id: str, provider: str) -> str | None: ...
+
+    async def set_plan_quota_lock(self, principal_id: str, provider: str) -> None: ...
+
+    async def clear_plan_quota_lock(self, principal_id: str, provider: str) -> None: ...
 
     async def set_session_workflow(
         self,
@@ -298,6 +312,9 @@ def _plan_loop_execution_payload(*, result: PlanExecuteResult) -> dict[str, JSON
     error = _plan_loop_terminal_error(result)
     if error is not None:
         payload["error"] = error
+    typed = bounded_typed_error_payload(result.typed_error)
+    if typed is not None:
+        payload["typed_error"] = typed
     return payload
 
 
@@ -1160,6 +1177,26 @@ async def run_plan_runner(
             if execution_token.is_set():
                 await publish_cancelled(plan, task)
                 return True
+            if main_config is not None and await plan_quota_is_locked(
+                hub, principal_id, main_config.provider
+            ):
+                if resume_checkpoint_id is not None:
+                    return False
+                failed_plan = plan_with_status_fn(plan, "failed")
+                failed_task = task_with_status_fn(task, "failed", None)
+                failed_task["execution"] = {
+                    "runner": "canonical_tool_loop",
+                    "status": "failed",
+                    "error": PLAN_QUOTA_LOCKED_CODE,
+                    "typed_error": plan_quota_locked_details(main_config.provider)["typed_error"],
+                }
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="act",
+                    active_plan=failed_plan,
+                    active_task=failed_task,
+                )
+                return True
             if await resolver.resolve_main(session_id) != main_config:
                 if resume_checkpoint_id is None:
                     failed_plan = plan_with_status_fn(plan, "failed")
@@ -1500,6 +1537,15 @@ async def run_plan_runner(
                 if isinstance(exc, (ChatGPTPlanError, ProviderKeyDelegationRequired))
                 else str(exc),
             }
+            if isinstance(exc, ChatGPTPlanError) and main_config is not None:
+                typed = classify_provider_error(exc).to_ui_dict()
+                await record_plan_quota_outcome(
+                    hub, principal_id, main_config.provider, typed_error=typed
+                )
+                bounded = bounded_typed_error_payload(typed)
+                execution_raw = failed_task.get("execution")
+                if bounded is not None and isinstance(execution_raw, dict):
+                    cast("dict[str, JSONValue]", execution_raw)["typed_error"] = bounded
             await hub.set_session_workflow(
                 session_id,
                 mode="act",
@@ -1509,6 +1555,14 @@ async def run_plan_runner(
             return False
 
         if loop_result is not None:
+            if main_config is not None:
+                await record_plan_quota_outcome(
+                    hub,
+                    principal_id,
+                    main_config.provider,
+                    typed_error=loop_result.typed_error,
+                    proven_success=(not loop_result.cancelled and loop_result.outcome.is_full_done),
+                )
             try:
                 plan = _apply_step_results_to_plan(
                     plan,

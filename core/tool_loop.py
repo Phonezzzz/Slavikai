@@ -8,13 +8,17 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from typing import cast
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
 from core.tool_gateway import ToolGateway
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.brain_base import Brain
 from llm.cancellation import GenerationCancelled, cancellation_requested
+from llm.chatgpt_plan import ChatGPTPlanError
 from llm.prompt_budget import PromptBudgetSample, measure_provider_payload
+from llm.retry import ProviderRequestError
+from llm.route_contract import classify_provider_error
 from llm.stream_model import (
     Done,
     Error,
@@ -470,6 +474,19 @@ class AgentToolLoop:
                         tool_calls=executed,
                         iterations=iteration,
                         error="provider_generation_failed",
+                        # Producer-typed only: documented provider
+                        # errors classify, generic/internal ones stay
+                        # unclassified (no invented dispatch claim).
+                        typed_error=(
+                            cast(
+                                "dict[str, JSONValue]",
+                                classify_provider_error(
+                                    exc, provider=config.provider if config else "unknown"
+                                ).to_ui_dict(),
+                            )
+                            if isinstance(exc, (ChatGPTPlanError, ProviderRequestError))
+                            else None
+                        ),
                     ),
                     exc,
                 ) from exc

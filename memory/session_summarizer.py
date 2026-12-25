@@ -24,6 +24,15 @@ MAX_SUMMARY_MESSAGES = 40
 MAX_TRANSCRIPT_MESSAGE_CHARS = 500
 
 
+class SessionSummaryError(RuntimeError):
+    """Summary generation failed; carries the producer-typed block."""
+
+    def __init__(self, message: str, *, code: str, typed_error: object = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.typed_error = typed_error
+
+
 @dataclass(frozen=True)
 class SessionSummaryResult:
     stable_key: str
@@ -71,7 +80,9 @@ class SessionSummarizer:
                     else:
                         chunks.append(event.text)
                 elif isinstance(event, Error):
-                    raise RuntimeError(event.message)
+                    raise SessionSummaryError(
+                        event.message, code=event.code, typed_error=event.typed_error
+                    )
                 elif isinstance(event, Done):
                     if event.finish_reason == "cancelled":
                         return None

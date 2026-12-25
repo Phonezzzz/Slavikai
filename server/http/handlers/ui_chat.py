@@ -27,7 +27,7 @@ from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, Tas
 from core.user_auth import UserAuthChoice
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.stream_model import Done, Error, StreamEvent, TextDelta
-from llm.types import ModelConfig, is_chatgpt_plan_provider
+from llm.types import ModelConfig
 from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import (
     _extract_ui_session_id,
@@ -60,6 +60,15 @@ from server.http.common.json_body import (
     read_json_object,
 )
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
+from server.http.common.plan_quota import (
+    PLAN_QUOTA_LOCKED_CODE,
+    bounded_typed_error_payload,
+    plan_quota_is_locked,
+    plan_quota_locked_details,
+    plan_quota_locked_response,
+    proven_provider_success,
+    record_plan_quota_outcome,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.run_stop import (
     REASON_NO_BOUND_RUN,
@@ -306,17 +315,12 @@ def _generation_error_kind(code: str) -> str:
 
 
 def _typed_error_payload(value: object) -> dict[str, JSONValue] | None:
-    """Bounded typed-error block for generation_error, or None."""
-    if not isinstance(value, dict):
-        return None
-    code = value.get("code")
-    if not isinstance(code, str) or not code:
-        return None
-    return {
-        key: item
-        for key, item in value.items()
-        if isinstance(key, str) and type(item) in (str, bool, int, float)
-    }
+    """Bounded typed-error block for generation_error, or None.
+
+    Key allowlist, string-length and finite-number bounds live in
+    plan_quota.bounded_typed_error_payload (shared with streaming).
+    """
+    return bounded_typed_error_payload(value)
 
 
 def _inception_runtime_config_for_lane(config: ModelConfig, lane: MessageLane) -> ModelConfig:
@@ -1013,6 +1017,9 @@ async def _handle_ui_send_impl(
             return _model_not_selected_response()
         agent_lock = _agent_lock_for_request(request, session_id)
         selected_model = _selected_model_snapshot(selected_main_config)
+        if await plan_quota_is_locked(hub, bound_principal_id, selected_model["provider"]):
+            await _abort_idempotency()
+            return plan_quota_locked_response(selected_model["provider"])
         workflow = await _sandwich(hub.get_session_workflow(session_id))
         mode = _normalize_mode_value(workflow.get("mode"), default="ask")
         if root_context is not None and (mode, selected_model) != root_context[:2]:
@@ -2015,20 +2022,30 @@ async def _handle_ui_send_impl(
                     generation_error["typed_error"] = failure_typed
             # A producer-proven quota_exhausted on a ChatGPT-plan
             # route pauses that plan provider for this principal:
-            # picker and set-model refuse it until the user clears
-            # the lock after checking ChatGPT Usage. Bare 429
-            # (rate_limited), usage_unavailable
-            # (provider_unavailable) and outcome_unknown never set
-            # it, and no other provider is switched to implicitly.
+            # picker, set-model and every generation preflight refuse
+            # it until the user clears the lock after checking
+            # ChatGPT Usage, or a proven success on the same
+            # principal+provider clears it. Bare 429 (rate_limited),
+            # usage_unavailable (provider_unavailable),
+            # outcome_unknown, a fallback provider's quota proof,
+            # local answers and cancellations never set or clear it,
+            # and no other provider is switched to implicitly.
             typed_block = (
                 generation_error.get("typed_error") if isinstance(generation_error, dict) else None
             )
-            if (
-                isinstance(typed_block, dict)
-                and typed_block.get("code") == "quota_exhausted"
-                and is_chatgpt_plan_provider(selected_model["provider"])
-            ):
-                await hub.set_plan_quota_lock(bound_principal_id, selected_model["provider"])
+            await record_plan_quota_outcome(
+                hub,
+                bound_principal_id,
+                selected_model["provider"],
+                typed_error=typed_block,
+                proven_success=(
+                    generation_error is None
+                    and agent_response is not None
+                    and proven_provider_success(
+                        agent_response, cancelled=active_generation.token.is_set()
+                    )
+                ),
+            )
             if (
                 admitted_run is not None
                 and getattr(agent, "last_approval_source_endpoint", None) == "chat.tool_continue"
@@ -3419,8 +3436,15 @@ async def _handle_ui_approval_continue_impl(
     principal_id: str | None = None,
     expected_incarnation: str | None = None,
 ) -> dict[str, JSONValue]:
-    def not_started(code: str) -> dict[str, JSONValue]:
-        return {"ok": False, "error": code, "resume_started": False}
+    def not_started(code: str, details: dict[str, JSONValue] | None = None) -> dict[str, JSONValue]:
+        result: dict[str, JSONValue] = {
+            "ok": False,
+            "error": code,
+            "resume_started": False,
+        }
+        if details is not None:
+            result["details"] = details
+        return result
 
     identity = resume_payload.get("continuation_id")
     parent = resume_payload.get("user_message_id")
@@ -3487,6 +3511,14 @@ async def _handle_ui_approval_continue_impl(
     selected = await _sandwich(hub.get_session_model(session_id))
     if selected != resume_payload.get("selected_model_snapshot"):
         return not_started("approval_continuation_unavailable")
+    selected_provider = selected.get("provider") if isinstance(selected, dict) else None
+    if isinstance(selected_provider, str) and await plan_quota_is_locked(
+        hub, bound_principal_id, selected_provider
+    ):
+        return not_started(
+            PLAN_QUOTA_LOCKED_CODE,
+            details=plan_quota_locked_details(selected_provider),
+        )
     messages = await _sandwich(hub.get_messages(session_id, lane="chat"))
     if not any(
         message.get("message_id") == parent and message.get("role") == "user"
@@ -3830,6 +3862,11 @@ async def _handle_ui_approval_continue_impl(
                         identity,
                         cancellation_token=generation.token,
                     )
+                if await plan_quota_is_locked(hub, bound_principal_id, selected_config.provider):
+                    return not_started(
+                        PLAN_QUOTA_LOCKED_CODE,
+                        details=plan_quota_locked_details(selected_config.provider),
+                    )
                 # The resume itself is the committed effect:
                 # admit it only on the captured incarnation. A
                 # successor landing after this point receives no
@@ -3852,6 +3889,19 @@ async def _handle_ui_approval_continue_impl(
                 except ChatApprovalUnavailable as exc:
                     return not_started(str(exc))
                 started = True
+                await record_plan_quota_outcome(
+                    hub,
+                    bound_principal_id,
+                    selected_config.provider,
+                    typed_error=(
+                        response.failure.typed_error if response.failure is not None else None
+                    ),
+                    proven_success=proven_provider_success(
+                        response,
+                        cancelled=generation.token.is_set()
+                        or (request_cancellation is not None and request_cancellation.is_set()),
+                    ),
+                )
                 if mode == "desktop":
                     await session_store.remove_desktop_rules(
                         scope, set(agent.drain_consumed_desktop_rule_ids())
@@ -4040,6 +4090,11 @@ async def _handle_ui_approval_continue_impl(
                         "generation_error": response.failure.code
                         if response.failure is not None
                         else None,
+                        "typed_error": (
+                            _typed_error_payload(response.failure.typed_error)
+                            if response.failure is not None
+                            else None
+                        ),
                     },
                 }
                 if not result_recorded:

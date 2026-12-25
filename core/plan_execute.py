@@ -128,10 +128,11 @@ class PlanStepExecution:
     result: str
     tool_calls_used: int
     outcome: RunOutcome
+    typed_error: dict[str, JSONValue] | None = None
 
     def snapshot(self) -> dict[str, JSONValue]:
         """Форма, которую понимает ``_apply_step_results_to_plan``."""
-        return {
+        snapshot: dict[str, JSONValue] = {
             "step_id": self.step_id,
             "description": self.description,
             "status": self.status,
@@ -140,6 +141,9 @@ class PlanStepExecution:
             "tool_calls_used": self.tool_calls_used,
             "changes": [],
         }
+        if self.typed_error is not None:
+            snapshot["typed_error"] = dict(self.typed_error)
+        return snapshot
 
 
 @dataclass(frozen=True)
@@ -153,6 +157,7 @@ class PlanExecuteResult:
     steps: tuple[PlanStepExecution, ...]
     outcome: RunOutcome
     tool_calls_used: int
+    typed_error: dict[str, JSONValue] | None = None
 
     @property
     def cancelled(self) -> bool:
@@ -654,6 +659,7 @@ def _step_execution(
             result=result_text,
             tool_calls_used=tool_calls_used,
             outcome=outcome,
+            typed_error=loop_result.typed_error,
         )
     failed_calls = [call for call in loop_result.tool_calls if not call.result.ok]
     if failed_calls:
@@ -956,6 +962,9 @@ def _finish_result(
             steps=steps, any_state_changing=any_state_changing, cancelled=cancelled
         ),
         tool_calls_used=sum(step.tool_calls_used for step in steps),
+        typed_error=next(
+            (step.typed_error for step in steps if step.typed_error is not None), None
+        ),
     )
 
 
