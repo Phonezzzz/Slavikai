@@ -255,7 +255,7 @@ async def _publish_chat_protocol_event(
                     "retry_after_seconds",
                     "provider_error_code",
                 )
-                if key in typed and isinstance(typed[key], (str, bool, int, float))
+                if key in typed and type(typed[key]) in (str, bool, int, float)
             }
         elif event.code in _TYPED_PROVIDER_ERROR_CODES:
             payload["typed_error"] = {"code": event.code}

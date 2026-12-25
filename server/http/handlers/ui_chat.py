@@ -315,7 +315,7 @@ def _typed_error_payload(value: object) -> dict[str, JSONValue] | None:
     return {
         key: item
         for key, item in value.items()
-        if isinstance(key, str) and isinstance(item, (str, bool, int, float))
+        if isinstance(key, str) and type(item) in (str, bool, int, float)
     }
 
 
