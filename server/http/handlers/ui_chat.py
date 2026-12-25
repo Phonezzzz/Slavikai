@@ -2084,6 +2084,22 @@ async def _handle_ui_send_impl(
                 await session_store.remove_desktop_rules(approval_scope, consumed_rule_ids)
             if agent_response is None:
                 agent_response = AgentResponse(response_raw)
+            if agent_response.failure is not None:
+                failure = agent_response.failure
+                if generation_error is None:
+                    generation_error = {
+                        "code": failure.code,
+                        "kind": _generation_error_kind(failure.code),
+                        "message": failure.message,
+                    }
+                typed_payload = _typed_error_payload(failure.typed_error)
+                if typed_payload is not None and "typed_error" not in generation_error:
+                    generation_error["typed_error"] = typed_payload
+            route_change = agent_response.route_change
+            if route_change is None:
+                runtime_route_change = getattr(agent_response.runtime_result, "route_change", None)
+                if runtime_route_change is not None:
+                    route_change = runtime_route_change
             response_text, mwv_report = _project_agent_response(agent_response)
             await _activity("agent.respond.end", lane)
             decision = _extract_decision_payload(response_text)
@@ -2562,6 +2578,9 @@ async def _handle_ui_send_impl(
             "approval_request": approval_request,
             "mwv_report": mwv_report,
             "generation_error": generation_error,
+            "route_change": cast(
+                JSONValue, route_change.to_ui_dict() if route_change is not None else None
+            ),
             "mode": _normalize_mode_value(current_workflow.get("mode"), default="ask"),
             "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
             "active_task": _normalize_task_payload(current_workflow.get("active_task")),

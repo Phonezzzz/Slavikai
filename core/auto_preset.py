@@ -74,6 +74,12 @@ from core.postconditions import (
     PostconditionReader,
     collect_browser_state_facts,
 )
+from core.provider_error import (
+    RouteChange,
+    RouteFallback,
+    failure_code_and_message,
+    typed_error_from_ui_dict,
+)
 from core.response_preferences import ResponsePreferences, compose_response_preferences
 from core.run_contract import RunBudget, run_policy_state
 from core.run_outcome import (
@@ -113,6 +119,7 @@ from core.workspace_python_execution import (
 )
 from llm.brain_base import Brain
 from llm.context_wiring import build_production_context, effective_route_config
+from llm.route_contract import TypedProviderError
 from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.auto_models import (
     AutoRunStatus,
@@ -163,6 +170,9 @@ class AutoRunOutcome:
     # callers — and the E2E regression test — can tell DONE apart from a
     # clean loop that merely terminated normally.
     canonical_outcome: RunOutcome | None = None
+    # Типизированная ошибка провайдера (#678) и факт смены маршрута.
+    typed_error: TypedProviderError | None = None
+    route_change: RouteChange | None = None
 
 
 @dataclass(frozen=True)
@@ -826,6 +836,8 @@ class AutoPresetRunner:
             return _loop_state_changing(loop, self.parent.tool_registry)
 
         bound_reader = frame.postcondition_reader
+        route_fallback: RouteFallback | None = None
+        route_change: RouteChange | None = None
         try:
             brain = frame.brain
             capability = brain.native_tool_capability()
@@ -943,6 +955,11 @@ class AutoPresetRunner:
                 ),
                 result_factory=GenerationTransformResult,
             )
+            route_fallback_factory = getattr(self.parent, "_route_fallback", None)
+            if callable(route_fallback_factory):
+                candidate = route_fallback_factory()
+                if isinstance(candidate, RouteFallback):
+                    route_fallback = candidate
             # E04-T04 §9: the loop generates with the list qualified at this
             # start (``tool_specs``), while ``continuation.tools`` only keeps the
             # allowlist of a batch restored from a pause, so a pending call that
@@ -970,9 +987,13 @@ class AutoPresetRunner:
                         )
                     ),
                     hidden_tools=snapshot.hidden,
+                    route_fallback=route_fallback,
                 )
             finally:
                 state["context_transform"] = context.summary_dict()
+            route_change = loop_result.route_change or (
+                route_fallback.last_change if route_fallback is not None else None
+            )
             state["execution_metrics"] = {
                 "tool_calls_used": len(loop_result.tool_calls),
                 "iterations": loop_result.iterations,
@@ -1080,6 +1101,8 @@ class AutoPresetRunner:
                     stop_reason_code=StopReasonCode.WORKER_FAILED,
                     verifier=None,
                     next_steps=next_steps,
+                    typed_error=typed_error_from_ui_dict(loop_result.typed_error),
+                    route_change=route_change,
                 )
 
             if _has_failed_tool_call(loop_result.tool_calls) or (
@@ -1364,6 +1387,7 @@ class AutoPresetRunner:
                 verifier=verification,
                 next_steps=[],
                 canonical_outcome=canonical,
+                route_change=route_change,
             )
         except ApprovalRequired as exc:
             if exc.continuation is None:
@@ -1444,6 +1468,61 @@ class AutoPresetRunner:
                 else None
             )
             capture_fault = capture_cause is not None
+            typed_error = (
+                typed_error_from_ui_dict(exc.result.typed_error)
+                if isinstance(exc, ToolLoopExecutionError)
+                and not capture_fault
+                and exc.result.typed_error is not None
+                else None
+            )
+            if route_change is None and isinstance(exc, ToolLoopExecutionError):
+                route_change = exc.result.route_change
+            if route_change is None and route_fallback is not None:
+                route_change = route_fallback.last_change
+            if not capture_fault and typed_error is not None:
+                cause = exc.cause if isinstance(exc, ToolLoopExecutionError) else exc
+                _legacy_code, message = failure_code_and_message(cause, typed_error)
+                unknown_outcome = (
+                    typed_error.code == "outcome_unknown" or typed_error.outcome_unknown
+                )
+                state["error"] = message
+                state["error_code"] = typed_error.code
+                state["typed_error"] = cast(JSONValue, typed_error.to_ui_dict())
+                self._set_status(state, AutoRunStatus.FAILED_WORKER)
+                _record_stop(TerminalReason.FAILED, state_changing=True)
+                if unknown_outcome:
+                    steps = [
+                        "Исход неизвестен — проверь результат вручную.",
+                        "Не повторяй запуск auto до проверки: запрос мог быть обработан.",
+                    ]
+                elif typed_error.retryable:
+                    steps = [
+                        "Проверь логи и trace.",
+                        "Повтори запуск auto после исправления причины.",
+                    ]
+                else:
+                    steps = [
+                        "Проверь логи и trace.",
+                        "Исправь причину отказа провайдера и повтори запуск auto.",
+                    ]
+                return AutoRunOutcome(
+                    text=self.parent._format_stop_response(
+                        what="Auto-run остановлен: ошибка провайдера",
+                        why=message,
+                        next_steps=steps,
+                        stop_reason_code=StopReasonCode.WORKER_FAILED,
+                        route="auto",
+                        plan_summary="Auto preset tool loop остановился на ошибке провайдера.",
+                        execution_summary=message,
+                        skill=_skill_state(state),
+                    ),
+                    status=AutoRunStatus.FAILED_WORKER,
+                    stop_reason_code=StopReasonCode.WORKER_FAILED,
+                    verifier=None,
+                    next_steps=steps,
+                    typed_error=typed_error,
+                    route_change=route_change,
+                )
             reason = str(capture_cause) if capture_fault else str(exc)
             steps = (
                 [
@@ -1475,6 +1554,7 @@ class AutoPresetRunner:
                 stop_reason_code=StopReasonCode.MWV_INTERNAL_ERROR,
                 verifier=None,
                 next_steps=steps,
+                route_change=route_change,
             )
 
     def pending_run_id(self, continuation: ToolLoopContinuation) -> str:

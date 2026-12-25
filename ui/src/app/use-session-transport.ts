@@ -32,6 +32,7 @@ import {
   parseLastUsage,
   parseMessages,
   parseSessionArtifacts,
+  parseRouteChange,
   parseTypedProviderError,
   removeSessionArtifactsById,
   parseSessionFiles,
@@ -294,6 +295,28 @@ const extractGenerationErrorMessage = (
   const typed = parseTypedProviderError(generationError);
   if (typed) return formatTypedProviderError(typed, t, text);
   return text;
+};
+
+const extractRouteChangeMessage = (
+  payload: unknown,
+  t: (text: string) => string,
+): string | null => {
+  if (!payload || typeof payload !== 'object') return null;
+  const change = parseRouteChange((payload as { route_change?: unknown }).route_change);
+  if (!change) return null;
+  return `${t('Route changed')}: ${change.from.provider}/${change.from.model} → `
+    + `${change.to.provider}/${change.to.model}.`;
+};
+
+const extractResponseStatusMessage = (
+  payload: unknown,
+  t: (text: string) => string,
+): string | null => {
+  const parts = [
+    extractGenerationErrorMessage(payload, t),
+    extractRouteChangeMessage(payload, t),
+  ].filter((item): item is string => typeof item === 'string' && item.length > 0);
+  return parts.length > 0 ? parts.join(' ') : null;
 };
 
 export function useSessionTransport({
@@ -1901,7 +1924,7 @@ export function useSessionTransport({
         );
         if (generationTyped?.code === 'quota_exhausted') onPlanQuotaExhausted?.();
       }
-      onStatusMessage(extractGenerationErrorMessage(responsePayload, t));
+      onStatusMessage(extractResponseStatusMessage(responsePayload, t));
       if (forceCanvasForRequest) {
         consumeForceCanvasNext();
       }

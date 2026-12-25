@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import cast
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
+from core.provider_error import RouteChange, RouteFallback, classify_exception
 from core.tool_gateway import ToolGateway
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.brain_base import Brain
@@ -18,7 +19,6 @@ from llm.cancellation import GenerationCancelled, cancellation_requested
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.prompt_budget import PromptBudgetSample, measure_provider_payload
 from llm.retry import ProviderRequestError
-from llm.route_contract import classify_provider_error
 from llm.stream_model import (
     Done,
     Error,
@@ -86,7 +86,9 @@ class AgentToolLoopResult:
     provider_stopped: bool = False
     error_code: str | None = None
     provider_done: bool = False
+    # Типизированная ошибка провайдера (#678) и факт смены маршрута.
     typed_error: dict[str, JSONValue] | None = None
+    route_change: RouteChange | None = None
 
 
 class ToolLoopExecutionError(RuntimeError):
@@ -306,6 +308,7 @@ class AgentToolLoop:
         hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
         on_generation_request: Callable[[GenerationRequestView], None] | None = None,
         transform_generation_request: GenerationTransform | None = None,
+        route_fallback: RouteFallback | None = None,
     ) -> AgentToolLoopResult:
         """Run the loop.
 
@@ -446,14 +449,39 @@ class AgentToolLoop:
                         messages=transformed_messages,
                         tools=tools,
                     )
-                    if model_usage is not None:
-                        model_usage = model_usage.start_call()
-                    if isinstance(brain, Brain):
-                        result = brain.generate_for_run(
-                            transformed_messages, config, tools, cancellation_token
-                        )
-                    else:
-                        result = brain.generate(transformed_messages, config=config, tools=tools)
+                    while True:
+                        if model_usage is not None:
+                            model_usage = model_usage.start_call()
+                        try:
+                            if isinstance(brain, Brain):
+                                result = brain.generate_for_run(
+                                    transformed_messages, config, tools, cancellation_token
+                                )
+                            else:
+                                result = brain.generate(
+                                    transformed_messages, config=config, tools=tools
+                                )
+                            break
+                        except GenerationCancelled:
+                            raise
+                        except Exception as exc:
+                            switched = (
+                                route_fallback.switch(
+                                    exc,
+                                    provider=config.provider if config is not None else None,
+                                )
+                                if route_fallback is not None
+                                else None
+                            )
+                            if switched is None:
+                                raise
+                            brain, new_config = switched
+                            config = new_config
+                            current_guard = (
+                                brain.tool_dispatch_guard(config)
+                                if isinstance(brain, Brain)
+                                else None
+                            )
                     if model_usage is not None and result.usage is not None:
                         model_usage = model_usage.with_reported(result.usage)
             except GenerationCancelled:
@@ -466,6 +494,9 @@ class AgentToolLoop:
                     cancelled=True,
                 )
             except Exception as exc:
+                typed = classify_exception(
+                    exc, provider=config.provider if config is not None else "unknown"
+                )
                 raise ToolLoopExecutionError(
                     AgentToolLoopResult(
                         model_usage=model_usage,
@@ -480,12 +511,13 @@ class AgentToolLoop:
                         typed_error=(
                             cast(
                                 "dict[str, JSONValue]",
-                                classify_provider_error(
-                                    exc, provider=config.provider if config else "unknown"
-                                ).to_ui_dict(),
+                                typed.to_ui_dict(),
                             )
                             if isinstance(exc, (ChatGPTPlanError, ProviderRequestError))
                             else None
+                        ),
+                        route_change=(
+                            route_fallback.last_change if route_fallback is not None else None
                         ),
                     ),
                     exc,
@@ -543,6 +575,9 @@ class AgentToolLoop:
                     messages=history,
                     tool_calls=executed,
                     iterations=iteration,
+                    route_change=(
+                        route_fallback.last_change if route_fallback is not None else None
+                    ),
                 )
 
             # The batch the model just emitted was generated against this list.
@@ -757,6 +792,7 @@ class AgentToolLoop:
         hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
         on_generation_request: Callable[[GenerationRequestView], None] | None = None,
         transform_generation_request: GenerationTransform | None = None,
+        route_fallback: RouteFallback | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
         hidden_tools = {**(hidden_tools or {})}
         history = list(messages)
@@ -832,80 +868,125 @@ class AgentToolLoop:
                 messages=transformed_messages,
                 tools=stream_tools,
             )
-            try:
-                if cancellation_token is None:
-                    provider_events = brain.generate_stream_events(
-                        transformed_messages,
-                        config=config,
-                        tools=stream_tools,
-                    )
-                else:
-                    provider_events = brain.generate_stream_events(
-                        transformed_messages,
-                        config=config,
-                        tools=stream_tools,
-                        cancellation_token=cancellation_token,
-                    )
-                for event in provider_events:
-                    # STOP запрещает новый dispatch, но не стирает уже полученный исход.
-                    if isinstance(event, Error):
-                        stream_error = event
-                        yield event
-                        if cancellation_requested(cancellation_token):
-                            break
-                        continue
-                    if isinstance(event, Done):
-                        provider_stopped = event.finish_reason == "stop"
-                        responses_items = event.responses_items
-                        if event.finish_reason == "cancelled":
+            while True:
+                emitted_event = False
+                try:
+                    if cancellation_token is None:
+                        provider_events = brain.generate_stream_events(
+                            transformed_messages,
+                            config=config,
+                            tools=stream_tools,
+                        )
+                    else:
+                        provider_events = brain.generate_stream_events(
+                            transformed_messages,
+                            config=config,
+                            tools=stream_tools,
+                            cancellation_token=cancellation_token,
+                        )
+                    for event in provider_events:
+                        emitted_event = True
+                        # STOP запрещает новый dispatch, но не стирает уже полученный исход.
+                        if isinstance(event, Error):
+                            stream_error = event
                             yield event
-                            return AgentToolLoopResult(
-                                text=visible_text,
-                                messages=history,
-                                tool_calls=executed,
-                                iterations=iteration,
-                                cancelled=True,
-                            )
-                        terminal_done = True
+                            if cancellation_requested(cancellation_token):
+                                break
+                            continue
+                        if isinstance(event, Done):
+                            provider_stopped = event.finish_reason == "stop"
+                            responses_items = event.responses_items
+                            if event.finish_reason == "cancelled":
+                                yield event
+                                return AgentToolLoopResult(
+                                    text=visible_text,
+                                    messages=history,
+                                    tool_calls=executed,
+                                    iterations=iteration,
+                                    cancelled=True,
+                                    route_change=(
+                                        route_fallback.last_change
+                                        if route_fallback is not None
+                                        else None
+                                    ),
+                                )
+                            terminal_done = True
+                            if cancellation_requested(cancellation_token):
+                                break
+                            continue
                         if cancellation_requested(cancellation_token):
                             break
-                        continue
-                    if cancellation_requested(cancellation_token):
-                        break
-                    if isinstance(event, TextDelta):
-                        if event.mode == "replace":
-                            iteration_text = event.text
-                            visible_text = event.text
-                        else:
-                            iteration_text = f"{iteration_text}{event.text}"
-                            visible_text = f"{visible_text}{event.text}"
+                        if isinstance(event, TextDelta):
+                            if event.mode == "replace":
+                                iteration_text = event.text
+                                visible_text = event.text
+                            else:
+                                iteration_text = f"{iteration_text}{event.text}"
+                                visible_text = f"{visible_text}{event.text}"
+                            yield event
+                            continue
+                        if isinstance(event, ToolCallCompleted):
+                            pending_calls.append(event.call)
+                            continue
                         yield event
-                        continue
-                    if isinstance(event, ToolCallCompleted):
-                        pending_calls.append(event.call)
-                        continue
-                    yield event
-
-            except GenerationCancelled:
-                yield Done(finish_reason="cancelled")
-                return AgentToolLoopResult(
-                    text=visible_text,
-                    messages=history,
-                    tool_calls=executed,
-                    iterations=iteration,
-                    cancelled=True,
-                )
-            except Exception as exc:
-                raise ToolLoopExecutionError(
-                    AgentToolLoopResult(
+                    break
+                except GenerationCancelled:
+                    yield Done(finish_reason="cancelled")
+                    return AgentToolLoopResult(
                         text=visible_text,
                         messages=history,
                         tool_calls=executed,
                         iterations=iteration,
-                        error="provider_generation_failed",
-                    ),
-                    exc,
-                ) from exc
+                        cancelled=True,
+                    )
+                except Exception as exc:
+                    # Частично выданный поток нельзя смешивать с ответом
+                    # другого маршрута; fallback только до первого события.
+                    switched = (
+                        route_fallback.switch(
+                            exc,
+                            provider=config.provider if config is not None else None,
+                        )
+                        if route_fallback is not None and not emitted_event
+                        else None
+                    )
+                    if switched is None:
+                        typed = classify_exception(
+                            exc,
+                            provider=config.provider if config is not None else "unknown",
+                        )
+                        raise ToolLoopExecutionError(
+                            AgentToolLoopResult(
+                                text=visible_text,
+                                messages=history,
+                                tool_calls=executed,
+                                iterations=iteration,
+                                error="provider_generation_failed",
+                                typed_error=(
+                                    cast("dict[str, JSONValue]", typed.to_ui_dict())
+                                    if isinstance(exc, (ChatGPTPlanError, ProviderRequestError))
+                                    else None
+                                ),
+                                route_change=(
+                                    route_fallback.last_change
+                                    if route_fallback is not None
+                                    else None
+                                ),
+                            ),
+                            exc,
+                        ) from exc
+                    brain, new_config = switched
+                    config = new_config
+                    dispatch_guard = (
+                        brain.tool_dispatch_guard(config) if isinstance(brain, Brain) else None
+                    )
+                    iteration_text = ""
+                    pending_calls = []
+                    stream_error = None
+                    provider_stopped = False
+                    terminal_done = False
+                    responses_items = ()
+                    continue
 
             if (
                 cancellation_requested(cancellation_token)
@@ -941,6 +1022,9 @@ class AgentToolLoop:
                     error=stream_error.message,
                     error_code=stream_error.code,
                     typed_error=stream_error.typed_error,
+                    route_change=(
+                        route_fallback.last_change if route_fallback is not None else None
+                    ),
                 )
 
             history.append(
@@ -982,6 +1066,9 @@ class AgentToolLoop:
                     iterations=iteration,
                     provider_stopped=provider_stopped,
                     provider_done=terminal_done,
+                    route_change=(
+                        route_fallback.last_change if route_fallback is not None else None
+                    ),
                 )
 
             for call_index, tool_call in enumerate(pending_calls):

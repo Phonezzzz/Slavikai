@@ -333,8 +333,17 @@ export type TypedProviderErrorInfo = {
   code: TypedProviderErrorCode;
   provider?: string;
   retryable?: boolean;
+  dispatchState?: 'not_sent' | 'responded' | 'unknown_sent';
+  outcomeUnknown?: boolean;
   retryAfterSeconds?: number;
   statusCode?: number;
+  providerErrorCode?: string;
+};
+
+export type RouteChangeInfo = {
+  from: { provider: string; model: string };
+  to: { provider: string; model: string };
+  error_code: string;
 };
 
 export type LastUsage = {

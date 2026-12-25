@@ -19,6 +19,7 @@ import type {
   ProviderModels,
   LastUsage,
   ReasoningEffort,
+  RouteChangeInfo,
   RouteOptions,
   RouteOptionsState,
   RouteOptionState,
@@ -614,13 +615,40 @@ export const parseTypedProviderError = (value: unknown): TypedProviderErrorInfo 
     ? (nested as Record<string, unknown>) : body;
   const code = source.code;
   if (typeof code !== 'string' || !TYPED_PROVIDER_ERROR_CODES.includes(code)) return null;
+  const dispatchRaw = source.dispatch_state;
+  const dispatchState = dispatchRaw === 'not_sent' || dispatchRaw === 'responded'
+    || dispatchRaw === 'unknown_sent' ? dispatchRaw : undefined;
   return {
     code: code as TypedProviderErrorCode,
     provider: typeof source.provider === 'string' ? source.provider : undefined,
     retryable: typeof source.retryable === 'boolean' ? source.retryable : undefined,
+    dispatchState,
+    outcomeUnknown: typeof source.outcome_unknown === 'boolean'
+      ? source.outcome_unknown : undefined,
     retryAfterSeconds: typeof source.retry_after_seconds === 'number'
       ? source.retry_after_seconds : undefined,
     statusCode: typeof source.status_code === 'number' ? source.status_code : undefined,
+    providerErrorCode: typeof source.provider_error_code === 'string'
+      ? source.provider_error_code : undefined,
+  };
+};
+
+export const parseRouteChange = (value: unknown): RouteChangeInfo | null => {
+  if (!value || typeof value !== 'object') return null;
+  const body = value as Record<string, unknown>;
+  const from = body.from;
+  const to = body.to;
+  if (!from || typeof from !== 'object' || !to || typeof to !== 'object') return null;
+  const fromRoute = from as Record<string, unknown>;
+  const toRoute = to as Record<string, unknown>;
+  if (typeof fromRoute.provider !== 'string' || typeof fromRoute.model !== 'string'
+    || typeof toRoute.provider !== 'string' || typeof toRoute.model !== 'string') {
+    return null;
+  }
+  return {
+    from: { provider: fromRoute.provider, model: fromRoute.model },
+    to: { provider: toRoute.provider, model: toRoute.model },
+    error_code: typeof body.error_code === 'string' ? body.error_code : '',
   };
 };
 
@@ -630,7 +658,7 @@ export const TYPED_ERROR_LABELS: Record<TypedProviderErrorCode, string> = {
   auth_failed: 'Provider authentication failed.',
   context_too_long: 'Context is too long for this model.',
   provider_unavailable: 'Provider is unavailable.',
-  outcome_unknown: 'Generation outcome is unknown; it may have completed. Do not resend blindly.',
+  outcome_unknown: 'Generation outcome is unknown; it may have completed. Do not resend blindly. Check the result manually.',
   provider_error: 'Provider rejected the request.',
 };
 
@@ -640,6 +668,9 @@ export const formatTypedProviderError = (
   message?: string | null,
 ): string => {
   const parts = [t(TYPED_ERROR_LABELS[info.code])];
+  if (info.providerErrorCode) {
+    parts.push(`${t('Provider error code')}: ${info.providerErrorCode}.`);
+  }
   if (info.retryAfterSeconds !== undefined) {
     parts.push(`${t('Retry after')} ${Math.ceil(info.retryAfterSeconds)} ${t('seconds')}.`);
   } else if (info.retryable === true) {
