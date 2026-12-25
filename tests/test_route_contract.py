@@ -536,7 +536,6 @@ def test_chatgpt_plan_real_generation_signals_map() -> None:
         (401, "auth_failed", False),
         (403, "auth_failed", False),
         (429, "rate_limited", True),
-        (503, "provider_unavailable", False),
     ],
 )
 def test_chatgpt_plan_admission_maps_by_status(status: int, expected: str, retryable: bool) -> None:
@@ -545,6 +544,33 @@ def test_chatgpt_plan_admission_maps_by_status(status: int, expected: str, retry
     assert typed.retryable is retryable
     assert typed.dispatch_state == "responded"
     assert typed.outcome_unknown is False
+
+
+def test_bare_admission_503_is_outcome_unknown_no_fallback() -> None:
+    # Delta-review P1: синтезированный из статуса chatgpt_plan_admission
+    # без документированного кода при 503 не доказывает непринятие
+    # запроса (K-13: admission доказывает только 425/429; при 5xx
+    # генерация могла выполниться). Fail-closed outcome_unknown,
+    # fallback на следующий маршрут запрещён.
+    typed = classify_provider_error(ChatGPTPlanError("chatgpt_plan_admission", "x", status=503))
+    assert typed.code == "outcome_unknown"
+    assert typed.outcome_unknown is True
+    assert typed.dispatch_state == "unknown_sent"
+    assert typed.retryable is False
+    assert typed.status_code == 503
+    assert decide_fallback(_policy(), current=_config(), error=typed) is None
+    # Позитивный контроль: документированные 503
+    # subscription_sharing_*_unavailable остаются provider_unavailable/
+    # responded — провайдер явно не принял запрос, fallback допустим.
+    for code in (
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+    ):
+        documented = classify_provider_error(ChatGPTPlanError(code, "x", status=503))
+        assert documented.code == "provider_unavailable", code
+        assert documented.outcome_unknown is False, code
+        assert documented.dispatch_state == "responded", code
+        assert decide_fallback(_policy(), current=_config(), error=documented) is not None
 
 
 def test_chatgpt_plan_transport_is_not_sent() -> None:

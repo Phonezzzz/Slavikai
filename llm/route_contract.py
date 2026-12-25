@@ -453,12 +453,16 @@ _CHATGPT_PLAN_CODES: dict[str, tuple[TypedErrorCode, bool, DispatchState, bool]]
 }
 
 # Admission-отказ без документированного кода: статус доказывает, что
-# запрос не принят к обработке.
+# запрос не принят к обработке. 503 сюда не входит: по K-13 admission
+# доказывает непринятие только при 425/429, при 5xx генерация могла
+# выполниться — bare admission 503 уходит в fail-closed
+# outcome_unknown ниже. Документированные 503
+# subscription_sharing_*_unavailable классифицируются по коду в
+# _CHATGPT_PLAN_CODES и остаются provider_unavailable/responded.
 _CHATGPT_PLAN_ADMISSION: dict[int, tuple[TypedErrorCode, bool]] = {
     401: ("auth_failed", False),
     403: ("auth_failed", False),
     429: ("rate_limited", True),
-    503: ("provider_unavailable", False),
 }
 
 
@@ -488,7 +492,7 @@ def _classify_chatgpt_plan_error(exc: ChatGPTPlanError) -> TypedProviderError:
             outcome_unknown=False,
             status_code=status,
         )
-    if status is not None and status in _CHATGPT_PLAN_ADMISSION and status != 503:
+    if status is not None and status in _CHATGPT_PLAN_ADMISSION:
         # Недокументированный код, но статус — явный admission-отказ.
         code, retryable = _CHATGPT_PLAN_ADMISSION[status]
         return TypedProviderError(
