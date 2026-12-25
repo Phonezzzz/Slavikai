@@ -4,6 +4,7 @@ import { ArtifactPanel } from './artifact-panel';
 import { Canvas, type CanvasMessage, type CanvasSendPayload } from './canvas';
 import type { Artifact } from './artifacts-sidebar';
 import type { DecisionRespondChoice, SessionMode, UiDecision } from '../types';
+import type { SlavikAvatarState } from './slavik-avatar';
 
 type ChatSessionScreenProps = {
   composerControls?: ReactNode;
@@ -13,6 +14,7 @@ type ChatSessionScreenProps = {
   pendingMessage: CanvasMessage | null;
   streamingAssistantMessage: CanvasMessage | null;
   generationActive: boolean;
+  avatarState?: SlavikAvatarState;
   generationCancelling: boolean;
   canCancelGeneration: boolean;
   modelProvider: string | null;
@@ -52,6 +54,7 @@ export function ChatSessionScreen({
   pendingMessage,
   streamingAssistantMessage,
   generationActive,
+  avatarState,
   generationCancelling,
   canCancelGeneration,
   modelProvider,
@@ -91,6 +94,7 @@ export function ChatSessionScreen({
           pendingMessage={pendingMessage}
           streamingAssistantMessage={streamingAssistantMessage}
           generationActive={generationActive}
+          avatarState={avatarState}
           generationCancelling={generationCancelling}
           canCancelGeneration={canCancelGeneration}
           onSendMessage={onSendMessage}

@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 
-import BrainLogo from "../../assets/brain.png";
+import { SlavikAvatar } from "./slavik-avatar";
 
 export interface ChatItem {
   id: string;
@@ -283,7 +283,7 @@ export function HistorySidebar({
     return (
       <div className={`flex h-full w-full flex-col items-center bg-sidebar py-3 md:w-[64px] ${className}`}>
         <div className="mb-3 flex h-8 w-8 items-center justify-center">
-          <img src={BrainLogo} alt="SlavikAI" className="h-7 w-7 object-contain" />
+          <SlavikAvatar size={28} />
         </div>
         <button
           onClick={toggleCollapsed}
@@ -387,7 +387,7 @@ export function HistorySidebar({
       <div className="flex items-center justify-between gap-2 px-5 py-4">
         <div className="flex items-center gap-2.5">
           <div className="w-7 h-7 flex items-center justify-center">
-            <img src={BrainLogo} alt="SlavikAI" className="w-7 h-7 object-contain" />
+            <SlavikAvatar size={28} />
           </div>
           <span className="text-[15px] font-medium text-zinc-200">SlavikAI</span>
         </div>

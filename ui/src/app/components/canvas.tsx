@@ -41,6 +41,7 @@ import type { DecisionRespondChoice, MessageRuntimeMeta, SessionMode, UiDecision
 import type { ToolActivity } from "../../features/messages/types";
 import { getDecisionDisplayState } from "../decision-display";
 import { DecisionPanel } from "./decision-panel";
+import { SlavikAvatar, type SlavikAvatarState } from "./slavik-avatar";
 import {
   MAX_COMPOSER_ATTACHMENTS,
   buildPastedTextAttachment,
@@ -99,6 +100,7 @@ interface CanvasProps {
   // this tab sent OR a live generation was restored/observed, so a
   // tab that did not send still shows Stop instead of Send.
   generationActive?: boolean;
+  avatarState?: SlavikAvatarState;
   generationCancelling?: boolean;
   canCancelGeneration?: boolean;
   onSendMessage?: (payload: CanvasSendPayload) => Promise<boolean> | boolean | void;
@@ -260,6 +262,7 @@ export function Canvas({
   pendingMessage = null,
   streamingAssistantMessage = null,
   generationActive = false,
+  avatarState = "idle",
   generationCancelling = false,
   canCancelGeneration = false,
   onSendMessage,
@@ -1137,6 +1140,7 @@ export function Canvas({
               <Menu className="h-4 w-4" />
             </button>
           ) : null}
+          <SlavikAvatar state={avatarState} size={26} />
           <span className="truncate text-sm font-medium text-zinc-200">
             {sessionTitle || "SlavikAI"}
           </span>
@@ -1169,12 +1173,13 @@ export function Canvas({
 
       {isEmptyChat ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center">
+          <div className="pb-4"><SlavikAvatar state={avatarState} size={112} /></div>
           <h1 className="px-4 pb-6 text-center text-[28px] font-normal leading-tight text-zinc-100">
             {language === "ru" ? "Чем могу помочь?" : "How can I help?"}
           </h1>
           {generationActive && !composerControls ? (
             <div className="flex items-center gap-2 px-4 pb-4 text-sm text-zinc-500" role="status">
-              <LoaderCircle className="h-4 w-4 animate-spin" />
+              <SlavikAvatar state={avatarState} size={24} />
               <span>
                 {t(runtimeMode === 'auto' || runtimeMode === 'act'
                   ? 'Agent is working…'
@@ -1257,7 +1262,7 @@ export function Canvas({
             })}
             {generationActive && !streamingAssistantMessage && !composerControls ? (
               <div className="flex items-center gap-2 text-sm text-zinc-500" role="status">
-                <LoaderCircle className="h-4 w-4 animate-spin" />
+                <SlavikAvatar state={avatarState} size={24} />
                 <span>
                   {t(runtimeMode === 'auto' || runtimeMode === 'act'
                     ? 'Agent is working…'

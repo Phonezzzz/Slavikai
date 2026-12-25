@@ -2,6 +2,7 @@
 @import './tailwind.css';
 @import './theme.css';
 @import './messages.css';
+@import './avatar.css';
 
 .auth-gate {
   min-height: 100vh;

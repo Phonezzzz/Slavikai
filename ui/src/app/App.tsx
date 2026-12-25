@@ -2,7 +2,6 @@ import { useBrowserSubject } from './browser-subject';
 import { useLanguage } from './language';
 import { PlanPanel } from './components/plan-panel';
 import { RunStatusStrip } from './components/run-status-strip';
-import { LoaderCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import type { Artifact } from './components/artifacts-sidebar';
@@ -16,6 +15,7 @@ import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
 import { ComposerModes } from './components/composer-modes';
 import { RouteOptionsControl } from './components/route-options-control';
+import { SlavikAvatar, deriveSlavikAvatarState } from './components/slavik-avatar';
 import { SessionModelPicker } from './components/session-model-picker';
 import { SessionControlShell } from './components/session-control-shell';
 import { WorkspaceSessionScreen } from './components/workspace-session-screen';
@@ -248,6 +248,26 @@ export default function App() {
   const sessionTitle =
     sessions.find((session) => session.session_id === runtime.selectedConversation)?.title ??
     null;
+  const [avatarDoneUntil, setAvatarDoneUntil] = useState(0);
+  const prevGenerationActiveRef = useRef(false);
+  useEffect(() => {
+    if (prevGenerationActiveRef.current && !transport.generationActive && !transport.generationCancelling) {
+      setAvatarDoneUntil(Date.now() + 3000);
+      const timer = window.setTimeout(() => setAvatarDoneUntil(0), 3000);
+      prevGenerationActiveRef.current = transport.generationActive;
+      return () => window.clearTimeout(timer);
+    }
+    prevGenerationActiveRef.current = transport.generationActive;
+  }, [transport.generationActive, transport.generationCancelling]);
+  const derivedAvatarState = deriveSlavikAvatarState({
+    generationActive: transport.generationActive,
+    generationCancelling: transport.generationCancelling,
+    toolRunning: transport.streamingAssistantCanvasMessage?.toolActivity?.some((a) => a.status === 'running'),
+    toolError: transport.streamingAssistantCanvasMessage?.toolActivity?.some((a) => a.status === 'error'),
+    waitingApproval: runtime.pendingDecision?.blocking === true && runtime.pendingDecision.status === 'pending',
+    agentWorking: runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running',
+  });
+  const slavikAvatarState = derivedAvatarState === 'idle' && avatarDoneUntil > Date.now() ? 'done' : derivedAvatarState;
   const selectedModelValue = runtime.selectedModel
     ? `${runtime.selectedModel.provider}::${runtime.selectedModel.model}`
     : null;
@@ -739,18 +759,18 @@ export default function App() {
                     {' · '}{t('Quota unknown')}
                   </span>
                 ) : null}
-                {transport.generationActive || transport.generationCancelling || runtime.activeTask?.status === 'running' ? (
-                  <span role="status" className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
-                    <LoaderCircle className="h-3.5 w-3.5 animate-spin text-zinc-300" aria-hidden="true" />
-                    <span>
+                <span role="status" className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+                  <SlavikAvatar state={slavikAvatarState} size={40} />
+                  {transport.generationActive || transport.generationCancelling || runtime.activeTask?.status === 'running' ? (
+                    <span className="sr-only">
                       {t(transport.generationCancelling
                         ? 'Stopping...'
                         : runtime.sessionMode === 'auto' || runtime.sessionMode === 'act' || runtime.activeTask?.status === 'running'
                           ? 'Agent is working…'
                           : 'SlavikAI is thinking…')}
                     </span>
-                  </span>
-                ) : null}
+                  ) : null}
+                </span>
               </div>
             }
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
@@ -759,6 +779,7 @@ export default function App() {
             pendingMessage={transport.pendingCanvasMessage}
             streamingAssistantMessage={transport.streamingAssistantCanvasMessage}
             generationActive={transport.generationActive}
+            avatarState={slavikAvatarState}
             generationCancelling={transport.generationCancelling}
             canCancelGeneration={transport.canCancelGeneration}
             modelProvider={runtime.selectedModel?.provider ?? null}

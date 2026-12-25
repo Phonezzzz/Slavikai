@@ -444,7 +444,6 @@ const russian: Readonly<Record<string, string>> = {
   "Exporting...": "Экспорт…",
   "Importing...": "Импорт…",
   "I understand that Replace removes my existing chats before importing this file. Export a backup first if needed.": "Я понимаю, что при замене все мои текущие чаты будут удалены до импорта файла. При необходимости сначала сохраните резервную копию.",
-  "YOU": "ВЫ",
   "Copy": "Копировать",
   "Edit": "Редактировать",
   "Refresh unavailable": "Повтор недоступен",
