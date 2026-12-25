@@ -75,7 +75,7 @@ export function EmbeddingNotice() {
 
   const download = async () => {
     if (write.current || !snapshot) return;
-    if (!((snapshot.canDownload && (snapshot.state === 'missing' || snapshot.state === 'error'))
+    if (!((snapshot.canDownload && (snapshot.state === 'missing' || snapshot.state === 'error' || snapshot.state === 'package_missing'))
       || (snapshot.canActivate && snapshot.state === 'ready'))) return;
     const controller = new AbortController();
     write.current = controller;
@@ -110,18 +110,7 @@ export function EmbeddingNotice() {
   return (
     <aside aria-label={t("Semantic search availability")} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 text-[11px] leading-4 text-zinc-500">
       {snapshot?.state === 'package_missing' && !error ? (
-        <div className="flex flex-wrap items-baseline gap-2">
-          <span role="status">{t('Semantic search is off. Chat remains available.')}</span>
-          <details>
-            <summary className="cursor-pointer text-zinc-300 transition-colors hover:text-zinc-100">{t('Why?')}</summary>
-            <p className="max-w-prose py-2 leading-5">
-              {language === 'ru' ? 'На сервере нет библиотеки поиска.' : 'The local embeddings library is missing.'}{' '}
-              {t('The server administrator can install the local embeddings dependencies with')}{' '}
-              <code>make install-beta</code>{' '}
-              {t('in the SlavikAI server checkout, then restart the server and recheck. Automatic installation is unavailable.')}
-            </p>
-          </details>
-        </div>
+        <p role="status">{t('Semantic search is off. Chat remains available.')} {t('Download installs the pinned library and the model, then enables semantic search.')}</p>
       ) : (
         <p role="status">
           {error ? (language === 'ru' ? 'Не удалось настроить поиск' : 'Unable to check or restore semantic search') + ': ' + t(error)
@@ -132,15 +121,15 @@ export function EmbeddingNotice() {
           {' '}{t('Chat remains available.')}
         </p>
       )}
-      {snapshot && ['missing', 'ready', 'error'].includes(snapshot.state) && !snapshot.canDownload && !snapshot.canActivate ? (
+      {snapshot && ['missing', 'ready', 'error', 'package_missing'].includes(snapshot.state) && !snapshot.canDownload && !snapshot.canActivate ? (
         <p className="mt-1 text-xs text-zinc-400">{t("Ask the owner to set up the model on the SlavikAI server.")}</p>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        {snapshot && ((snapshot.canDownload && ['missing', 'error'].includes(snapshot.state))
+        {snapshot && ((snapshot.canDownload && ['missing', 'error', 'package_missing'].includes(snapshot.state))
           || (snapshot.state === 'ready' && snapshot.canActivate)) ? (
           <button type="button" className="rounded-full bg-zinc-800 px-2.5 py-1 text-zinc-100 transition-colors hover:bg-zinc-700 disabled:opacity-40" disabled={busy} onClick={() => { void download(); }}>
             {busy ? t("Starting model setup…") : snapshot.state === 'ready'
-              ? t("Activate local model") : snapshot.state === 'error' ? t("Retry model setup") : t("Download model to server")}
+              ? t("Activate local model") : snapshot.state === 'error' ? t("Retry model setup") : snapshot.state === 'package_missing' ? t("Install and download") : t("Download model to server")}
           </button>
         ) : null}
         <button type="button" className="rounded-full px-2 py-1 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40" disabled={busy} onClick={() => setRevision((value) => value + 1)}>{t("Recheck semantic search")}</button>

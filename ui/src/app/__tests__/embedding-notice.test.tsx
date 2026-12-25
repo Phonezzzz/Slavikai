@@ -51,11 +51,17 @@ describe('Embedding notice', () => {
     render(<EmbeddingNotice />);
     await screen.findByRole('button', { name: 'Recheck semantic search' });
     expect(screen.queryByRole('button', { name: 'Download model to server' })).toBeNull();
-    expect(screen.queryByRole('button', { name: /agent|install/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /install/i })).toBeNull();
     if (payload.state === 'package_missing') {
-      expect(screen.getByText(/make install-beta/)).toBeTruthy();
+      expect(screen.getByText(/Download installs the pinned library/)).toBeTruthy();
       expect(screen.getByText(/Chat remains available/)).toBeTruthy();
     }
+  });
+
+  it('offers one-click install when the library is missing and owner may download', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response({ ...missing, state: 'package_missing', can_download: true })));
+    render(<EmbeddingNotice />);
+    expect(await screen.findByRole('button', { name: 'Install and download' })).toBeTruthy();
   });
 
   it('allows retry after a diagnostic failure without blocking the composer', async () => {

@@ -133,6 +133,8 @@ type EmbeddingRuntime = {
   model: string;
   state: EmbeddingDownloadState;
   error: string | null;
+  phase: string;
+  errorCode: string | null;
 };
 
 type ProviderRuntimeByModel = Record<ModelProvider, ProviderRuntimeState | null>;
@@ -683,6 +685,8 @@ const parseEmbeddingRuntime = (payload: unknown): EmbeddingRuntime => {
     model: DEFAULT_EMBEDDINGS_LOCAL_MODEL,
     state: 'missing',
     error: null,
+    phase: 'idle',
+    errorCode: null,
   };
   if (!payload || typeof payload !== 'object') {
     return fallback;
@@ -690,6 +694,8 @@ const parseEmbeddingRuntime = (payload: unknown): EmbeddingRuntime => {
   const model = (payload as { model?: unknown }).model;
   const state = (payload as { state?: unknown }).state;
   const error = (payload as { error?: unknown }).error;
+  const phase = (payload as { phase?: unknown }).phase;
+  const errorCode = (payload as { error_code?: unknown }).error_code;
   const validState = state === 'missing'
     || state === 'package_missing'
     || state === 'downloading'
@@ -699,6 +705,8 @@ const parseEmbeddingRuntime = (payload: unknown): EmbeddingRuntime => {
     model: typeof model === 'string' && model.trim() ? model : fallback.model,
     state: validState ? state : fallback.state,
     error: typeof error === 'string' ? error : null,
+    phase: typeof phase === 'string' ? phase : fallback.phase,
+    errorCode: typeof errorCode === 'string' ? errorCode : null,
   };
 };
 
@@ -985,6 +993,8 @@ export function Settings({
     model: DEFAULT_EMBEDDINGS_LOCAL_MODEL,
     state: 'missing',
     error: null,
+    phase: 'idle',
+    errorCode: null,
   });
   const [embeddingRuntimeLoading, setEmbeddingRuntimeLoading] = useState(false);
   const [embeddingRuntimeError, setEmbeddingRuntimeError] = useState<string | null>(null);
@@ -2611,7 +2621,7 @@ export function Settings({
                             description={
                               (embeddingRuntimeError && t(embeddingRuntimeError)) ||
                                 (embeddingRuntime.state === 'package_missing'
-                                  ? t("Local embeddings library is missing. On the SlavikAI server, run make install-beta, restart the server, then recheck. Automatic installation is unavailable.")
+                                  ? t("Local embeddings library is missing. Download installs the pinned library and the model, then enables semantic search.")
                                   : embeddingRuntime.error && t(embeddingRuntime.error)) ||
                                 (embeddingRuntime.state === 'ready'
                                   ? (language === 'ru' ? `Модель ${embeddingRuntime.model} доступна на сервере.` : `${embeddingRuntime.model} is available locally.`)
@@ -2638,7 +2648,7 @@ export function Settings({
                                   ? 'error'
                                   : embeddingRuntime.state.replace('_', ' '))}
                             </StatusBadge>
-                            {embeddingRuntime.state !== 'package_missing' ? <button
+                            {<button
                               type="button"
                               onClick={() => {
                                 void handleDownloadEmbeddings();
@@ -2651,12 +2661,22 @@ export function Settings({
                             >
                               <Download className="h-3.5 w-3.5" />
                               {embeddingRuntime.state === 'downloading'
-                                ? t("Downloading...")
+                                ? t(embeddingRuntime.phase === 'installing_package' ? "Installing library..." : "Downloading...")
                                 : embeddingRuntime.state === 'ready'
                                   ? t("Check again")
-                                  : t("Download model")}
-                            </button> : null}
+                                  : embeddingRuntime.state === 'package_missing'
+                                    ? t("Install and download")
+                                    : t("Download model")}
+                            </button>}
                           </Row>
+                          {embeddingRuntime.state === 'downloading' ? (
+                            <div className="mt-3" role="status" aria-label={t("Embedding setup progress")}>
+                              <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                                <div className="h-full w-1/3 animate-pulse rounded-full bg-zinc-400" />
+                              </div>
+                              <p className="mt-2 text-xs text-zinc-500">{t(embeddingRuntime.phase === 'installing_package' ? "Installing the pinned local embeddings library. This can take several minutes." : "Downloading and verifying the embedding model.")}</p>
+                            </div>
+                          ) : null}
                         </SectionCard>
                       ) : null}
                       <button type="button" aria-expanded={showMemoryAdvanced}

@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import importlib.util
+import math
+import os
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from memory.vector_index import VectorIndex
@@ -16,6 +22,25 @@ EmbeddingDownloadState = Literal[
     "ready",
     "error",
 ]
+EmbeddingDownloadPhase = Literal[
+    "idle",
+    "installing_package",
+    "downloading_model",
+    "verifying",
+    "ready",
+    "error",
+]
+
+_PACKAGE_ERROR = "Local embeddings dependencies are not installed."
+_INSTALL_TIMEOUT_SECONDS = 1800
+
+
+class EmbeddingSetupError(RuntimeError):
+    """Typed setup failure; ``code`` is stable for the UI, message is detail."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -23,12 +48,16 @@ class EmbeddingDownloadSnapshot:
     model: str
     state: EmbeddingDownloadState
     error: str | None = None
+    phase: EmbeddingDownloadPhase = "idle"
+    error_code: str | None = None
 
     def to_dict(self) -> dict[str, JSONValue]:
         return {
             "model": self.model,
             "state": self.state,
             "error": self.error,
+            "phase": self.phase,
+            "error_code": self.error_code,
         }
 
 
@@ -55,12 +84,112 @@ def _model_cached(model: str) -> bool:
     return True
 
 
+def _verify_model(model: object) -> None:
+    """Encode one probe and require a finite non-empty vector.
+
+    A model directory that merely exists (partial download, corrupt
+    weights) must not be reported ready: semantic search would fail on
+    first use instead of at setup time.
+    """
+    encode = getattr(model, "encode", None)
+    if not callable(encode):
+        raise EmbeddingSetupError(
+            "embeddings_model_verify_failed", "Local embeddings model cannot encode."
+        )
+    vector = encode(["slavik embedding setup check"])
+    try:
+        values = [float(value) for value in vector[0]]
+    except Exception as exc:  # noqa: BLE001
+        raise EmbeddingSetupError(
+            "embeddings_model_verify_failed",
+            "Local embeddings model returned an unreadable vector.",
+        ) from exc
+    if not values or not all(math.isfinite(value) for value in values):
+        raise EmbeddingSetupError(
+            "embeddings_model_verify_failed",
+            "Local embeddings model returned an empty or non-finite vector.",
+        )
+
+
 def _download_model(model: str) -> None:
-    VectorIndex.load_local_model(model, allow_download=True)
+    _verify_model(VectorIndex.load_local_model(model, allow_download=True))
 
 
 def _load_cached_model(model: str) -> None:
-    VectorIndex.load_local_model(model)
+    _verify_model(VectorIndex.load_local_model(model))
+
+
+def _install_package() -> None:
+    """Install the pinned embeddings dependencies into this interpreter.
+
+    Fixed argument vector, no shell, only the lock files shipped with
+    this build: the owner pressing Download must not become a way to
+    install arbitrary packages. ``sys.executable`` is the running
+    server venv, so no restart is needed afterwards.
+    """
+    root = Path(__file__).resolve().parent.parent
+    requirements = root / "requirements-embeddings.txt"
+    constraints = root / "constraints.txt"
+    for path in (requirements, constraints):
+        if path.is_symlink() or not path.is_file():
+            raise EmbeddingSetupError(
+                "embeddings_package_install_failed",
+                f"Pinned embeddings requirements are unavailable: {path.name}",
+            )
+    env = {
+        **os.environ,
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "PIP_NO_INPUT": "1",
+    }
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-input",
+                "--disable-pip-version-check",
+                "-r",
+                str(requirements),
+                "-c",
+                str(constraints),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_INSTALL_TIMEOUT_SECONDS,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise EmbeddingSetupError(
+            "embeddings_package_install_timeout",
+            "Installing local embeddings dependencies timed out.",
+        ) from exc
+    except OSError as exc:
+        raise EmbeddingSetupError(
+            "embeddings_package_install_failed",
+            f"Could not start pip: {exc}",
+        ) from exc
+    if completed.returncode != 0:
+        tail = (completed.stderr or completed.stdout or "").strip()[-2000:]
+        raise EmbeddingSetupError(
+            "embeddings_package_install_failed",
+            f"pip install failed ({completed.returncode}): {tail}",
+        )
+    importlib.invalidate_caches()
+    if not _package_available():
+        raise EmbeddingSetupError(
+            "embeddings_package_install_failed",
+            "sentence-transformers is still unavailable after install.",
+        )
+
+
+def _error_snapshot(model: str, exc: BaseException) -> EmbeddingDownloadSnapshot:
+    code = exc.code if isinstance(exc, EmbeddingSetupError) else "embeddings_setup_failed"
+    return EmbeddingDownloadSnapshot(
+        model=model, state="error", error=str(exc), phase="error", error_code=code
+    )
 
 
 class EmbeddingDownloadManager:
@@ -71,11 +200,13 @@ class EmbeddingDownloadManager:
         model_cached: Callable[[str], bool] = _model_cached,
         download_model: Callable[[str], None] = _download_model,
         load_cached_model: Callable[[str], None] = _load_cached_model,
+        install_package: Callable[[], None] = _install_package,
     ) -> None:
         self._package_available = package_available
         self._model_cached = model_cached
         self._download_model = download_model
         self._load_cached_model = load_cached_model
+        self._install_package = install_package
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._snapshot: EmbeddingDownloadSnapshot | None = None
@@ -83,17 +214,24 @@ class EmbeddingDownloadManager:
     async def status(self, model: str) -> EmbeddingDownloadSnapshot:
         normalized = model.strip()
         if not normalized:
-            return EmbeddingDownloadSnapshot(model=model, state="error", error="Model is empty.")
+            return EmbeddingDownloadSnapshot(
+                model=model,
+                state="error",
+                error="Model is empty.",
+                phase="error",
+                error_code="embeddings_model_empty",
+            )
         async with self._lock:
             current = self._snapshot
             if current is not None and current.model == normalized:
-                if current.state == "downloading":
+                if current.state in {"downloading", "error"}:
                     return current
             if not self._package_available():
                 snapshot = EmbeddingDownloadSnapshot(
                     model=normalized,
                     state="package_missing",
-                    error="Local embeddings dependencies are not installed.",
+                    error=_PACKAGE_ERROR,
+                    error_code="embeddings_package_missing",
                 )
             elif (
                 current is not None
@@ -102,7 +240,7 @@ class EmbeddingDownloadManager:
             ):
                 return current
             elif self._model_cached(normalized):
-                snapshot = EmbeddingDownloadSnapshot(model=normalized, state="ready")
+                snapshot = EmbeddingDownloadSnapshot(model=normalized, state="ready", phase="ready")
             else:
                 snapshot = EmbeddingDownloadSnapshot(model=normalized, state="missing")
             self._snapshot = snapshot
@@ -112,7 +250,13 @@ class EmbeddingDownloadManager:
         normalized = model.strip()
         if not normalized:
             return (
-                EmbeddingDownloadSnapshot(model=model, state="error", error="Model is empty."),
+                EmbeddingDownloadSnapshot(
+                    model=model,
+                    state="error",
+                    error="Model is empty.",
+                    phase="error",
+                    error_code="embeddings_model_empty",
+                ),
                 False,
             )
         async with self._lock:
@@ -120,39 +264,51 @@ class EmbeddingDownloadManager:
                 current = self._snapshot or EmbeddingDownloadSnapshot(
                     model=normalized,
                     state="downloading",
+                    phase="downloading_model",
                 )
                 return current, False
-            if not self._package_available():
-                snapshot = EmbeddingDownloadSnapshot(
-                    model=normalized,
-                    state="package_missing",
-                    error="Local embeddings dependencies are not installed.",
-                )
-                self._snapshot = snapshot
-                return snapshot, False
-            if self._model_cached(normalized):
+            needs_package = not self._package_available()
+            if not needs_package and self._model_cached(normalized):
                 try:
                     await asyncio.to_thread(self._load_cached_model, normalized)
                 except Exception as exc:  # noqa: BLE001
-                    snapshot = EmbeddingDownloadSnapshot(
-                        model=normalized, state="error", error=str(exc)
-                    )
+                    snapshot = _error_snapshot(normalized, exc)
                 else:
-                    snapshot = EmbeddingDownloadSnapshot(model=normalized, state="ready")
+                    snapshot = EmbeddingDownloadSnapshot(
+                        model=normalized, state="ready", phase="ready"
+                    )
                 self._snapshot = snapshot
                 return snapshot, False
-            snapshot = EmbeddingDownloadSnapshot(model=normalized, state="downloading")
+            snapshot = EmbeddingDownloadSnapshot(
+                model=normalized,
+                state="downloading",
+                phase="installing_package" if needs_package else "downloading_model",
+            )
             self._snapshot = snapshot
-            self._task = asyncio.create_task(self._run_download(normalized))
+            self._task = asyncio.create_task(
+                self._run_setup(normalized, needs_package=needs_package)
+            )
             return snapshot, True
 
-    async def _run_download(self, model: str) -> None:
+    async def _set_phase(self, model: str, phase: EmbeddingDownloadPhase) -> None:
+        async with self._lock:
+            self._snapshot = EmbeddingDownloadSnapshot(
+                model=model, state="downloading", phase=phase
+            )
+
+    async def _run_setup(self, model: str, *, needs_package: bool) -> None:
         try:
-            await asyncio.to_thread(self._download_model, model)
+            if needs_package:
+                await asyncio.to_thread(self._install_package)
+                await self._set_phase(model, "downloading_model")
+            if self._model_cached(model):
+                await asyncio.to_thread(self._load_cached_model, model)
+            else:
+                await asyncio.to_thread(self._download_model, model)
         except Exception as exc:  # noqa: BLE001
-            snapshot = EmbeddingDownloadSnapshot(model=model, state="error", error=str(exc))
+            snapshot = _error_snapshot(model, exc)
         else:
-            snapshot = EmbeddingDownloadSnapshot(model=model, state="ready")
+            snapshot = EmbeddingDownloadSnapshot(model=model, state="ready", phase="ready")
         async with self._lock:
             self._snapshot = snapshot
 

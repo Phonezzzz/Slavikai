@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from server.embedding_download import EmbeddingDownloadManager
+from server.embedding_download import EmbeddingDownloadManager, EmbeddingSetupError
 
 
 def test_embedding_status_reports_missing_package() -> None:
@@ -67,5 +67,62 @@ def test_cached_model_activation_failure_does_not_report_ready() -> None:
         assert not started
         assert snapshot.state == "error"
         assert (await manager.status("cached-model")).state == "error"
+
+    asyncio.run(run())
+
+
+def test_missing_package_installs_then_downloads_and_reaches_ready() -> None:
+    events: list[str] = []
+    available = {"value": False}
+
+    def install() -> None:
+        events.append("install")
+        available["value"] = True
+
+    async def run() -> None:
+        manager = EmbeddingDownloadManager(
+            package_available=lambda: available["value"],
+            model_cached=lambda model: False,
+            install_package=install,
+            download_model=lambda model: events.append(f"download:{model}"),
+        )
+        snapshot, started = await manager.start("all-MiniLM-L6-v2")
+        assert started is True
+        assert snapshot.state == "downloading"
+        assert snapshot.phase == "installing_package"
+        for _ in range(100):
+            snapshot = await manager.status("all-MiniLM-L6-v2")
+            if snapshot.state == "ready":
+                break
+            await asyncio.sleep(0)
+        assert snapshot.state == "ready"
+        assert snapshot.phase == "ready"
+        assert events == ["install", "download:all-MiniLM-L6-v2"]
+
+    asyncio.run(run())
+
+
+def test_package_install_failure_is_typed_error_not_ready() -> None:
+    def install() -> None:
+        raise EmbeddingSetupError(
+            "embeddings_package_install_failed", "pip install failed (1): boom"
+        )
+
+    async def run() -> None:
+        manager = EmbeddingDownloadManager(
+            package_available=lambda: False,
+            model_cached=lambda model: False,
+            install_package=install,
+            download_model=lambda model: (_ for _ in ()).throw(AssertionError(model)),
+        )
+        snapshot, started = await manager.start("all-MiniLM-L6-v2")
+        assert started is True
+        for _ in range(100):
+            snapshot = await manager.status("all-MiniLM-L6-v2")
+            if snapshot.state == "error":
+                break
+            await asyncio.sleep(0)
+        assert snapshot.state == "error"
+        assert snapshot.error_code == "embeddings_package_install_failed"
 
     asyncio.run(run())

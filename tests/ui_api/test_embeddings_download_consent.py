@@ -110,11 +110,15 @@ def test_cached_activation_error_returns_runtime_snapshot():
 
 
 @pytest.mark.parametrize(
-    "package,cached,provider",
-    [(False, False, "local"), (True, True, "local"), (True, False, "openai")],
+    "package,cached,provider,can_download",
+    [
+        (False, False, "local", True),
+        (True, True, "local", False),
+        (True, False, "openai", False),
+    ],
 )
-def test_status_does_not_offer_download_without_a_missing_local_model(
-    monkeypatch, package, cached, provider
+def test_status_offers_setup_only_for_local_model_needing_it(
+    monkeypatch, package, cached, provider, can_download
 ):
     monkeypatch.setattr(
         "server.http.handlers.embeddings._load_embeddings_settings",
@@ -133,7 +137,7 @@ def test_status_does_not_offer_download_without_a_missing_local_model(
         async with TestClient(TestServer(app)) as client:
             response = await client.get("/ui/api/embeddings/status")
             assert response.status == 200
-            assert (await response.json())["can_download"] is False
+            assert (await response.json())["can_download"] is can_download
 
     asyncio.run(run())
 

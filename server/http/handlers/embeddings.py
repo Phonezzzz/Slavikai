@@ -29,12 +29,12 @@ async def handle_embeddings_status(request: web.Request) -> web.Response:
             and not runtime_ready
         ),
         "can_download": (
-            owner and settings.provider == "local" and snapshot.state in {"missing", "error"}
+            owner
+            and settings.provider == "local"
+            and snapshot.state in {"missing", "error", "package_missing"}
         ),
     }
-    if owner:
-        payload["install_command"] = "make install-beta"
-    else:
+    if not owner:
         # The raw load error can carry local cache paths; a member
         # only needs the state to render the notice banner.
         payload["error"] = None
@@ -74,19 +74,12 @@ async def handle_embeddings_download(request: web.Request) -> web.Response:
         )
     manager: EmbeddingDownloadManager = request.app["embedding_download_manager"]
     snapshot, started = await manager.start(model_raw)
-    if snapshot.state == "package_missing":
-        return error_response(
-            status=409,
-            message="Local embeddings dependencies are missing. Run: make install-beta",
-            error_type="configuration_error",
-            code="embeddings_package_missing",
-        )
     if snapshot.state == "error":
         return error_response(
             status=503,
-            message="Не удалось активировать локальную embeddings model.",
+            message="Не удалось настроить локальную embeddings model.",
             error_type="configuration_error",
-            code="embeddings_model_load_failed",
+            code=snapshot.error_code or "embeddings_setup_failed",
             details=snapshot.to_dict(),
         )
     return json_response({**snapshot.to_dict(), "started": started}, status=202 if started else 200)

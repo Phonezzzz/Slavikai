@@ -320,6 +320,9 @@ def test_explicit_download_restores_files_even_when_weights_are_loaded(tmp_path,
                 raise OSError("missing files")
             files.write_text("model")
 
+        def encode(self, texts):
+            return [[0.1, 0.2] for _ in texts]
+
     monkeypatch.setitem(
         sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Model)
     )
