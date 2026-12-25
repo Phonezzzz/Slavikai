@@ -593,6 +593,7 @@ export const parseRouteOptionsState = (value: unknown): RouteOptionsState | null
       : [],
     matchesRequest: body.matches_request === true,
     quota: typeof usage.quota === 'string' ? usage.quota : 'unknown',
+    planQuotaLocked: body.plan_quota_locked === true,
     fallbackEnabled: fallback.enabled === true,
     fallbackRoutes: routes,
   };
@@ -708,6 +709,7 @@ export const parseProviderModels = (value: unknown): ProviderModels[] => {
     const candidate = item as {
       provider?: unknown; display_name?: unknown; models?: unknown;
       model_display_names?: unknown; error?: unknown; status?: unknown;
+      quota_locked?: unknown;
     };
     if (typeof candidate.provider !== 'string' || !Array.isArray(candidate.models)) {
       continue;
@@ -725,6 +727,7 @@ export const parseProviderModels = (value: unknown): ProviderModels[] => {
       error:
         typeof candidate.error === 'string' || candidate.error === null ? candidate.error : null,
       status: typeof candidate.status === 'string' ? candidate.status : null,
+      quotaLocked: candidate.quota_locked === true,
     });
   }
   return providers;

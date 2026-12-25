@@ -30,7 +30,8 @@ const getToolCallTitle = (call: Record<string, unknown>, index: number): string 
     ?? readString(call.tool)
     ?? readString(call.name)
     ?? `tool #${index + 1}`;
-  const status = readString(call.status);
+  const status = readString(call.status)
+    ?? (call.ok === true ? 'success' : call.ok === false ? 'error' : null);
   return status ? `${name} (${status})` : name;
 };
 
@@ -58,7 +59,10 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
       return <div className="message-details-empty">{t('Loading trace details...')}</div>;
     }
     if (error) {
-      return <div className="message-details-error">{t(error)}</div>;
+      return <div className="message-details-empty">{t(error)}</div>;
+    }
+    if (diagnostics?.unavailable && !report) {
+      return <div className="message-details-empty">{t('Details unavailable. Reopen to retry.')}</div>;
     }
     if (toolCalls.length === 0 && events.length === 0 && !report) {
       return <div className="message-details-empty">{t('No details.')}</div>;
@@ -66,6 +70,9 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
 
     return (
       <div className="message-details-stack">
+        {diagnostics?.partial ? (
+          <div className="message-details-empty">{t('Some details could not be loaded.')}</div>
+        ) : null}
         {toolCalls.map((call, index) => {
           const title = getToolCallTitle(call, index);
           const args = readPayload(call);
@@ -115,7 +122,7 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
         ) : null}
       </div>
     );
-  }, [t, diagnostics?.events, diagnostics?.toolCalls, error, loading, report, traceId]);
+  }, [t, diagnostics, error, loading, report, traceId]);
 
   const statusIcon = useMemo(() => {
     if (!activity) return null;

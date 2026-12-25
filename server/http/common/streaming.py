@@ -239,7 +239,25 @@ async def _publish_chat_protocol_event(
         # renders quota/rate/auth/context/unavailable/outcome
         # honestly; any other code stays a plain message -- the
         # frontend must not invent a classification from text.
-        if event.code in _TYPED_PROVIDER_ERROR_CODES:
+        typed = event.typed_error if isinstance(event.typed_error, dict) else None
+        if typed is not None and typed.get("code") in _TYPED_PROVIDER_ERROR_CODES:
+            # Producer-typed block, forwarded as-is (bounded to the
+            # contract fields the UI parses).
+            payload["typed_error"] = {
+                key: typed[key]
+                for key in (
+                    "code",
+                    "provider",
+                    "retryable",
+                    "dispatch_state",
+                    "outcome_unknown",
+                    "status_code",
+                    "retry_after_seconds",
+                    "provider_error_code",
+                )
+                if key in typed and isinstance(typed[key], (str, bool, int, float))
+            }
+        elif event.code in _TYPED_PROVIDER_ERROR_CODES:
             payload["typed_error"] = {"code": event.code}
     else:
         raise TypeError(f"Unsupported auxiliary stream event: {type(event).__name__}")

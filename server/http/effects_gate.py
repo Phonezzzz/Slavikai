@@ -163,6 +163,7 @@ _EFFECT_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("PATCH", "/ui/api/sessions/{session_id}/title"),
         ("PUT", "/ui/api/sessions/{session_id}/folder"),
         ("POST", "/ui/api/session-model"),
+        ("POST", "/ui/api/plan-quota-lock/clear"),
         ("POST", "/ui/api/session/security"),
         ("POST", "/ui/api/workspace/root/select"),
         ("POST", "/ui/api/workspace/index"),

@@ -315,6 +315,7 @@ export type RouteOptionsState = {
   discrepancies: string[];
   matchesRequest: boolean;
   quota: string;
+  planQuotaLocked?: boolean;
   fallbackEnabled: boolean;
   fallbackRoutes: Array<{ provider: string; model: string }>;
 };
@@ -349,6 +350,7 @@ export type ProviderModels = {
   modelDisplayNames?: ReadonlyMap<string, string>;
   error: string | null;
   status?: string | null;
+  quotaLocked?: boolean;
 };
 
 export type UploadPreviewType = 'text' | 'image' | 'binary';

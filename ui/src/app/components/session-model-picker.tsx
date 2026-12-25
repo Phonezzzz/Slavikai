@@ -15,6 +15,7 @@ type SessionModelPickerProps = {
   onLoadProviderModels: (provider: string) => Promise<ProviderModels | null>;
   onStartLocalOllama: () => Promise<ProviderModels | null>;
   onSelectModel: (provider: string, model: string) => void;
+  onClearPlanQuotaLock?: (provider: string) => void;
 };
 
 const PROVIDER_ORDER = ['local', 'xai', 'inception', 'deepseek', 'openrouter'];
@@ -49,6 +50,7 @@ const compactStatusText = (value: string): string => {
 
 export function SessionModelPicker({ sessionId, modelLabel, providerModels, selectedModelValue,
   modelsLoading = false, savingModel = false, onLoadProviderModels, onStartLocalOllama, onSelectModel,
+  onClearPlanQuotaLock,
 }: SessionModelPickerProps) {
   const { t } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -67,6 +69,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
     ?? sortedProviders[0] ?? null;
   const currentProviderName = currentProvider?.provider ?? null;
   const currentProviderIsPlan = isChatGptPlanProvider(currentProviderName);
+  const currentProviderQuotaLocked = currentProviderIsPlan && currentProvider?.quotaLocked === true;
   const currentProviderLoaded =
     currentProviderName !== null && loadedProviders.has(currentProviderName);
   const currentProviderError = currentProvider?.error ?? null;
@@ -235,6 +238,22 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
                 </div>
               ) : null}
 
+              {currentProviderQuotaLocked ? (
+                <div className="mb-2 text-xs leading-5 text-amber-200">
+                  <p>{t('Plan models are paused: quota exhausted.')}</p>
+                  <p>{t('ChatGPT plan limit exhausted. The provider does not report the remainder or reset time; check ChatGPT Usage. Other providers remain available by explicit choice.')}</p>
+                  {onClearPlanQuotaLock && currentProviderName ? (
+                    <button
+                      type="button"
+                      onClick={() => onClearPlanQuotaLock(currentProviderName)}
+                      className="mt-1 rounded-full bg-zinc-800 px-2.5 py-1 font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
+                    >
+                      {t('Unlock manually')}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
               {currentProviderError ? (
                 <div className="text-xs leading-5 text-amber-200">
                   {compactStatusText(t(currentProviderError))}
@@ -262,7 +281,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
                             handleSelectModel(currentProviderName, model);
                           }
                         }}
-                        disabled={savingModel || !sessionId || (currentProviderIsPlan && (modelsLoading || status !== null))}
+                        disabled={savingModel || !sessionId || currentProviderQuotaLocked || (currentProviderIsPlan && (modelsLoading || status !== null))}
                         title={label === model ? model : `${label} (${model})`}
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
                           selected

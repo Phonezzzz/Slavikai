@@ -282,8 +282,8 @@ export function HistorySidebar({
       "mb-1 flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors";
     return (
       <div className={`flex h-full w-full flex-col items-center bg-sidebar py-3 md:w-[64px] ${className}`}>
-        <div className="mb-3 flex h-8 w-8 items-center justify-center">
-          <SlavikAvatar size={28} />
+        <div className="mb-3 flex h-9 w-9 items-center justify-center">
+          <SlavikAvatar size={36} />
         </div>
         <button
           onClick={toggleCollapsed}
@@ -384,10 +384,10 @@ export function HistorySidebar({
   return (
     <div className={`flex flex-col h-full w-full bg-sidebar md:w-[260px] ${className}`}>
       {/* Logo */}
-      <div className="flex items-center justify-between gap-2 px-5 py-4">
+      <div className="flex items-center justify-between gap-2 px-5 py-3">
         <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 flex items-center justify-center">
-            <SlavikAvatar size={28} />
+          <div className="w-9 h-9 flex items-center justify-center">
+            <SlavikAvatar size={36} />
           </div>
           <span className="text-[15px] font-medium text-zinc-200">SlavikAI</span>
         </div>

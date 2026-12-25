@@ -9,6 +9,8 @@ quota is never fabricated.
 
 from __future__ import annotations
 
+from typing import cast
+
 from config.model_store import load_fallback_route_configs
 from llm.route_contract import (
     REASONING_EFFORTS,
@@ -117,6 +119,7 @@ def route_options_payload(
     session_id: str,
     config: ModelConfig | None,
     options: SessionRouteOptions | None,
+    quota_locked: bool = False,
 ) -> dict[str, JSONValue]:
     requested = options_to_dict(options)
     if config is None:
@@ -142,7 +145,13 @@ def route_options_payload(
             },
             "discrepancies": discrepancies,
             "matches_request": not discrepancies,
-            "usage": {"provider": None, "model": None, "usage": None, "quota": "unknown"},
+            "usage": {
+                "provider": None,
+                "model": None,
+                "usage": None,
+                "quota": "exhausted" if quota_locked else "unknown",
+            },
+            "plan_quota_locked": quota_locked,
             "fallback": fallback_payload(),
         }
     effective = effective_route_options(config, options)
@@ -166,6 +175,13 @@ def route_options_payload(
         },
         "discrepancies": list(effective.discrepancies),
         "matches_request": effective.matches_request,
-        "usage": usage_visibility(config, None).to_ui_dict(),  # type: ignore[dict-item]
+        "usage": {
+            **cast(dict[str, JSONValue], usage_visibility(config, None).to_ui_dict()),
+            # Exhausted only from a producer-proven quota error
+            # (the persisted lock); otherwise unknown, never a
+            # fabricated remainder/reset.
+            "quota": "exhausted" if quota_locked else "unknown",
+        },
+        "plan_quota_locked": quota_locked,
         "fallback": fallback_payload(),
     }

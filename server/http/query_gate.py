@@ -248,6 +248,7 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
             "session_id",
         }
     ),
+    ("POST", "/ui/api/plan-quota-lock/clear"): frozenset({}),
     ("GET", "/ui/api/session/paused-model-request"): frozenset({}),
     ("GET", "/ui/api/session/security"): frozenset(
         {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -27,6 +28,19 @@ MessageLane = Literal["chat", "workspace"]
 # v4 adds route_options_json (session route options, nullable).
 SCHEMA_VERSION_CURRENT = 4
 _MESSAGE_SEQ_KEY = "message_seq"
+
+
+def _plan_quota_lock_key(principal_id: str, provider: str) -> str:
+    """Meta key for one principal's ChatGPT-plan quota lock.
+
+    The lock is principal- and provider-scoped: a quota proof for
+    one account never blocks another principal or another plan
+    account. The key is hashed so the meta table does not carry a
+    second copy of the principal id.
+    """
+    digest = hashlib.sha256(f"{principal_id}\0{provider}".encode()).hexdigest()
+    return f"plan_quota_lock:{digest}"
+
 
 _V1_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "ui_sessions": (
@@ -471,12 +485,19 @@ class UISessionStorage(Protocol):
 
     def delete_folders(self, folder_ids: Sequence[str]) -> None: ...
 
+    def get_plan_quota_lock(self, principal_id: str, provider: str) -> str | None: ...
+
+    def set_plan_quota_lock(self, principal_id: str, provider: str, locked_at: str) -> None: ...
+
+    def clear_plan_quota_lock(self, principal_id: str, provider: str) -> None: ...
+
 
 class InMemoryUISessionStorage:
     def __init__(self) -> None:
         self._sessions: dict[str, PersistedSession] = {}
         self._folders: dict[str, PersistedFolder] = {}
         self._principal_migrations: set[str] = set()
+        self._plan_quota_locks: dict[str, str] = {}
 
     def migrate_principals_once(
         self,
@@ -548,6 +569,15 @@ class InMemoryUISessionStorage:
         for session_id, session in tuple(self._sessions.items()):
             if session.folder_id in removed:
                 self._sessions[session_id] = replace(session, folder_id=None)
+
+    def get_plan_quota_lock(self, principal_id: str, provider: str) -> str | None:
+        return self._plan_quota_locks.get(_plan_quota_lock_key(principal_id, provider))
+
+    def set_plan_quota_lock(self, principal_id: str, provider: str, locked_at: str) -> None:
+        self._plan_quota_locks[_plan_quota_lock_key(principal_id, provider)] = locked_at
+
+    def clear_plan_quota_lock(self, principal_id: str, provider: str) -> None:
+        self._plan_quota_locks.pop(_plan_quota_lock_key(principal_id, provider), None)
 
     def _clone_session(self, session: PersistedSession) -> PersistedSession:
         decision = dict(session.decision) if session.decision is not None else None
@@ -1051,6 +1081,33 @@ class SQLiteUISessionStorage:
             conn.execute(
                 f"UPDATE ui_sessions SET folder_id = NULL WHERE folder_id IN ({placeholders})",
                 tuple(folder_ids),
+            )
+            conn.commit()
+
+    def get_plan_quota_lock(self, principal_id: str, provider: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM ui_storage_meta WHERE key = ?",
+                (_plan_quota_lock_key(principal_id, provider),),
+            ).fetchone()
+        if row is None or row["value"] is None:
+            return None
+        return str(row["value"])
+
+    def set_plan_quota_lock(self, principal_id: str, provider: str, locked_at: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO ui_storage_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (_plan_quota_lock_key(principal_id, provider), locked_at),
+            )
+            conn.commit()
+
+    def clear_plan_quota_lock(self, principal_id: str, provider: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM ui_storage_meta WHERE key = ?",
+                (_plan_quota_lock_key(principal_id, provider),),
             )
             conn.commit()
 

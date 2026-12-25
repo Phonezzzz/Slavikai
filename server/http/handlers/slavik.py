@@ -62,7 +62,18 @@ async def handle_ui_trace(request: web.Request) -> web.Response:
     ownership_error = await _require_owned_ui_trace(request, trace_id)
     if ownership_error is not None:
         return ownership_error
-    return await handle_trace(request)
+    # Ownership is proven by the persisted session message; the
+    # diagnostics group lives in an ephemeral trace log that a
+    # redeploy/rotation can drop. A missing group for an owned
+    # trace is "no details", not an error -- foreign/absent traces
+    # already refused 404 above, indistinguishably.
+    _session_id, group, filter_principal, _allowed = await _trace_access(request, trace_id)
+    if group is None:
+        return json_response({"trace_id": trace_id, "events": []})
+    events = _filter_trace_events(group.events, filter_principal)
+    return json_response(
+        {"trace_id": trace_id, "events": _serialize_trace_events(events)},
+    )
 
 
 async def handle_tool_calls(request: web.Request) -> web.Response:
@@ -93,7 +104,14 @@ async def handle_ui_tool_calls(request: web.Request) -> web.Response:
     ownership_error = await _require_owned_ui_trace(request, trace_id)
     if ownership_error is not None:
         return ownership_error
-    return await handle_tool_calls(request)
+    # Same owned-but-rotated rule as handle_ui_trace: no group in
+    # the ephemeral log means an empty detail set, never a 404 for
+    # a trace the caller provably owns.
+    _session_id, group, filter_principal, _allowed = await _trace_access(request, trace_id)
+    if group is None:
+        return json_response({"trace_id": trace_id, "tool_calls": []})
+    tool_calls = _tool_calls_for_trace_id(trace_id, principal_id=filter_principal)
+    return json_response({"trace_id": trace_id, "tool_calls": tool_calls or []})
 
 
 async def handle_feedback(request: web.Request) -> web.Response:

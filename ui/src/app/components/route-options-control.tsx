@@ -183,6 +183,11 @@ export function RouteOptionsControl({
       ) : effectiveText && state?.requested ? (
         <span className="w-full text-[11px] leading-4 text-zinc-500">{effectiveText}.</span>
       ) : null}
+      {state?.provider?.startsWith('chatgpt-plan-') && effortBlocked ? (
+        <span className="w-full text-[11px] leading-4 text-zinc-500">
+          {t('Instant is not offered to this client by the provider.')}
+        </span>
+      ) : null}
       {state?.fallbackEnabled ? (
         <span className="w-full text-[11px] leading-4 text-zinc-500">
           {t('Fallback')}: {state.fallbackRoutes

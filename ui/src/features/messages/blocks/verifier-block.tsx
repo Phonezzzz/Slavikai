@@ -28,7 +28,10 @@ export function VerifierBlock({
       return <div className="message-details-empty">{t('Loading verifier details...')}</div>;
     }
     if (error) {
-      return <div className="message-details-error">{t(error)}</div>;
+      return <div className="message-details-empty">{t(error)}</div>;
+    }
+    if (diagnostics?.unavailable && !verifier) {
+      return <div className="message-details-empty">{t('Details unavailable. Reopen to retry.')}</div>;
     }
     if (!verifier && !(diagnostics?.events?.length)) {
       return <div className="message-details-empty">{t('No details.')}</div>;
@@ -36,6 +39,9 @@ export function VerifierBlock({
 
     return (
       <div className="message-details-stack">
+        {diagnostics?.partial ? (
+          <div className="message-details-empty">{t('Some details could not be loaded.')}</div>
+        ) : null}
         {verifier ? (
           <div className="message-diagnostic-entry border-0 bg-transparent p-0 shadow-none">
             <div className="message-diagnostic-entry-title">{t('Verifier payload')}</div>
@@ -51,7 +57,7 @@ export function VerifierBlock({
         ) : null}
       </div>
     );
-  }, [t, diagnostics?.events, error, loading, verifier]);
+  }, [t, diagnostics, error, loading, verifier]);
 
   return (
     <div className="message-diagnostic message-diagnostic--verifier border-0 bg-transparent shadow-none">

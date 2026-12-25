@@ -30,6 +30,7 @@ class ResponseFailure:
 
     code: str
     message: str
+    typed_error: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)

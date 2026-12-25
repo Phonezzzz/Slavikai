@@ -30,10 +30,12 @@ from core.tool_loop import (
 )
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.cancellation import GenerationCancelled, cancellation_requested
+from llm.chatgpt_plan import ChatGPTPlanError
 from llm.context_transform import ContextTransformError
 from llm.context_wiring import ProductionContext, build_production_context, log_context_summary
 from llm.prompt_budget import PromptBudgetSample, probe_request_chars
-from llm.retry import visible_provider_error
+from llm.retry import ProviderRequestError, visible_provider_error
+from llm.route_contract import classify_provider_error
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, Usage
 from llm.types import LLMResult, ToolSpec, WebSearchEvidence
 from shared.models import LLMMessage, ToolRequest, ToolResult
@@ -59,6 +61,19 @@ if TYPE_CHECKING:
     from llm.types import ModelConfig
     from shared.models import JSONValue
     from tools.tool_registry import ToolRegistry
+
+
+def _typed_provider_error(exc: Exception, provider: str | None) -> dict[str, object] | None:
+    """Typed UI classification, only for proven provider errors.
+
+    Generic/internal exceptions stay unclassified: labelling them
+    outcome_unknown would claim a provider dispatch that may never
+    have happened. ChatGPTPlanError/ProviderRequestError carry the
+    proof classify_provider_error needs (documented code/status).
+    """
+    if isinstance(exc, (ChatGPTPlanError, ProviderRequestError)):
+        return classify_provider_error(exc, provider=provider or "unknown").to_ui_dict()
+    return None
 
 
 def _text_response_events(
@@ -437,7 +452,17 @@ class AgentRoutingMixin:
                 self.logger.error("Ошибка записи InteractionLog: %s", log_exc)
             if record_in_history:
                 self._append_short_term([LLMMessage(role="assistant", content=error_text)])
-            return AgentResponse(error_text, outcome, ResponseFailure(error_code, visible_message))
+            return AgentResponse(
+                error_text,
+                outcome,
+                ResponseFailure(
+                    error_code,
+                    visible_message,
+                    typed_error=_typed_provider_error(
+                        exc, self.main_config.provider if self.main_config else None
+                    ),
+                ),
+            )
 
     def respond_stream(
         self,
@@ -635,9 +660,16 @@ class AgentRoutingMixin:
             error_code, visible_message, _ = visible_provider_error(exc)
             error_text = f"[{visible_message}]"
             self.last_stream_response_raw = error_text
-            yield Error(message=visible_message, code=error_code)
+            typed_error = _typed_provider_error(
+                exc, self.main_config.provider if self.main_config else None
+            )
+            yield Error(message=visible_message, code=error_code, typed_error=typed_error)  # type: ignore[arg-type]
             yield ResponseProduced(
-                AgentResponse(error_text, outcome, ResponseFailure(error_code, visible_message))
+                AgentResponse(
+                    error_text,
+                    outcome,
+                    ResponseFailure(error_code, visible_message, typed_error=typed_error),
+                )
             )
             yield Done(finish_reason="error")
 
@@ -836,7 +868,17 @@ class AgentRoutingMixin:
             except Exception as log_exc:  # noqa: BLE001
                 self.logger.error("Ошибка записи failed response: %s", log_exc)
             code, message, _ = visible_provider_error(exc)
-            return AgentResponse(error_text, runtime_result, ResponseFailure(code, message))
+            return AgentResponse(
+                error_text,
+                runtime_result,
+                ResponseFailure(
+                    code,
+                    message,
+                    typed_error=_typed_provider_error(
+                        exc, self.main_config.provider if self.main_config else None
+                    ),
+                ),
+            )
 
     def _run_desktop_response(
         self,
@@ -1168,7 +1210,11 @@ class AgentRoutingMixin:
                     )
                     self.last_stream_response_raw = error_text
                     failure = (
-                        ResponseFailure(tool_loop_result.error_code, tool_loop_result.error)
+                        ResponseFailure(
+                            tool_loop_result.error_code,
+                            tool_loop_result.error,
+                            typed_error=tool_loop_result.typed_error,  # type: ignore[arg-type]
+                        )
                         if tool_loop_result.error_code is not None
                         else None
                     )
@@ -1231,9 +1277,16 @@ class AgentRoutingMixin:
             code, message, _ = visible_provider_error(exc)
             error_text = f"[{message}]"
             self.last_stream_response_raw = error_text
-            yield Error(message=message, code=code)
+            typed_error = _typed_provider_error(
+                exc, self.main_config.provider if self.main_config else None
+            )
+            yield Error(message=message, code=code, typed_error=typed_error)  # type: ignore[arg-type]
             yield ResponseProduced(
-                AgentResponse(error_text, runtime_result, ResponseFailure(code, message))
+                AgentResponse(
+                    error_text,
+                    runtime_result,
+                    ResponseFailure(code, message, typed_error=typed_error),
+                )
             )
             yield Done(finish_reason="error")
 

@@ -165,6 +165,11 @@ class Usage(StreamEvent):
 class Error(StreamEvent):
     message: str
     code: str = "stream_error"
+    # Typed provider classification (llm/route_contract
+    # TypedProviderError.to_ui_dict) when the producer proved it;
+    # None means unclassified -- consumers must not invent a code
+    # from the message or the raw provider code.
+    typed_error: dict[str, JSONValue] | None = None
 
 
 @dataclass(frozen=True, slots=True)

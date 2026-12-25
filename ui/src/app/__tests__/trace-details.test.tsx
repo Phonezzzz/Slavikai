@@ -59,19 +59,39 @@ it('shows actual activity without offering a broken details button', () => {
   expect(request).not.toHaveBeenCalled();
 });
 
-it.each([0, 1])('cancels the sibling when request %i fails', async failed => {
-  const signals: AbortSignal[] = [];
-  vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
-    signals.push(init.signal!);
-    return signals.length - 1 === failed
+it.each([0, 1])('keeps the sibling result when request %i fails', async failed => {
+  const request = vi.fn((url: string) => {
+    const isToolCalls = url.includes('/tool-calls/');
+    const shouldFail = (failed === 0) === isToolCalls;
+    return shouldFail
       ? Promise.reject(new Error('private'))
-      : new Promise<Response>(() => {});
-  }));
+      : Promise.resolve(new Response(JSON.stringify(
+        isToolCalls
+          ? { tool_calls: [{ tool_name: 'read_file', ok: false }] }
+          : { events: [{ kind: 'interaction_logged' }] },
+      )));
+  });
+  vi.stubGlobal('fetch', request);
   render(<ToolBlock {...props} report={null} />);
-  await screen.findByText(/Details unavailable/);
-  expect(signals).toHaveLength(2);
-  expect(signals[1 - failed].aborted).toBe(true);
+  // Partial failure shows what loaded and names the gap, muted --
+  // never the red whole-panel failure, never the private text.
+  await screen.findByText(/Some details could not be loaded/);
+  expect(screen.queryByText(/Details unavailable/)).toBeNull();
   expect(screen.queryByText(/private/)).toBeNull();
+  if (failed === 1) {
+    // ok=false renders as status error.
+    expect(screen.getByText(/read_file \(error\)/)).toBeTruthy();
+  }
+});
+
+it('treats 404 from both sources as neutral no-details', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(
+    JSON.stringify({ error: { code: 'trace_not_found', message: 'Trace not found.' } }),
+    { status: 404 },
+  )));
+  render(<ToolBlock {...props} report={null} />);
+  await screen.findByText('No details.');
+  expect(screen.queryByText(/Details unavailable/)).toBeNull();
 });
 
 it('opens saved trace calls on demand without claiming tool use in history', async () => {

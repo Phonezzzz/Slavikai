@@ -185,6 +185,7 @@ def register_routes(app: web.Application) -> None:
         sessions.handle_ui_session_folder_update,
     )
     app.router.add_post("/ui/api/session-model", sessions.handle_ui_session_model)
+    app.router.add_post("/ui/api/plan-quota-lock/clear", sessions.handle_ui_plan_quota_lock_clear)
     app.router.add_get(
         "/ui/api/sessions/{session_id}/route-options",
         sessions.handle_ui_session_route_options,

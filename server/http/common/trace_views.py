@@ -315,6 +315,7 @@ def _filter_tool_calls(
                 "timestamp": ts_raw,
                 "tool": str(data.get("tool") or ""),
                 "ok": bool(data.get("ok")),
+                "status": "success" if data.get("ok") else "error",
                 "error": data.get("error"),
                 "args": strip_principal_stamp(raw_args) if isinstance(raw_args, dict) else {},
                 "meta": strip_principal_stamp(meta),

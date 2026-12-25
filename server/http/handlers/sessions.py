@@ -338,7 +338,11 @@ async def handle_ui_models(request: web.Request) -> web.Response:
 
 
 def _plan_catalog_row(
-    provider: str, label: str, models: dict[str, str] | None = None
+    provider: str,
+    label: str,
+    models: dict[str, str] | None = None,
+    *,
+    quota_locked: bool = False,
 ) -> dict[str, JSONValue]:
     return {
         "provider": provider,
@@ -347,6 +351,9 @@ def _plan_catalog_row(
         "model_display_names": dict[str, JSONValue](models or {}),
         "error": None,
         "catalog_source": "endpoint" if models is not None else "not_checked",
+        # Producer-proven quota lock for this principal+account;
+        # no remainder/reset is known or claimed.
+        "quota_locked": quota_locked,
     }
 
 
@@ -368,7 +375,10 @@ async def _provider_list_response(
                 and is_chatgpt_plan_provider(provider)
                 and isinstance(label, str)
             ):
-                items.append(_plan_catalog_row(provider, label))
+                hub: UIHub = request.app["ui_hub"]
+                principal_id = _request_principal_id(request) or ""
+                locked = await hub.get_plan_quota_lock(principal_id, provider) is not None
+                items.append(_plan_catalog_row(provider, label, quota_locked=locked))
     response = json_response({"providers": items})
     if include_plan:
         response.headers["Cache-Control"] = "no-store"
@@ -394,7 +404,12 @@ async def _chatgpt_plan_model_catalog(request: web.Request, provider: str) -> we
         return chatgpt_plan_forbidden()
     except ChatGPTPlanError as exc:
         return chatgpt_plan_error(exc)
-    response = json_response({"providers": [_plan_catalog_row(provider, label, models)]})
+    hub: UIHub = request.app["ui_hub"]
+    principal_id = _request_principal_id(request) or ""
+    locked = await hub.get_plan_quota_lock(principal_id, provider) is not None
+    response = json_response(
+        {"providers": [_plan_catalog_row(provider, label, models, quota_locked=locked)]}
+    )
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -562,6 +577,24 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
     if isinstance(captured, web.Response):
         return captured
     principal_id, incarnation = captured
+    if plan_provider and await hub.get_plan_quota_lock(principal_id, provider) is not None:
+        # Server-side pause: bypassing the picker does not select a
+        # quota-locked plan model. Other providers stay selectable;
+        # no Instant lane is promised or auto-switched to.
+        return error_response(
+            status=409,
+            message=(
+                "Лимит ChatGPT plan исчерпан. Остаток и время сброса "
+                "провайдер не сообщает; проверьте ChatGPT Usage и "
+                "снимите блокировку вручную."
+            ),
+            error_type="conflict_error",
+            code="chatgpt_plan_quota_locked",
+            details={
+                "provider": provider,
+                "typed_error": {"code": "quota_exhausted", "provider": provider},
+            },
+        )
     try:
         existing_state = await hub.get_session_model_and_options(
             session_id, principal_id=principal_id, expected_incarnation=incarnation
@@ -824,9 +857,57 @@ async def handle_ui_session_route_options(request: web.Request) -> web.Response:
         refusal = await _incarnation_refusal(hub, session_id, principal_id, incarnation)
         if refusal is not None:
             return refusal
-    payload = route_options_payload(session_id=session_id, config=config, options=options)
+    quota_locked = bool(
+        config is not None
+        and is_chatgpt_plan_provider(config.provider)
+        and await hub.get_plan_quota_lock(principal_id, config.provider) is not None
+    )
+    payload = route_options_payload(
+        session_id=session_id, config=config, options=options, quota_locked=quota_locked
+    )
     payload["selected_model"] = selected
     return json_response(payload)
+
+
+async def handle_ui_plan_quota_lock_clear(request: web.Request) -> web.Response:
+    """Manual unlock after the user checks ChatGPT Usage.
+
+    The provider reports no remainder/reset, so nothing here
+    claims the quota is back: this only records the user's
+    explicit decision to try the plan route again. Principal- and
+    provider-scoped; other principals/accounts stay locked.
+    """
+    hub: UIHub = request.app["ui_hub"]
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
+    provider = str(payload.get("provider") or "").strip()
+    if not is_chatgpt_plan_provider(provider):
+        return error_response(
+            status=400,
+            message="provider должен быть ChatGPT plan подключением.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    try:
+        require_chatgpt_plan(request)
+    except PermissionError:
+        return chatgpt_plan_forbidden()
+    except ChatGPTPlanError as exc:
+        return chatgpt_plan_error(exc)
+    if (origin_error := check_chatgpt_plan_origin(request)) is not None:
+        return origin_error
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    await hub.clear_plan_quota_lock(principal_id, provider)
+    return json_response({"provider": provider, "quota_locked": False})
 
 
 async def handle_ui_sessions_list(request: web.Request) -> web.Response:

@@ -82,6 +82,7 @@ class AgentToolLoopResult:
     provider_stopped: bool = False
     error_code: str | None = None
     provider_done: bool = False
+    typed_error: dict[str, JSONValue] | None = None
 
 
 class ToolLoopExecutionError(RuntimeError):
@@ -922,6 +923,7 @@ class AgentToolLoop:
                     iterations=iteration,
                     error=stream_error.message,
                     error_code=stream_error.code,
+                    typed_error=stream_error.typed_error,
                 )
 
             history.append(

@@ -27,7 +27,7 @@ from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, Tas
 from core.user_auth import UserAuthChoice
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.stream_model import Done, Error, StreamEvent, TextDelta
-from llm.types import ModelConfig
+from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import (
     _extract_ui_session_id,
@@ -303,6 +303,20 @@ def _generation_error_kind(code: str) -> str:
     if code == "provider_timeout":
         return "timeout"
     return "model"
+
+
+def _typed_error_payload(value: object) -> dict[str, JSONValue] | None:
+    """Bounded typed-error block for generation_error, or None."""
+    if not isinstance(value, dict):
+        return None
+    code = value.get("code")
+    if not isinstance(code, str) or not code:
+        return None
+    return {
+        key: item
+        for key, item in value.items()
+        if isinstance(key, str) and isinstance(item, (str, bool, int, float))
+    }
 
 
 def _inception_runtime_config_for_lane(config: ModelConfig, lane: MessageLane) -> ModelConfig:
@@ -1675,6 +1689,7 @@ async def _handle_ui_send_impl(
                 try:
                     stream_error_message: str | None = None
                     stream_error_code: str | None = None
+                    stream_typed_error: dict[str, JSONValue] | None = None
                     stream_done_received = False
                     stream_iterator = iter(
                         respond_stream_method(
@@ -1704,6 +1719,7 @@ async def _handle_ui_send_impl(
                         if isinstance(stream_item, Error):
                             stream_error_message = stream_item.message
                             stream_error_code = stream_item.code
+                            stream_typed_error = _typed_error_payload(stream_item.typed_error)
                         elif active_generation.token.is_set():
                             continue
                         if isinstance(stream_item, StreamEvent) and not isinstance(
@@ -1856,6 +1872,8 @@ async def _handle_ui_send_impl(
                             "kind": _generation_error_kind(resolved_error_code),
                             "message": stream_error_message,
                         }
+                        if stream_typed_error is not None:
+                            generation_error["typed_error"] = stream_typed_error
                     if not stream_done_received:
                         raise RuntimeError("respond_stream ended without Done event")
                     pending_preview = "".join(pending_chat_chunks).strip()
@@ -1977,6 +1995,40 @@ async def _handle_ui_send_impl(
             else:
                 agent_response = agent.respond(llm_messages, **auto_capture_args)
                 response_raw = agent_response.text
+                if agent_response.failure is not None and generation_error is None:
+                    generation_error = {
+                        "code": agent_response.failure.code,
+                        "kind": _generation_error_kind(agent_response.failure.code),
+                        "message": agent_response.failure.message,
+                    }
+                    typed_payload = _typed_error_payload(agent_response.failure.typed_error)
+                    if typed_payload is not None:
+                        generation_error["typed_error"] = typed_payload
+            if (
+                isinstance(generation_error, dict)
+                and "typed_error" not in generation_error
+                and agent_response is not None
+                and agent_response.failure is not None
+            ):
+                failure_typed = _typed_error_payload(agent_response.failure.typed_error)
+                if failure_typed is not None:
+                    generation_error["typed_error"] = failure_typed
+            # A producer-proven quota_exhausted on a ChatGPT-plan
+            # route pauses that plan provider for this principal:
+            # picker and set-model refuse it until the user clears
+            # the lock after checking ChatGPT Usage. Bare 429
+            # (rate_limited), usage_unavailable
+            # (provider_unavailable) and outcome_unknown never set
+            # it, and no other provider is switched to implicitly.
+            typed_block = (
+                generation_error.get("typed_error") if isinstance(generation_error, dict) else None
+            )
+            if (
+                isinstance(typed_block, dict)
+                and typed_block.get("code") == "quota_exhausted"
+                and is_chatgpt_plan_provider(selected_model["provider"])
+            ):
+                await hub.set_plan_quota_lock(bound_principal_id, selected_model["provider"])
             if (
                 admitted_run is not None
                 and getattr(agent, "last_approval_source_endpoint", None) == "chat.tool_continue"

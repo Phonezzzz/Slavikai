@@ -6,6 +6,13 @@ export type TraceDiagnostics = {
   toolCalls: ToolCallView[];
   events: TraceEventView[];
   fetchedAt: number;
+  // One of the two detail sources failed (not 404): what loaded is
+  // shown, the gap is named instead of failing the whole panel.
+  partial: boolean;
+  // Both sources failed for a real reason (not 404): the panel
+  // shows a muted unavailable note. 404 from either source is the
+  // neutral "no details" state, never an error.
+  unavailable: boolean;
 };
 
 const parseRecordArray = (value: unknown): Record<string, unknown>[] => {
@@ -17,22 +24,26 @@ const parseRecordArray = (value: unknown): Record<string, unknown>[] => {
   });
 };
 
+class TraceFetchError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`Request failed: ${status}`);
+    this.status = status;
+  }
+}
+
 const fetchJson = async (url: string, signal?: AbortSignal): Promise<unknown> => {
   const response = await fetch(url, { signal });
-  const payload: unknown = await response.json();
   if (!response.ok) {
-    const fallback = `Request failed: ${response.status}`;
-    if (payload && typeof payload === 'object') {
-      const maybeError = payload as { error?: { message?: unknown } };
-      const message = maybeError.error?.message;
-      if (typeof message === 'string' && message.trim()) {
-        throw new Error(message.trim());
-      }
-    }
-    throw new Error(fallback);
+    // Body text is never surfaced; only the status class matters:
+    // 404 = no details (neutral), anything else = real failure.
+    throw new TraceFetchError(response.status);
   }
-  return payload;
+  return response.json();
 };
+
+const isNotFound = (reason: unknown): boolean =>
+  reason instanceof TraceFetchError && reason.status === 404;
 
 export const fetchTraceDiagnostics = async (traceId: string, signal?: AbortSignal): Promise<TraceDiagnostics> => {
   const normalizedTrace = traceId.trim();
@@ -40,20 +51,34 @@ export const fetchTraceDiagnostics = async (traceId: string, signal?: AbortSigna
     throw new Error('trace_id is required.');
   }
 
-  const [toolCallsPayload, tracePayload] = await Promise.all([
+  const [toolCallsResult, traceResult] = await Promise.allSettled([
     fetchJson(`/ui/api/tool-calls/${encodeURIComponent(normalizedTrace)}`, signal),
     fetchJson(`/ui/api/trace/${encodeURIComponent(normalizedTrace)}`, signal),
   ]);
+  // An abort (timeout/unmount/trace switch) is not a partial
+  // result: propagate so the caller keeps its timeout/cancel path.
+  for (const result of [toolCallsResult, traceResult]) {
+    if (result.status === 'rejected'
+      && result.reason instanceof Error
+      && result.reason.name === 'AbortError') {
+      throw result.reason;
+    }
+  }
 
-  const toolCalls = parseRecordArray(
-    (toolCallsPayload as { tool_calls?: unknown }).tool_calls,
-  );
-  const events = parseRecordArray((tracePayload as { events?: unknown }).events);
-
+  const toolCalls = toolCallsResult.status === 'fulfilled'
+    ? parseRecordArray((toolCallsResult.value as { tool_calls?: unknown }).tool_calls)
+    : [];
+  const events = traceResult.status === 'fulfilled'
+    ? parseRecordArray((traceResult.value as { events?: unknown }).events)
+    : [];
+  const failures = [toolCallsResult, traceResult]
+    .filter((result) => result.status === 'rejected' && !isNotFound(result.reason));
   return {
     traceId: normalizedTrace,
     toolCalls,
     events,
     fetchedAt: Date.now(),
+    partial: failures.length === 1,
+    unavailable: failures.length === 2,
   };
 };

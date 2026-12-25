@@ -69,6 +69,7 @@ type UseSessionTransportOptions = {
   onOpenStreamedArtifact: (artifactId: string) => void;
   setArtifactViewerArtifactId: (artifactId: string | null) => void;
   loadSessions: () => Promise<SessionSummary[]>;
+  onPlanQuotaExhausted?: () => void;
 };
 
 export type SessionTransportResult = {
@@ -309,6 +310,7 @@ export function useSessionTransport({
   onOpenStreamedArtifact,
   setArtifactViewerArtifactId,
   loadSessions,
+  onPlanQuotaExhausted,
 }: UseSessionTransportOptions): SessionTransportResult {
   const { language } = useLanguage();
   const languageRef = useRef(language);
@@ -1514,6 +1516,7 @@ export function useSessionTransport({
           const rawMessage = typeof (payload as { message?: unknown }).message === 'string'
             ? ((payload as { message?: unknown }).message as string).trim() : '';
           const typed = parseTypedProviderError(payload);
+          if (typed?.code === 'quota_exhausted') onPlanQuotaExhausted?.();
           if (typed) onStatusMessage(formatTypedProviderError(typed, t, rawMessage || null));
           else if (rawMessage) onStatusMessage(rawMessage);
         }
@@ -1892,6 +1895,12 @@ export function useSessionTransport({
       // A cancel that landed while this send was in flight may have
       // raised the unconfirmed host-stop warning; it lives in its own
       // state, so the send's clean status cannot erase it.
+      {
+        const generationTyped = parseTypedProviderError(
+          (responsePayload as { generation_error?: unknown }).generation_error,
+        );
+        if (generationTyped?.code === 'quota_exhausted') onPlanQuotaExhausted?.();
+      }
       onStatusMessage(extractGenerationErrorMessage(responsePayload, t));
       if (forceCanvasForRequest) {
         consumeForceCanvasNext();

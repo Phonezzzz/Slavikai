@@ -1140,7 +1140,7 @@ export function Canvas({
               <Menu className="h-4 w-4" />
             </button>
           ) : null}
-          <SlavikAvatar state={avatarState} size={26} />
+          <SlavikAvatar state={avatarState} size={32} />
           <span className="truncate text-sm font-medium text-zinc-200">
             {sessionTitle || "SlavikAI"}
           </span>
@@ -1179,7 +1179,7 @@ export function Canvas({
           </h1>
           {generationActive && !composerControls ? (
             <div className="flex items-center gap-2 px-4 pb-4 text-sm text-zinc-500" role="status">
-              <SlavikAvatar state={avatarState} size={24} />
+              <SlavikAvatar state={avatarState} size={28} />
               <span>
                 {t(runtimeMode === 'auto' || runtimeMode === 'act'
                   ? 'Agent is working…'
@@ -1262,7 +1262,7 @@ export function Canvas({
             })}
             {generationActive && !streamingAssistantMessage && !composerControls ? (
               <div className="flex items-center gap-2 text-sm text-zinc-500" role="status">
-                <SlavikAvatar state={avatarState} size={24} />
+                <SlavikAvatar state={avatarState} size={28} />
                 <span>
                   {t(runtimeMode === 'auto' || runtimeMode === 'act'
                     ? 'Agent is working…'

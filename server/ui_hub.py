@@ -1717,6 +1717,28 @@ class UIHub:
                 return "forbidden"
             return "owned"
 
+    async def get_plan_quota_lock(self, principal_id: str, provider: str) -> str | None:
+        """Locked-at stamp for this principal's plan provider, or None."""
+        normalized = self._normalize_principal_id(principal_id)
+        return await asyncio.to_thread(self._storage.get_plan_quota_lock, normalized, provider)
+
+    async def set_plan_quota_lock(self, principal_id: str, provider: str) -> None:
+        """Persist a quota-exhausted proof for this principal+provider.
+
+        No reset time is known or stored: the provider does not
+        report one, so the lock stands until the user clears it
+        explicitly after checking ChatGPT Usage.
+        """
+        if self._read_only:
+            return
+        normalized = self._normalize_principal_id(principal_id)
+        locked_at = datetime.now(UTC).isoformat()
+        await asyncio.to_thread(self._storage.set_plan_quota_lock, normalized, provider, locked_at)
+
+    async def clear_plan_quota_lock(self, principal_id: str, provider: str) -> None:
+        normalized = self._normalize_principal_id(principal_id)
+        await asyncio.to_thread(self._storage.clear_plan_quota_lock, normalized, provider)
+
     async def find_owned_trace_session(
         self,
         trace_id: str,

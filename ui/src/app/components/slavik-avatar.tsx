@@ -57,7 +57,7 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
-export function SlavikAvatar({ state = 'idle', size = 28 }: { state?: SlavikAvatarState; size?: number }) {
+export function SlavikAvatar({ state = 'idle', size = 36 }: { state?: SlavikAvatarState; size?: number }) {
   const reducedMotion = usePrefersReducedMotion();
   return (
     <span className="slavik-avatar" data-state={state} data-testid="slavik-avatar" aria-hidden="true" style={{ width: size, height: size }}>

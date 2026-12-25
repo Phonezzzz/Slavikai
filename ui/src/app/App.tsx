@@ -17,6 +17,7 @@ import { ComposerModes } from './components/composer-modes';
 import { RouteOptionsControl } from './components/route-options-control';
 import { SlavikAvatar, deriveSlavikAvatarState } from './components/slavik-avatar';
 import { SessionModelPicker } from './components/session-model-picker';
+import { PlanQuotaBanner } from './components/plan-quota-banner';
 import { SessionControlShell } from './components/session-control-shell';
 import { WorkspaceSessionScreen } from './components/workspace-session-screen';
 import type { SessionTransportBridge } from './session-bridges';
@@ -136,6 +137,23 @@ export default function App() {
     }
   };
 
+  const clearPlanQuotaLock = async (provider: string): Promise<void> => {
+    const response = await fetch('/ui/api/plan-quota-lock/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    });
+    const payload: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      setStatusMessage(extractErrorMessage(payload, 'Failed to unlock ChatGPT plan.'));
+      return;
+    }
+    setProviderModels((current) => current.map((item) => (
+      item.provider === provider ? { ...item, quotaLocked: false } : item
+    )));
+    await loadModels().catch(() => undefined);
+  };
+
   const loadProviderModels = async (provider: string): Promise<ProviderModels | null> => {
     const normalized = provider.trim().toLowerCase();
     if (!normalized) {
@@ -223,6 +241,7 @@ export default function App() {
     onOpenStreamedArtifact: overlays.openStreamedArtifact,
     setArtifactViewerArtifactId: overlays.setArtifactViewerArtifactId,
     loadSessions,
+    onPlanQuotaExhausted: () => { void loadModels().catch(() => undefined); },
   });
   transportRef.current = transport.bridge;
 
@@ -716,7 +735,12 @@ export default function App() {
               decision={runtime.pendingDecision}
             /> : null}
             composerControls={
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="mb-2">
+                <PlanQuotaBanner
+                  lockedProviders={providerModels.filter((item) => item.quotaLocked)}
+                  onClearLock={(provider) => { void clearPlanQuotaLock(provider); }}
+                />
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <SessionModelPicker
                     key={runtime.selectedConversation}
@@ -729,6 +753,7 @@ export default function App() {
                     onLoadProviderModels={loadProviderModels}
                     onStartLocalOllama={startLocalOllama}
                     onSelectModel={(provider, model) => { void runtime.handleSetModel(provider, model); }}
+                    onClearPlanQuotaLock={(provider) => { void clearPlanQuotaLock(provider); }}
                   />
                   <RouteOptionsControl
                     state={runtime.routeOptionsState}
@@ -756,7 +781,7 @@ export default function App() {
                     {transport.lastUsage.promptTokens !== null || transport.lastUsage.completionTokens !== null
                       ? ` (${transport.lastUsage.promptTokens ?? '—'} + ${transport.lastUsage.completionTokens ?? '—'})`
                       : ''}
-                    {' · '}{t('Quota unknown')}
+                    {' · '}{t(runtime.routeOptionsState?.quota === 'exhausted' || providerModels.some((item) => item.quotaLocked) ? 'Quota exhausted' : 'Quota unknown')}
                   </span>
                 ) : null}
                 <span role="status" className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
@@ -771,6 +796,7 @@ export default function App() {
                     </span>
                   ) : null}
                 </span>
+              </div>
               </div>
             }
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}

@@ -4,6 +4,7 @@ import asyncio
 import re
 from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
+from typing import cast
 
 import requests
 
@@ -11,6 +12,7 @@ from llm.brain_base import Brain
 from llm.cancellation import GenerationCancelled, cancellation_requested, outcome_unknown
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.provider_http import post_stream_lines
+from llm.route_contract import classify_provider_error
 from llm.stream_model import (
     Done,
     Error,
@@ -520,7 +522,15 @@ class ChatGPTPlanBrain(Brain):
             yield Done(finish_reason="cancelled")
             return
         except ChatGPTPlanError as exc:
-            yield Error(message=str(exc), code=exc.code)
+            # Producer-typed classification: quota_exhausted only
+            # from the documented usage-limit code, a bare 429
+            # admission stays rate_limited, usage_unavailable stays
+            # provider_unavailable (route_contract table).
+            yield Error(
+                message=str(exc),
+                code=exc.code,
+                typed_error=cast(dict[str, JSONValue], classify_provider_error(exc).to_ui_dict()),
+            )
             yield Done(finish_reason="error")
             return
 
