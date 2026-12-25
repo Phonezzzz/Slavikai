@@ -678,7 +678,7 @@ def test_member_settings_payload_has_no_installation_config(monkeypatch, tmp_pat
     asyncio.run(run())
 
 
-def test_member_embeddings_status_redacts_error_and_install_command(monkeypatch, tmp_path) -> None:
+def test_member_embeddings_status_redacts_error(monkeypatch, tmp_path) -> None:
     from server.embedding_download import EmbeddingDownloadSnapshot
 
     class _StubManager:
@@ -711,7 +711,7 @@ def test_member_embeddings_status_redacts_error_and_install_command(monkeypatch,
             assert owner_payload["error"] == (
                 "load failed: /home/owner/.cache/huggingface/hub/model"
             )
-            assert owner_payload["install_command"] == "make install-beta"
+            assert "install_command" not in owner_payload
         finally:
             await client.close()
 
