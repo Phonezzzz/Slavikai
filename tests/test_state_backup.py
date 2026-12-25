@@ -622,3 +622,134 @@ def test_state_lease_checks_incomplete_restore_under_lock(tmp_path: Path) -> Non
             pass
     with state_backup._state_lease(root, root / ".run", allow_incomplete=True):
         pass
+
+
+def _symlinked_run(root: Path, data: Path) -> Path:
+    """Origin layout: root/.run -> qualified persistent data dir."""
+    data.mkdir(parents=True, exist_ok=True)
+    data.chmod(0o700)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / ".run").symlink_to(data, target_is_directory=True)
+    return data
+
+
+def test_backup_and_restore_through_qualified_symlinked_run(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    data = _symlinked_run(root, tmp_path / "state" / "data")
+    _make_db(data / "ui_sessions.db", "session")
+    _make_db(data / "task_runs.db", "run")
+    _write(data / "ui_settings.json", '{"theme":"oled"}')
+    archive = tmp_path / "backup.tar.gz"
+    state_backup.backup(str(root), str(archive))
+    assert archive.is_file()
+
+    restored_root = tmp_path / "restored"
+    restored_data = _symlinked_run(restored_root, tmp_path / "restored-state" / "data")
+    state_backup.restore(str(restored_root), str(archive))
+    assert _read_db(restored_data / "ui_sessions.db") == "session"
+    assert _read_db(restored_data / "task_runs.db") == "run"
+    assert json.loads((restored_data / "ui_settings.json").read_text(encoding="utf-8")) == {
+        "theme": "oled"
+    }
+    assert (restored_root / ".run").is_symlink()
+
+
+def test_restore_refuses_non_empty_symlinked_run_target(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    archive = tmp_path / "backup.tar.gz"
+    state_backup.backup(str(root), str(archive))
+
+    restored_root = tmp_path / "restored"
+    restored_data = _symlinked_run(restored_root, tmp_path / "restored-state" / "data")
+    _write(restored_data / "existing.txt", "keep")
+    with pytest.raises(state_backup.StateBackupError, match="not empty"):
+        state_backup.restore(str(restored_root), str(archive))
+    assert (restored_data / "existing.txt").read_text(encoding="utf-8") == "keep"
+    assert not (restored_data / "ui_sessions.db").exists()
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o770])
+def test_backup_refuses_writable_symlinked_run_target(tmp_path: Path, mode: int) -> None:
+    root = tmp_path / "project"
+    data = _symlinked_run(root, tmp_path / "state" / "data")
+    _make_db(data / "task_runs.db", "run")
+    data.chmod(mode)
+    with pytest.raises(state_backup.StateBackupError, match="writable"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_backup_refuses_dangling_symlinked_run(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir(parents=True)
+    missing = tmp_path / "missing-data"
+    (root / ".run").symlink_to(missing, target_is_directory=True)
+    with pytest.raises(state_backup.StateBackupError):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not missing.exists()
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_backup_refuses_symlinked_run_to_file(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("victim", encoding="utf-8")
+    (root / ".run").symlink_to(victim)
+    with pytest.raises(state_backup.StateBackupError):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert victim.read_text(encoding="utf-8") == "victim"
+
+
+def test_backup_refuses_symlink_inside_symlinked_run(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    data = _symlinked_run(root, tmp_path / "state" / "data")
+    _make_db(data / "task_runs.db", "run")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (data / "planted.txt").symlink_to(outside)
+    with pytest.raises(state_backup.StateBackupError, match="symlink"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_clean_through_symlinked_run_preserves_state(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    data = _symlinked_run(root, tmp_path / "state" / "data")
+    _make_db(data / "task_runs.db", "run")
+    _write(data / "ui_settings.json", '{"theme":"oled"}')
+    _write(data / "slavikai-prod.log", "log")
+    _write(root / "ui" / "dist" / "index.html", "built")
+    state_backup.clean(str(root), ".run")
+    assert _read_db(data / "task_runs.db") == "run"
+    assert (data / "ui_settings.json").exists()
+    assert not (data / "slavikai-prod.log").exists()
+    assert not (root / "ui" / "dist").exists()
+    assert (root / ".run").is_symlink()
+
+
+def test_clean_runtime_state_empties_symlinked_run_target_and_keeps_link(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    data = _symlinked_run(root, tmp_path / "state" / "data")
+    _make_db(data / "task_runs.db", "run")
+    _write(data / "ui_settings.json", '{"theme":"oled"}')
+    _write(data / "processes" / "registry.sqlite3", "registry")
+    state_backup.clean_runtime_state(str(root), state_backup.CONFIRM_RUNTIME_STATE)
+    assert list(data.iterdir()) == []
+    assert data.is_dir()
+    assert (root / ".run").is_symlink()
+
+
+def test_clean_runtime_state_refuses_writable_symlinked_run_target(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    data = _symlinked_run(root, tmp_path / "state" / "data")
+    _write(data / "ui_settings.json", '{"theme":"oled"}')
+    data.chmod(0o777)
+    with pytest.raises(state_backup.StateBackupError, match="writable"):
+        state_backup.clean_runtime_state(str(root), state_backup.CONFIRM_RUNTIME_STATE)
+    assert (data / "ui_settings.json").exists()

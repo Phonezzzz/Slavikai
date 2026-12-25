@@ -37,14 +37,138 @@ def test_symlinked_database_file_is_refused_and_target_untouched(tmp_path: Path)
     assert victim.stat().st_mode & 0o777 == 0o644
 
 
-def test_symlinked_parent_directory_is_refused(tmp_path: Path) -> None:
-    real = tmp_path / "real"
+def test_symlinked_parent_to_qualified_directory_works(tmp_path: Path) -> None:
+    # Origin deployment layout: .run is a symlink to a persistent
+    # private state directory outside the code tree.
+    real = tmp_path / "state" / "data"
+    real.mkdir(parents=True)
+    real.chmod(0o700)
+    link = tmp_path / ".run"
+    link.symlink_to(real, target_is_directory=True)
+    store = PreferencesStore(link / "preferences.db")
+    updated = store.update(
+        "owner",
+        expected_etag=store.get("owner").etag,
+        payload={"appearance": {"theme": "oled"}},
+    )
+    assert (real / "preferences.db").is_file()
+    assert (real / "preferences.db").stat().st_mode & 0o777 == 0o600
+    assert PreferencesStore(link / "preferences.db").get("owner") == updated
+
+
+def test_relative_symlinked_parent_to_qualified_directory_works(tmp_path: Path) -> None:
+    real = tmp_path / "data"
     real.mkdir()
-    link = tmp_path / "linkdir"
+    real.chmod(0o700)
+    link = tmp_path / ".run"
+    link.symlink_to("data", target_is_directory=True)
+    store = PreferencesStore(link / "preferences.db")
+    assert store.get("owner").value == Preferences()
+    assert (real / "preferences.db").is_file()
+
+
+def test_symlinked_parent_to_writable_directory_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "shared"
+    real.mkdir()
+    real.chmod(0o777)
+    link = tmp_path / ".run"
     link.symlink_to(real, target_is_directory=True)
     with pytest.raises(ValueError):
         PreferencesStore(link / "preferences.db")
     assert list(real.iterdir()) == []
+
+
+def test_symlinked_parent_to_group_writable_directory_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "group-shared"
+    real.mkdir()
+    real.chmod(0o770)
+    link = tmp_path / ".run"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+    assert list(real.iterdir()) == []
+
+
+def test_symlinked_parent_to_file_is_refused(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("victim", encoding="utf-8")
+    link = tmp_path / ".run"
+    link.symlink_to(victim)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+    assert victim.read_text(encoding="utf-8") == "victim"
+
+
+def test_dangling_symlinked_parent_is_refused_and_not_created(tmp_path: Path) -> None:
+    missing = tmp_path / "missing-data"
+    link = tmp_path / ".run"
+    link.symlink_to(missing, target_is_directory=True)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+    assert not missing.exists()
+    assert link.is_symlink()
+
+
+def test_symlink_loop_parent_is_refused(tmp_path: Path) -> None:
+    link = tmp_path / ".run"
+    link.symlink_to(link, target_is_directory=True)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+
+
+def test_symlinked_parent_to_foreign_owned_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path / "data"
+    real.mkdir()
+    real.chmod(0o700)
+    link = tmp_path / ".run"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(preferences_store.os, "geteuid", lambda: os.getuid() + 4242)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+    assert list(real.iterdir()) == []
+
+
+def test_parent_swapped_to_writable_symlink_after_construction_is_refused(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / ".run"
+    parent.mkdir()
+    parent.chmod(0o700)
+    store = PreferencesStore(parent / "preferences.db")
+    store.update(
+        "owner",
+        expected_etag=store.get("owner").etag,
+        payload={"appearance": {"theme": "oled"}},
+    )
+    moved = tmp_path / "moved"
+    parent.rename(moved)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    parent.symlink_to(shared, target_is_directory=True)
+    with pytest.raises(ValueError):
+        store.get("owner")
+    assert list(shared.iterdir()) == []
+    # The original data is untouched behind the moved directory.
+    assert PreferencesStore(moved / "preferences.db").get("owner").value.theme == "oled"
+
+
+def test_symlinked_database_file_inside_qualified_parent_is_refused(
+    tmp_path: Path,
+) -> None:
+    real = tmp_path / "data"
+    real.mkdir()
+    real.chmod(0o700)
+    victim = tmp_path / "victim.db"
+    victim.write_bytes(b"victim-content")
+    (real / "preferences.db").symlink_to(victim)
+    link = tmp_path / ".run"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+    assert victim.read_bytes() == b"victim-content"
 
 
 def test_group_or_other_writable_parent_is_refused(tmp_path: Path) -> None:

@@ -24,10 +24,16 @@ DEFAULT_USER_MESSAGE_COLOR = "graphite"
 # The store holds every principal's personal system prompt in one
 # SQLite file under ``.run/``.  It is opened by pathname on every
 # get/update, so the pathname itself is part of the trust boundary:
-# a pre-planted symlink at the file, its parent directory, or a
-# SQLite sidecar (-journal/-wal/-shm) must never redirect reads,
-# writes, or the mode-tightening chmod to a foreign target, and a
-# stored row that this code could not have written (foreign schema,
+# a pre-planted symlink at the file or a SQLite sidecar
+# (-journal/-wal/-shm) must never redirect reads, writes, or the
+# mode-tightening chmod to a foreign target.  The parent directory
+# itself may be a symlink -- the origin deployment points ``.run``
+# at a persistent state directory outside the code tree -- but only
+# when both the link and its resolved target are qualified: owned
+# by the effective user, a real directory, and not group/other
+# writable.  A symlink to a foreign, widely writable, dangling, or
+# non-directory target is refused exactly like a planted file link.
+# A stored row that this code could not have written (foreign schema,
 # planted trigger, non-canonical revision/payload) is corruption,
 # not data to interpret leniently.  Qualification runs before every
 # connect, not only at construction, because the file can be swapped
@@ -166,14 +172,53 @@ def _qualify_parent(parent: Path) -> None:
     try:
         info = parent.lstat()
     except FileNotFoundError:
-        parent.mkdir(parents=True, mode=0o700)
-        parent.chmod(0o700)
-        info = parent.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        try:
+            parent.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            # Raced with another creator: fall through and qualify
+            # whatever now sits at the pathname instead of trusting
+            # the earlier absence.
+            info = parent.lstat()
+        except OSError:
+            raise PreferencesStorageError("Каталог личных настроек недоступен.") from None
+        else:
+            # Tighten through an O_NOFOLLOW fd: a pathname chmod
+            # could be redirected if the fresh directory were
+            # swapped for a symlink in between.
+            try:
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                raise PreferencesStorageError(
+                    "Каталог личных настроек не является каталогом."
+                ) from None
+            try:
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+            info = parent.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        # The origin deployment symlinks ``.run`` to its persistent
+        # state directory.  The link itself must be ours; the target
+        # is qualified through the fd below, which resolves the
+        # whole chain at open time, so a dangling link, a loop, or a
+        # link to a file fails the open and is refused.
+        if info.st_uid != os.geteuid():
+            raise PreferencesStorageError("Каталог личных настроек принадлежит другому владельцу.")
+    elif not stat.S_ISDIR(info.st_mode):
         raise PreferencesStorageError("Каталог личных настроек не является каталогом.")
-    if info.st_uid != os.geteuid():
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise PreferencesStorageError("Каталог личных настроек не является каталогом.") from None
+    try:
+        target = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISDIR(target.st_mode):
+        raise PreferencesStorageError("Каталог личных настроек не является каталогом.")
+    if target.st_uid != os.geteuid():
         raise PreferencesStorageError("Каталог личных настроек принадлежит другому владельцу.")
-    if info.st_mode & 0o022:
+    if target.st_mode & 0o022:
         raise PreferencesStorageError("Каталог личных настроек доступен для записи другим.")
 
 

@@ -37,6 +37,15 @@ the server are not covered by that lease and must also be stopped.
 SQLite files are snapshotted with the SQLite backup API; the set as
 a whole is consistent only for a stopped server.
 
+The ``.run`` state directory itself may be a symlink to a qualified
+persistent directory outside the checkout (the origin deployment
+layout): the link and its target must be owned by the effective
+user, the target a real directory and not group/other writable.
+Every other symlink in the state tree -- and a ``.run`` link to a
+foreign, widely writable, dangling, or non-directory target -- is
+refused.  ``clean-runtime-state`` on a symlinked ``.run`` empties
+the qualified target and keeps the link and directory in place.
+
 Restore is empty-instance only: it never overwrites an existing file,
 validates the manifest, hashes and an allowlist of state paths before
 writing, stages inside the target root and rolls back created files on
@@ -51,6 +60,7 @@ does not run until the first normal boot.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import io
@@ -187,26 +197,80 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
 
 
+def _qualify_state_dir(path: Path) -> Path:
+    """Qualify a state directory that may sit behind a symlink.
+
+    The origin deployment symlinks ``.run`` to a persistent state
+    directory outside the code tree, so a symlinked state directory
+    is a supported layout -- but only a qualified one: the link
+    itself and the resolved target are owned by the effective user,
+    the target is a real directory, and it is not group/other
+    writable.  The target is checked through an fd opened on the
+    pathname, which resolves the whole chain at open time, so a
+    dangling link, a loop, or a link to a file fails the open.  A
+    missing path is returned as-is; the caller creates it.  A real
+    directory keeps the historical behaviour (no owner/mode gate:
+    a checkout ``.run`` created under umask 002 is group-writable
+    and backup must still be able to rescue its state; the server
+    stores apply their own stricter parent qualification at boot).
+    The pathname race between qualification and the later operation
+    is not claimed closed, matching the stores that open by
+    pathname.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISLNK(info.st_mode):
+        if not stat.S_ISDIR(info.st_mode):
+            raise StateBackupError(f"state path is not a directory: {path.name}")
+        return path
+    if info.st_uid != os.geteuid():
+        raise StateBackupError(
+            f"refusing state directory symlink owned by another user: {path.name}"
+        )
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise StateBackupError(
+            f"refusing unqualified state directory {path.name}: {exc.strerror or exc}"
+        ) from exc
+    try:
+        target = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISDIR(target.st_mode):
+        raise StateBackupError(f"state path is not a directory: {path.name}")
+    if target.st_uid != os.geteuid():
+        raise StateBackupError(f"refusing state directory owned by another user: {path.name}")
+    if target.st_mode & 0o022:
+        raise StateBackupError(f"refusing group/other-writable state directory: {path.name}")
+    return path
+
+
 def _validate_run_dir(root: Path, run_dir_arg: str) -> Path:
     """RUN_DIR may only name a direct ``.run``-style child of the root.
 
     The durable state directory is the fixed ``<root>/.run`` in code;
     RUN_DIR only locates pid/log ephemera. Anything else (parent,
-    absolute elsewhere, ``config``, symlink) is refused instead of
-    being handed to a recursive delete.
+    absolute elsewhere, ``config``) is refused instead of being
+    handed to a recursive delete.  The named child itself may be a
+    symlink, but only to a qualified state directory (see
+    ``_qualify_state_dir``): the origin deployment points ``.run``
+    at its persistent data directory.  The returned path keeps the
+    link component; operations through it land in the qualified
+    target.
     """
     raw = Path(run_dir_arg)
     candidate = raw if raw.is_absolute() else root / raw
-    if candidate.is_symlink():
-        raise StateBackupError(f"refusing symlinked RUN_DIR: {run_dir_arg}")
-    resolved = candidate.resolve()
-    if resolved.parent != root or not (
-        resolved.name == ".run" or resolved.name.startswith(".run-")
+    candidate = Path(os.path.normpath(candidate))
+    if candidate.parent != root or not (
+        candidate.name == ".run" or candidate.name.startswith(".run-")
     ):
         raise StateBackupError(
             f"refusing RUN_DIR {run_dir_arg!r}: must be a direct .run child of the project root"
         )
-    return resolved
+    return _qualify_state_dir(candidate)
 
 
 def _pid_is_live(pid_file: Path) -> bool:
@@ -304,9 +368,12 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
     _assert_stopped(root, run_dir)
     state_dir = root / ".run"
     created_state_dir = not os.path.lexists(state_dir)
-    if state_dir.is_symlink():
-        raise StateBackupError("refusing symlinked .run state directory")
-    state_dir.mkdir(mode=0o700, exist_ok=True)
+    if created_state_dir:
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+    # A symlinked .run (origin layout) is qualified, not refused:
+    # link and target owned by us, target a real directory and not
+    # group/other writable.
+    _qualify_state_dir(state_dir)
     # Permanent lock file at the project root: unlinking it on release
     # would let a third operation create a new inode and acquire the
     # lease while the first still runs, and clean-runtime-state deletes
@@ -374,14 +441,22 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
 
 
 def _check_ancestors_not_symlinks(root: Path, relative: str) -> Path:
-    """Resolve ``root/relative`` refusing symlinked ancestor components."""
+    """Resolve ``root/relative`` refusing symlinked ancestor components.
+
+    The one exception is the ``.run`` component itself: the origin
+    deployment symlinks it to a qualified persistent directory, so
+    state paths below it are legitimate when the link qualifies.
+    Every deeper component must still be a real directory.
+    """
     current = root
     parts = PurePosixPath(relative).parts
     for part in parts[:-1]:
         current = current / part
         if current.is_symlink():
-            raise StateBackupError(f"refusing symlinked path component: {relative}")
-        if current.exists() and not current.is_dir():
+            if current != root / ".run":
+                raise StateBackupError(f"refusing symlinked path component: {relative}")
+            _qualify_state_dir(current)
+        elif current.exists() and not current.is_dir():
             raise StateBackupError(f"path component is not a directory: {relative}")
     return root.joinpath(*parts)
 
@@ -486,7 +561,20 @@ def clean_runtime_state(root_arg: str, confirm: str, run_dir_arg: str = ".run") 
                 "clean-runtime-state: deleting .run contents: "
                 + ", ".join(sorted(child.name for child in state_dir.iterdir()))
             )
-        _remove_path(state_dir)
+        if state_dir.is_symlink():
+            # Symlinked .run is deployment layout, not state: empty
+            # the qualified target (re-qualified immediately before
+            # the delete) and keep the link and directory, so the
+            # next start finds its state directory in place.  Only
+            # unlinking the link would leave every secret and
+            # journal behind while claiming deletion.  Children are
+            # removed one by one; a symlinked child is unlinked,
+            # never followed (_remove_path checks the link first).
+            _qualify_state_dir(state_dir)
+            for child in list(state_dir.iterdir()):
+                _remove_path(child)
+        else:
+            _remove_path(state_dir)
     print(
         "clean-runtime-state: .run deleted (sessions, preferences/settings, "
         "approvals, task-run/effect journals); config, memory and sandbox preserved"
@@ -537,7 +625,14 @@ def _collect_tree(
     base = _check_ancestors_not_symlinks(root, relative)
     if not os.path.lexists(base):
         return
-    if base.is_symlink() or not base.is_dir():
+    if base.is_symlink():
+        # Only the .run root may sit behind a symlink, and only a
+        # qualified one (origin layout); every entry below it is
+        # still refused if symlinked, in visit() below.
+        if relative != ".run":
+            raise StateBackupError(f"state path is not a directory: {relative}")
+        _qualify_state_dir(base)
+    elif not base.is_dir():
         raise StateBackupError(f"state path is not a directory: {relative}")
 
     def visit(directory: Path, rel: str, *, top: bool) -> None:
@@ -1198,7 +1293,11 @@ def _assert_restore_empty(root: Path) -> None:
         raise StateBackupError(f"restore target is not empty ({path}); refusing to merge state")
 
     run_dir = root / ".run"
-    if run_dir.is_dir() and not run_dir.is_symlink():
+    if os.path.lexists(run_dir):
+        # A symlinked .run is inspected through the qualified link:
+        # skipping it would let restore merge into a non-empty
+        # persistent directory while claiming an empty target.
+        _qualify_state_dir(run_dir)
         for child in run_dir.iterdir():
             if child.name != STATE_LOCK_NAME:
                 refuse(f".run/{child.name}")
@@ -1281,7 +1380,17 @@ def _restore_locked(root: Path, archive_arg: str, run_dir: Path) -> None:
                         f"refusing to overwrite existing state file: {entry.path}"
                     )
                 if entry.kind == "dir" and os.path.lexists(dest):
-                    if dest.is_symlink() or not dest.is_dir():
+                    if dest.is_symlink():
+                        # The .run entry may already exist as the
+                        # deployment symlink to a qualified empty
+                        # state directory; any other symlinked
+                        # destination is refused.
+                        if entry.path != ".run":
+                            raise StateBackupError(
+                                f"restore directory destination is not a directory: {entry.path}"
+                            )
+                        _qualify_state_dir(dest)
+                    elif not dest.is_dir():
                         raise StateBackupError(
                             f"restore directory destination is not a directory: {entry.path}"
                         )
@@ -1363,8 +1472,38 @@ def _restore_locked(root: Path, archive_arg: str, run_dir: Path) -> None:
                     missing.mkdir(mode=0o700)
                     created_dirs.append(missing)
                 staged = staging.joinpath(*PurePosixPath(entry.path).parts)
-                os.link(staged, dest)
-                created_files.append(dest)
+                try:
+                    os.link(staged, dest)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    # The qualified .run target can live on another
+                    # filesystem than the staging tree (persistent
+                    # state outside the checkout), where link(2)
+                    # cannot publish.  Copy with O_EXCL instead:
+                    # still refuses to overwrite, and the staged
+                    # bytes were hash-verified before publish.
+                    source_fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        dest_fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        # O_EXCL proved this inode is ours: register
+                        # it for rollback before copying, so a failed
+                        # copy cannot leave a partial file behind.
+                        created_files.append(dest)
+                        try:
+                            while chunk := os.read(source_fd, 1024 * 1024):
+                                view = memoryview(chunk)
+                                while view:
+                                    written = os.write(dest_fd, view)
+                                    view = view[written:]
+                            os.fchmod(dest_fd, entry.mode)
+                            os.fsync(dest_fd)
+                        finally:
+                            os.close(dest_fd)
+                    finally:
+                        os.close(source_fd)
+                if dest not in created_files:
+                    created_files.append(dest)
                 if entry.path == ".run/task_runs.db":
                     # Hold the restored inode lease until publish ends
                     # so a starting server cannot become a second writer.
@@ -1448,6 +1587,12 @@ def restore_rollback(root_arg: str, confirm: str, run_dir_arg: str = ".run") -> 
                 ) from exc
         for path in sorted(paths, key=lambda value: len(PurePosixPath(value).parts), reverse=True):
             dest = _check_ancestors_not_symlinks(root, path)
+            if path == ".run" and dest.is_symlink():
+                # Deployment layout, not a restore artifact: the
+                # published files below it were removed above, the
+                # qualified link and its directory stay.
+                _qualify_state_dir(dest)
+                continue
             if dest.is_symlink() or dest.is_file():
                 dest.unlink()
             elif dest.is_dir() and not any(dest.iterdir()):
