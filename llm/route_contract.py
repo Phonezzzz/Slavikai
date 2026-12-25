@@ -47,6 +47,8 @@ fallback. Переход разрешён только когда запрос �
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -66,6 +68,8 @@ ReasoningEffort = Literal["instant", "low", "medium", "high"]
 REASONING_EFFORTS: tuple[ReasoningEffort, ...] = ("instant", "low", "medium", "high")
 
 ROUTE_CONTRACT_VERSION = 1
+
+logger = logging.getLogger("SlavikAI.RouteContract")
 
 
 # --- Опции сессии -----------------------------------------------------------
@@ -206,7 +210,15 @@ class EffectiveRouteOptions:
     requested_effort: ReasoningEffort | None
     effective_effort: ReasoningEffort | None
     requested_thinking: bool
+    # Состояние сериализации запрошенного thinking, не capability:
+    # prompt_injected только когда инъекция реально произойдёт
+    # (requested True); при requested False инъекции нет — not_sent.
+    # DeepSeek сериализует и disabled, поэтому там sent при False.
     effective_thinking: OptionState
+    # Включён ли thinking фактически по нашему запросу; None —
+    # контракт не утверждает (опция не доходит до провайдера либо
+    # capability неизвестна, провайдерский default не выдумывается).
+    effective_thinking_enabled: bool | None
     requested_summary: bool | None
     effective_summary: bool | None
     discrepancies: tuple[OptionDiscrepancy, ...]
@@ -238,7 +250,21 @@ def effective_route_options(
             discrepancies.append("effort_requested_but_not_sent")
 
     requested_thinking = effective_config.thinking_enabled
-    effective_thinking = capabilities.thinking
+    if capabilities.thinking == "prompt_injected":
+        # Инъекция THINKING_PROMPT происходит только при enabled
+        # (llm/*_brain.py _inject_system); при False её нет.
+        effective_thinking: OptionState = "prompt_injected" if requested_thinking else "not_sent"
+        effective_thinking_enabled: bool | None = requested_thinking
+    elif capabilities.thinking == "sent":
+        # Brain сериализует и enabled, и disabled (DeepSeek).
+        effective_thinking = "sent"
+        effective_thinking_enabled = requested_thinking
+    else:
+        # not_sent/unknown: опция провайдеру не доходит либо
+        # capability неизвестна — фактический thinking провайдера
+        # контрактом не утверждается.
+        effective_thinking = capabilities.thinking
+        effective_thinking_enabled = None
     if requested_thinking and capabilities.thinking == "not_sent":
         discrepancies.append("thinking_requested_but_not_sent")
     elif requested_thinking and capabilities.thinking == "unknown":
@@ -269,6 +295,7 @@ def effective_route_options(
         effective_effort=effective_effort,
         requested_thinking=requested_thinking,
         effective_thinking=effective_thinking,
+        effective_thinking_enabled=effective_thinking_enabled,
         requested_summary=requested_summary,
         effective_summary=effective_summary,
         discrepancies=unique,
@@ -321,10 +348,59 @@ class TypedProviderError:
     outcome_unknown: bool
     status_code: int | None = None
     retry_after_seconds: float | None = None
+    # Внутреннее доказательство классификации/observability.
+    # В UI не сериализуется: машинный код провайдера — не
+    # пользовательский текст и не контракт интерфейса.
     provider_error_code: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.code not in (
+            "quota_exhausted",
+            "rate_limited",
+            "auth_failed",
+            "context_too_long",
+            "provider_unavailable",
+            "outcome_unknown",
+            "provider_error",
+        ):
+            raise ValueError("typed error code is invalid")
+        if not isinstance(self.provider, str) or not self.provider:
+            raise ValueError("typed error provider is invalid")
+        if not isinstance(self.retryable, bool) or not isinstance(self.outcome_unknown, bool):
+            raise ValueError("typed error flags must be boolean")
+        if self.dispatch_state not in ("not_sent", "responded", "unknown_sent"):
+            raise ValueError("typed error dispatch_state is invalid")
+        if self.status_code is not None and (
+            not isinstance(self.status_code, int)
+            or isinstance(self.status_code, bool)
+            or not 100 <= self.status_code <= 599
+        ):
+            raise ValueError("typed error status_code is invalid")
+        if self.retry_after_seconds is not None and (
+            not isinstance(self.retry_after_seconds, (int, float))
+            or isinstance(self.retry_after_seconds, bool)
+            or not math.isfinite(self.retry_after_seconds)
+            or self.retry_after_seconds < 0
+        ):
+            raise ValueError("typed error retry_after_seconds is invalid")
+        if self.provider_error_code is not None and (
+            sanitize_provider_error_code(self.provider_error_code) != self.provider_error_code
+        ):
+            raise ValueError("typed error provider_error_code is invalid")
+        # Несогласованные флаги не должны открывать повтор/fallback:
+        # неизвестный исход — всегда outcome_unknown и не retryable.
+        if self.outcome_unknown and (self.code != "outcome_unknown" or self.retryable):
+            raise ValueError("outcome_unknown error must be coded outcome_unknown, not retryable")
+        if self.code == "outcome_unknown" and not self.outcome_unknown:
+            raise ValueError("outcome_unknown code requires outcome_unknown flag")
+        if self.dispatch_state == "unknown_sent" and not self.outcome_unknown:
+            raise ValueError("unknown_sent requires outcome_unknown")
+
     def to_ui_dict(self) -> dict[str, object]:
-        """Сериализация для UI: unknown-поля отсутствуют, не ноль."""
+        """Сериализация для UI: unknown-поля отсутствуют, не ноль.
+
+        ``provider_error_code`` сюда не входит намеренно (см. поле).
+        """
         data: dict[str, object] = {
             "code": self.code,
             "provider": self.provider,
@@ -336,8 +412,6 @@ class TypedProviderError:
             data["status_code"] = self.status_code
         if self.retry_after_seconds is not None:
             data["retry_after_seconds"] = self.retry_after_seconds
-        if self.provider_error_code is not None:
-            data["provider_error_code"] = self.provider_error_code
         return data
 
 
@@ -350,16 +424,29 @@ def _typed_from_status(
     retry_after_seconds: float | None,
     provider_error_code: str | None,
 ) -> TypedProviderError:
+    # Retry-After от провайдера: inf/nan/отрицательное — не число
+    # для UI/JSON, а честный unknown.
+    if retry_after_seconds is not None and (
+        not isinstance(retry_after_seconds, (int, float))
+        or isinstance(retry_after_seconds, bool)
+        or not math.isfinite(retry_after_seconds)
+        or retry_after_seconds < 0
+    ):
+        retry_after_seconds = None
     code: TypedErrorCode
     if outcome_unknown:
         # Неизвестный исход важнее причины: повтор и fallback запрещены,
         # даже если статус похож на 5xx-недоступность.
         code = "outcome_unknown"
         retryable = False
-    elif provider_error_code in _QUOTA_PROVIDER_CODES:
+    elif provider_error_code in _QUOTA_PROVIDER_CODES and status_code in (403, 429):
+        # Код квоты доказывает quota только при согласованном
+        # статусе; при 401 это auth-отказ, а не исчерпанная квота.
         code = "quota_exhausted"
         retryable = False
-    elif provider_error_code in _CONTEXT_PROVIDER_CODES or status_code == 413:
+    elif (
+        provider_error_code in _CONTEXT_PROVIDER_CODES and status_code in (400, 413, 422)
+    ) or status_code == 413:
         code = "context_too_long"
         retryable = False
     elif status_code in (401, 403):
@@ -462,8 +549,25 @@ _CHATGPT_PLAN_CODES: dict[str, tuple[TypedErrorCode, bool, DispatchState, bool]]
 _CHATGPT_PLAN_ADMISSION: dict[int, tuple[TypedErrorCode, bool]] = {
     401: ("auth_failed", False),
     403: ("auth_failed", False),
+    425: ("rate_limited", True),
     429: ("rate_limited", True),
 }
+
+# Документированные 503, где код провайдера сам доказывает, что
+# генерация не выполнена; остальные известные коды при 408/5xx
+# такого доказательства не дают (статус мог прийти уже после
+# обработки), поэтому уходят в fail-closed outcome_unknown.
+_PLAN_DOCUMENTED_UNAVAILABLE_CODES = frozenset(
+    {
+        "chatgpt_plan_upstream_unavailable",
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+        # Локальные отказы до dispatch: статус 503 синтетический,
+        # dispatch_state в таблице — not_sent.
+        "chatgpt_plan_storage",
+        "chatgpt_plan_transport",
+    }
+)
 
 
 def _classify_chatgpt_plan_error(exc: ChatGPTPlanError) -> TypedProviderError:
@@ -471,6 +575,24 @@ def _classify_chatgpt_plan_error(exc: ChatGPTPlanError) -> TypedProviderError:
     known = _CHATGPT_PLAN_CODES.get(exc.code)
     if known is not None:
         code, retryable, dispatch_state, outcome_unknown = known
+        if (
+            not outcome_unknown
+            and status is not None
+            and (status == 408 or 500 <= status <= 599)
+            and exc.code not in _PLAN_DOCUMENTED_UNAVAILABLE_CODES
+        ):
+            # Известный код не валидирует сам себя при 5xx: brain
+            # сохраняет фактический статус провайдера, и при 5xx
+            # генерация могла выполниться (K-13). Fail-closed.
+            return TypedProviderError(
+                code="outcome_unknown",
+                provider="chatgpt-plan",
+                retryable=False,
+                dispatch_state="unknown_sent",
+                outcome_unknown=True,
+                status_code=status,
+                provider_error_code=sanitize_provider_error_code(exc.code),
+            )
         return TypedProviderError(
             code=code,
             provider="chatgpt-plan",
@@ -478,9 +600,7 @@ def _classify_chatgpt_plan_error(exc: ChatGPTPlanError) -> TypedProviderError:
             dispatch_state=dispatch_state,
             outcome_unknown=outcome_unknown,
             status_code=status,
-            provider_error_code=sanitize_provider_error_code(exc.code)
-            if code in ("quota_exhausted", "auth_failed")
-            else None,
+            provider_error_code=sanitize_provider_error_code(exc.code),
         )
     if exc.code == "chatgpt_plan_admission" and status in _CHATGPT_PLAN_ADMISSION:
         code, retryable = _CHATGPT_PLAN_ADMISSION[status]
@@ -646,6 +766,11 @@ class FallbackPolicy:
     routes: tuple[ModelConfig, ...] = ()
 
     def __post_init__(self) -> None:
+        if isinstance(self.routes, (str, bytes)) or not isinstance(self.routes, Iterable):
+            raise ValueError("fallback routes must be an iterable of ModelConfig")
+        # Нормализация в tuple: список из конфига/вызывающего не
+        # должен мутировать политику после валидации.
+        object.__setattr__(self, "routes", tuple(self.routes))
         seen: set[tuple[str, str]] = set()
         for route in self.routes:
             if not isinstance(route, ModelConfig):
@@ -678,17 +803,83 @@ def decide_fallback(
     подтверждённый отказ (``responded``) или ``not_sent``, и никогда
     при ``unknown_sent``/``outcome_unknown``. Текущий и уже
     опробованные маршруты пропускаются — циклов нет.
+
+    ``attempted`` — состояние одного run: вызывающий накапливает
+    все опробованные в этом run маршруты (provider, model) и не
+    сбрасывает его внутри run; новый run начинает с пустого.
+    Граница run этим и задаётся: stateless решение не отличает
+    сброс внутри run от нового run, поэтому накопление — контракт
+    вызывающего, а здесь валидируются форма, дубли и исчерпание
+    (попыток больше, чем маршрутов политики + текущий, — None).
+
+    Малформленные входы — ValueError, а не молчаливое решение:
+    fallback по несогласованным данным маскировал бы баг вызывающего.
     """
+    if not isinstance(policy, FallbackPolicy):
+        raise ValueError("policy must be FallbackPolicy")
+    if not isinstance(current, ModelConfig):
+        raise ValueError("current must be ModelConfig")
+    if not isinstance(error, TypedProviderError):
+        raise ValueError("error must be TypedProviderError")
+    if isinstance(attempted, (str, bytes)) or not isinstance(attempted, Iterable):
+        raise ValueError("attempted must be an iterable of (provider, model) pairs")
+    attempted_pairs: list[tuple[str, str]] = []
+    for entry in attempted:
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != 2
+            or not all(isinstance(part, str) and part for part in entry)
+        ):
+            raise ValueError("attempted entries must be (provider, model) string pairs")
+        attempted_pairs.append(entry)
+    if len(set(attempted_pairs)) != len(attempted_pairs):
+        raise ValueError("attempted must not repeat routes within a run")
+    # Ошибка другого провайдера не решает fallback текущего маршрута.
+    # chatgpt-plan в TypedProviderError нормализован без суффикса
+    # аккаунта, current несёт полный provider id.
+    error_provider = error.provider
+    if error_provider != "unknown" and error_provider != current.provider:
+        plan_match = error_provider == "chatgpt-plan" and is_chatgpt_plan_provider(current.provider)
+        if not plan_match:
+            raise ValueError("error provider does not match current route")
+    # Перевалидация политики: frozen dataclass можно обойти через
+    # object.__setattr__, plan-ban и дубли не должны зависеть от
+    # способа конструирования.
+    FallbackPolicy(routes=policy.routes)
     if not policy.enabled:
         return None
     if error.outcome_unknown or error.dispatch_state == "unknown_sent":
         return None
     if error.code not in _FALLBACK_ELIGIBLE_CODES:
         return None
-    tried = {(current.provider, current.model), *attempted}
+    if error.status_code is not None and (
+        error.status_code == 408 or 500 <= error.status_code <= 599
+    ):
+        # Флаги не перебивают статус: при 408/5xx генерация могла
+        # выполниться. Исключение — документированные plan 503,
+        # где код провайдера доказывает непринятие запроса.
+        if error.provider_error_code not in _PLAN_DOCUMENTED_UNAVAILABLE_CODES:
+            return None
+    if len(attempted_pairs) > len(policy.routes):
+        # Run исчерпал границу: попыток больше, чем маршрутов
+        # политики (текущий вне списка даёт +1 слот в attempted).
+        return None
+    tried = {(current.provider, current.model), *attempted_pairs}
     for route in policy.routes:
         if is_chatgpt_plan_provider(route.provider):
             continue
         if (route.provider, route.model) not in tried:
+            if error.code == "auth_failed":
+                # Auth-fallback не должен молча маскировать сломанные
+                # credentials текущего маршрута: переход наблюдаем.
+                logger.warning(
+                    "fallback_after_auth_failed from=%s/%s to=%s/%s status=%s provider_code=%s",
+                    current.provider,
+                    current.model,
+                    route.provider,
+                    route.model,
+                    error.status_code,
+                    error.provider_error_code,
+                )
             return route
     return None

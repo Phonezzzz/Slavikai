@@ -321,19 +321,26 @@ def test_fallback_on_confirmed_refusal_in_list_order() -> None:
     error = classify_provider_error(_provider_error(provider_error_code="insufficient_quota"))
     chosen = decide_fallback(_policy(), current=_config(), error=error)
     assert chosen is not None and (chosen.provider, chosen.model) == ("openrouter", "m2")
-    # Уже опробованные пропускаются, циклов нет.
+    # Уже опробованные пропускаются, циклов нет. Ошибка на каждом
+    # шаге принадлежит текущему маршруту run.
+    error2 = classify_provider_error(
+        _provider_error(provider="openrouter", provider_error_code="insufficient_quota")
+    )
     chosen2 = decide_fallback(
         _policy(),
         current=_config("openrouter", "m2"),
-        error=error,
+        error=error2,
         attempted={("deepseek", "m1")},
     )
     assert chosen2 is not None and chosen2.provider == "xai"
+    error3 = classify_provider_error(
+        _provider_error(provider="xai", provider_error_code="insufficient_quota")
+    )
     assert (
         decide_fallback(
             _policy(),
             current=_config("xai", "m3"),
-            error=error,
+            error=error3,
             attempted={("deepseek", "m1"), ("openrouter", "m2")},
         )
         is None
@@ -482,7 +489,8 @@ def test_chatgpt_plan_post_dispatch_is_outcome_unknown(code: str) -> None:
     assert typed.dispatch_state == "unknown_sent"
     assert typed.retryable is False
     # И fallback по такой ошибке запрещён.
-    assert decide_fallback(_policy(), current=_config(), error=typed) is None
+    plan_current = _config("chatgpt-plan-" + "a" * 32, "gpt")
+    assert decide_fallback(_policy(), current=plan_current, error=typed) is None
 
 
 def test_chatgpt_plan_upstream_5xx_and_unknown_code_outcome_unknown() -> None:
@@ -558,7 +566,8 @@ def test_bare_admission_503_is_outcome_unknown_no_fallback() -> None:
     assert typed.dispatch_state == "unknown_sent"
     assert typed.retryable is False
     assert typed.status_code == 503
-    assert decide_fallback(_policy(), current=_config(), error=typed) is None
+    plan_current = _config("chatgpt-plan-" + "a" * 32, "gpt")
+    assert decide_fallback(_policy(), current=plan_current, error=typed) is None
     # Позитивный контроль: документированные 503
     # subscription_sharing_*_unavailable остаются provider_unavailable/
     # responded — провайдер явно не принял запрос, fallback допустим.
@@ -570,7 +579,7 @@ def test_bare_admission_503_is_outcome_unknown_no_fallback() -> None:
         assert documented.code == "provider_unavailable", code
         assert documented.outcome_unknown is False, code
         assert documented.dispatch_state == "responded", code
-        assert decide_fallback(_policy(), current=_config(), error=documented) is not None
+        assert decide_fallback(_policy(), current=plan_current, error=documented) is not None
 
 
 def test_chatgpt_plan_transport_is_not_sent() -> None:
@@ -588,3 +597,218 @@ def test_fallback_policy_rejects_chatgpt_plan_route() -> None:
         FallbackPolicy(
             routes=(_config("openrouter", "m2"), _config("chatgpt-plan-" + "e" * 32, "gpt"))
         )
+
+
+# --- P2 fix-forward review Muse 1 (#678) ------------------------------------
+
+
+def test_effective_thinking_reflects_request_not_only_capability() -> None:
+    # P2: effective_thinking был копией capability: при выключенном
+    # thinking UI показывал prompt_injected, хотя инъекции нет.
+    off = effective_route_options(_config("openrouter", thinking_enabled=False))
+    assert off.requested_thinking is False
+    assert off.effective_thinking == "not_sent"
+    assert off.effective_thinking_enabled is False
+    on = effective_route_options(_config("openrouter", thinking_enabled=True))
+    assert on.effective_thinking == "prompt_injected"
+    assert on.effective_thinking_enabled is True
+    # DeepSeek сериализует disabled явно: sent, но thinking выключен.
+    deepseek_off = effective_route_options(_config("deepseek", thinking_enabled=False))
+    assert deepseek_off.effective_thinking == "sent"
+    assert deepseek_off.effective_thinking_enabled is False
+    # Plan опцию не получает: включённость провайдерского thinking
+    # контрактом не утверждается (unknown, не False).
+    plan_on = effective_route_options(_config("chatgpt-plan-" + "f" * 32, thinking_enabled=True))
+    assert plan_on.effective_thinking == "not_sent"
+    assert plan_on.effective_thinking_enabled is None
+    unknown_on = effective_route_options(_config("mystery", thinking_enabled=True))
+    assert unknown_on.effective_thinking_enabled is None
+
+
+def test_provider_error_code_not_serialized_to_ui() -> None:
+    # P2: машинный код провайдера — внутреннее доказательство для
+    # классификации/observability, в UI dict он не едет (#679 UI его
+    # и так не парсит).
+    typed = classify_provider_error(_provider_error(provider_error_code="insufficient_quota"))
+    assert typed.provider_error_code == "insufficient_quota"
+    assert "provider_error_code" not in typed.to_ui_dict()
+
+
+def test_retry_after_non_finite_is_unknown() -> None:
+    # P2: Retry-After: inf/nan не должен доезжать до UI/JSON.
+    for raw in ("inf", "-inf", "nan", "1e999"):
+        response = _FakeResponse(429, b"{}", {"Retry-After": raw})
+        with pytest.raises(ProviderRequestError) as caught:
+            request_with_retry(lambda r=response: r, provider="deepseek")  # type: ignore[arg-type,return-value]
+        assert caught.value.retry_after_seconds is None, raw
+        typed = classify_provider_error(caught.value)
+        assert typed.retry_after_seconds is None, raw
+        assert "retry_after_seconds" not in typed.to_ui_dict(), raw
+    # И ручная конструкция с inf санитизируется классификацией.
+    typed = classify_provider_error(_provider_error(retry_after_seconds=float("inf")))
+    assert typed.retry_after_seconds is None
+
+
+def test_chatgpt_plan_admission_425_is_rate_limited() -> None:
+    # Наблюдение: комментарий обещал admission 425/429, таблица 425
+    # не содержала — bare 425 уходил в outcome_unknown.
+    typed = classify_provider_error(ChatGPTPlanError("chatgpt_plan_admission", "x", status=425))
+    assert typed.code == "rate_limited"
+    assert typed.retryable is True
+    assert typed.dispatch_state == "responded"
+    assert typed.outcome_unknown is False
+
+
+def test_known_plan_code_with_5xx_status_is_outcome_unknown() -> None:
+    # Наблюдение: ветка известных кодов не валидировала статус —
+    # документированный код при 5xx доказывал responded/fallback,
+    # хотя генерация могла выполниться.
+    for code in (
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_invalid_user",
+        "chatgpt_plan_quota",
+    ):
+        typed = classify_provider_error(ChatGPTPlanError(code, "x", status=502))
+        assert typed.code == "outcome_unknown", code
+        assert typed.outcome_unknown is True, code
+        plan_current = _config("chatgpt-plan-" + "a" * 32, "gpt")
+        assert decide_fallback(_policy(), current=plan_current, error=typed) is None, code
+    # Документированные 503 unavailable остаются responded.
+    documented = classify_provider_error(
+        ChatGPTPlanError("subscription_sharing_usage_unavailable", "x", status=503)
+    )
+    assert documented.code == "provider_unavailable"
+    assert documented.outcome_unknown is False
+
+
+def test_provider_code_status_mismatch_does_not_prove_quota() -> None:
+    # Код квоты при auth-статусе квоту не доказывает.
+    typed = classify_provider_error(
+        _provider_error(status_code=401, provider_error_code="insufficient_quota")
+    )
+    assert typed.code == "auth_failed"
+    typed_ctx = classify_provider_error(
+        _provider_error(status_code=401, provider_error_code="context_length_exceeded")
+    )
+    assert typed_ctx.code == "auth_failed"
+
+
+def test_decide_fallback_validates_inputs() -> None:
+    error = classify_provider_error(_provider_error())
+    with pytest.raises(ValueError):
+        decide_fallback("nope", current=_config(), error=error)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        decide_fallback(_policy(), current="nope", error=error)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        decide_fallback(_policy(), current=_config(), error="nope")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        decide_fallback(
+            _policy(),
+            current=_config(),
+            error=error,
+            attempted="deepseek",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        decide_fallback(
+            _policy(),
+            current=_config(),
+            error=error,
+            attempted={("deepseek",), ("deepseek", "m1", "extra")},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        decide_fallback(
+            _policy(),
+            current=_config(),
+            error=error,
+            attempted=[("deepseek", "m1"), ("deepseek", "m1")],
+        )
+
+
+def test_decide_fallback_rejects_error_from_other_provider() -> None:
+    error = classify_provider_error(_provider_error(provider="xai"))
+    with pytest.raises(ValueError):
+        decide_fallback(_policy(), current=_config("deepseek", "m1"), error=error)
+
+
+def test_decide_fallback_5xx_flags_cannot_force_fallback() -> None:
+    # Несогласованная ручная ошибка: eligible код + responded при 503
+    # без документированного кода — fail-closed, не fallback.
+    from llm.route_contract import TypedProviderError
+
+    lying = TypedProviderError(
+        code="provider_unavailable",
+        provider="deepseek",
+        retryable=True,
+        dispatch_state="responded",
+        outcome_unknown=False,
+        status_code=503,
+    )
+    assert decide_fallback(_policy(), current=_config(), error=lying) is None
+
+
+def test_typed_provider_error_rejects_inconsistent_construction() -> None:
+    from llm.route_contract import TypedProviderError
+
+    with pytest.raises(ValueError):
+        TypedProviderError(
+            code="quota_exhausted",
+            provider="deepseek",
+            retryable=True,
+            dispatch_state="unknown_sent",
+            outcome_unknown=False,
+        )
+    with pytest.raises(ValueError):
+        TypedProviderError(
+            code="outcome_unknown",
+            provider="deepseek",
+            retryable=False,
+            dispatch_state="responded",
+            outcome_unknown=False,
+        )
+    with pytest.raises(ValueError):
+        TypedProviderError(
+            code="rate_limited",
+            provider="deepseek",
+            retryable=True,
+            dispatch_state="responded",
+            outcome_unknown=False,
+            retry_after_seconds=float("inf"),
+        )
+
+
+def test_auth_failed_fallback_is_observable(caplog: pytest.LogCaptureFixture) -> None:
+    # P2: auth_failed eligible, но переход не должен молча маскировать
+    # сломанные credentials — решение логируется.
+    import logging
+
+    auth = classify_provider_error(_provider_error(status_code=401))
+    with caplog.at_level(logging.WARNING, logger="SlavikAI.RouteContract"):
+        chosen = decide_fallback(_policy(), current=_config(), error=auth)
+    assert chosen is not None
+    assert any("auth_failed" in record.getMessage() for record in caplog.records)
+
+
+def test_fallback_run_boundary_exhaustion_no_cycles() -> None:
+    # P2: attempted — состояние одного run; исчерпание списка и
+    # границы run даёт None, а не цикл по маршрутам.
+    error = classify_provider_error(_provider_error(provider="xai"))
+    assert (
+        decide_fallback(
+            _policy(),
+            current=_config("xai", "m3"),
+            error=error,
+            attempted={("deepseek", "m1"), ("openrouter", "m2")},
+        )
+        is None
+    )
+    error = classify_provider_error(_provider_error())
+    # Попыток больше, чем маршрутов в политике + текущий: run исчерпан.
+    assert (
+        decide_fallback(
+            _policy(),
+            current=_config(),
+            error=error,
+            attempted={("a", "1"), ("b", "2"), ("c", "3")},
+        )
+        is None
+    )

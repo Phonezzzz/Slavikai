@@ -23,6 +23,7 @@ Read timeout, обрыв после отправки, неклассифицир
 from __future__ import annotations
 
 import logging
+import math
 import random
 import re
 import time
@@ -346,16 +347,20 @@ def _retry_after_seconds(
         return None
     normalized = raw.strip()
     try:
-        return max(0.0, float(normalized))
+        seconds = float(normalized)
     except ValueError:
         pass
+    else:
+        # inf/nan от провайдера — не задержка и не число для UI/JSON.
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     try:
         parsed = parsedate_to_datetime(normalized)
     except (TypeError, ValueError, OverflowError):
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return max(0.0, (parsed - now()).total_seconds())
+    seconds = (parsed - now()).total_seconds()
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 def visible_provider_error(exc: Exception) -> tuple[str, str, ProviderErrorKind]:
