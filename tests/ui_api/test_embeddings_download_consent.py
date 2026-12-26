@@ -38,7 +38,8 @@ def test_shared_embedding_download_requires_owner_and_explicit_confirm(monkeypat
             ),
         )
         manager = EmbeddingDownloadManager(
-            package_available=lambda: True, package_importable=lambda: True,
+            package_available=lambda: True,
+            package_importable=lambda: True,
             model_cached=lambda _: False,
             download_model=downloads.append,
         )
@@ -92,6 +93,7 @@ def test_cached_activation_error_returns_runtime_snapshot(monkeypatch):
     monkeypatch.setattr(
         "server.http.handlers.embeddings._load_embeddings_settings", UIEmbeddingsSettings
     )
+
     async def run():
         def fail(_model):
             raise RuntimeError("cached files invalid")
@@ -102,7 +104,8 @@ def test_cached_activation_error_returns_runtime_snapshot(monkeypatch):
             auth_config=HttpAuthConfig(api_token=None, allow_unauth_local=True),
         )
         app["embedding_download_manager"] = EmbeddingDownloadManager(
-            package_available=lambda: True, package_importable=lambda: True,
+            package_available=lambda: True,
+            package_importable=lambda: True,
             model_cached=lambda _: True,
             load_cached_model=fail,
         )
@@ -170,7 +173,8 @@ def test_status_distinguishes_activation_and_allows_explicit_retry(monkeypatch, 
             VectorIndex._model_cache[model] = object()
 
         manager = EmbeddingDownloadManager(
-            package_available=lambda: True, package_importable=lambda: True,
+            package_available=lambda: True,
+            package_importable=lambda: True,
             model_cached=lambda _: cached,
             download_model=load,
             load_cached_model=load,
