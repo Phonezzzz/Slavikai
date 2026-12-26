@@ -12,6 +12,13 @@ from aiohttp.web_protocol import RequestPayloadError
 from config.memory_config import MemoryConfig
 from config.ui_embeddings_settings import UIEmbeddingsSettings
 from core.approval_policy import ApprovalRequired
+from llm.speech_upstream import (
+    SpeechUpstreamCode,
+    SpeechUpstreamError,
+    classify_speech_response,
+    content_type_from_headers,
+    validate_speech_endpoint,
+)
 from server import http_api as api
 from server.agent_provider import AgentApplyFailure, AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
@@ -39,7 +46,7 @@ from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
 )
-from server.http.common.outbound_response import read_bounded_json
+from server.http.common.outbound_response import read_bounded_body, read_bounded_json
 from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
@@ -307,9 +314,19 @@ def _log_agent_apply_failures(
         )
 
 
-def _openai_error_message(response: object) -> str | None:
+def _openai_error_message(body: bytes | object) -> str | None:
+    # Accepts the already-read bounded body (STT handler classifies
+    # it first) or a streaming response read here under the error
+    # ceiling; either way an oversize/unparseable body yields None.
     try:
-        payload = read_bounded_json(response, max_bytes=STT_ERROR_MAX_BYTES)
+        if isinstance(body, (bytes, bytearray)):
+            import json
+
+            if len(body) > STT_ERROR_MAX_BYTES:
+                return None
+            payload = json.loads(bytes(body).decode("utf-8"))
+        else:
+            payload = read_bounded_json(body, max_bytes=STT_ERROR_MAX_BYTES)
     except Exception:  # noqa: BLE001
         return None
     if not isinstance(payload, dict):
@@ -326,6 +343,17 @@ def _openai_error_message(response: object) -> str | None:
 
 def _tts_error_response(message: str) -> web.Response:
     normalized = message.strip() or "OpenAI TTS request failed."
+    # Typed speech contract failures keep their stable code instead
+    # of collapsing into tts_failed: the UI/operator diagnosis is
+    # the code (HTML login page, invalid endpoint, HTTP error).
+    speech_code, separator, _ = normalized.partition(":")
+    if separator and speech_code.startswith(("speech_upstream_", "speech_endpoint_")):
+        return error_response(
+            status=502,
+            message=normalized,
+            error_type="upstream_error",
+            code=speech_code,
+        )
     lowered = normalized.lower()
     status = 502
     error_type = "upstream_error"
@@ -1306,6 +1334,15 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code=UNSUPPORTED_MEDIA_TYPE_CODE,
         )
+    try:
+        stt_endpoint = validate_speech_endpoint(api.OPENAI_STT_ENDPOINT, kind="stt")
+    except SpeechUpstreamError as exc:
+        return error_response(
+            status=502,
+            message=str(exc),
+            error_type="configuration_error",
+            code=exc.code.value,
+        )
     api_key = api._resolve_provider_api_key(
         "openai", access=_key_access_for_request(request), purpose="stt"
     )
@@ -1426,7 +1463,7 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
     try:
         requests_module = api._requests_module()
         response = requests_module.post(
-            api.OPENAI_STT_ENDPOINT,
+            stt_endpoint,
             headers={"Authorization": f"Bearer {api_key}"},
             data={
                 "model": "whisper-1",
@@ -1445,24 +1482,57 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
             code="upstream_error",
         )
 
-    if response.status_code >= 400:
-        upstream_message = _openai_error_message(response)
-        if response.status_code in {400, 415, 422}:
+    # Read the bounded raw body and classify it before parsing:
+    # HTML from a login page/proxy, a non-JSON body and a non-2xx
+    # status are typed speech_upstream_* errors with status and
+    # content-type, never a bare "unexpected response" (and the UI
+    # never has to guess from invalid JSON).
+    try:
+        upstream_body = read_bounded_body(response, max_bytes=STT_RESPONSE_MAX_BYTES)
+    except Exception:  # noqa: BLE001
+        return error_response(
+            status=502,
+            message="STT-провайдер вернул неожиданный ответ.",
+            error_type="upstream_error",
+            code="upstream_error",
+        )
+    response_headers = getattr(response, "headers", None)
+    speech_error = classify_speech_response(
+        kind="stt",
+        endpoint=stt_endpoint,
+        status=response.status_code,
+        content_type=content_type_from_headers(
+            dict(response_headers) if response_headers else None
+        ),
+        body=upstream_body,
+    )
+    if speech_error is not None:
+        if speech_error.code is SpeechUpstreamCode.HTTP_ERROR and response.status_code in {
+            400,
+            415,
+            422,
+        }:
             return error_response(
                 status=400,
-                message=upstream_message or "Неподдерживаемый формат аудио.",
+                message=_openai_error_message(upstream_body) or "Неподдерживаемый формат аудио.",
                 error_type="invalid_request_error",
                 code="unsupported_audio_format",
             )
         return error_response(
             status=502,
-            message=upstream_message or "STT-провайдер вернул ошибку.",
+            message=str(speech_error),
             error_type="upstream_error",
-            code="upstream_error",
+            code=speech_error.code.value,
+            details={
+                "status": response.status_code,
+                "content_type": speech_error.content_type,
+            },
         )
 
     try:
-        payload = read_bounded_json(response, max_bytes=STT_RESPONSE_MAX_BYTES)
+        import json
+
+        payload = json.loads(upstream_body.decode("utf-8"))
     except Exception:  # noqa: BLE001
         payload = None
     if not isinstance(payload, dict):

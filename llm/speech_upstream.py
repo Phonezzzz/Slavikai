@@ -11,15 +11,19 @@ provider. Worse, the TTS path expects audio bytes: an HTML page with
 HTTP 200 must fail closed, never be saved as a fabricated ``.mp3``.
 
 This is the Intelligence-owned contract: endpoint validation plus
-response classification with a bounded, secret-free excerpt. Callers
-(tools/http_client, the settings handler) map
-:class:`SpeechUpstreamError` onto their own result/error shapes; the
-``code`` is stable for UI/tests, the message is operator-facing.
+response classification with a bounded, secret-free excerpt. The live
+callers (``tools/stt_tool.py``, ``tools/tts_tool.py`` and the settings
+STT handler) resolve the endpoint through it before any request and
+classify the raw body/status/content-type before parsing or saving
+audio; they map :class:`SpeechUpstreamError` onto their own
+result/error shapes. The ``code`` is stable for UI/tests, the message
+is operator-facing.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -47,6 +51,7 @@ class SpeechUpstreamCode(StrEnum):
     ERROR_PAYLOAD = "speech_upstream_error_payload"
     UNEXPECTED_CONTENT_TYPE = "speech_upstream_unexpected_content_type"
     EMPTY_RESPONSE = "speech_upstream_empty_response"
+    HTTP_ERROR = "speech_upstream_http_error"
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,16 @@ def _looks_like_html(content_type: str | None, body: bytes | str) -> bool:
     text = head.decode("utf-8", errors="ignore") if isinstance(head, bytes) else head
     lowered = text.lstrip("\ufeff \t\r\n").lower()
     return lowered.startswith("<!doctype html") or lowered.startswith("<html")
+
+
+def content_type_from_headers(headers: Mapping[str, str] | None) -> str | None:
+    """Case-insensitive Content-Type lookup for caller header dicts."""
+    if not headers:
+        return None
+    for name, value in headers.items():
+        if name.lower() == "content-type" and isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def validate_speech_endpoint(endpoint: str, *, kind: SpeechKind) -> str:
@@ -173,6 +188,27 @@ def classify_speech_response(
     redacted = redact_url_secrets(endpoint)
     media = content_type.split(";", 1)[0].strip().lower() if content_type else None
     empty = not (body.strip() if isinstance(body, (bytes, str)) else body)
+    # Status is part of the diagnosis: an otherwise well-shaped body
+    # (JSON error object, audio content-type) on a non-2xx status is
+    # an upstream failure, never a usable transcript/audio. Shape
+    # errors below keep their more specific codes; this helper only
+    # decides the cases shape alone would have waved through.
+    http_failed = status is not None and not 200 <= status < 300
+
+    def _http_error() -> SpeechUpstreamError:
+        return SpeechUpstreamError(
+            code=SpeechUpstreamCode.HTTP_ERROR,
+            kind=kind,
+            endpoint=redacted,
+            detail="провайдер вернул HTTP-ошибку на "
+            + ("STT" if kind == "stt" else "TTS")
+            + "-запрос; тело не используется как "
+            + ("транскрипт" if kind == "stt" else "аудио"),
+            status=status,
+            content_type=media,
+            excerpt=_excerpt(body) or None,
+        )
+
     if _looks_like_html(content_type, body):
         return SpeechUpstreamError(
             code=SpeechUpstreamCode.HTML_RESPONSE,
@@ -188,6 +224,8 @@ def classify_speech_response(
             excerpt=_excerpt(body),
         )
     if empty:
+        if http_failed:
+            return _http_error()
         return SpeechUpstreamError(
             code=SpeechUpstreamCode.EMPTY_RESPONSE,
             kind=kind,
@@ -222,10 +260,26 @@ def classify_speech_response(
                 content_type=media,
                 excerpt=_excerpt(body),
             )
+        if "error" in parsed and parsed.get("error"):
+            if http_failed:
+                return _http_error()
+            return SpeechUpstreamError(
+                code=SpeechUpstreamCode.ERROR_PAYLOAD,
+                kind=kind,
+                endpoint=redacted,
+                detail="провайдер вернул JSON-ошибку вместо транскрипта на STT-запрос",
+                status=status,
+                content_type=media,
+                excerpt=_excerpt(body),
+            )
+        if http_failed:
+            return _http_error()
         return None
     # TTS: audio bytes expected. A JSON body on HTTP 200 is a provider
     # error payload, not audio; other non-audio types fail closed too.
     if media is not None and (media == "application/json" or media.endswith("+json")):
+        if http_failed:
+            return _http_error()
         return SpeechUpstreamError(
             code=SpeechUpstreamCode.ERROR_PAYLOAD,
             kind=kind,
@@ -249,4 +303,6 @@ def classify_speech_response(
             content_type=media,
             excerpt=_excerpt(body),
         )
+    if http_failed:
+        return _http_error()
     return None

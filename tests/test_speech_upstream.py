@@ -181,3 +181,42 @@ def test_config_with_wrong_base_url_fails_closed_typed() -> None:
     with pytest.raises(SpeechUpstreamError) as caught:
         SttConfig(endpoint="https://slavikai.example.com").resolve_endpoint()
     assert caught.value.code is SpeechUpstreamCode.ENDPOINT_INVALID
+
+
+def test_stt_http_error_status_with_json_error_payload_is_typed() -> None:
+    error = classify_speech_response(
+        kind="stt",
+        endpoint=STT_ENDPOINT,
+        status=401,
+        content_type="application/json",
+        body=b'{"error": {"message": "invalid api key"}}',
+    )
+    assert error is not None
+    assert error.code.value == "speech_upstream_http_error"
+    assert error.status == 401
+    assert "invalid api key" in str(error)
+
+
+def test_stt_error_payload_on_200_is_not_usable_transcript() -> None:
+    error = classify_speech_response(
+        kind="stt",
+        endpoint=STT_ENDPOINT,
+        status=200,
+        content_type="application/json",
+        body=b'{"error": {"message": "model overloaded"}}',
+    )
+    assert error is not None
+    assert error.code is SpeechUpstreamCode.ERROR_PAYLOAD
+
+
+def test_tts_http_error_status_with_audio_content_type_is_typed() -> None:
+    error = classify_speech_response(
+        kind="tts",
+        endpoint=TTS_ENDPOINT,
+        status=500,
+        content_type="audio/mpeg",
+        body=b"not really audio",
+    )
+    assert error is not None
+    assert error.code.value == "speech_upstream_http_error"
+    assert error.status == 500

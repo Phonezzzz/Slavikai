@@ -30,12 +30,12 @@ def close_response_quietly(response: object) -> None:
             pass
 
 
-def read_bounded_json(response: object, *, max_bytes: int) -> object:
-    """Parse a JSON body read under a hard byte ceiling.
+def read_bounded_body(response: object, *, max_bytes: int) -> bytes:
+    """Read a raw body under a hard byte ceiling; always closes.
 
-    Raises :class:`OutboundResponseTooLarge` (a ``ValueError``, like a
-    malformed JSON body) as soon as the ceiling is exceeded, without
-    reading or parsing the rest. The response is always closed.
+    Callers that must classify the body before parsing it (speech
+    upstream HTML vs JSON) read bytes through here so the ceiling
+    and close semantics stay identical to the JSON path.
     """
     iter_content = getattr(response, "iter_content", None)
     if not callable(iter_content):
@@ -53,4 +53,14 @@ def read_bounded_json(response: object, *, max_bytes: int) -> object:
             chunks.append(bytes(chunk))
     finally:
         close_response_quietly(response)
-    return json.loads(b"".join(chunks).decode("utf-8"))
+    return b"".join(chunks)
+
+
+def read_bounded_json(response: object, *, max_bytes: int) -> object:
+    """Parse a JSON body read under a hard byte ceiling.
+
+    Raises :class:`OutboundResponseTooLarge` (a ``ValueError``, like a
+    malformed JSON body) as soon as the ceiling is exceeded, without
+    reading or parsing the rest. The response is always closed.
+    """
+    return json.loads(read_bounded_body(response, max_bytes=max_bytes).decode("utf-8"))

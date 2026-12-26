@@ -721,6 +721,44 @@ def test_ui_stt_transcribe_handles_unsupported_format(monkeypatch, tmp_path) -> 
     asyncio.run(run())
 
 
+def test_ui_stt_transcribe_html_upstream_is_typed_speech_error(monkeypatch, tmp_path) -> None:
+    ui_settings_path = tmp_path / "ui_settings.json"
+    ui_settings_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-test-key")
+    monkeypatch.setattr("server.http_api.UI_SETTINGS_PATH", ui_settings_path)
+    monkeypatch.setattr(
+        "server.http_api.requests.post",
+        lambda *args, **kwargs: FakeSttResponse(
+            200,
+            body=b"<!DOCTYPE html><html><body>Sign in</body></html>",
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        ),
+    )
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            data = FormData()
+            data.add_field(
+                "audio",
+                b"fake-audio",
+                filename="recording.webm",
+                content_type="audio/webm",
+            )
+            response = await client.post("/ui/api/stt/transcribe", data=data)
+            assert response.status == 502
+            payload = await response.json()
+            error = payload.get("error")
+            assert isinstance(error, dict)
+            assert error.get("code") == "speech_upstream_html_response"
+            assert "status=200" in str(error.get("message"))
+            assert "content-type=text/html" in str(error.get("message"))
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_ui_tts_speak_success(monkeypatch, tmp_path) -> None:
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)

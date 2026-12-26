@@ -38,6 +38,11 @@ class HttpResult:
     error: str | None = None
     headers: dict[str, str] | None = None
     meta: dict[str, JSONValue] | None = None
+    # Raw body exactly as read (bounded by HttpConfig), kept on HTTP
+    # errors and JSON decode failures too: callers that diagnose the
+    # upstream (speech HTML login page vs JSON) need the body, status
+    # and content-type together, not a bare parse/HTTP error string.
+    raw_body: bytes | str | None = None
 
 
 class HttpClient:
@@ -66,7 +71,6 @@ class HttpClient:
                 **kwargs,
             )
             status = response.status_code
-            response.raise_for_status()
         except requests.Timeout:
             logger.error("HTTP %s timeout for %s", method, _redact_url(url))
             return HttpResult(ok=False, data=None, status_code=None, error="timeout")
@@ -74,7 +78,20 @@ class HttpClient:
             redacted_url = _redact_url(url)
             redacted_error = _redact_text(str(exc))
             logger.error("HTTP %s error for %s: %s", method, redacted_url, redacted_error)
-            return HttpResult(ok=False, data=None, status_code=None, error=redacted_error)
+            # A transport failure may still carry the response that
+            # was received (redirect loop, chunked decode): keep its
+            # status/headers instead of reporting status=None, which
+            # callers read as "retryable, unknown".
+            failed_response = getattr(exc, "response", None)
+            failed_status = getattr(failed_response, "status_code", None)
+            failed_headers = getattr(failed_response, "headers", None)
+            return HttpResult(
+                ok=False,
+                data=None,
+                status_code=failed_status if isinstance(failed_status, int) else None,
+                error=redacted_error,
+                headers=dict(failed_headers) if failed_headers else None,
+            )
         except Exception as exc:  # noqa: BLE001
             redacted_url = _redact_url(url)
             redacted_error = _redact_text(str(exc))
@@ -86,8 +103,32 @@ class HttpClient:
             )
             return HttpResult(ok=False, data=None, status_code=None, error=redacted_error)
 
-        body_raw, truncated = self._read_limited(response, as_bytes=as_bytes)
+        # No raise_for_status(): it discarded the body and (via the
+        # RequestException handler) the status itself, so an HTML
+        # login page on 401/403 reached callers as a bare error
+        # string with status_code=None. Read the bounded body first,
+        # then report the HTTP failure with body/status/headers.
+        try:
+            body_raw, truncated = self._read_limited(response, as_bytes=as_bytes)
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - closing must not mask the outcome
+                    pass
         meta: dict[str, JSONValue] = {"truncated": truncated, "status_code": status}
+        if status >= 400:
+            logger.error("HTTP %s status %s for %s", method, status, _redact_url(url))
+            return HttpResult(
+                ok=False,
+                data=None,
+                status_code=status,
+                error=f"http_error: status={status}",
+                headers=dict(response.headers),
+                meta=meta,
+                raw_body=body_raw,
+            )
 
         if expect_json:
             if as_bytes and isinstance(body_raw, bytes):
@@ -140,6 +181,7 @@ class HttpClient:
                     error=f"json_decode_error: {exc}",
                     headers=dict(response.headers),
                     meta=meta,
+                    raw_body=body_str,
                 )
             return HttpResult(
                 ok=True,
@@ -147,6 +189,7 @@ class HttpClient:
                 status_code=status,
                 headers=dict(response.headers),
                 meta=meta,
+                raw_body=body_str,
             )
 
         return HttpResult(
@@ -155,6 +198,7 @@ class HttpClient:
             status_code=status,
             headers=dict(response.headers),
             meta=meta,
+            raw_body=body_raw,
         )
 
     def _read_limited(
