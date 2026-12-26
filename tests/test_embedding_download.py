@@ -37,7 +37,7 @@ def test_embedding_download_reaches_ready_state() -> None:
             snapshot = await manager.status("all-MiniLM-L6-v2")
             if snapshot.state == "ready":
                 break
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
         assert snapshot.state == "ready"
         assert downloaded == ["all-MiniLM-L6-v2"]
 
@@ -102,7 +102,7 @@ def test_missing_package_installs_then_downloads_and_reaches_ready() -> None:
             snapshot = await manager.status("all-MiniLM-L6-v2")
             if snapshot.state == "ready":
                 break
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
         assert snapshot.state == "ready"
         assert snapshot.phase == "ready"
         assert events == ["install", "download:all-MiniLM-L6-v2"]
@@ -129,7 +129,7 @@ def test_package_install_failure_is_typed_error_not_ready() -> None:
             snapshot = await manager.status("all-MiniLM-L6-v2")
             if snapshot.state == "error":
                 break
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
         assert snapshot.state == "error"
         assert snapshot.error_code == "embeddings_package_install_failed"
 
@@ -154,7 +154,7 @@ def test_broken_package_reinstalls_instead_of_download_only() -> None:
             snapshot = await manager.status("all-MiniLM-L6-v2")
             if snapshot.state == "ready":
                 break
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
         assert snapshot.state == "ready"
         assert events == ["install", "load:all-MiniLM-L6-v2"]
 
