@@ -178,12 +178,15 @@ def test_install_package_uses_isolated_pinned_argv_and_minimal_env(monkeypatch) 
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.setattr(module, "_package_available", lambda: True)
+    monkeypatch.setattr(module, "_package_importable", lambda: True)
     monkeypatch.setenv("PIP_INDEX_URL", "https://evil.example/simple")
     monkeypatch.setenv("OPENAI_API_KEY", "secret")
     _install_package()
     argv = captured["argv"]
     assert "--isolated" in argv
     assert "--only-binary=:all:" in argv
+    assert "--force-reinstall" in argv
+    assert "https://pypi.org/simple" in argv
     assert any(str(part).endswith("requirements-embeddings.txt") for part in argv)
     env = captured["env"]
     assert "PIP_INDEX_URL" not in env

@@ -137,11 +137,12 @@ def _package_importable() -> bool:
     """
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", "import sentence_transformers"],
+            [sys.executable, "-I", "-c", "import sentence_transformers"],
             capture_output=True,
             text=True,
             timeout=180,
             check=False,
+            env={key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ},
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -199,6 +200,9 @@ def _install_package() -> None:
                 "--no-input",
                 "--disable-pip-version-check",
                 "--only-binary=:all:",
+                "--force-reinstall",
+                "--index-url",
+                "https://pypi.org/simple",
                 "-r",
                 str(requirements),
                 "-c",
@@ -227,7 +231,7 @@ def _install_package() -> None:
             f"pip install failed ({completed.returncode}): {tail}",
         )
     importlib.invalidate_caches()
-    if not _package_available():
+    if not _package_available() or not _package_importable():
         raise EmbeddingSetupError(
             "embeddings_package_install_failed",
             "sentence-transformers is still unavailable after install.",
