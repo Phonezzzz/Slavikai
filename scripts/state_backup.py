@@ -98,6 +98,8 @@ EPHEMERAL_RUN_DIRS = frozenset({"ci-artifacts"})
 SQLITE_SIDECAR_SUFFIXES = (".db-wal", ".db-shm", ".db-journal")
 
 # Local config that is state, not code and not a credential store.
+# Legacy in-tree locations only: current state lives under .run/
+# (config/state_paths.py) and is collected with the .run tree.
 # api_keys.json / web_search_api_key.txt are excluded as secrets;
 # shell_config.json is tracked in git and restored by checkout.
 LOCAL_CONFIG_FILES = (
@@ -105,6 +107,10 @@ LOCAL_CONFIG_FILES = (
     "config/memory.json",
     "config/tools.json",
 )
+# Credential stores inside .run: never backed up, re-enter after
+# restore. Without this exclusion moving keys into persistent state
+# would silently start shipping them in backup archives.
+SECRET_RUN_FILES = frozenset({"api_keys.json", "web_search_api_key.txt", ".env"})
 MEMORY_DB_NAMES = frozenset(
     {
         "memory.db",
@@ -121,9 +127,10 @@ STATE_LOCK_NAME = ".state-operation.lock"
 RESTORE_MARKER_NAME = ".restore-in-progress"
 TRACKED_SANDBOX_FILES = frozenset({"sandbox/shell_config.json", "sandbox/audio/test.wav"})
 EXCLUDED_FROM_BACKUP = (
-    ".env (secret; re-enter after restore)",
-    "config/api_keys.json (secret; re-enter after restore)",
-    "config/web_search_api_key.txt (secret; re-enter after restore)",
+    ".env and .run/.env (secret; re-enter after restore)",
+    ".run/api_keys.json and legacy config/api_keys.json (secret; re-enter after restore)",
+    ".run/web_search_api_key.txt and legacy config/web_search_api_key.txt "
+    "(secret; re-enter after restore)",
     "logs/ (diagnostics, not state)",
     "browser profile/lease and ChatGPT-plan state outside the checkout "
     "(credentials; re-authenticate after restore)",
@@ -780,12 +787,15 @@ def _collect_entries(root: Path) -> list[Entry]:
         ".run",
         entries,
         private=True,
-        exclude_top_files=EPHEMERAL_RUN_FILES | {STATE_LOCK_NAME},
+        exclude_top_files=EPHEMERAL_RUN_FILES | SECRET_RUN_FILES | {STATE_LOCK_NAME},
         exclude_top_dirs=EPHEMERAL_RUN_DIRS,
         sqlite_dbs=True,
     )
     if ".run/ui_settings.json" in entries:
         entries[".run/ui_settings.json"].sanitize = "ui_settings"
+    if ".run/model_config.json" in entries:
+        # Same embedded-api_key sanitization as the legacy location.
+        entries[".run/model_config.json"].sanitize = "model_config"
     for relative in LOCAL_CONFIG_FILES:
         path = _check_ancestors_not_symlinks(root, relative)
         if not os.path.lexists(path):

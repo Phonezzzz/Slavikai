@@ -164,6 +164,7 @@ const russian: Readonly<Record<string, string>> = {
   "0 models": "Моделей: 0",
   "probe failed": "проверка не удалась",
   "key valid": "ключ действителен",
+  "key missing — previous check is stale": "нет ключа — прошлая проверка устарела",
   "key invalid": "ключ недействителен",
   "Catalog source:": "Источник списка:",
   "Runtime:": "Ошибка при проверке:",

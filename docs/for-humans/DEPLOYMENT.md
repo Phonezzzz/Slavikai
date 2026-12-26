@@ -31,8 +31,12 @@ DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 `openai` в runtime используется только для STT-транскрипции (не как chat provider).
 
 После входа выбери `Settings → API Keys → Default chat model`, загрузи live-список
-DeepSeek models и сохрани выбранную модель. Конфиг `config/model_config.json` будет
-создан автоматически; новые сессии наследуют эту модель.
+DeepSeek models и сохрани выбранную модель. Конфиг `.run/model_config.json`
+(persistent state, переживает смену дерева деплоя) будет создан автоматически;
+новые сессии наследуют эту модель. API-ключи аналогично хранятся в
+`.run/api_keys.json`, а env-ключи можно держать в `.run/.env` — файлы внутри
+дерева кода (`config/api_keys.json`, `config/model_config.json`, `.env`)
+мигрируют в `.run/` один раз при первом чтении и дальше не используются.
 
 Дополнительные ключи/настройки:
 
@@ -257,8 +261,9 @@ memory-базы owner и principals, файлы `sandbox`/`sandbox-principals` �
 `skills/_candidates`. Архив содержит приватное состояние (сессии, memory,
 approvals) — храни его как credential, в зашифрованном/офлайн месте.
 
-В backup сознательно не входят секреты и credentials: `.env`,
-`config/api_keys.json`, `config/web_search_api_key.txt`, browser
+В backup сознательно не входят секреты и credentials: `.env`, `.run/.env`,
+`.run/api_keys.json`, `.run/web_search_api_key.txt` (и их legacy-копии в
+`config/`), browser
 profile/lease и ChatGPT-plan state вне checkout. Также не входят
 security-posture config (`config/http_server.json`,
 `config/shell_config.json`), derived `vectors.db` (перестраивается после

@@ -4,9 +4,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.private_json import write_private_json
+from config.state_paths import (
+    LEGACY_MEMORY_CONFIG_PATH,
+    MEMORY_CONFIG_PATH,
+    migrate_legacy_state_file,
+)
 from llm.strict_json import loads_strict, read_bounded_text_file
 
-DEFAULT_PATH = Path("config/memory.json")
+# Persistent state (.run/): memory settings are user state and must
+# survive a deploy into a fresh code tree.
+DEFAULT_PATH = MEMORY_CONFIG_PATH
+
+
+def _migrate_if_default(path: Path) -> None:
+    if path == DEFAULT_PATH:
+        migrate_legacy_state_file(DEFAULT_PATH, LEGACY_MEMORY_CONFIG_PATH)
+
+
 DEFAULT_INBOX_MAX_ITEMS = 200
 DEFAULT_INBOX_TTL_DAYS = 30
 DEFAULT_INBOX_WRITES_PER_MINUTE = 6
@@ -124,6 +138,7 @@ class MemoryConfig:
 
 
 def load_memory_config(path: Path = DEFAULT_PATH) -> MemoryConfig:
+    _migrate_if_default(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         return MemoryConfig()
@@ -140,6 +155,7 @@ def load_memory_config(path: Path = DEFAULT_PATH) -> MemoryConfig:
 
 
 def save_memory_config(config: MemoryConfig, path: Path = DEFAULT_PATH) -> None:
+    _migrate_if_default(path)
     write_private_json(path, config.to_dict())
 
 

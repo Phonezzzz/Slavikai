@@ -900,11 +900,23 @@ def _load_project_dotenv() -> None:
             reason_code="dotenv_unavailable",
         )
         return
-    project_root = Path(__file__).resolve().parents[2]
-    env_path = project_root / ".env"
-    loaded = _load_dotenv(env_path, override=False)
-    if loaded:
-        log_event(logger, logging.INFO, "server.env_loaded", "Loaded environment from .env")
+    # Persistent state .env first: a deploy unpacks a fresh code
+    # tree, so env keys kept only in <tree>/.env vanished with it.
+    # The legacy tree .env still loads as a fallback (override=False
+    # keeps real environment and state values winning).
+    from config.state_paths import LEGACY_DOTENV_PATH, STATE_DOTENV_PATH
+
+    loaded_from: list[str] = []
+    for label, env_path in (("state", STATE_DOTENV_PATH), ("tree", LEGACY_DOTENV_PATH)):
+        if _load_dotenv(env_path, override=False):
+            loaded_from.append(label)
+    if loaded_from:
+        log_event(
+            logger,
+            logging.INFO,
+            "server.env_loaded",
+            f"Loaded environment from .env ({', '.join(loaded_from)})",
+        )
     else:
         log_event(logger, logging.DEBUG, "server.env_missing", "No .env file loaded")
 

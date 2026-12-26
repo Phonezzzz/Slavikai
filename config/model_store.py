@@ -5,10 +5,21 @@ from pathlib import Path
 from typing import Any
 
 from config.private_json import write_private_json
+from config.state_paths import LEGACY_MODEL_CONFIG_PATH, migrate_legacy_state_file
+from config.state_paths import MODEL_CONFIG_PATH as _STATE_MODEL_CONFIG_PATH
 from llm.strict_json import loads_strict, read_bounded_text_file
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 
-MODEL_CONFIG_PATH = Path("config/model_config.json")
+# Persistent state (.run/), absolute: the old cwd-relative
+# "config/model_config.json" both vanished on deploy (fresh code
+# tree) and silently pointed elsewhere when cwd was not the root.
+MODEL_CONFIG_PATH = _STATE_MODEL_CONFIG_PATH
+
+
+def _migrate_if_default(path: Path) -> None:
+    if path == MODEL_CONFIG_PATH:
+        migrate_legacy_state_file(MODEL_CONFIG_PATH, LEGACY_MODEL_CONFIG_PATH)
+
 
 logger = logging.getLogger("SlavikAI.ModelConfig")
 
@@ -74,6 +85,7 @@ def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
 
 
 def load_model_configs(path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
+    _migrate_if_default(path)
     if not path.exists():
         return None
     try:
@@ -115,6 +127,7 @@ def load_fallback_route_configs(
     и chatgpt-plan маршруты отклоняются (plan доступен только owner
     session, как и main).
     """
+    _migrate_if_default(path)
     if not path.exists():
         return ()
     try:
@@ -158,6 +171,7 @@ def load_fallback_route_configs(
 
 
 def save_model_configs(main: ModelConfig | None, path: Path = MODEL_CONFIG_PATH) -> None:
+    _migrate_if_default(path)
     payload: dict[str, Any] = {}
     if main:
         if is_chatgpt_plan_provider(main.provider):

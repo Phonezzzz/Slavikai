@@ -60,6 +60,8 @@ type ProviderSettings = {
   api_key_source: ApiKeySource;
   endpoint: string;
   api_key_valid: boolean | null;
+  api_key_check_stale: boolean;
+  api_key_missing: boolean;
   last_check_error: string | null;
   last_checked_at: string | null;
 };
@@ -290,6 +292,8 @@ const DEFAULT_PROVIDER_SETTINGS: ProviderSettings[] = [
     api_key_source: 'missing',
     endpoint: 'https://api.x.ai/v1/models',
     api_key_valid: null,
+    api_key_check_stale: false,
+    api_key_missing: true,
     last_check_error: null,
     last_checked_at: null,
   },
@@ -301,6 +305,8 @@ const DEFAULT_PROVIDER_SETTINGS: ProviderSettings[] = [
     api_key_source: 'missing',
     endpoint: 'https://openrouter.ai/api/v1/models',
     api_key_valid: null,
+    api_key_check_stale: false,
+    api_key_missing: true,
     last_check_error: null,
     last_checked_at: null,
   },
@@ -312,6 +318,8 @@ const DEFAULT_PROVIDER_SETTINGS: ProviderSettings[] = [
     api_key_source: 'missing',
     endpoint: 'http://localhost:11434/v1/models',
     api_key_valid: null,
+    api_key_check_stale: false,
+    api_key_missing: true,
     last_check_error: null,
     last_checked_at: null,
   },
@@ -323,6 +331,8 @@ const DEFAULT_PROVIDER_SETTINGS: ProviderSettings[] = [
     api_key_source: 'missing',
     endpoint: 'https://api.openai.com/v1/audio/transcriptions',
     api_key_valid: null,
+    api_key_check_stale: false,
+    api_key_missing: true,
     last_check_error: null,
     last_checked_at: null,
   },
@@ -334,6 +344,8 @@ const DEFAULT_PROVIDER_SETTINGS: ProviderSettings[] = [
     api_key_source: 'missing',
     endpoint: 'https://api.deepseek.com/models',
     api_key_valid: null,
+    api_key_check_stale: false,
+    api_key_missing: true,
     last_check_error: null,
     last_checked_at: null,
   },
@@ -345,6 +357,8 @@ const DEFAULT_PROVIDER_SETTINGS: ProviderSettings[] = [
     api_key_source: 'missing',
     endpoint: 'https://api.inceptionlabs.ai/v1/models',
     api_key_valid: null,
+    api_key_check_stale: false,
+    api_key_missing: true,
     last_check_error: null,
     last_checked_at: null,
   },
@@ -576,6 +590,8 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
       const apiKeyStored = (item as { api_key_stored?: unknown }).api_key_stored;
       const sourceRaw = (item as { api_key_source?: unknown }).api_key_source;
       const apiKeyValid = (item as { api_key_valid?: unknown }).api_key_valid;
+      const apiKeyCheckStale = (item as { api_key_check_stale?: unknown }).api_key_check_stale;
+      const apiKeyMissing = (item as { api_key_missing?: unknown }).api_key_missing;
       const lastCheckError = (item as { last_check_error?: unknown }).last_check_error;
       const lastCheckedAt = (item as { last_checked_at?: unknown }).last_checked_at;
       providersMap.set(providerRaw, {
@@ -586,7 +602,18 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
         api_key_stored:
           typeof apiKeyStored === 'boolean' ? apiKeyStored : current?.api_key_stored || false,
         api_key_source: isApiKeySource(sourceRaw) ? sourceRaw : current?.api_key_source || 'missing',
-        api_key_valid: typeof apiKeyValid === 'boolean' ? apiKeyValid : current?.api_key_valid ?? null,
+        // An explicit null from the server (stale check, key now
+        // missing) must not resurrect the previous "valid" verdict.
+        api_key_valid:
+          typeof apiKeyValid === 'boolean'
+            ? apiKeyValid
+            : apiKeyCheckStale === true || apiKeyMissing === true
+              ? null
+              : current?.api_key_valid ?? null,
+        api_key_check_stale:
+          typeof apiKeyCheckStale === 'boolean' ? apiKeyCheckStale : current?.api_key_check_stale ?? false,
+        api_key_missing:
+          typeof apiKeyMissing === 'boolean' ? apiKeyMissing : current?.api_key_missing ?? false,
         last_check_error:
           typeof lastCheckError === 'string' ? lastCheckError : current?.last_check_error ?? null,
         last_checked_at:
@@ -892,8 +919,8 @@ function ProviderConnectionStatus({ provider, runtime, loading, error }: {
   return (
     <div className="mt-2 space-y-2 text-xs text-zinc-500">
       <div className="flex flex-wrap gap-2">
-        <StatusBadge tone={provider.api_key_valid === true ? 'success' : provider.api_key_valid === false ? 'error' : 'neutral'}>
-          {t(provider.api_key_valid === true ? 'key valid' : provider.api_key_valid === false ? 'key invalid' : 'unchecked')}
+        <StatusBadge tone={provider.api_key_check_stale ? 'error' : provider.api_key_valid === true ? 'success' : provider.api_key_valid === false ? 'error' : 'neutral'}>
+          {t(provider.api_key_check_stale ? 'key missing — previous check is stale' : provider.api_key_valid === true ? 'key valid' : provider.api_key_valid === false ? 'key invalid' : 'unchecked')}
         </StatusBadge>
         {isModelProvider(provider.provider) ? <StatusBadge tone={runtimeTone}>{t(runtimeLabel)}</StatusBadge> : null}
       </div>

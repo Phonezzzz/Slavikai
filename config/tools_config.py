@@ -4,6 +4,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from config.private_json import write_private_json
+from config.state_paths import (
+    LEGACY_TOOLS_CONFIG_PATH,
+    TOOLS_CONFIG_PATH,
+    migrate_legacy_state_file,
+)
 from llm.strict_json import loads_strict, read_bounded_text_file
 
 DEFAULT_TOOLS_STATE: dict[str, bool] = {
@@ -52,10 +57,18 @@ class ToolsConfig:
         )
 
 
-DEFAULT_PATH = Path("config/tools.json")
+# Persistent state (.run/): tool toggles (incl. safe_mode) are user
+# state and must survive a deploy into a fresh code tree.
+DEFAULT_PATH = TOOLS_CONFIG_PATH
+
+
+def _migrate_if_default(path: Path) -> None:
+    if path == DEFAULT_PATH:
+        migrate_legacy_state_file(DEFAULT_PATH, LEGACY_TOOLS_CONFIG_PATH)
 
 
 def load_tools_config(path: Path = DEFAULT_PATH) -> ToolsConfig:
+    _migrate_if_default(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         return ToolsConfig()
@@ -74,4 +87,5 @@ def load_tools_config(path: Path = DEFAULT_PATH) -> ToolsConfig:
 
 
 def save_tools_config(config: ToolsConfig, path: Path = DEFAULT_PATH) -> None:
+    _migrate_if_default(path)
     write_private_json(path, config.to_dict())

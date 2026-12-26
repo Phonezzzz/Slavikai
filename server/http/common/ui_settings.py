@@ -18,6 +18,13 @@ from config.api_keys import (
 )
 from config.model_store import load_model_configs, save_model_configs
 from config.private_json import write_private_json
+from config.state_paths import (
+    LEGACY_WEB_SEARCH_KEY_PATH,
+    WEB_SEARCH_KEY_PATH,
+    migrate_legacy_state_file,
+)
+from config.state_paths import MODEL_CONFIG_PATH as _STATE_MODEL_CONFIG_PATH
+from config.state_paths import UI_SETTINGS_PATH as _STATE_UI_SETTINGS_PATH
 from config.tools_config import (
     DEFAULT_TOOLS_STATE,
     ToolsConfig,
@@ -85,9 +92,9 @@ PROVIDER_API_KEY_ENV: Final[dict[str, str]] = {
 # delegation gate. The STT alias is purpose-scoped so a legacy STT key
 # never becomes a chat/catalog credential.
 STT_LEGACY_API_KEY_ENV: Final[str] = "STT_API_KEY"
-WEB_SEARCH_LEGACY_API_KEY_PATH: Final[Path] = (
-    Path(__file__).resolve().parents[3] / "config" / "web_search_api_key.txt"
-)
+# Persistent state (.run/); the in-tree config/ location is a
+# read-once migration source only (see config/state_paths.py).
+WEB_SEARCH_LEGACY_API_KEY_PATH: Final[Path] = WEB_SEARCH_KEY_PATH
 _MAX_LEGACY_API_KEY_BYTES: Final[int] = 64 * 1024
 XAI_MODELS_ENDPOINT: Final[str] = "https://api.x.ai/v1/models"
 OPENROUTER_MODELS_ENDPOINT: Final[str] = "https://openrouter.ai/api/v1/models"
@@ -123,11 +130,9 @@ class ProviderInstanceCapacityError(RuntimeError):
     """A new custom provider instance exceeds its budget."""
 
 
-UI_SETTINGS_PATH: Final[Path] = Path(__file__).resolve().parents[3] / ".run" / "ui_settings.json"
+UI_SETTINGS_PATH: Final[Path] = _STATE_UI_SETTINGS_PATH
 API_KEYS_PATH: Final[Path] = DEFAULT_API_KEYS_PATH
-MODEL_CONFIG_PATH: Final[Path] = (
-    Path(__file__).resolve().parents[3] / "config" / "model_config.json"
-)
+MODEL_CONFIG_PATH: Final[Path] = _STATE_MODEL_CONFIG_PATH
 DEFAULT_UI_TONE: Final[str] = "balanced"
 INDEX_ENABLED_ENV: Final[str] = "SLAVIK_INDEX_ENABLED"
 DEFAULT_LONG_PASTE_TO_FILE_ENABLED: Final[bool] = True
@@ -823,6 +828,7 @@ def _load_legacy_tool_api_key(provider: str, purpose: KeyPurpose) -> str | None:
         normalized = os.getenv(STT_LEGACY_API_KEY_ENV, "").strip()
         return normalized or None
     if provider in {"serper", "serpapi"}:
+        migrate_legacy_state_file(WEB_SEARCH_KEY_PATH, LEGACY_WEB_SEARCH_KEY_PATH)
         try:
             # Bounded like every other credential file read: a
             # substituted oversize key file must not materialize
@@ -985,33 +991,44 @@ def _provider_settings_payload(
     saved_api_keys = _load_provider_api_keys(api_keys_path=api_keys_path)
     runtime_checks = _load_provider_runtime_checks(ui_settings_path=ui_settings_path)
 
-    def _runtime_status(provider: str) -> dict[str, JSONValue]:
+    def _runtime_status(provider: str, source: str) -> dict[str, JSONValue]:
         item = runtime_checks.get(provider, {})
         valid_raw = item.get("api_key_valid")
         error_raw = item.get("last_check_error")
         checked_raw = item.get("last_checked_at")
+        # A runtime check describes a key that was present when it
+        # ran. If the key is now missing (e.g. it lived in a code
+        # tree a deploy replaced), the check is stale history, not a
+        # current "key valid": suppress the verdict and say so
+        # explicitly instead of showing valid + missing together.
+        stale = source == "missing" and (
+            isinstance(valid_raw, bool) or isinstance(checked_raw, str)
+        )
         return {
-            "api_key_valid": valid_raw if isinstance(valid_raw, bool) else None,
+            "api_key_valid": (
+                None if stale else valid_raw if isinstance(valid_raw, bool) else None
+            ),
+            "api_key_check_stale": stale,
+            "api_key_missing": source == "missing",
             "last_check_error": error_raw if isinstance(error_raw, str) else None,
             "last_checked_at": checked_raw if isinstance(checked_raw, str) else None,
         }
 
+    def _source(provider: str) -> str:
+        return _provider_api_key_source(
+            provider,
+            settings_api_keys=saved_api_keys,
+            api_keys_path=api_keys_path,
+        )
+
     def _key_status(provider: str) -> dict[str, JSONValue]:
         # Presence metadata for the owner/admin settings surface only;
         # the key itself is never materialized for a payload.
+        source = _source(provider)
         return {
-            "api_key_set": _provider_api_key_source(
-                provider,
-                settings_api_keys=saved_api_keys,
-                api_keys_path=api_keys_path,
-            )
-            != "missing",
+            "api_key_set": source != "missing",
             "api_key_stored": bool(saved_api_keys.get(provider, "").strip()),
-            "api_key_source": _provider_api_key_source(
-                provider,
-                settings_api_keys=saved_api_keys,
-                api_keys_path=api_keys_path,
-            ),
+            "api_key_source": source,
         }
 
     builtins: list[dict[str, JSONValue]] = [
@@ -1020,42 +1037,42 @@ def _provider_settings_payload(
             "api_key_env": "XAI_API_KEY",
             **_key_status("xai"),
             "endpoint": XAI_MODELS_ENDPOINT,
-            **_runtime_status("xai"),
+            **_runtime_status("xai", _source("xai")),
         },
         {
             "provider": "openrouter",
             "api_key_env": "OPENROUTER_API_KEY",
             **_key_status("openrouter"),
             "endpoint": OPENROUTER_MODELS_ENDPOINT,
-            **_runtime_status("openrouter"),
+            **_runtime_status("openrouter", _source("openrouter")),
         },
         {
             "provider": "local",
             "api_key_env": "LOCAL_LLM_API_KEY",
             **_key_status("local"),
             "endpoint": local_endpoint,
-            **_runtime_status("local"),
+            **_runtime_status("local", _source("local")),
         },
         {
             "provider": "inception",
             "api_key_env": "INCEPTION_API_KEY",
             **_key_status("inception"),
             "endpoint": _inception_models_endpoint(),
-            **_runtime_status("inception"),
+            **_runtime_status("inception", _source("inception")),
         },
         {
             "provider": "deepseek",
             "api_key_env": "DEEPSEEK_API_KEY",
             **_key_status("deepseek"),
             "endpoint": DEEPSEEK_MODELS_ENDPOINT,
-            **_runtime_status("deepseek"),
+            **_runtime_status("deepseek", _source("deepseek")),
         },
         {
             "provider": "openai",
             "api_key_env": "OPENAI_API_KEY",
             **_key_status("openai"),
             "endpoint": OPENAI_STT_ENDPOINT,
-            **_runtime_status("openai"),
+            **_runtime_status("openai", _source("openai")),
         },
     ]
     if include_custom_providers:
@@ -1070,7 +1087,7 @@ def _provider_settings_payload(
                     "api_key_env": "",
                     **_key_status(provider_id),
                     "endpoint": f"{instance['base_url']}/models",
-                    **_runtime_status(provider_id),
+                    **_runtime_status(provider_id, _source(provider_id)),
                 }
             )
     return builtins

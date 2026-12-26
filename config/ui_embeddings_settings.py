@@ -7,13 +7,12 @@ from typing import Final, Literal, cast
 
 from config.api_keys import DEFAULT_API_KEYS_PATH, load_api_keys
 from config.private_json import write_private_json
+from config.state_paths import UI_SETTINGS_PATH as _STATE_UI_SETTINGS_PATH
 from llm.strict_json import loads_strict, read_bounded_text_file
 
 EmbeddingsProvider = Literal["local", "openai"]
 
-DEFAULT_UI_SETTINGS_PATH: Final[Path] = (
-    Path(__file__).resolve().parent.parent / ".run" / "ui_settings.json"
-)
+DEFAULT_UI_SETTINGS_PATH: Final[Path] = _STATE_UI_SETTINGS_PATH
 DEFAULT_EMBEDDINGS_PROVIDER: Final[EmbeddingsProvider] = "local"
 DEFAULT_LOCAL_EMBEDDINGS_MODEL: Final[str] = "all-MiniLM-L6-v2"
 DEFAULT_OPENAI_EMBEDDINGS_MODEL: Final[str] = "text-embedding-3-small"
