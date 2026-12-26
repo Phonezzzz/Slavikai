@@ -73,7 +73,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -111,6 +111,24 @@ LOCAL_CONFIG_FILES = (
 # restore. Without this exclusion moving keys into persistent state
 # would silently start shipping them in backup archives.
 SECRET_RUN_FILES = frozenset({"api_keys.json", "web_search_api_key.txt", ".env"})
+
+
+def _is_secret_run_name(name: str) -> bool:
+    """Secret store, or its atomic-write temp, at any depth under ``.run``.
+
+    ``write_private_json`` / legacy migration write ``.{name}.<random>.tmp``
+    beside the target (for ``.env`` that is ``..env.<random>.tmp``); a
+    crash can leave that temp holding the full secret. Excluding only
+    the top level would ship a nested copy -- or a leftover temp -- in
+    the backup archive.
+    """
+    if name in SECRET_RUN_FILES:
+        return True
+    return name.endswith(".tmp") and any(
+        name.startswith(f".{secret}.") for secret in SECRET_RUN_FILES
+    )
+
+
 MEMORY_DB_NAMES = frozenset(
     {
         "memory.db",
@@ -131,6 +149,8 @@ EXCLUDED_FROM_BACKUP = (
     ".run/api_keys.json and legacy config/api_keys.json (secret; re-enter after restore)",
     ".run/web_search_api_key.txt and legacy config/web_search_api_key.txt "
     "(secret; re-enter after restore)",
+    "secret stores and their .<name>.<random>.tmp atomic-write temps at "
+    "any depth under .run/ (secret; re-enter after restore)",
     "logs/ (diagnostics, not state)",
     "browser profile/lease and ChatGPT-plan state outside the checkout "
     "(credentials; re-authenticate after restore)",
@@ -626,6 +646,7 @@ def _collect_tree(
     private: bool,
     exclude_top_files: frozenset[str] = frozenset(),
     exclude_top_dirs: frozenset[str] = frozenset(),
+    exclude_any_level: Callable[[str], bool] | None = None,
     sqlite_dbs: bool = False,
     only_markdown: bool = False,
 ) -> None:
@@ -651,6 +672,8 @@ def _collect_tree(
             if child_rel in TRACKED_SANDBOX_FILES:
                 continue
             if top and child.name in exclude_top_files:
+                continue
+            if exclude_any_level is not None and exclude_any_level(child.name):
                 continue
             if sqlite_dbs and _is_sqlite_sidecar(child.name):
                 continue
@@ -789,6 +812,7 @@ def _collect_entries(root: Path) -> list[Entry]:
         private=True,
         exclude_top_files=EPHEMERAL_RUN_FILES | SECRET_RUN_FILES | {STATE_LOCK_NAME},
         exclude_top_dirs=EPHEMERAL_RUN_DIRS,
+        exclude_any_level=_is_secret_run_name,
         sqlite_dbs=True,
     )
     if ".run/ui_settings.json" in entries:
@@ -1167,6 +1191,10 @@ def _validate_manifest_path(path: str) -> None:
         top = rest.split("/", 1)[0] if rest else ""
         if top in EPHEMERAL_RUN_FILES or top in EPHEMERAL_RUN_DIRS:
             raise StateBackupError(f"ephemeral path in backup manifest: {path}")
+        if path != ".run" and any(_is_secret_run_name(part) for part in PurePosixPath(rest).parts):
+            # Restore must not plant a secret store (or its temp) that
+            # backup would never have collected, at any depth.
+            raise StateBackupError(f"secret path in backup manifest: {path}")
         if _is_sqlite_sidecar(pure.name):
             raise StateBackupError(f"SQLite sidecar in backup manifest: {path}")
         return

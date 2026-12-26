@@ -889,6 +889,22 @@ def _load_project_dotenv() -> None:
     if _DOTENV_LOAD_ATTEMPTED:
         return
     _DOTENV_LOAD_ATTEMPTED = True
+    # One-time migration before loading: a tree-only .env must move
+    # into persistent state (.run/.env) or the next deploy, which
+    # unpacks a fresh code tree, loses it. Migration never overwrites
+    # an existing state .env and refuses a symlinked/non-regular
+    # legacy file; on failure the tree .env still loads below as a
+    # fallback for this boot.
+    from config.state_paths import (
+        LEGACY_DOTENV_PATH,
+        STATE_DOTENV_PATH,
+        migrate_legacy_state_file,
+    )
+
+    try:
+        migrate_legacy_state_file(STATE_DOTENV_PATH, LEGACY_DOTENV_PATH)
+    except OSError:
+        logger.warning("legacy .env migration into persistent state failed")
     if _load_dotenv is None:
         log_event(
             logger,
@@ -900,12 +916,10 @@ def _load_project_dotenv() -> None:
             reason_code="dotenv_unavailable",
         )
         return
-    # Persistent state .env first: a deploy unpacks a fresh code
-    # tree, so env keys kept only in <tree>/.env vanished with it.
-    # The legacy tree .env still loads as a fallback (override=False
+    # Persistent state .env first; a legacy tree .env that could
+    # not be migrated (state .env already present, or migration
+    # refused/failed) still loads as a fallback (override=False
     # keeps real environment and state values winning).
-    from config.state_paths import LEGACY_DOTENV_PATH, STATE_DOTENV_PATH
-
     loaded_from: list[str] = []
     for label, env_path in (("state", STATE_DOTENV_PATH), ("tree", LEGACY_DOTENV_PATH)):
         if _load_dotenv(env_path, override=False):

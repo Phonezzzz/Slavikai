@@ -191,10 +191,31 @@ def test_state_backup_excludes_secret_run_files(tmp_path: Path) -> None:
         json.dumps({"main": {"provider": "deepseek", "model": "m", "api_key": "sk-embedded"}}),
         encoding="utf-8",
     )
+    # Secret stores and their atomic-write temps (.{name}.<rand>.tmp,
+    # ..env.<rand>.tmp for .env) are excluded at any depth under .run,
+    # not only at the top: a nested copy or a crash-leftover temp
+    # holds the full secret.
+    nested = run_dir / "nested" / "deeper"
+    nested.mkdir(parents=True)
+    secret_names = [
+        "api_keys.json",
+        ".env",
+        "web_search_api_key.txt",
+        ".api_keys.json.abc123.tmp",
+        "..env.xyz789.tmp",
+        ".web_search_api_key.txt.qwerty.tmp",
+    ]
+    for name in secret_names:
+        (run_dir / name).write_text("sk-secret", encoding="utf-8")
+        (nested / name).write_text("sk-secret", encoding="utf-8")
+    (nested / "note.txt").write_text("keep me", encoding="utf-8")
     entries = {entry.path: entry for entry in module._collect_entries(tmp_path)}
-    assert ".run/api_keys.json" not in entries
-    assert ".run/.env" not in entries
-    assert ".run/web_search_api_key.txt" not in entries
+    for name in secret_names:
+        assert f".run/{name}" not in entries
+        assert f".run/nested/deeper/{name}" not in entries
+        with pytest.raises(module.StateBackupError, match="secret path"):
+            module._validate_manifest_path(f".run/nested/{name}")
+    assert ".run/nested/deeper/note.txt" in entries
     assert entries[".run/model_config.json"].sanitize == "model_config"
 
 
@@ -203,7 +224,85 @@ def test_missing_key_source_is_explicit(provider: str, tmp_path: Path, monkeypat
     from server.http.common import ui_settings
 
     monkeypatch.delenv(ui_settings.PROVIDER_API_KEY_ENV[provider], raising=False)
+    monkeypatch.delenv("STT_API_KEY", raising=False)
     assert (
         ui_settings._provider_api_key_source(provider, api_keys_path=tmp_path / "api_keys.json")
         == "missing"
     )
+
+
+def test_save_api_keys_preserves_legacy_only_providers(tmp_path: Path, monkeypatch) -> None:
+    # Save before any load: migration inside save carries legacy-only
+    # providers into state, and the authoritative write must merge
+    # over them instead of dropping providers the caller never saw.
+    from config import api_keys as api_keys_module
+
+    state_path = tmp_path / ".run" / "api_keys.json"
+    legacy_path = tmp_path / "config" / "api_keys.json"
+    legacy_path.parent.mkdir(parents=True)
+    legacy_path.write_text(
+        json.dumps({"deepseek": "sk-legacy-deepseek", "openai": "sk-legacy-openai"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api_keys_module, "DEFAULT_API_KEYS_PATH", state_path)
+    monkeypatch.setattr(api_keys_module, "LEGACY_API_KEYS_PATH", legacy_path)
+
+    save_api_keys({"openai": "sk-new-openai"})
+
+    assert load_api_keys() == {
+        "deepseek": "sk-legacy-deepseek",
+        "openai": "sk-new-openai",
+    }
+    assert not legacy_path.exists()
+
+    # A provider the caller names explicitly with a blank value is a
+    # deletion and is not resurrected from the legacy file.
+    legacy_path.write_text(json.dumps({"deepseek": "sk-legacy-again"}), encoding="utf-8")
+    save_api_keys({"deepseek": "", "openai": "sk-new-openai"})
+    assert load_api_keys() == {"openai": "sk-new-openai"}
+
+
+def test_project_dotenv_migrates_tree_env_into_state_before_loading(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Tree-only .env: one-time migration into .run/.env happens
+    # before loading, so the next deploy (fresh code tree) keeps it.
+    from server.http import app as app_module
+
+    state_env = tmp_path / ".run" / ".env"
+    tree_env = tmp_path / ".env"
+    tree_env.write_text("EXAMPLE_TOKEN=from-tree\n", encoding="utf-8")
+    os.chmod(tree_env, 0o644)
+    monkeypatch.setattr(state_paths, "STATE_DOTENV_PATH", state_env)
+    monkeypatch.setattr(state_paths, "LEGACY_DOTENV_PATH", tree_env)
+    monkeypatch.setattr(app_module, "_DOTENV_LOAD_ATTEMPTED", False)
+    loaded: list[tuple[Path, bool]] = []
+
+    def fake_load_dotenv(env_path: Path, *, override: bool) -> bool:
+        assert override is False
+        loaded.append((env_path, env_path.exists()))
+        return env_path.exists()
+
+    monkeypatch.setattr(app_module, "_load_dotenv", fake_load_dotenv)
+
+    app_module._load_project_dotenv()
+
+    assert not tree_env.exists()
+    assert state_env.read_text(encoding="utf-8") == "EXAMPLE_TOKEN=from-tree\n"
+    assert stat.S_IMODE(state_env.stat().st_mode) == 0o600
+    # State .env already existed when the loader ran, and loads first.
+    assert loaded[0] == (state_env, True)
+
+
+def test_openai_key_source_counts_legacy_stt_env(tmp_path: Path, monkeypatch) -> None:
+    from server.http.common import ui_settings
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("STT_API_KEY", "sk-stt-only")
+    keys_path = tmp_path / "api_keys.json"
+    assert ui_settings._provider_api_key_source("openai", api_keys_path=keys_path) == "env"
+    # Purpose-scoped: the STT key is not another provider's key.
+    assert ui_settings._provider_api_key_source("deepseek", api_keys_path=keys_path) == "missing"
+    monkeypatch.delenv("STT_API_KEY", raising=False)
+    assert ui_settings._provider_api_key_source("openai", api_keys_path=keys_path) == "missing"

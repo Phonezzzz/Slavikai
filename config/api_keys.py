@@ -21,8 +21,8 @@ class ApiKeyStoreError(RuntimeError):
 
 def migrate_legacy_api_keys(
     *,
-    state_path: Path = DEFAULT_API_KEYS_PATH,
-    legacy_path: Path = LEGACY_API_KEYS_PATH,
+    state_path: Path | None = None,
+    legacy_path: Path | None = None,
 ) -> bool:
     """Merge legacy in-tree keys into persistent state, once.
 
@@ -32,17 +32,38 @@ def migrate_legacy_api_keys(
     merge so deleting a key in state cannot resurrect it. A symlinked
     legacy file is refused. Values are never logged.
     """
+    migrated, _legacy_only = _migrate_legacy_api_keys(
+        state_path=DEFAULT_API_KEYS_PATH if state_path is None else state_path,
+        legacy_path=LEGACY_API_KEYS_PATH if legacy_path is None else legacy_path,
+    )
+    return migrated
+
+
+def _migrate_legacy_api_keys(
+    *,
+    state_path: Path,
+    legacy_path: Path,
+) -> tuple[bool, dict[str, str]]:
+    """As ``migrate_legacy_api_keys``, plus the legacy-only providers.
+
+    The second element is exactly the providers this migration
+    carried into state that were not already there -- the set a
+    caller that never loaded state could not have seen.
+    """
     try:
         legacy_stat = legacy_path.lstat()
     except FileNotFoundError:
-        return False
+        return False, {}
     if legacy_path.is_symlink() or not stat.S_ISREG(legacy_stat.st_mode):
         logger.warning("refusing to migrate non-regular legacy api_keys.json")
-        return False
+        return False, {}
     legacy_keys = _read_api_keys(legacy_path)
     if not legacy_keys:
-        return False
+        return False, {}
     state_keys = _read_api_keys(state_path) if state_path.exists() else {}
+    legacy_only = {
+        provider: key for provider, key in legacy_keys.items() if provider not in state_keys
+    }
     merged = {**legacy_keys, **state_keys}
     if merged != state_keys:
         _write_api_keys(merged, path=state_path)
@@ -54,13 +75,14 @@ def migrate_legacy_api_keys(
         "migrated legacy api_keys.json providers=%s into persistent state",
         sorted(legacy_keys),
     )
-    return True
+    return True, legacy_only
 
 
-def load_api_keys(*, path: Path = DEFAULT_API_KEYS_PATH) -> dict[str, str]:
-    if path == DEFAULT_API_KEYS_PATH:
+def load_api_keys(*, path: Path | None = None) -> dict[str, str]:
+    resolved = DEFAULT_API_KEYS_PATH if path is None else path
+    if resolved == DEFAULT_API_KEYS_PATH:
         migrate_legacy_api_keys()
-    return _read_api_keys(path)
+    return _read_api_keys(resolved)
 
 
 def _read_api_keys(path: Path) -> dict[str, str]:
@@ -100,12 +122,29 @@ def _read_api_keys(path: Path) -> dict[str, str]:
     return api_keys
 
 
-def save_api_keys(api_keys: dict[str, str], *, path: Path = DEFAULT_API_KEYS_PATH) -> None:
-    if path == DEFAULT_API_KEYS_PATH:
-        # Carry legacy-only providers over before this save replaces
-        # the file, so a save cannot silently drop them.
-        migrate_legacy_api_keys()
-    _write_api_keys(api_keys, path=path)
+def save_api_keys(api_keys: dict[str, str], *, path: Path | None = None) -> None:
+    resolved = DEFAULT_API_KEYS_PATH if path is None else path
+    if resolved == DEFAULT_API_KEYS_PATH:
+        # Merge the caller's keys over the state left by migration
+        # for legacy-only providers: a save that happens before any
+        # load never saw them, and replacing the file with only the
+        # caller's dict would silently drop the keys migration just
+        # carried over. Providers already in state before migration
+        # keep authoritative-save semantics (omission deletes, as
+        # the settings handler relies on), and a provider the caller
+        # names explicitly -- blank meaning delete -- always wins
+        # over the preserved legacy value.
+        _migrated, legacy_only = _migrate_legacy_api_keys(
+            state_path=resolved,
+            legacy_path=LEGACY_API_KEYS_PATH,
+        )
+        if legacy_only:
+            explicit = {provider.strip().lower() for provider in api_keys if provider.strip()}
+            preserved = {
+                provider: key for provider, key in legacy_only.items() if provider not in explicit
+            }
+            api_keys = {**preserved, **api_keys}
+    _write_api_keys(api_keys, path=resolved)
 
 
 def _write_api_keys(api_keys: dict[str, str], *, path: Path) -> None:

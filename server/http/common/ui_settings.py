@@ -938,6 +938,11 @@ def _provider_api_key_source(
 ) -> Literal["env", "file", "missing"]:
     if _load_provider_env_api_key(provider) is not None:
         return "env"
+    if provider == "openai" and os.getenv(STT_LEGACY_API_KEY_ENV, "").strip():
+        # The resolver accepts the legacy STT env key for openai
+        # (purpose-scoped to STT); presence reporting must agree or
+        # Settings shows "no key" while STT works.
+        return "env"
     saved = (
         settings_api_keys
         if settings_api_keys is not None
