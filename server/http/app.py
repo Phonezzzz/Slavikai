@@ -904,7 +904,12 @@ def _load_project_dotenv() -> None:
     try:
         migrate_legacy_state_file(STATE_DOTENV_PATH, LEGACY_DOTENV_PATH)
     except OSError:
-        logger.warning("legacy .env migration into persistent state failed")
+        log_event(
+            logger,
+            logging.WARNING,
+            "server.env_migration_failed",
+            "Legacy .env migration into persistent state failed",
+        )
     if _load_dotenv is None:
         log_event(
             logger,

@@ -86,6 +86,7 @@ EVENT_CODES = frozenset(
         "server.effects_disabled",
         "server.request_head_timeout",
         "server.env_loaded",
+        "server.env_migration_failed",
         "server.env_missing",
         "server.starting",
         "session.context_failed",
