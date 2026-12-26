@@ -29,6 +29,83 @@ const extractErrorMessage = (payload: unknown, fallback: string): string => {
   return fallback;
 };
 
+const extractErrorCode = (payload: unknown): string | null => {
+  if (!payload || typeof payload !== 'object') {
+    return null;
+  }
+  const body = payload as { error?: { code?: unknown } };
+  return body.error && typeof body.error.code === 'string' && body.error.code.trim()
+    ? body.error.code.trim()
+    : null;
+};
+
+// The TTS route can answer HTML/JSON with HTTP 200 instead of audio
+// (Cloudflare Access / proxy login page in front of the route, wrong
+// route): check status and content-type before response.blob(), so an
+// HTML page never becomes a blob/Audio and the operator sees a typed
+// speech_upstream_* diagnosis with the actual status/content-type,
+// mirroring llm/speech_upstream.py and readSttTranscription. A typed
+// server error keeps its code.
+export async function readTtsAudioBlob(response: Response): Promise<Blob> {
+  const contentType = (response.headers.get('content-type') ?? '')
+    .split(';', 1)[0]
+    .trim()
+    .toLowerCase();
+  if (!response.ok) {
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    const fallback = `TTS request failed (HTTP ${response.status}).`;
+    const message = extractErrorMessage(payload, fallback);
+    const code = extractErrorCode(payload);
+    throw new Error(code && !message.startsWith(`${code}:`) ? `${code}: ${message}` : message);
+  }
+  if (!contentType.startsWith('audio/')) {
+    let code = 'speech_upstream_unexpected_content_type';
+    let detail = 'TTS endpoint вернул не-аудио вместо аудио';
+    let serverMessage: string | null = null;
+    if (contentType === 'application/json' || contentType.endsWith('+json')) {
+      let payload: unknown = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      code = extractErrorCode(payload) ?? 'speech_upstream_error_payload';
+      detail = 'TTS endpoint вернул JSON вместо аудио';
+      const message = extractErrorMessage(payload, '');
+      serverMessage = message.trim() ? message.trim() : null;
+    } else {
+      const body = await response.text().catch(() => '');
+      const looksLikeHtml =
+        contentType === 'text/html' ||
+        /^\s*(<!doctype html|<html)/i.test(body.slice(0, 512));
+      if (looksLikeHtml) {
+        code = 'speech_upstream_html_response';
+        detail = 'TTS endpoint вернул HTML вместо аудио';
+      }
+    }
+    throw new Error(
+      `${code}: ${detail} ` +
+        `(status=${response.status}, content-type=${contentType || 'unknown'}) — ` +
+        'похоже на страницу входа (Cloudflare Access/прокси) или неверный маршрут; ' +
+        'проверьте доступ к /ui/api/tts/speak' +
+        (serverMessage ? `: ${serverMessage}` : ''),
+    );
+  }
+  const audioBlob = await response.blob();
+  if (audioBlob.size === 0) {
+    throw new Error(
+      `speech_upstream_empty_response: TTS endpoint вернул пустое аудио ` +
+        `(status=${response.status}, content-type=${contentType})`,
+    );
+  }
+  return audioBlob;
+}
+
 const finiteOrZero = (value: number): number => (Number.isFinite(value) && value > 0 ? value : 0);
 
 export function useTtsAudioPlayer(sessionId?: string | null) {
@@ -145,20 +222,7 @@ export function useTtsAudioPlayer(sessionId?: string | null) {
           },
           body: JSON.stringify({ text: trimmedText }),
         });
-        if (!response.ok) {
-          let payload: unknown = null;
-          try {
-            payload = await response.json();
-          } catch {
-            payload = null;
-          }
-          const fallback = `TTS request failed (HTTP ${response.status}).`;
-          throw new Error(extractErrorMessage(payload, fallback));
-        }
-        const audioBlob = await response.blob();
-        if (audioBlob.size === 0) {
-          throw new Error('TTS returned empty audio.');
-        }
+        const audioBlob = await readTtsAudioBlob(response);
         if (requestSeqRef.current !== requestSeq) {
           return;
         }

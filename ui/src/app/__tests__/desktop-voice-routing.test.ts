@@ -53,4 +53,14 @@ describe("STT transcribe response", () => {
     });
     await expect(readSttTranscription(response)).resolves.toBe("привет");
   });
+
+  it("turns a null JSON payload into a typed error, not a TypeError", async () => {
+    const response = new Response("null", {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    await expect(readSttTranscription(response)).rejects.toThrow(
+      /speech_upstream_non_json_response.*status=200.*content-type=application\/json/,
+    );
+  });
 });

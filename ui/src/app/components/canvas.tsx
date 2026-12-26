@@ -141,6 +141,12 @@ export async function readSttTranscription(response: Response): Promise<string> 
         : null;
     throw new Error(code && !message.startsWith(`${code}:`) ? `${code}: ${message}` : message);
   }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error(
+      `speech_upstream_non_json_response: STT endpoint вернул JSON не-объект ` +
+        `(status=${response.status}, content-type=${contentType})`,
+    );
+  }
   const text = (payload as { text?: unknown }).text;
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("STT returned empty text.");
