@@ -348,9 +348,12 @@ class TypedProviderError:
     outcome_unknown: bool
     status_code: int | None = None
     retry_after_seconds: float | None = None
-    # Внутреннее доказательство классификации/observability.
-    # В UI не сериализуется: машинный код провайдера — не
-    # пользовательский текст и не контракт интерфейса.
+    # Санитизированное доказательство классификации: только короткий
+    # машинный идентификатор (sanitize_provider_error_code), не сырой
+    # текст провайдера и не секрет. Сериализуется в to_ui_dict:
+    # plan quota-lock (server/http/common/plan_quota) требует именно
+    # этот код в typed payload как proof исчерпания, UI его не
+    # отображает.
     provider_error_code: str | None = None
 
     def __post_init__(self) -> None:
@@ -399,7 +402,9 @@ class TypedProviderError:
     def to_ui_dict(self) -> dict[str, object]:
         """Сериализация для UI: unknown-поля отсутствуют, не ноль.
 
-        ``provider_error_code`` сюда не входит намеренно (см. поле).
+        ``provider_error_code`` входит, когда известен: это
+        санитизированный машинный код-доказательство, на который
+        опирается plan quota-lock; сырого текста провайдера здесь нет.
         """
         data: dict[str, object] = {
             "code": self.code,
@@ -412,6 +417,8 @@ class TypedProviderError:
             data["status_code"] = self.status_code
         if self.retry_after_seconds is not None:
             data["retry_after_seconds"] = self.retry_after_seconds
+        if self.provider_error_code is not None:
+            data["provider_error_code"] = self.provider_error_code
         return data
 
 

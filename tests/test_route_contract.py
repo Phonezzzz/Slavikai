@@ -4,6 +4,7 @@ fallback только по явному списку и только при до
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -625,13 +626,53 @@ def test_effective_thinking_reflects_request_not_only_capability() -> None:
     assert unknown_on.effective_thinking_enabled is None
 
 
-def test_provider_error_code_not_serialized_to_ui() -> None:
-    # P2: машинный код провайдера — внутреннее доказательство для
-    # классификации/observability, в UI dict он не едет (#679 UI его
-    # и так не парсит).
+def test_provider_error_code_serialized_as_sanitized_proof() -> None:
+    # Санитизированный машинный код — producer-typed доказательство
+    # (plan quota-lock читает его из to_ui_dict, см. тест ниже), а не
+    # сырой текст провайдера: sanitize режет всё, кроме короткого
+    # идентификатора, UI его не отображает.
     typed = classify_provider_error(_provider_error(provider_error_code="insufficient_quota"))
     assert typed.provider_error_code == "insufficient_quota"
-    assert "provider_error_code" not in typed.to_ui_dict()
+    assert typed.to_ui_dict()["provider_error_code"] == "insufficient_quota"
+
+
+def test_plan_quota_proof_survives_to_ui_dict_and_sets_lock() -> None:
+    # Регрессия P1 review #680: plan quota-lock на main требует
+    # provider_error_code именно в typed payload
+    # (server/http/common/plan_quota.is_plan_quota_proof); удаление
+    # поля из to_ui_dict убивало lock при живом quota proof.
+    from server.http.common.plan_quota import (
+        is_plan_quota_proof,
+        record_plan_quota_outcome,
+    )
+
+    provider = "chatgpt-plan-" + "a" * 32
+    for code in ("subscription_sharing_usage_limit_exceeded", "chatgpt_plan_quota"):
+        typed = classify_provider_error(ChatGPTPlanError(code, "x", status=429))
+        payload = typed.to_ui_dict()
+        assert payload["provider_error_code"] == code
+        assert is_plan_quota_proof(payload, provider) is True
+
+        locked: list[tuple[str, str]] = []
+
+        class _Hub:
+            def __init__(self, sink: list[tuple[str, str]]) -> None:
+                self.sink = sink
+
+            async def get_plan_quota_lock(self, principal_id: str, prov: str) -> None:
+                return None
+
+            async def set_plan_quota_lock(self, principal_id: str, prov: str) -> None:
+                self.sink.append((principal_id, prov))
+
+            async def clear_plan_quota_lock(self, principal_id: str, prov: str) -> None:
+                raise AssertionError("quota proof must not clear the lock")
+
+        outcome = asyncio.run(
+            record_plan_quota_outcome(_Hub(locked), "principal-1", provider, typed_error=payload)
+        )
+        assert outcome == "locked"
+        assert locked == [("principal-1", provider)]
 
 
 def test_retry_after_non_finite_is_unknown() -> None:
