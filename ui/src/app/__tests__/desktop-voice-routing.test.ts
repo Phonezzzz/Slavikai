@@ -21,7 +21,7 @@ describe("Voice transcription", () => {
 });
 
 describe("STT transcribe response", () => {
-  it("turns an HTML login page from /ui/api/stt into a typed error, not invalid JSON", async () => {
+  it("turns an HTML login page from the STT route into a typed error, not invalid JSON", async () => {
     const response = new Response(
       "<!DOCTYPE html><html><body>Sign in</body></html>",
       { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },

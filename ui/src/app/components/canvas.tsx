@@ -90,7 +90,7 @@ export function deliverTranscription(
 }
 
 // The STT endpoint can answer HTML instead of JSON (Cloudflare
-// Access / proxy login page in front of /ui/api/stt, wrong route):
+// Access / proxy login page in front of the STT route, wrong route):
 // check status and content-type before response.json(), so the
 // operator sees a typed speech_upstream_* diagnosis with the actual
 // status/content-type instead of a bare "invalid JSON" SyntaxError.
