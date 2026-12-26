@@ -298,10 +298,12 @@ describe('deriveComputerStatus honest states', () => {
 });
 
 describe('fail-closed display components', () => {
-  it('blocks mode switches and says so for an unknown mode', () => {
+  it('blocks mode switches for an unknown mode without a system text above the composer', () => {
     const change = vi.fn(async () => {});
     render(<ComposerModes sessionId="C" mode="unknown" transitions={null} busy={false} onChangeMode={change} />);
-    expect(screen.getByText(/Status unknown/)).toBeTruthy();
+    expect(screen.queryByText(/Status unknown/)).toBeNull();
+    expect(screen.getByRole('combobox', { name: 'Working environment' }).getAttribute('title'))
+      .toMatch(/Status unknown/);
     expect((screen.getByRole('button', { name: 'Agent' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('combobox', { name: 'Working environment' }) as HTMLSelectElement).value).toBe('unknown');
   });

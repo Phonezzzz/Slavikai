@@ -41,7 +41,7 @@ import type { DecisionRespondChoice, MessageRuntimeMeta, SessionMode, UiDecision
 import type { ToolActivity } from "../../features/messages/types";
 import { getDecisionDisplayState } from "../decision-display";
 import { DecisionPanel } from "./decision-panel";
-import { SlavikAvatar, type SlavikAvatarState } from "./slavik-avatar";
+import { SlavikAvatar, slavikAvatarStatusLabel, type SlavikAvatarState } from "./slavik-avatar";
 import {
   MAX_COMPOSER_ATTACHMENTS,
   buildPastedTextAttachment,
@@ -130,7 +130,15 @@ interface CanvasProps {
 
 // ====== Sub Components ======
 
-const MessageBubble = memo(function MessageBubble({ message }: { message: CanvasMessage }) {
+const MessageBubble = memo(function MessageBubble({
+  message,
+  avatarState,
+  streaming = false,
+}: {
+  message: CanvasMessage;
+  avatarState?: SlavikAvatarState;
+  streaming?: boolean;
+}) {
   const renderable: RenderableMessage = {
     kind: "message",
     message,
@@ -138,14 +146,50 @@ const MessageBubble = memo(function MessageBubble({ message }: { message: Canvas
     toolActivity: message.toolActivity ?? null,
   };
   const isUser = message.role === "user";
+  if (isUser) {
+    return (
+      <div className="flex w-full justify-end">
+        <div className="min-w-0 max-w-[85%]">
+          <MessageRenderer context="chat" message={renderable} />
+        </div>
+      </div>
+    );
+  }
+  // Streaming text/tool blocks sit right of the animated avatar;
+  // a plain thinking state becomes "writing" once tokens flow.
+  const liveState: SlavikAvatarState =
+    avatarState && avatarState !== "idle" && avatarState !== "thinking" && avatarState !== "done"
+      ? avatarState
+      : "coding";
   return (
-    <div className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}>
-      <div className={`min-w-0 ${isUser ? "max-w-[85%]" : "w-full"}`}>
+    <div className="flex w-full justify-start gap-3">
+      <div className="w-[52px] shrink-0 pt-0.5">
+        {streaming ? (
+          <SlavikAvatar state={liveState} size={52} />
+        ) : (
+          <SlavikAvatar state="idle" size={52} still />
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
         <MessageRenderer context="chat" message={renderable} />
       </div>
     </div>
   );
 });
+
+// Response placeholder before the first token/tool: large avatar +
+// status text in the feed itself. No role=status here — the sidebar
+// owns the single live status for the avatar state.
+function GenerationPlaceholder({ avatarState }: { avatarState: SlavikAvatarState }) {
+  const { language } = useLanguage();
+  const state = avatarState === "idle" || avatarState === "done" ? "thinking" : avatarState;
+  return (
+    <div className="flex items-center gap-3" data-testid="slavik-generation-placeholder">
+      <SlavikAvatar state={state} size={64} />
+      <span className="text-sm text-zinc-400">{slavikAvatarStatusLabel(state, language)}</span>
+    </div>
+  );
+}
 
 function MessageActions({
   message,
@@ -184,7 +228,7 @@ function MessageActions({
     "rounded-md p-1 text-zinc-500 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40";
 
   return (
-    <div className={`mt-1 flex items-center gap-1 transition-opacity duration-150 ${isUser ? "justify-end" : "justify-start"} ${copied || feedbackRating ? "opacity-100" : "opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-60"}`}>
+    <div className={`mt-1 flex items-center gap-1 transition-opacity duration-150 ${isUser ? "justify-end" : "justify-start pl-[64px]"} ${copied || feedbackRating ? "opacity-100" : "opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-60"}`}>
       <button
         type="button"
         onClick={onCopy}
@@ -284,7 +328,6 @@ export function Canvas({
   decisionBusy = false,
   decisionError = null,
   onDecisionRespond,
-  runtimeMode = "ask",
   composerControls,
   workflowPanel,
 }: CanvasProps) {
@@ -1140,7 +1183,6 @@ export function Canvas({
               <Menu className="h-4 w-4" />
             </button>
           ) : null}
-          <SlavikAvatar state={avatarState} size={32} />
           <span className="truncate text-sm font-medium text-zinc-200">
             {sessionTitle || "SlavikAI"}
           </span>
@@ -1177,14 +1219,9 @@ export function Canvas({
           <h1 className="px-4 pb-6 text-center text-[28px] font-normal leading-tight text-zinc-100">
             {language === "ru" ? "Чем могу помочь?" : "How can I help?"}
           </h1>
-          {generationActive && !composerControls ? (
-            <div className="flex items-center gap-2 px-4 pb-4 text-sm text-zinc-500" role="status">
-              <SlavikAvatar state={avatarState} size={28} />
-              <span>
-                {t(runtimeMode === 'auto' || runtimeMode === 'act'
-                  ? 'Agent is working…'
-                  : 'SlavikAI is thinking…')}
-              </span>
+          {generationActive ? (
+            <div className="px-4 pb-4">
+              <GenerationPlaceholder avatarState={avatarState} />
             </div>
           ) : null}
           {composerBlock}
@@ -1213,7 +1250,11 @@ export function Canvas({
             const feedbackRating = feedbackByMessageId[msg.messageId] ?? null;
             return (
               <div key={msg.id} className="group/message">
-                <MessageBubble message={msg} />
+                <MessageBubble
+                  message={msg}
+                  avatarState={avatarState}
+                  streaming={generationActive && !!streamingAssistantMessage && msg.id === streamingAssistantMessage.id}
+                />
                 {isSavedMessage ? (
                   <MessageActions
                     message={msg}
@@ -1248,6 +1289,7 @@ export function Canvas({
                   />
                 ) : null}
                 {msg.role === "assistant" && ttsPlayer.state.activeMessageId === msg.messageId ? (
+                  <div className="pl-[64px]">
                   <TtsAudioPlayer
                     playback={ttsPlayer.state}
                     onPlayPause={() => {
@@ -1256,19 +1298,13 @@ export function Canvas({
                     onSeek={ttsPlayer.seek}
                     onStop={ttsPlayer.stop}
                   />
+                  </div>
                 ) : null}
               </div>
               );
             })}
-            {generationActive && !streamingAssistantMessage && !composerControls ? (
-              <div className="flex items-center gap-2 text-sm text-zinc-500" role="status">
-                <SlavikAvatar state={avatarState} size={28} />
-                <span>
-                  {t(runtimeMode === 'auto' || runtimeMode === 'act'
-                    ? 'Agent is working…'
-                    : 'SlavikAI is thinking…')}
-                </span>
-              </div>
+            {generationActive && !streamingAssistantMessage ? (
+              <GenerationPlaceholder avatarState={avatarState} />
             ) : null}
             <div ref={messagesEndRef} />
           </div>

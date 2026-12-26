@@ -230,3 +230,38 @@ export const browserTargetStateLine = (
     }
   }
 };
+
+export interface TargetStateProblem {
+  id: 'bridge' | 'browser';
+  text: string;
+}
+
+// Account notifications are only real setup problems the user must
+// know about before using the computer/browser environment: not
+// configured, no live browser session, unconfirmed stops/lease, or
+// an unknown bridge. Healthy and merely-unknown-browser states are
+// not notifications.
+export const targetStateProblems = (
+  fact: TargetStateFact,
+  now: Date,
+): TargetStateProblem[] => {
+  const problems: TargetStateProblem[] = [];
+  const bridge = fact.bridge;
+  if (
+    bridge.kind === 'not_configured'
+    || bridge.kind === 'unknown'
+    || (bridge.kind === 'known' && bridge.unconfirmedStopCount > 0)
+  ) {
+    const line = bridgeTargetStateLine(bridge, now);
+    if (line) problems.push({ id: 'bridge', text: line.text });
+  }
+  const browser = fact.browser;
+  if (
+    browser.kind === 'known'
+    && (browser.session === 'absent' || browser.lease === 'unconfirmed')
+  ) {
+    const line = browserTargetStateLine(browser, now);
+    if (line) problems.push({ id: 'browser', text: line.text });
+  }
+  return problems;
+};

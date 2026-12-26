@@ -7,6 +7,7 @@ import {
   browserTargetStateLine,
   classifyBrowserTargetState,
   classifyTargetState,
+  targetStateProblems,
 } from '../target-state';
 
 const response = (payload: unknown, status = 200) => new Response(JSON.stringify(payload), { status });
@@ -251,5 +252,29 @@ describe('TargetStateNotice', () => {
     await act(async () => { await Promise.resolve(); });
     expect(screen.getByText(/Состояние компьютера неизвестно/)).toBeTruthy();
     expect(screen.queryByText(/Компьютер отвечает/)).toBeNull();
+  });
+});
+
+describe('targetStateProblems', () => {
+  it('healthy computer and browser produce no notifications', () => {
+    const fact = classifyTargetState({
+      bridge: { state: 'known', unconfirmed_stop_count: 0, read_at: fresh },
+      browser: { state: 'known', session: 'present', lease: 'held_by_session', read_at: fresh },
+    });
+    expect(targetStateProblems(fact, now)).toEqual([]);
+  });
+  it('not configured and no browser session are real problems', () => {
+    const fact = classifyTargetState({
+      bridge: { state: 'not_configured', read_at: fresh },
+      browser: { state: 'known', session: 'absent', lease: 'not_held', read_at: fresh },
+    });
+    expect(targetStateProblems(fact, now).map((p) => p.id)).toEqual(['bridge', 'browser']);
+  });
+  it('unknown browser alone is not a notification', () => {
+    const fact = classifyTargetState({
+      bridge: { state: 'known', unconfirmed_stop_count: 0, read_at: fresh },
+      browser: null,
+    });
+    expect(targetStateProblems(fact, now)).toEqual([]);
   });
 });

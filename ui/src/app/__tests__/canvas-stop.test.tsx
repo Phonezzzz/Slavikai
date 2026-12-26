@@ -91,8 +91,53 @@ it('local cancel in flight shows stopping disabled', () => {
   expect(onCancelSend).not.toHaveBeenCalled();
 });
 
-it('does not duplicate the thinking status when the composer owns generation feedback', () => {
-  render(<Canvas sessionId="C" generationActive composerControls={<span role="status">SlavikAI is thinking…</span>} />);
-  expect(screen.getAllByText('SlavikAI is thinking…')).toHaveLength(1);
-  expect(screen.getByRole('status').textContent).toBe('SlavikAI is thinking…');
+it('shows the large feed placeholder before the first token even with composer controls', () => {
+  render(
+    <Canvas
+      sessionId="C"
+      generationActive
+      avatarState="thinking"
+      messages={[{ id: 'u1', messageId: 'u1', role: 'user', content: 'hi' }]}
+      composerControls={<span>Model picker</span>}
+    />,
+  );
+  const placeholder = screen.getByTestId('slavik-generation-placeholder');
+  const avatar = placeholder.querySelector('[data-testid="slavik-avatar"]') as HTMLElement;
+  expect(avatar.style.width).toBe('64px');
+  expect(avatar.getAttribute('data-state')).toBe('thinking');
+  expect(placeholder.textContent).toContain('Thinking…');
+  // The sidebar owns the single live status; the placeholder is not one.
+  expect(screen.queryByRole('status')).toBeNull();
+});
+
+it('streaming assistant text sits beside the animated coding avatar', () => {
+  const streaming = { id: 'a1', messageId: 'a1', role: 'assistant' as const, content: 'Partial answer', transient: true };
+  const { container } = render(
+    <Canvas sessionId="C" generationActive avatarState="thinking" messages={[]} streamingAssistantMessage={streaming} />,
+  );
+  expect(screen.queryByTestId('slavik-generation-placeholder')).toBeNull();
+  const avatar = screen.getByTestId('slavik-avatar');
+  expect(avatar.getAttribute('data-state')).toBe('coding');
+  expect((avatar as HTMLElement).style.width).toBe('52px');
+  expect(container.querySelector('video')).not.toBeNull();
+  expect(screen.getByText('Partial answer')).toBeTruthy();
+});
+
+it('completed assistant messages keep a still avatar, never a video', () => {
+  const { container } = render(
+    <Canvas
+      sessionId="C"
+      messages={[
+        { id: 'a1', messageId: 'a1', role: 'assistant', content: 'First' },
+        { id: 'a2', messageId: 'a2', role: 'assistant', content: 'Second' },
+      ]}
+    />,
+  );
+  const avatars = screen.getAllByTestId('slavik-avatar');
+  expect(avatars).toHaveLength(2);
+  for (const avatar of avatars) {
+    expect(avatar.getAttribute('data-still')).toBe('true');
+    expect((avatar as HTMLElement).style.width).toBe('52px');
+  }
+  expect(container.querySelector('video')).toBeNull();
 });

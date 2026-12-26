@@ -1,3 +1,4 @@
-
-.slavik-avatar{display:inline-flex;flex:none;line-height:0;border-radius:22%;overflow:hidden;background:#1c1917}
-.slavik-avatar img,.slavik-avatar video{width:100%;height:100%;object-fit:cover;display:block}
+.slavik-avatar{display:inline-flex;flex:none;line-height:0;border-radius:50%;overflow:hidden;background:#1c1917}
+.slavik-avatar img,.slavik-avatar video{width:100%;height:100%;object-fit:cover;display:block;transform:scale(1.35);transform-origin:50% 0}
+.slavik-avatar[data-state="waiting"] img,.slavik-avatar[data-state="waiting"] video,.slavik-avatar[data-state="tool"] img,.slavik-avatar[data-state="tool"] video{transform:scale(1.25)}
+.slavik-avatar[data-state="done"] img,.slavik-avatar[data-state="done"] video{transform:scale(1.45)}

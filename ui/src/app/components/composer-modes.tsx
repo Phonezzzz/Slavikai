@@ -1,6 +1,5 @@
 import { useLanguage } from '../language';
 import type { KnownSessionMode, ModeTransitionsContract, SessionMode, UiDecision } from '../types';
-import { TargetStateNotice } from './target-state';
 
 const MODE_LABELS: Record<KnownSessionMode, string> = {
   ask: 'Discuss',
@@ -47,6 +46,9 @@ export function ComposerModes({ sessionId, mode, transitions, busy, decision = n
     <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
       <span className="sr-only">{t("Working environment")}</span>
       <select aria-label={t("Working environment")} value={environment} disabled={disabled}
+        title={mode === 'unknown'
+          ? t("Status unknown: mode transitions are unavailable until the server reports a valid state.")
+          : environment === 'computer' && fresh && !fresh.targets.ask.allowed ? reason('ask') : undefined}
         onChange={(event) => { void onChangeMode(event.target.value === 'computer' ? 'desktop' : 'ask'); }}
         className="max-w-full rounded-full border-0 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 transition-colors duration-150 [field-sizing:content] hover:text-zinc-100 disabled:opacity-50">
         {environment === 'unknown' ? <option value="unknown" disabled>{t("Unknown")}</option> : null}
@@ -55,14 +57,5 @@ export function ComposerModes({ sessionId, mode, transitions, busy, decision = n
       </select>
     </label>
     {mode === 'act' ? <span className="text-xs text-zinc-400">{t("Plan execution")}</span> : null}
-    {mode === 'unknown' ? <p className="w-full text-xs text-amber-200">
-      {t("Status unknown: mode transitions are unavailable until the server reports a valid state.")}
-    </p> : null}
-    {environment === 'computer' ? <p className="w-full text-xs text-amber-200">
-      {t("Actions on this computer follow its access rules and approvals.")}
-    </p> : null}
-    {environment === 'computer' ? <TargetStateNotice /> : null}
-    {environment === 'computer' && fresh && !fresh.targets.ask.allowed && reason('ask')
-      ? <p className="w-full text-xs text-zinc-400">{reason('ask')}</p> : null}
   </div>;
 }

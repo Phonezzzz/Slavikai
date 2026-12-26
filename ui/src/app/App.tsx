@@ -15,7 +15,7 @@ import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
 import { ComposerModes } from './components/composer-modes';
 import { RouteOptionsControl } from './components/route-options-control';
-import { SlavikAvatar, deriveSlavikAvatarState } from './components/slavik-avatar';
+import { deriveSlavikAvatarState } from './components/slavik-avatar';
 import { SessionModelPicker } from './components/session-model-picker';
 import { PlanQuotaBanner } from './components/plan-quota-banner';
 import { SessionControlShell } from './components/session-control-shell';
@@ -93,6 +93,7 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [streamWarning, setStreamWarning] = useState<string | null>(null);
   const [settingsVersion, setSettingsVersion] = useState(0);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'access' | null>(null);
 
   const overlays = useSessionOverlays({ activeView });
 
@@ -284,7 +285,7 @@ export default function App() {
     toolRunning: transport.streamingAssistantCanvasMessage?.toolActivity?.some((a) => a.status === 'running'),
     toolError: transport.streamingAssistantCanvasMessage?.toolActivity?.some((a) => a.status === 'error'),
     waitingApproval: runtime.pendingDecision?.blocking === true && runtime.pendingDecision.status === 'pending',
-    agentWorking: runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running',
+    agentWorking: runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running' || !!transport.streamingAssistantCanvasMessage?.content,
   });
   const slavikAvatarState = derivedAvatarState === 'idle' && avatarDoneUntil > Date.now() ? 'done' : derivedAvatarState;
   const selectedModelValue = runtime.selectedModel
@@ -694,8 +695,9 @@ export default function App() {
           setMobileSidebarOpen(false);
           handleWorkspaceSidebarAction();
         }}
-        onOpenSettings={() => {
+        onOpenSettings={(section) => {
           setMobileSidebarOpen(false);
+          setSettingsInitialTab(section ?? null);
           overlays.setSettingsOpen(true);
         }}
         onCreateFolder={() => {
@@ -703,6 +705,7 @@ export default function App() {
         }}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         compact={false}
+        avatarState={slavikAvatarState}
         workspaceActive={activeView === 'workspace'}
         className="border-r border-white/5"
       />
@@ -784,18 +787,6 @@ export default function App() {
                     {' · '}{t(runtime.routeOptionsState?.quota === 'exhausted' || providerModels.some((item) => item.quotaLocked) ? 'Quota exhausted' : 'Quota unknown')}
                   </span>
                 ) : null}
-                <span role="status" className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
-                  <SlavikAvatar state={slavikAvatarState} size={40} />
-                  {transport.generationActive || transport.generationCancelling || runtime.activeTask?.status === 'running' ? (
-                    <span className="sr-only">
-                      {t(transport.generationCancelling
-                        ? 'Stopping...'
-                        : runtime.sessionMode === 'auto' || runtime.sessionMode === 'act' || runtime.activeTask?.status === 'running'
-                          ? 'Agent is working…'
-                          : 'SlavikAI is thinking…')}
-                    </span>
-                  ) : null}
-                </span>
               </div>
               </div>
             }
@@ -930,8 +921,10 @@ export default function App() {
 
       <GlobalSettingsShell
         isOpen={overlays.settingsOpen}
+        initialTab={settingsInitialTab}
         onClose={() => {
           overlays.setSettingsOpen(false);
+          setSettingsInitialTab(null);
           setSettingsVersion((value) => value + 1);
         }}
         onSaved={() => {

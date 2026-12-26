@@ -1,16 +1,22 @@
 import { useLanguage } from '../language';
 import { useEffect, useState } from "react";
 import {
-  Search,
+  Bell,
   LayoutGrid,
-  Settings,
+  LifeBuoy,
+  MessageSquarePlus,
   MoreHorizontal,
   PanelLeft,
   Plus,
+  Search,
+  Settings,
+  User,
   X,
 } from "lucide-react";
 
-import { SlavikAvatar } from "./slavik-avatar";
+import { SlavikAvatar, slavikAvatarStatusLabel, type SlavikAvatarState } from "./slavik-avatar";
+import { useTargetState } from "./target-state";
+import { targetStateProblems } from "../target-state";
 
 export interface ChatItem {
   id: string;
@@ -38,12 +44,13 @@ interface HistorySidebarProps {
   onMoveChatToFolder?: (id: string, folderId: string | null) => void;
   onOpenSearch?: () => void;
   onOpenWorkspace?: () => void;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (section?: 'access') => void;
   onCreateFolder?: () => void;
   onCloseMobile?: () => void;
   className?: string;
   compact?: boolean;
   workspaceActive?: boolean;
+  avatarState?: SlavikAvatarState;
 }
 
 const defaultChats: ChatItem[] = [];
@@ -235,11 +242,21 @@ export function HistorySidebar({
   className = "",
   compact = false,
   workspaceActive = false,
+  avatarState = "idle",
 }: HistorySidebarProps) {
   const { language, t } = useLanguage();
   const [hoveredChat, setHoveredChat] = useState<string | null>(null);
   const [menuChatId, setMenuChatId] = useState<string | null>(null);
   const [folderPickerChatId, setFolderPickerChatId] = useState<string | null>(null);
+  const [accountView, setAccountView] = useState<null | 'menu' | 'notifications' | 'feedback' | 'support'>(null);
+  // Automatic account notifications: only real computer/browser
+  // setup problems, counted in the badge. Fetched on mount/focus.
+  const { load: targetLoad, reload: reloadTarget } = useTargetState();
+  const problems = targetLoad.kind === 'loaded'
+    ? targetStateProblems(targetLoad.fact, new Date())
+    : targetLoad.kind === 'failed'
+      ? [{ id: 'bridge' as const, text: 'Состояние компьютера неизвестно: ответ не получен.' }]
+      : [];
   // Desktop collapse is a local preference; the prop only seeds it.
   const [collapsed, setCollapsed] = useState<boolean>(
     () => compact || loadCompactPreference(),
@@ -276,14 +293,99 @@ export function HistorySidebar({
   const yesterdayChats = chats.filter((c) => c.group === "yesterday");
   const olderChats = chats.filter((c) => c.group === "older");
   const workspaceButtonLabel = t(workspaceActive ? "Close Computer" : "Computer");
+  const badge = problems.length > 0 ? (
+    <span
+      aria-label={`${problems.length}`}
+      className="ml-auto inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-400 px-1 text-[11px] font-semibold text-zinc-900"
+    >
+      {problems.length}
+    </span>
+  ) : null;
+  const accountPanelClass =
+    "fixed bottom-16 left-3 z-40 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-zinc-800 bg-zinc-900 p-2 shadow-xl shadow-black/40";
+  const accountMenuItemClass =
+    "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] text-zinc-200 hover:bg-zinc-800 transition-colors";
+  const accountPanel = accountView === 'menu' ? (
+    <div role="menu" aria-label={t("Account")} className={accountPanelClass}>
+      <button type="button" role="menuitem" className={accountMenuItemClass}
+        onClick={() => setAccountView('feedback')}>
+        <MessageSquarePlus className="h-4 w-4 text-zinc-400" />
+        {t("Send feedback")}
+      </button>
+      <button type="button" role="menuitem" className={accountMenuItemClass}
+        onClick={() => { reloadTarget(); setAccountView('notifications'); }}>
+        <Bell className="h-4 w-4 text-zinc-400" />
+        {t("Notifications")}
+        {badge}
+      </button>
+      <button type="button" role="menuitem" className={accountMenuItemClass}
+        onClick={() => setAccountView('support')}>
+        <LifeBuoy className="h-4 w-4 text-zinc-400" />
+        {t("Support")}
+      </button>
+      <button type="button" role="menuitem" className={accountMenuItemClass}
+        onClick={() => { setAccountView(null); onOpenSettings?.(); }}>
+        <User className="h-4 w-4 text-zinc-400" />
+        {t("Account")}
+      </button>
+    </div>
+  ) : accountView !== null ? (
+    <div
+      role="dialog"
+      aria-label={t(accountView === 'notifications' ? "Notifications" : accountView === 'feedback' ? "Send feedback" : "Support")}
+      className={`${accountPanelClass} p-4`}
+    >
+      <div className="mb-2 flex items-center justify-between">
+        <span className="text-sm font-medium text-zinc-100">
+          {t(accountView === 'notifications' ? "Notifications" : accountView === 'feedback' ? "Send feedback" : "Support")}
+        </span>
+        <button
+          type="button"
+          onClick={() => setAccountView(null)}
+          aria-label={t("Close")}
+          className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+      {accountView === 'notifications' ? (
+        targetLoad.kind === 'loading' ? (
+          <p className="text-xs text-zinc-500">{t("Checking…")}</p>
+        ) : problems.length === 0 ? (
+          <p className="text-xs text-zinc-500">{t("No active notifications.")}</p>
+        ) : (
+          <div className="space-y-3">
+            {problems.map((problem) => (
+              <div key={problem.id} className="space-y-1.5">
+                <p className="text-xs leading-5 text-amber-200/90">{problem.text}</p>
+                <button
+                  type="button"
+                  className="text-xs font-medium text-zinc-100 underline underline-offset-2 hover:text-white"
+                  onClick={() => { setAccountView(null); onOpenSettings?.('access'); }}
+                >
+                  {t("Open Access and environment")}
+                </button>
+              </div>
+            ))}
+          </div>
+        )
+      ) : (
+        <p className="text-xs leading-5 text-zinc-400">
+          {t(accountView === 'feedback'
+            ? "Feedback channel is not set up on this server yet."
+            : "Support channel is not set up on this server yet.")}
+        </p>
+      )}
+    </div>
+  ) : null;
 
   if (collapsed) {
     const iconButtonClass =
       "mb-1 flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors";
     return (
       <div className={`flex h-full w-full flex-col items-center bg-sidebar py-3 md:w-[64px] ${className}`}>
-        <div className="mb-3 flex h-9 w-9 items-center justify-center">
-          <SlavikAvatar size={36} />
+        <div className="mb-3 flex items-center justify-center">
+          <SlavikAvatar state={avatarState} size={46} />
         </div>
         <button
           onClick={toggleCollapsed}
@@ -321,7 +423,21 @@ export function HistorySidebar({
         </button>
         <div className="mt-auto">
           <button
-            onClick={onOpenSettings}
+            onClick={() => { reloadTarget(); setAccountView((view) => (view === null ? 'menu' : null)); }}
+            className={`${iconButtonClass} relative`}
+            title={t("Account")}
+            aria-label={t("Account")}
+            aria-expanded={accountView !== null}
+          >
+            <User className="h-4 w-4" />
+            {problems.length > 0 ? (
+              <span className="absolute -right-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-400 px-0.5 text-[10px] font-semibold text-zinc-900">
+                {problems.length}
+              </span>
+            ) : null}
+          </button>
+          <button
+            onClick={() => onOpenSettings?.()}
             className={iconButtonClass}
             title={t("Settings")}
             aria-label={t("Settings")}
@@ -329,6 +445,7 @@ export function HistorySidebar({
             <Settings className="h-4 w-4" />
           </button>
         </div>
+        {accountPanel}
       </div>
     );
   }
@@ -383,15 +500,17 @@ export function HistorySidebar({
 
   return (
     <div className={`flex flex-col h-full w-full bg-sidebar md:w-[260px] ${className}`}>
-      {/* Logo */}
-      <div className="flex items-center justify-between gap-2 px-5 py-3">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 flex items-center justify-center">
-            <SlavikAvatar size={36} />
-          </div>
-          <span className="text-[15px] font-medium text-zinc-200">SlavikAI</span>
+      {/* Slavik himself: one large round avatar + live status text.
+          This is the single aria status for the avatar state. */}
+      <div className="relative px-5 pb-3 pt-5">
+        <div className="flex flex-col items-center text-center">
+          <SlavikAvatar state={avatarState} size={92} />
+          <span className="mt-2.5 text-[15px] font-medium text-zinc-200">SlavikAI</span>
+          <span role="status" aria-live="polite" className="mt-0.5 text-xs text-zinc-500">
+            {slavikAvatarStatusLabel(avatarState, language)}
+          </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="absolute right-3 top-3 flex items-center gap-1">
           <button
             type="button"
             onClick={toggleCollapsed}
@@ -478,11 +597,21 @@ export function HistorySidebar({
 
       {/* Bottom section */}
       <div className="px-2 py-3">
-        <button onClick={onOpenSettings} className={navRowClass}>
+        <button
+          onClick={() => { reloadTarget(); setAccountView((view) => (view === null ? 'menu' : null)); }}
+          className={navRowClass}
+          aria-expanded={accountView !== null}
+        >
+          <User className="w-4 h-4" />
+          {t("Account")}
+          {badge}
+        </button>
+        <button onClick={() => onOpenSettings?.()} className={navRowClass}>
           <Settings className="w-4 h-4" />
           {t("Settings")}
         </button>
       </div>
+      {accountPanel}
     </div>
   );
 }

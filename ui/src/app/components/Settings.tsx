@@ -39,6 +39,7 @@ interface SettingsProps {
   onClose: () => void;
   onSaved?: () => void;
   onRefreshModels?: () => Promise<unknown>;
+  initialTab?: 'access' | null;
 }
 
 type SettingsMessage = string | { en: string; ru: string };
@@ -908,12 +909,16 @@ export function Settings({
   onClose,
   onSaved,
   onRefreshModels,
+  initialTab = null,
 }: SettingsProps) {
   const { language, t } = useLanguage();
   const [temporaryLanguage, setTemporaryLanguage] = useState(false);
   const displayMessage = (message: SettingsMessage) =>
     typeof message === 'string' ? t(message) : message[language];
   const [activeTab, setActiveTab] = useState<SettingsTab>('personal');
+  useEffect(() => {
+    if (isOpen && initialTab) setActiveTab(initialTab);
+  }, [isOpen, initialTab]);
   const [developerView, setDeveloperView] = useState(false);
   const [showModelAdvanced, setShowModelAdvanced] = useState(false);
   const [showDesktopRules, setShowDesktopRules] = useState(false);

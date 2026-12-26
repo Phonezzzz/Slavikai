@@ -57,11 +57,26 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
-export function SlavikAvatar({ state = 'idle', size = 36 }: { state?: SlavikAvatarState; size?: number }) {
+const STATUS_LABEL: Record<SlavikAvatarState, { en: string; ru: string }> = {
+  idle: { en: 'Idle', ru: 'Свободен' },
+  thinking: { en: 'Thinking…', ru: 'Думает…' },
+  coding: { en: 'Writing…', ru: 'Пишет…' },
+  tool: { en: 'Using a tool…', ru: 'Работает с инструментом…' },
+  waiting: { en: 'Waiting for approval', ru: 'Ждёт подтверждения' },
+  stopping: { en: 'Stopping…', ru: 'Останавливается…' },
+  error: { en: 'Something went wrong', ru: 'Что-то пошло не так' },
+  done: { en: 'Done', ru: 'Готово' },
+};
+
+export function slavikAvatarStatusLabel(state: SlavikAvatarState, language: 'en' | 'ru'): string {
+  return STATUS_LABEL[state][language];
+}
+
+export function SlavikAvatar({ state = 'idle', size = 36, still = false }: { state?: SlavikAvatarState; size?: number; still?: boolean }) {
   const reducedMotion = usePrefersReducedMotion();
   return (
-    <span className="slavik-avatar" data-state={state} data-testid="slavik-avatar" aria-hidden="true" style={{ width: size, height: size }}>
-      {reducedMotion ? (
+    <span className="slavik-avatar" data-state={state} data-still={still || reducedMotion ? 'true' : undefined} data-testid="slavik-avatar" aria-hidden="true" style={{ width: size, height: size }}>
+      {reducedMotion || still ? (
         <img src={STATE_IMAGE[state]} alt="" width={size} height={size} draggable={false} />
       ) : (
         <video key={state} src={STATE_CLIP[state]} poster={STATE_IMAGE[state]} width={size} height={size}

@@ -123,3 +123,10 @@ it('recovers controls when the fresh mode+transitions snapshot arrives', () => {
   fireEvent.change(select, { target: { value: 'chat' } });
   expect(change.mock.calls).toEqual([['ask']]);
 });
+
+it('computer environment shows no system texts above the composer', () => {
+  render(<ComposerModes sessionId="C" mode="desktop" transitions={transitions('desktop')} busy={false} onChangeMode={vi.fn()} />);
+  expect(screen.queryByText(/access rules and approvals/)).toBeNull();
+  expect(screen.queryByText(/Управление компьютером/)).toBeNull();
+  expect(screen.queryByText(/Браузер:/)).toBeNull();
+});

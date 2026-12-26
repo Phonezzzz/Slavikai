@@ -336,6 +336,9 @@ export function SessionDrawer({
                 )}
 
                 <p className="text-xs text-zinc-400">{t(MODE_LABELS[mode])} · {t("Mode is selected by the message input.")}</p>
+                <p className="rounded-xl bg-amber-950/25 p-3 text-xs text-amber-200 ring-1 ring-amber-700/30">
+                  {t("Actions on this computer follow its access rules and approvals.")}
+                </p>
                 <button type="button" disabled={!sessionId || pausedLoading} onClick={() => void loadPausedRequest()} className="text-xs text-zinc-300 underline disabled:opacity-50">{t(pausedLoading ? 'Reading paused model request...' : 'Show paused model request')}</button>
                 {pausedSnapshot !== null ? <PausedModelRequestView snapshot={pausedSnapshot} sessionId={sessionId} /> : null}
                 {isOpen && sessionId && (

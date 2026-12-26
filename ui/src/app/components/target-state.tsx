@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   bridgeTargetStateLine,
@@ -23,45 +23,47 @@ type LoadState =
 // denial (member/automation) renders nothing: the UI asserts no
 // target state for a principal the server does not serve it to. A
 // failed fetch is unknown, never a clean state.
-export function TargetStateNotice() {
+export function useTargetState(): { load: LoadState; reload: () => void } {
   const [load, setLoad] = useState<LoadState>({ kind: 'loading' });
   const [, setTick] = useState(0);
   const requestSeqRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  const loadFact = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const isCurrent = () => mountedRef.current && seq === requestSeqRef.current;
+    try {
+      const response = await fetch('/ui/api/target-state', {
+        signal: controller.signal,
+      });
+      if (!isCurrent()) {
+        return;
+      }
+      if (response.status === 401 || response.status === 403) {
+        setLoad({ kind: 'denied' });
+        return;
+      }
+      if (!response.ok) {
+        setLoad({ kind: 'failed' });
+        return;
+      }
+      const payload: unknown = await response.json();
+      if (isCurrent()) {
+        setLoad({ kind: 'loaded', fact: classifyTargetState(payload) });
+      }
+    } catch {
+      if (isCurrent()) {
+        setLoad({ kind: 'failed' });
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    const loadFact = async () => {
-      const seq = ++requestSeqRef.current;
-      controllerRef.current?.abort();
-      const controller = new AbortController();
-      controllerRef.current = controller;
-      const isCurrent = () => !cancelled && seq === requestSeqRef.current;
-      try {
-        const response = await fetch('/ui/api/target-state', {
-          signal: controller.signal,
-        });
-        if (!isCurrent()) {
-          return;
-        }
-        if (response.status === 401 || response.status === 403) {
-          setLoad({ kind: 'denied' });
-          return;
-        }
-        if (!response.ok) {
-          setLoad({ kind: 'failed' });
-          return;
-        }
-        const payload: unknown = await response.json();
-        if (isCurrent()) {
-          setLoad({ kind: 'loaded', fact: classifyTargetState(payload) });
-        }
-      } catch {
-        if (isCurrent()) {
-          setLoad({ kind: 'failed' });
-        }
-      }
-    };
+    mountedRef.current = true;
     void loadFact();
     const onFocus = () => { void loadFact(); };
     window.addEventListener('focus', onFocus);
@@ -69,16 +71,23 @@ export function TargetStateNotice() {
     // is only refreshed by a fetch, never by the tick.
     const interval = window.setInterval(() => setTick((value) => value + 1), 15_000);
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
       requestSeqRef.current += 1;
       controllerRef.current?.abort();
       window.removeEventListener('focus', onFocus);
       window.clearInterval(interval);
     };
-  }, []);
+  }, [loadFact]);
 
+  return { load, reload: () => { void loadFact(); } };
+}
+
+export function TargetStateNotice({ showDenied = false }: { showDenied?: boolean } = {}) {
+  const { load } = useTargetState();
   if (load.kind === 'denied') {
-    return null;
+    return showDenied
+      ? <p className="w-full text-[11px] leading-4 text-zinc-500">Состояние компьютера и браузера недоступно для этого аккаунта.</p>
+      : null;
   }
   if (load.kind === 'loading') {
     return <p className="w-full text-[11px] leading-4 text-zinc-500">Состояние компьютера: проверяю…</p>;
