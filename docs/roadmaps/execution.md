@@ -12,6 +12,12 @@ fence и типизированный settlement (K-12, E05-T07), реестр
 workspace-процессов, canonical workspace FS (E04-T02), durable
 TaskRunStore.
 
+## Что уже работает (дополнение 2026-12-25)
+
+- Ошибка провайдера в chat и auto-run проходит типизированно по контракту `llm/route_contract.py` (#678): `TypedProviderError` с полями `code`, `retryable`, `dispatch_state`, `outcome_unknown`, `status_code`, `retry_after_seconds`, `provider_error_code` доходит из `core/agent_routing.py` и `core/tool_loop.py` через `ResponseFailure`/SSE в `generation_error.typed_error` и UI.
+- Переключение маршрута идёт только через `decide_fallback` по явному `fallback_routes` из конфига; UI получает `route_change` и показывает смену маршрута.
+- При `unknown_sent`/`outcome_unknown` автоматический повтор и fallback запрещены: пользователь видит честное сообщение о неизвестном исходе с требованием проверить вручную, уже выполненные эффекты auto-run не повторяются.
+
 ## Осталось
 
 1. **STOP по всему Run, не только desktop (сценарий 6).**

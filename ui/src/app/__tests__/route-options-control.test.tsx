@@ -128,6 +128,29 @@ it('parses route state, typed errors and usage without inventing facts', () => {
   expect(parseTypedProviderError({ code: 'stream_error' })).toBeNull();
   const outcome = parseTypedProviderError({ code: 'outcome_unknown', retryable: false });
   expect(formatTypedProviderError(outcome!, (text) => text)).toContain('outcome is unknown');
+  const full = parseTypedProviderError({
+    typed_error: {
+      code: 'rate_limited',
+      provider: 'deepseek',
+      retryable: true,
+      dispatch_state: 'responded',
+      outcome_unknown: false,
+      status_code: 429,
+      retry_after_seconds: 12.5,
+      provider_error_code: 'rate_limit_exceeded',
+    },
+  });
+  expect(full).toMatchObject({
+    code: 'rate_limited',
+    provider: 'deepseek',
+    retryable: true,
+    dispatchState: 'responded',
+    outcomeUnknown: false,
+    statusCode: 429,
+    retryAfterSeconds: 12.5,
+    providerErrorCode: 'rate_limit_exceeded',
+  });
+  expect(formatTypedProviderError(full!, (text) => text)).toContain('rate_limit_exceeded');
 
   expect(parseLastUsage({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }))
     .toEqual({ promptTokens: 10, completionTokens: 5, totalTokens: 15 });

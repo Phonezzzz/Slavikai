@@ -5,6 +5,7 @@ from typing import Literal
 
 from core.auto_preset import AutoRunOutcome
 from core.desktop_runtime import DesktopRunOutcome
+from core.provider_error import RouteChange
 from core.tool_loop import AgentToolLoopResult
 from llm.stream_model import StreamEvent
 from llm.types import LLMResult
@@ -30,6 +31,8 @@ class ResponseFailure:
 
     code: str
     message: str
+    # Bounded typed-error dict контракта #678/#682; None — не ошибка
+    # провайдера либо её ещё не классифицировали.
     typed_error: dict[str, object] | None = None
 
 
@@ -44,6 +47,8 @@ class AgentResponse:
     # The run row the restart claim wrote; only a resumed run has one, and the
     # caller submits the result on this version instead of a stale snapshot.
     task_run: TaskRun | None = None
+    # Переключение маршрута во время ответа: UI показывает смену маршрута.
+    route_change: RouteChange | None = None
 
     def producer_report(self) -> ProducerReport:
         """Explicit allowlist; never persist the runtime object, messages or private metadata."""

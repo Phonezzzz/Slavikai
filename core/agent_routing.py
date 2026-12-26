@@ -5,8 +5,10 @@ import asyncio
 import json
 import uuid
 from collections.abc import Callable, Generator, Iterator
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, cast
 
+from config.model_store import MODEL_CONFIG_PATH, load_fallback_route_configs
 from config.system_prompts import THINKING_PROMPT
 from core.agent_response import (
     AgentResponse,
@@ -19,6 +21,13 @@ from core.approval_policy import ApprovalRequired
 from core.decision.handler import DecisionContext
 from core.decision.memory_save import build_memory_save_packet
 from core.mwv.models import StopReasonCode
+from core.provider_error import (
+    RouteFallback,
+    classify_exception,
+    failure_code_and_message,
+    is_provider_exception,
+    typed_error_from_ui_dict,
+)
 from core.run_outcome import TerminalReason, VerificationOutcome
 from core.skills.index import SkillMatchDecision
 from core.tool_loop import (
@@ -29,16 +38,15 @@ from core.tool_loop import (
     ToolLoopExecutionError,
 )
 from core.user_auth import UserAuthRequest, UserAuthRequired
+from llm.brain_factory import create_brain
 from llm.cancellation import GenerationCancelled, cancellation_requested
-from llm.chatgpt_plan import ChatGPTPlanError
 from llm.context_transform import ContextTransformError
 from llm.context_wiring import ProductionContext, build_production_context, log_context_summary
 from llm.prompt_budget import PromptBudgetSample, probe_request_chars
-from llm.retry import ProviderRequestError, visible_provider_error
-from llm.route_contract import classify_provider_error
+from llm.route_contract import FallbackPolicy
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, Usage
 from llm.types import LLMResult, ToolSpec, WebSearchEvidence
-from shared.models import LLMMessage, ToolRequest, ToolResult
+from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
 
@@ -52,6 +60,7 @@ if TYPE_CHECKING:
     from core.decision.models import DecisionPacket
     from core.desktop_runtime import DesktopRunOutcome, DesktopRuntime
     from core.mwv.models import VerificationResult
+    from core.provider_error import RouteChange
     from core.rule_engine import PolicyApplication
     from core.run_contract import RunBudget
     from core.skills.index import SkillIndex, SkillMatch, SkillResolution
@@ -59,29 +68,20 @@ if TYPE_CHECKING:
     from core.tracer import Tracer
     from llm.brain_base import Brain
     from llm.types import ModelConfig
-    from shared.models import JSONValue
     from tools.tool_registry import ToolRegistry
 
 
-def _typed_provider_error(exc: Exception, provider: str | None) -> dict[str, object] | None:
-    """Typed UI classification, only for proven provider errors.
-
-    Generic/internal exceptions stay unclassified: labelling them
-    outcome_unknown would claim a provider dispatch that may never
-    have happened. ChatGPTPlanError/ProviderRequestError carry the
-    proof classify_provider_error needs (documented code/status).
-    """
-    if isinstance(exc, (ChatGPTPlanError, ProviderRequestError)):
-        return classify_provider_error(exc, provider=provider or "unknown").to_ui_dict()
-    return None
-
-
 def _text_response_events(
-    text: str, *, runtime_result: RuntimeResult | None = None
+    text: str,
+    *,
+    runtime_result: RuntimeResult | None = None,
+    route_change: RouteChange | None = None,
 ) -> Iterator[StreamEvent]:
     if text:
         yield TextDelta(text=text)
-    yield ResponseProduced(AgentResponse(text, runtime_result=runtime_result))
+    yield ResponseProduced(
+        AgentResponse(text, runtime_result=runtime_result, route_change=route_change)
+    )
     yield Done()
 
 
@@ -298,6 +298,81 @@ class AgentRoutingMixin:
         "i checked",
     )
 
+    def _route_fallback(self) -> RouteFallback | None:
+        """Явный fallback из конфига; без списка — None, без угадывания."""
+        config = self.main_config
+        if config is None:
+            return None
+        if (
+            getattr(self, "_external_brain", None) is not None
+            or getattr(self, "_brain_manager", None) is not None
+        ):
+            return None
+        path_value = getattr(self, "model_config_path", None)
+        path = Path(path_value) if path_value is not None else MODEL_CONFIG_PATH
+        try:
+            routes = load_fallback_route_configs(path)
+            policy = FallbackPolicy(routes=tuple(routes))
+        except (ValueError, OSError) as exc:
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.warning("Fallback routes unavailable: %s", type(exc).__name__)
+            return None
+        if not policy.enabled:
+            return None
+        return RouteFallback(
+            brain=self._get_main_brain(),
+            config=config,
+            policy=policy,
+            brain_factory=self._build_fallback_brain,
+        )
+
+    def _build_fallback_brain(self, route: ModelConfig) -> Brain | None:
+        if (
+            getattr(self, "_external_brain", None) is not None
+            or getattr(self, "_brain_manager", None) is not None
+        ):
+            return None
+        main_config = self.main_config
+        api_key_provider = None
+        api_key = route.api_key
+        if main_config is not None and route.provider == main_config.provider:
+            api_key_provider = getattr(self, "_main_api_key_provider", None)
+            if api_key_provider is not None:
+                api_key = None
+            elif api_key is None:
+                api_key = getattr(self, "main_api_key", None)
+        return create_brain(
+            route,
+            api_key=api_key,
+            api_key_provider=api_key_provider,
+            principal=getattr(self, "user_id", None),
+        )
+
+    def _provider_error_parts(
+        self,
+        exc: Exception,
+        *,
+        result: AgentToolLoopResult | None = None,
+    ) -> tuple[Exception, str, str, dict[str, object] | None]:
+        cause = exc
+        if isinstance(exc, ToolLoopExecutionError):
+            if result is None:
+                result = exc.result
+            cause = exc.cause
+        provider = self.main_config.provider if self.main_config is not None else "unknown"
+        loop_typed = (
+            typed_error_from_ui_dict(result.typed_error)
+            if result is not None and result.typed_error is not None
+            else None
+        )
+        typed = (
+            loop_typed if loop_typed is not None else classify_exception(cause, provider=provider)
+        )
+        code, message = failure_code_and_message(cause, typed)
+        typed_ui = typed.to_ui_dict() if is_provider_exception(cause) else None
+        return cause, code, message, typed_ui
+
     def respond(
         self, messages: list[LLMMessage], *, auto_capture: CaptureBinding | None = None
     ) -> AgentResponse:
@@ -381,7 +456,11 @@ class AgentRoutingMixin:
                 self._log_chat_interaction(raw_input=last_content, response_text=result)
                 if record_in_history:
                     self._append_short_term([LLMMessage(role="assistant", content=result)])
-                return AgentResponse(result, runtime_result=outcome)
+                return AgentResponse(
+                    result,
+                    runtime_result=outcome,
+                    route_change=outcome.route_change,
+                )
             if runtime_mode == "desktop":
                 return self._run_desktop_response(messages, last_content, record_in_history)
 
@@ -444,7 +523,10 @@ class AgentRoutingMixin:
         except Exception as exc:
             self.logger.exception("Agent.respond error: %s", exc)
             self.tracer.log("error", f"Ошибка Agent.respond: {exc}")
-            error_code, visible_message, _ = visible_provider_error(exc)
+            loop_result = exc.result if isinstance(exc, ToolLoopExecutionError) else None
+            _cause, error_code, visible_message, typed = self._provider_error_parts(
+                exc, result=loop_result
+            )
             error_text = f"[{visible_message}]"
             try:
                 self._log_chat_interaction(raw_input=last_content, response_text=error_text)
@@ -455,13 +537,8 @@ class AgentRoutingMixin:
             return AgentResponse(
                 error_text,
                 outcome,
-                ResponseFailure(
-                    error_code,
-                    visible_message,
-                    typed_error=_typed_provider_error(
-                        exc, self.main_config.provider if self.main_config else None
-                    ),
-                ),
+                failure=ResponseFailure(error_code, visible_message, typed_error=typed),
+                route_change=loop_result.route_change if loop_result is not None else None,
             )
 
     def respond_stream(
@@ -570,7 +647,11 @@ class AgentRoutingMixin:
                 )
                 response = outcome.text
                 self.last_stream_response_raw = response
-                yield from _text_response_events(response, runtime_result=outcome)
+                yield from _text_response_events(
+                    response,
+                    runtime_result=outcome,
+                    route_change=outcome.route_change,
+                )
                 return
             if runtime_mode == "desktop":
                 desktop_response = self._run_desktop_response(
@@ -657,18 +738,23 @@ class AgentRoutingMixin:
         except Exception as exc:
             self.logger.exception("Agent.respond_stream error: %s", exc)
             self.tracer.log("error", f"Ошибка Agent.respond_stream: {exc}")
-            error_code, visible_message, _ = visible_provider_error(exc)
+            loop_result = exc.result if isinstance(exc, ToolLoopExecutionError) else None
+            _cause, error_code, visible_message, typed = self._provider_error_parts(
+                exc, result=loop_result
+            )
             error_text = f"[{visible_message}]"
             self.last_stream_response_raw = error_text
-            typed_error = _typed_provider_error(
-                exc, self.main_config.provider if self.main_config else None
+            yield Error(
+                message=visible_message,
+                code=error_code,
+                typed_error=cast("dict[str, JSONValue] | None", typed),
             )
-            yield Error(message=visible_message, code=error_code, typed_error=typed_error)  # type: ignore[arg-type]
             yield ResponseProduced(
                 AgentResponse(
                     error_text,
                     outcome,
-                    ResponseFailure(error_code, visible_message, typed_error=typed_error),
+                    failure=ResponseFailure(error_code, visible_message, typed_error=typed),
+                    route_change=(loop_result.route_change if loop_result is not None else None),
                 )
             )
             yield Done(finish_reason="error")
@@ -787,7 +873,10 @@ class AgentRoutingMixin:
                     messages_with_context,
                     lambda: [],
                 )
-            tool_loop_result = self._run_chat_tool_loop_if_available(messages_with_context)
+            route_fallback = self._route_fallback()
+            tool_loop_result = self._run_chat_tool_loop_if_available(
+                messages_with_context, route_fallback=route_fallback
+            )
             runtime_result = tool_loop_result
             if tool_loop_result is not None:
                 if tool_loop_result.tool_calls:
@@ -819,10 +908,32 @@ class AgentRoutingMixin:
                     ),
                     runtime_result=runtime_result,
                     ordinary_ask=_ordinary_chat_result(tool_loop_result, web_evidence, blocked),
+                    route_change=tool_loop_result.route_change,
                 )
-            reply = self._get_main_brain().generate(
-                self._apply_direct_context(messages_with_context, stream=False)
-            )
+            brain = self._get_main_brain()
+            direct_config = self.main_config
+            while True:
+                try:
+                    reply = brain.generate(
+                        self._apply_direct_context(messages_with_context, stream=False)
+                    )
+                    break
+                except GenerationCancelled:
+                    raise
+                except Exception as exc:
+                    switched = (
+                        route_fallback.switch(
+                            exc,
+                            provider=(
+                                direct_config.provider if direct_config is not None else None
+                            ),
+                        )
+                        if route_fallback is not None
+                        else None
+                    )
+                    if switched is None:
+                        raise
+                    brain, direct_config = switched
             runtime_result = reply
             web_evidence = self._merge_llm_web_search_evidence(web_evidence, reply)
             reviewed = self._review_answer(reply.text)
@@ -841,6 +952,7 @@ class AgentRoutingMixin:
                 ),
                 runtime_result=runtime_result,
                 ordinary_ask=_ordinary_chat_result(reply, web_evidence, blocked),
+                route_change=(route_fallback.last_change if route_fallback is not None else None),
             )
         except ApprovalRequired as exc:
             self._capture_chat_approval(
@@ -852,32 +964,27 @@ class AgentRoutingMixin:
             )
             raise
         except Exception as exc:  # noqa: BLE001
-            if isinstance(exc, ToolLoopExecutionError):
-                runtime_result = exc.result
-                exc = exc.cause
-            self.logger.error("LLM error: %s", exc)
+            result = exc.result if isinstance(exc, ToolLoopExecutionError) else None
+            if result is not None:
+                runtime_result = result
+            cause, code, message, typed = self._provider_error_parts(exc, result=result)
+            self.logger.error("LLM error: %s", cause)
             try:
-                self.tracer.log("error", f"Ошибка модели: {exc}")
+                self.tracer.log("error", f"Ошибка модели: {cause}")
             except Exception as trace_exc:  # noqa: BLE001
                 self.logger.error("Ошибка записи failed response trace: %s", trace_exc)
-            error_text = f"[Ошибка модели: {exc}]"
+            error_text = f"[Ошибка модели: {message}]"
             try:
                 self._log_chat_interaction(raw_input=last_content, response_text=error_text)
                 if record_in_history:
                     self._append_short_term([LLMMessage(role="assistant", content=error_text)])
             except Exception as log_exc:  # noqa: BLE001
                 self.logger.error("Ошибка записи failed response: %s", log_exc)
-            code, message, _ = visible_provider_error(exc)
             return AgentResponse(
                 error_text,
                 runtime_result,
-                ResponseFailure(
-                    code,
-                    message,
-                    typed_error=_typed_provider_error(
-                        exc, self.main_config.provider if self.main_config else None
-                    ),
-                ),
+                failure=ResponseFailure(code, message, typed_error=typed),
+                route_change=result.route_change if result is not None else None,
             )
 
     def _run_desktop_response(
@@ -1009,6 +1116,8 @@ class AgentRoutingMixin:
     def _run_chat_tool_loop_if_available(
         self,
         messages: list[LLMMessage],
+        *,
+        route_fallback: RouteFallback | None = None,
     ) -> AgentToolLoopResult | None:
         brain = self._get_main_brain()
         if not self._chat_tool_loop_available():
@@ -1025,6 +1134,7 @@ class AgentRoutingMixin:
                 on_before_generate=self._log_prompt_budget_sample,
                 on_generation_request=context.observe,
                 transform_generation_request=context.transform,
+                route_fallback=route_fallback,
             )
         finally:
             self._log_context_summary(context, "chat")
@@ -1131,21 +1241,45 @@ class AgentRoutingMixin:
                 self._probe_prompt_budget(messages_with_context, lambda: [])
             collected_text = ""
             brain = self._get_main_brain()
+            route_fallback = self._route_fallback()
             if xai_native:
                 if cancellation_requested(cancellation_token):
                     yield Done(finish_reason="cancelled")
                     return
                 generate_cancellable = getattr(brain, "generate_cancellable", None)
+                direct_config = self.main_config
                 try:
                     direct_messages = self._apply_direct_context(messages_with_context, stream=True)
-                    if cancellation_token is not None and callable(generate_cancellable):
-                        reply = generate_cancellable(
-                            direct_messages,
-                            config=self.main_config,
-                            cancellation_token=cancellation_token,
-                        )
-                    else:
-                        reply = brain.generate(direct_messages)
+                    while True:
+                        try:
+                            if cancellation_token is not None and callable(generate_cancellable):
+                                reply = generate_cancellable(
+                                    direct_messages,
+                                    config=direct_config,
+                                    cancellation_token=cancellation_token,
+                                )
+                            else:
+                                reply = brain.generate(direct_messages)
+                            break
+                        except GenerationCancelled:
+                            raise
+                        except Exception as exc:
+                            switched = (
+                                route_fallback.switch(
+                                    exc,
+                                    provider=(
+                                        direct_config.provider
+                                        if direct_config is not None
+                                        else None
+                                    ),
+                                )
+                                if route_fallback is not None
+                                else None
+                            )
+                            if switched is None:
+                                raise
+                            brain, direct_config = switched
+                            generate_cancellable = getattr(brain, "generate_cancellable", None)
                 except GenerationCancelled:
                     yield Done(finish_reason="cancelled")
                     self.last_stream_response_raw = None
@@ -1179,6 +1313,7 @@ class AgentRoutingMixin:
                             on_before_generate=self._log_prompt_budget_sample,
                             on_generation_request=context.observe,
                             transform_generation_request=context.transform,
+                            route_fallback=route_fallback,
                         )
                     )
                 finally:
@@ -1213,12 +1348,21 @@ class AgentRoutingMixin:
                         ResponseFailure(
                             tool_loop_result.error_code,
                             tool_loop_result.error,
-                            typed_error=tool_loop_result.typed_error,  # type: ignore[arg-type]
+                            typed_error=cast(
+                                "dict[str, object] | None", tool_loop_result.typed_error
+                            ),
                         )
                         if tool_loop_result.error_code is not None
                         else None
                     )
-                    yield ResponseProduced(AgentResponse(error_text, runtime_result, failure))
+                    yield ResponseProduced(
+                        AgentResponse(
+                            error_text,
+                            runtime_result,
+                            failure=failure,
+                            route_change=tool_loop_result.route_change,
+                        )
+                    )
                     yield Done(finish_reason="error")
                     return
             if cancellation_requested(cancellation_token) and not terminal_tool_completion:
@@ -1252,6 +1396,9 @@ class AgentRoutingMixin:
                         and runtime_result.provider_stopped
                         and _ordinary_chat_result(runtime_result, web_evidence, blocked)
                     ),
+                    route_change=(
+                        route_fallback.last_change if route_fallback is not None else None
+                    ),
                 )
             )
             yield Done()
@@ -1266,26 +1413,26 @@ class AgentRoutingMixin:
             )
             raise
         except Exception as exc:  # noqa: BLE001
-            if isinstance(exc, ToolLoopExecutionError):
-                runtime_result = exc.result
-                exc = exc.cause
-            self.logger.error("Stream LLM error: %s", exc)
+            result = exc.result if isinstance(exc, ToolLoopExecutionError) else None
+            if result is not None:
+                runtime_result = result
+            cause, code, message, typed = self._provider_error_parts(exc, result=result)
+            self.logger.error("Stream LLM error: %s", cause)
             try:
-                self.tracer.log("error", f"Ошибка потоковой модели: {exc}")
+                self.tracer.log("error", f"Ошибка потоковой модели: {cause}")
             except Exception as trace_exc:  # noqa: BLE001
                 self.logger.error("Ошибка записи failed stream trace: %s", trace_exc)
-            code, message, _ = visible_provider_error(exc)
             error_text = f"[{message}]"
             self.last_stream_response_raw = error_text
-            typed_error = _typed_provider_error(
-                exc, self.main_config.provider if self.main_config else None
+            yield Error(
+                message=message, code=code, typed_error=cast("dict[str, JSONValue] | None", typed)
             )
-            yield Error(message=message, code=code, typed_error=typed_error)  # type: ignore[arg-type]
             yield ResponseProduced(
                 AgentResponse(
                     error_text,
                     runtime_result,
-                    ResponseFailure(code, message, typed_error=typed_error),
+                    failure=ResponseFailure(code, message, typed_error=typed),
+                    route_change=result.route_change if result is not None else None,
                 )
             )
             yield Done(finish_reason="error")
