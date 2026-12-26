@@ -96,8 +96,8 @@ def _verify_model(model: object) -> None:
         raise EmbeddingSetupError(
             "embeddings_model_verify_failed", "Local embeddings model cannot encode."
         )
-    vector = encode(["slavik embedding setup check"])
     try:
+        vector = encode(["slavik embedding setup check"])
         values = [float(value) for value in vector[0]]
     except Exception as exc:  # noqa: BLE001
         raise EmbeddingSetupError(
@@ -111,12 +111,41 @@ def _verify_model(model: object) -> None:
         )
 
 
+def _verified(model: str, loaded: object) -> None:
+    try:
+        _verify_model(loaded)
+    except Exception:
+        # A broken model must not stay cached as runtime-ready.
+        VectorIndex._model_cache.pop(model, None)
+        raise
+
+
 def _download_model(model: str) -> None:
-    _verify_model(VectorIndex.load_local_model(model, allow_download=True))
+    _verified(model, VectorIndex.load_local_model(model, allow_download=True))
 
 
 def _load_cached_model(model: str) -> None:
-    _verify_model(VectorIndex.load_local_model(model))
+    _verified(model, VectorIndex.load_local_model(model))
+
+
+def _package_importable() -> bool:
+    """True only if sentence_transformers actually imports.
+
+    find_spec succeeds for a half-installed package whose __init__
+    raises; treating that as installed would make the one-click
+    repair path unreachable after an interrupted pip run.
+    """
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", "import sentence_transformers"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
 
 
 def _install_package() -> None:
@@ -136,20 +165,40 @@ def _install_package() -> None:
                 "embeddings_package_install_failed",
                 f"Pinned embeddings requirements are unavailable: {path.name}",
             )
+    # Minimal env: server secrets and PIP_* overrides must not reach
+    # pip or any package build backend. --isolated additionally makes
+    # pip ignore PIP_* env vars and user config files, so the pinned
+    # requirements cannot be redirected to another index.
     env = {
-        **os.environ,
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-        "PIP_NO_INPUT": "1",
+        key: os.environ[key]
+        for key in (
+            "PATH",
+            "HOME",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "no_proxy",
+        )
+        if key in os.environ
     }
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PIP_NO_INPUT"] = "1"
     try:
         completed = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "pip",
+                "--isolated",
                 "install",
                 "--no-input",
                 "--disable-pip-version-check",
+                "--only-binary=:all:",
                 "-r",
                 str(requirements),
                 "-c",
@@ -201,12 +250,14 @@ class EmbeddingDownloadManager:
         download_model: Callable[[str], None] = _download_model,
         load_cached_model: Callable[[str], None] = _load_cached_model,
         install_package: Callable[[], None] = _install_package,
+        package_importable: Callable[[], bool] = _package_importable,
     ) -> None:
         self._package_available = package_available
         self._model_cached = model_cached
         self._download_model = download_model
         self._load_cached_model = load_cached_model
         self._install_package = install_package
+        self._package_importable = package_importable
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._snapshot: EmbeddingDownloadSnapshot | None = None
@@ -267,7 +318,9 @@ class EmbeddingDownloadManager:
                     phase="downloading_model",
                 )
                 return current, False
-            needs_package = not self._package_available()
+            needs_package = not self._package_available() or not await asyncio.to_thread(
+                self._package_importable
+            )
             if not needs_package and self._model_cached(normalized):
                 try:
                     await asyncio.to_thread(self._load_cached_model, normalized)

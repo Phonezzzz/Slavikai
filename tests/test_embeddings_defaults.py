@@ -249,7 +249,7 @@ def test_explicit_download_activates_existing_and_future_ask_indexes(
 
     async def run():
         manager = EmbeddingDownloadManager(
-            package_available=lambda: True, model_cached=lambda _: files_cached
+            package_available=lambda: True, package_importable=lambda: True, model_cached=lambda _: files_cached
         )
         await manager.status("activation-test")
         assert loads == []
@@ -332,7 +332,7 @@ def test_explicit_download_restores_files_even_when_weights_are_loaded(tmp_path,
 
     async def run():
         manager = EmbeddingDownloadManager(
-            package_available=lambda: True, model_cached=lambda _: files.exists()
+            package_available=lambda: True, package_importable=lambda: True, model_cached=lambda _: files.exists()
         )
         assert (await manager.status("restore-test")).state == "missing"
         await manager.start("restore-test")

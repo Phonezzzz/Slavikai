@@ -38,6 +38,8 @@ async def handle_embeddings_status(request: web.Request) -> web.Response:
         # The raw load error can carry local cache paths; a member
         # only needs the state to render the notice banner.
         payload["error"] = None
+        payload["error_code"] = None
+        payload["phase"] = "idle"
     return json_response(payload)
 
 
@@ -57,6 +59,13 @@ async def handle_embeddings_download(request: web.Request) -> web.Response:
             code="confirm_required",
         )
     settings = _load_embeddings_settings()
+    if settings.provider != "local":
+        return error_response(
+            status=409,
+            message="Local embeddings provider is not selected in Settings.",
+            error_type="configuration_error",
+            code="embeddings_provider_not_local",
+        )
     model_raw = payload.get("model", settings.local_model)
     if not isinstance(model_raw, str) or not model_raw.strip():
         return error_response(

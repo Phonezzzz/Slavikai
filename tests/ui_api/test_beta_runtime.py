@@ -49,7 +49,7 @@ def test_embeddings_status_and_download_endpoints(
     async def run() -> None:
         client = await _create_client(DummyAgent())
         client.server.app["embedding_download_manager"] = EmbeddingDownloadManager(
-            package_available=lambda: True,
+            package_available=lambda: True, package_importable=lambda: True,
             model_cached=lambda model: False,
             download_model=downloaded.append,
         )
