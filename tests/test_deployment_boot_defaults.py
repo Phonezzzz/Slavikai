@@ -68,14 +68,20 @@ def test_systemd_example_has_no_environment_file() -> None:
 def test_app_dotenv_load_cannot_override_unit_pins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Mechanism guard: _load_project_dotenv loads <project-root>/.env
-    # with override=False before config resolution, so values systemd
-    # already placed in the process environment (the unit pins) win
-    # and .env only fills unset secrets. If override flips to True,
-    # or python-dotenv leaves the prod requirements, this fails.
+    # Mechanism guard: _load_project_dotenv loads the persistent
+    # state .env (.run/.env, survives deploys) first and the legacy
+    # tree .env as fallback, both with override=False before config
+    # resolution, so values systemd already placed in the process
+    # environment (the unit pins) win and .env only fills unset
+    # secrets. If override flips to True, the state file stops being
+    # first, or python-dotenv leaves the prod requirements, this fails.
     app_source = _read("server/http/app.py")
     assert "_load_dotenv(env_path, override=False)" in app_source
-    assert 'env_path = project_root / ".env"' in app_source
+    assert "STATE_DOTENV_PATH" in app_source
+    assert "LEGACY_DOTENV_PATH" in app_source
+    assert app_source.index('("state", STATE_DOTENV_PATH)') < app_source.index(
+        '("tree", LEGACY_DOTENV_PATH)'
+    )
     assert "python-dotenv" in _read("requirements.txt")
 
     from dotenv import load_dotenv
