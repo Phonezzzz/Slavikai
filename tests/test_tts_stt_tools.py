@@ -176,7 +176,7 @@ def test_tts_tool_rejects_empty_upstream_audio(monkeypatch) -> None:
     tool = TtsTool(DummyHttp(payload=b""))
     result = tool.handle(ToolRequest(name="tts", args={"text": "hello"}))
     assert not result.ok
-    assert result.error == "Ошибка OpenAI TTS сервиса."
+    assert "speech_upstream_empty_response" in (result.error or "")
 
 
 def test_tts_tool_propagates_upstream_error(monkeypatch) -> None:
@@ -227,3 +227,82 @@ def test_stt_tool_reads_api_key_from_legacy_env(monkeypatch) -> None:
     headers = http.last_kwargs.get("headers")
     assert isinstance(headers, dict)
     assert headers.get("Authorization") == "Bearer legacy-stt-key"
+
+
+HTML_PAGE = b"<!DOCTYPE html><html><head><title>Sign in</title></head><body>Access</body></html>"
+
+
+class _HtmlTtsHttp:
+    def __init__(self) -> None:
+        self.called = False
+
+    def post_bytes(self, url, **kwargs):  # noqa: ANN001
+        del url, kwargs
+        self.called = True
+        return HttpResult(
+            ok=True,
+            data=HTML_PAGE,
+            status_code=200,
+            error=None,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            meta={},
+            raw_body=HTML_PAGE,
+        )
+
+
+def test_tts_tool_html_upstream_is_typed_and_never_saved_as_mp3(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "key")
+    audio_root = tmp_path / "audio"
+    tool = TtsTool(
+        _HtmlTtsHttp(),
+        TtsConfig(format="mp3"),
+        audio_root_getter=lambda: audio_root,
+    )
+    result = tool.handle(ToolRequest(name="tts", args={"text": "hello"}))
+    assert not result.ok
+    assert "speech_upstream_html_response" in (result.error or "")
+    assert "status=200" in (result.error or "")
+    assert not audio_root.exists() or list(audio_root.iterdir()) == []
+
+
+class _HtmlSttHttp:
+    def _request(self, method, url, expect_json, as_bytes, **kwargs):  # noqa: ANN001
+        del method, url, expect_json, as_bytes, kwargs
+        return HttpResult(
+            ok=False,
+            data=None,
+            status_code=200,
+            error="json_decode_error: Expecting value: line 1 column 1 (char 0)",
+            headers={"Content-Type": "text/html"},
+            meta={},
+            raw_body=HTML_PAGE.decode("utf-8"),
+        )
+
+
+def test_stt_tool_html_upstream_is_typed_not_json_decode_error(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "key")
+    audio_root = tmp_path / "audio"
+    audio_root.mkdir()
+    (audio_root / "rec.wav").write_bytes(b"dummy")
+    tool = SttTool(_HtmlSttHttp(), SttConfig(), audio_root_getter=lambda: audio_root)
+    result = tool.handle(ToolRequest(name="stt", args={"file_path": "rec.wav"}))
+    assert not result.ok
+    assert "speech_upstream_html_response" in (result.error or "")
+    assert "json_decode_error" not in (result.error or "")
+
+
+def test_speech_tools_reject_invalid_endpoint_before_http(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "key")
+    tts_http = DummyHttp(payload=b"audio")
+    tts = TtsTool(tts_http, TtsConfig(endpoint="https://api.openai.com/v1"))
+    result = tts.handle(ToolRequest(name="tts", args={"text": "hello"}))
+    assert not result.ok
+    assert "speech_endpoint_invalid" in (result.error or "")
+    assert not tts_http.called
+
+    stt_http = DummyHttp(json_data={"text": "hi"})
+    stt = SttTool(stt_http, SttConfig(endpoint="https://slavikai.example.com"))
+    result = stt.handle(ToolRequest(name="stt", args={"file_path": "rec.wav"}))
+    assert not result.ok
+    assert "speech_endpoint_invalid" in (result.error or "")
+    assert not stt_http.called

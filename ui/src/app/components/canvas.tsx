@@ -89,6 +89,65 @@ export function deliverTranscription(
   insertIntoComposer(text);
 }
 
+// The STT endpoint can answer HTML instead of JSON (Cloudflare
+// Access / proxy login page in front of the STT route, wrong route):
+// check status and content-type before response.json(), so the
+// operator sees a typed speech_upstream_* diagnosis with the actual
+// status/content-type instead of a bare "invalid JSON" SyntaxError.
+// A typed server error keeps its code: "no key configured" and
+// "key delegation required" must not collapse into one message.
+export async function readSttTranscription(response: Response): Promise<string> {
+  const contentType = (response.headers.get("content-type") ?? "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  const isJson = contentType === "application/json" || contentType.endsWith("+json");
+  if (!isJson) {
+    const body = await response.text().catch(() => "");
+    const looksLikeHtml =
+      contentType === "text/html" ||
+      /^\s*(<!doctype html|<html)/i.test(body.slice(0, 512));
+    const code = looksLikeHtml
+      ? "speech_upstream_html_response"
+      : "speech_upstream_non_json_response";
+    throw new Error(
+      `${code}: STT endpoint вернул не-JSON ` +
+        `(status=${response.status}, content-type=${contentType || "unknown"}) — ` +
+        "похоже на страницу входа (Cloudflare Access/прокси) или неверный маршрут; " +
+        "проверьте доступ к /ui/api/stt/transcribe",
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error(
+      `speech_upstream_non_json_response: STT endpoint вернул повреждённый JSON ` +
+        `(status=${response.status}, content-type=${contentType})`,
+    );
+  }
+  if (!response.ok) {
+    const error =
+      payload && typeof payload === "object"
+        ? (payload as { error?: { code?: unknown; message?: unknown } }).error
+        : undefined;
+    const message =
+      error && typeof error.message === "string" && error.message.trim()
+        ? error.message.trim()
+        : "STT request failed.";
+    const code =
+      error && typeof error.code === "string" && error.code.trim()
+        ? error.code.trim()
+        : null;
+    throw new Error(code && !message.startsWith(`${code}:`) ? `${code}: ${message}` : message);
+  }
+  const text = (payload as { text?: unknown }).text;
+  if (typeof text !== "string" || !text.trim()) {
+    throw new Error("STT returned empty text.");
+  }
+  return text;
+}
+
 interface CanvasProps {
   composerControls?: ReactNode;
   workflowPanel?: ReactNode;
@@ -536,17 +595,6 @@ export function Canvas({
     }
   };
 
-  const extractErrorMessage = (payload: unknown, fallback: string): string => {
-    if (!payload || typeof payload !== "object") {
-      return fallback;
-    }
-    const body = payload as { error?: { message?: unknown } };
-    if (body.error && typeof body.error.message === "string" && body.error.message.trim()) {
-      return body.error.message;
-    }
-    return fallback;
-  };
-
   const pushComposerAttachments = (attachments: CanvasComposerAttachment[]): boolean => {
     if (attachments.length === 0) {
       return true;
@@ -734,14 +782,7 @@ export function Canvas({
         method: "POST",
         body,
       });
-      const payload: unknown = await response.json();
-      if (!response.ok) {
-        throw new Error(extractErrorMessage(payload, "STT request failed."));
-      }
-      const text = (payload as { text?: unknown }).text;
-      if (typeof text !== "string" || !text.trim()) {
-        throw new Error("STT returned empty text.");
-      }
+      const text = await readSttTranscription(response);
       deliverTranscription(text, insertTextIntoComposer);
     } catch (error) {
       setSttError(error instanceof Error ? error.message : "STT failed.");

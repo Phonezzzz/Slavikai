@@ -933,9 +933,18 @@ class DelayedFirstUserMessageHub(UIHub):
 
 
 class FakeSttResponse:
-    def __init__(self, status_code: int, payload: object) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        payload: object = None,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
         self._payload = payload
+        self._body = body
+        self.headers = headers or {}
 
     def json(self) -> object:
         if isinstance(self._payload, Exception):
@@ -945,6 +954,9 @@ class FakeSttResponse:
     def iter_content(self, chunk_size: int = 65536):
         import json as _json
 
+        if self._body is not None:
+            yield self._body
+            return
         if isinstance(self._payload, Exception):
             yield b"not-json"
             return

@@ -4,6 +4,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from config.stt_config import SttConfig
+from llm.speech_upstream import (
+    SpeechUpstreamError,
+    classify_speech_response,
+    content_type_from_headers,
+)
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.audio_storage import (
     LEGACY_AUDIO_ROOT,
@@ -45,6 +50,14 @@ class SttTool:
         if not file_path_raw:
             return ToolResult.failure("Не указан путь к аудио.")
 
+        # Endpoint validated before the file/key are touched: a saved
+        # base_url or Access login host fails closed with a typed
+        # diagnosis, never as an upstream JSON parse error.
+        try:
+            endpoint = self.config.resolve_endpoint()
+        except SpeechUpstreamError as exc:
+            return ToolResult.failure(str(exc))
+
         # Basename-only lookup inside the caller's own audio root,
         # pinned by an O_NOFOLLOW fd: a file that exists only in
         # another principal's root, a traversal/foreign path, a
@@ -80,7 +93,7 @@ class SttTool:
         try:
             result: HttpResult = self.http._request(
                 "POST",
-                self.config.endpoint,
+                endpoint,
                 expect_json=True,
                 as_bytes=False,
                 files=files,
@@ -90,6 +103,26 @@ class SttTool:
             )
         finally:
             audio_handle.close()
+
+        # Classify the raw upstream body before trusting the parsed
+        # shape: HTML (login page) on any status, a JSON error
+        # payload and a non-2xx status are typed speech_upstream_*
+        # failures, not json_decode_error / empty text.
+        raw_body = getattr(result, "raw_body", None)
+        if raw_body is None and isinstance(result.data, dict):
+            import json
+
+            raw_body = json.dumps(result.data)
+        if raw_body is not None:
+            speech_error = classify_speech_response(
+                kind="stt",
+                endpoint=endpoint,
+                status=result.status_code,
+                content_type=content_type_from_headers(result.headers),
+                body=raw_body,
+            )
+            if speech_error is not None:
+                return ToolResult.failure(str(speech_error))
 
         if not result.ok or not isinstance(result.data, dict):
             return ToolResult.failure(result.error or "Ошибка STT сервиса.")

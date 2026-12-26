@@ -8,6 +8,11 @@ from io import BytesIO
 from pathlib import Path
 
 from config.tts_config import TtsConfig
+from llm.speech_upstream import (
+    SpeechUpstreamError,
+    classify_speech_response,
+    content_type_from_headers,
+)
 from shared.models import ToolRequest, ToolResult
 from tools.audio_storage import LEGACY_AUDIO_ROOT, resolve_audio_root, write_audio
 from tools.http_client import HttpClient, HttpResult
@@ -63,6 +68,13 @@ class TtsTool:
             return ToolResult.failure(
                 "TTS model не задан. Укажите модель или настройте OPENAI_TTS_MODEL."
             )
+        # Endpoint validated before any key is resolved or sent: a
+        # saved base_url / Access login host is a typed config
+        # failure, not an HTML page saved as audio.
+        try:
+            endpoint = self.config.resolve_endpoint()
+        except SpeechUpstreamError as exc:
+            return ToolResult.failure(str(exc))
         chunks = self._split_text(text, self.config.max_request_chars)
         audio_segments: list[bytes] = []
         for index, chunk in enumerate(chunks, start=1):
@@ -88,13 +100,32 @@ class TtsTool:
                 "response_format": fmt,
             }
             result: HttpResult = self.http.post_bytes(
-                self.config.endpoint,
+                endpoint,
                 json=payload,
                 headers=headers,
                 timeout=self.config.timeout,
             )
             if result.meta and result.meta.get("truncated") is True:
                 return ToolResult.failure("Аудио TTS обрезано лимитом размера ответа HTTP-клиента.")
+            # Classify before the bytes can reach write_audio: an
+            # HTML login page / JSON error payload / non-2xx status
+            # is a typed speech_upstream_* failure, never a .mp3.
+            # Only bodies the transport actually returned are
+            # classified; a bare transport error keeps its message.
+            raw_body = getattr(result, "raw_body", None)
+            classify_body = raw_body
+            if classify_body is None and result.ok and isinstance(result.data, (bytes, bytearray)):
+                classify_body = bytes(result.data)
+            if classify_body is not None:
+                speech_error = classify_speech_response(
+                    kind="tts",
+                    endpoint=endpoint,
+                    status=result.status_code,
+                    content_type=content_type_from_headers(result.headers),
+                    body=classify_body,
+                )
+                if speech_error is not None:
+                    return ToolResult.failure(str(speech_error))
             if (
                 not result.ok
                 or not isinstance(result.data, (bytes, bytearray))
