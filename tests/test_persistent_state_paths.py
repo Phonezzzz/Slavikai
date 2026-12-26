@@ -115,6 +115,7 @@ def test_migrate_legacy_state_file_moves_with_private_mode(tmp_path: Path) -> No
     assert migrate_legacy_state_file(state_path, legacy_path)
     assert not legacy_path.exists()
     assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(state_path.parent.stat().st_mode) == 0o700
     loaded = load_model_configs(state_path)
     assert loaded is not None and loaded.model == "m"
     # Existing state is never overwritten by a later legacy file.

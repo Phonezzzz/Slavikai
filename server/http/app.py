@@ -915,7 +915,7 @@ def _load_project_dotenv() -> None:
             logger,
             logging.INFO,
             "server.env_loaded",
-            f"Loaded environment from .env ({', '.join(loaded_from)})",
+            "Loaded environment from .env",
         )
     else:
         log_event(logger, logging.DEBUG, "server.env_missing", "No .env file loaded")

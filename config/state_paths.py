@@ -90,7 +90,7 @@ def migrate_legacy_state_file(state_path: Path, legacy_path: Path) -> bool:
     if len(data) > _MAX_MIGRATION_BYTES:
         logger.warning("refusing to migrate oversize legacy state file %s", legacy_path.name)
         return False
-    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp_path: Path | None = None
     replaced = False
     try:

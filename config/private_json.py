@@ -48,7 +48,9 @@ def write_private_json(
         # past it would create a config its own loader then rejects.
         # Reject before touching the target, previous file intact.
         raise ValueError(f"config payload too large: {path} exceeds {MAX_JSON_FILE_BYTES} bytes")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # 0o700 for a newly created parent: state dirs (.run) must not be
+    # group-writable (PreferencesStore refuses such a parent).
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp_path: Path | None = None
     replaced = False
     try:
