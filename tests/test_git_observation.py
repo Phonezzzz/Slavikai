@@ -186,9 +186,19 @@ def test_real_qualified_git_observer_opt_in(tmp_path: Path) -> None:
                 timeout=30,
                 **kwargs,
             )
-            assert result.state == "finished", (operation, result)
-            assert result.exit_code == 0 and result.publication == "published", (operation, result)
-            assert not result.cleanup_warning, (operation, result)
+            diagnostics = (
+                operation,
+                result.state,
+                result.reason_code,
+                result.exit_code,
+                result.execution_started,
+                result.publication,
+                result.cleanup_warning,
+                result.container_id is not None,
+            )
+            assert result.state == "finished", diagnostics
+            assert result.exit_code == 0 and result.publication == "published", diagnostics
+            assert not result.cleanup_warning, diagnostics
             assert result.changed_paths is not None
             assert all(path.startswith(".git/") for path in result.changed_paths)
 
