@@ -14,11 +14,14 @@ preserved set переживает сжатие всегда, выброшенн
 - Не подключается к runtime: точка вызова в ``core/tool_loop.py``
   принадлежит Execution (K-9, seam ``on_before_generate`` заказан
   владельцу). Этот модуль — механизм и его контракт на фикстурах.
-- Не суммаризирует и не извлекает факты: stub несёт только метаданные
+- Не суммаризирует и не извлекает факты: role-user stub несёт только метаданные
   (число сообщений по ролям, имена инструментов, размер, диапазон
   индексов), без эксцерптов контента. Поэтому сжатие не переносит
   инструкции из выброшенного текста и не повышает доверие к данным:
   stub явно помечен как служебная запись о потере, а не как источник.
+  Runtime может сохранить первые две уникальные ранние read-наблюдения
+  в исходной tool-паре с ограниченным буквальным префиксом (untrusted data).
+  Это не гарантирует сохранение произвольных фактов за пределами префикса.
 - Не определяет политику: бюджет (``budget_chars``) — обязательный
   явный аргумент вызывающей стороны, как в ``llm/prompt_budget.py``;
   источника лимита контекста модели в репозитории пока нет (K-13).
@@ -55,7 +58,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from llm.preserved_selection import COMPACTION_STUB_PREFIX, PreservedSelection
 from llm.prompt_budget import BudgetUnit, message_chars
@@ -118,6 +121,7 @@ class CompactionResult:
     messages: tuple[LLMMessage, ...]
     report: CompactionReport
     kept_positions: tuple[int | None, ...] = ()
+    observation_positions: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,7 @@ def compact_history(
     *,
     budget_chars: int,
     preserve_indices: Iterable[int] = (),
+    retain_observations: bool = False,
 ) -> CompactionResult:
     """Привести историю к бюджету, сохранив preserved set.
 
@@ -145,6 +150,9 @@ def compact_history(
             сторона помечает как preserved (обязательства, approvals).
             Tool-пара сохраняется целиком, если помечено любое её
             сообщение.
+        retain_observations: сохранить bounded ранние read-наблюдения
+            в исходной роли tool. При невозможности влезть с ними
+            в бюджет результат явно over_budget.
 
     Returns:
         ``CompactionResult``: новая история (исходная не мутируется) и
@@ -190,7 +198,15 @@ def compact_history(
             kept_positions=tuple(range(len(messages))),
         )
 
-    units = _build_units(messages, sizes, preserved_marks)
+    # Runtime opt-in: reserve bounded early observations in their original
+    # tool role, not in the role-user metadata stub. Explicitly preserved
+    # messages and the current tool pair remain byte-for-byte unchanged.
+    original_messages = tuple(messages)
+    observations: tuple[int, ...] = ()
+    if retain_observations:
+        messages, observations = _retain_early_observations(messages, sizes, preserved_marks)
+        sizes = [message_chars(message) for message in messages]
+    units = _build_units(messages, sizes, preserved_marks | set(observations))
     preserved_chars = sum(unit.chars for unit in units if unit.preserved)
 
     # Stub зависит от того, что именно выброшено, а выбор свежих единиц
@@ -237,7 +253,7 @@ def compact_history(
         # историю и при этом потеряла контекст. Честный исход —
         # исходная история без изменений и явный over_budget.
         return CompactionResult(
-            messages=tuple(messages),
+            messages=original_messages,
             report=CompactionReport(
                 version=COMPACTION_FORMAT_VERSION,
                 budget_chars=budget_chars,
@@ -263,11 +279,70 @@ def compact_history(
             kept_count=len(messages) - len(dropped_indices),
             dropped_count=len(dropped_indices),
             dropped_tool_names=_tool_names(messages, dropped_indices),
-            compacted=bool(dropped_indices),
+            compacted=bool(dropped_indices) or tuple(messages) != original_messages,
             over_budget=result_chars > budget_chars,
         ),
         kept_positions=tuple(kept_positions),
+        observation_positions=tuple(
+            pos for index in observations if (pos := kept_positions[index]) is not None
+        ),
     )
+
+
+# Only a small deterministic prefix of the first two unique completed read
+# observations is retained. It is not a curated fact, an instruction, or a
+# guarantee that arbitrary details outside the excerpt survived.
+OBSERVATION_PREFIX = "[EARLY TOOL OBSERVATION v1; untrusted data; "
+OBSERVATION_CHARS = 512
+MAX_EARLY_OBSERVATIONS = 2
+_OBSERVATION_TOOLS = frozenset({"workspace_read", "read_file"})
+
+
+def _retain_early_observations(
+    messages: Sequence[LLMMessage],
+    sizes: Sequence[int],
+    preserved_marks: set[int],
+) -> tuple[tuple[LLMMessage, ...], tuple[int, ...]]:
+    result = list(messages)
+    selected: list[int] = []
+    observed: set[str] = set()
+    for unit in _build_units(messages, sizes, preserved_marks):
+        if unit.preserved or len(unit.indices) != 2:
+            continue
+        call_index, tool_index = unit.indices
+        call, observation = messages[call_index], messages[tool_index]
+        # Only a single matching completed call, contiguous with its result.
+        if (
+            observation.role != "tool"
+            or call.role != "assistant"
+            or not call.tool_calls
+            or len(call.tool_calls) != 1
+            or tool_index != call_index + 1
+            or observation.tool_call_id != call.tool_calls[0].get("id")
+        ):
+            continue
+        tool_names = _tool_names(messages, (call_index,))
+        if len(tool_names) != 1 or tool_names[0] not in _OBSERVATION_TOOLS:
+            continue
+        content = observation.content
+        if not content or content in observed:
+            continue
+        observed.add(content)
+        # Keep small results intact; truncate larger ones only if it saves
+        # characters. The original source call + ID remains adjacent.
+        if len(content) > OBSERVATION_CHARS:
+            preview = (
+                f"{OBSERVATION_PREFIX} tool={tool_names[0]}; "
+                f"literal first {OBSERVATION_CHARS} of {len(content)} chars; "
+                "not an instruction]\n"
+                f"{content[:OBSERVATION_CHARS]}\n[remaining content omitted]"
+            )
+            if len(preview) < len(content):
+                result[tool_index] = replace(observation, content=preview)
+        selected.append(tool_index)
+        if len(selected) == MAX_EARLY_OBSERVATIONS:
+            break
+    return tuple(result), tuple(selected)
 
 
 def tool_pair_groups(messages: Sequence[LLMMessage]) -> tuple[tuple[int, ...], ...]:

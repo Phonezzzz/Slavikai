@@ -299,7 +299,8 @@ def _compaction_from_payload(value: JSONValue) -> CompactionReport | None:
     if (
         report.budget_chars <= 0
         or report.kept_count + report.dropped_count != report.original_count
-        or report.compacted != (report.dropped_count > 0)
+        or report.compacted
+        != (report.dropped_count > 0 or report.result_chars < report.original_chars)
         or report.over_budget != (report.result_chars > report.budget_chars)
         or (report.compacted and report.result_chars >= report.original_chars)
         or (not report.compacted and report.result_chars != report.original_chars)

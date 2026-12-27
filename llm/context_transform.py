@@ -339,6 +339,7 @@ class ContextTransform[TransformResultT]:
                 memory_refs=self._memory_refs,
                 previous_prefix_snapshot=self._previous_snapshot,
                 min_stub_chars=self._min_stub_chars,
+                retain_observations=True,
                 preserved_manifest=self._preserved_manifest,
             )
         except Exception:

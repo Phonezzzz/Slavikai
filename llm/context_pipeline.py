@@ -257,6 +257,7 @@ def run_context_pipeline(
     previous_prefix_snapshot: PrefixSnapshot | None = None,
     working_set_budget_chars: int | None = None,
     min_stub_chars: int = DEFAULT_MIN_STUB_CHARS,
+    retain_observations: bool = False,
     preserved_manifest: PreservedManifest | None = None,
 ) -> ContextPipelineResult:
     """Прогнать историю через compaction → working set → checkpoint.
@@ -310,13 +311,17 @@ def run_context_pipeline(
         history,
         budget_chars=budget_chars,
         preserve_indices=preserve,
+        retain_observations=retain_observations,
     )
     working = apply_working_set(
         compacted.messages,
         budget_chars=(
             budget_chars if working_set_budget_chars is None else working_set_budget_chars
         ),
-        preserve_indices=_map_preserved_indices(history, compacted.kept_positions, preserve),
+        preserve_indices=(
+            *_map_preserved_indices(history, compacted.kept_positions, preserve),
+            *compacted.observation_positions,
+        ),
         min_stub_chars=min_stub_chars,
     )
 
