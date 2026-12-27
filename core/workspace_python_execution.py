@@ -818,7 +818,7 @@ class _IsolatedRunner:
                     stage,
                     limits=self.limits,
                     pre_exchange_guard=pre_exchange_guard,
-                    output_guard=output_guard,
+                    preserve_owner_modes=True,
                 )
             elif output_guard is not None:
                 publication = self.workspace.publish_bounded(
@@ -962,7 +962,7 @@ class _IsolatedRunner:
                 child_exit,
                 True,
                 None,
-                "published",
+                "published" if publication.published else "none",
                 stage.root,
                 cleanup_warning=True,
                 changed_paths=publication.changed_paths,
@@ -975,7 +975,7 @@ class _IsolatedRunner:
             child_exit,
             True,
             None,
-            "published",
+            "published" if publication.published else "none",
             changed_paths=publication.changed_paths,
             snapshot_sha256=publication.snapshot_sha256,
         )

@@ -2856,7 +2856,7 @@ class WorkspaceTerminalRunTool:
         }
         if (
             outcome.state == "finished"
-            and outcome.publication == "published"
+            and outcome.publication in {"published", "none"}
             and outcome.exit_code == 0
             and not review_required
         ):

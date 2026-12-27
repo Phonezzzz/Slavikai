@@ -292,9 +292,13 @@ unavailable executable/operation fails normally instead of invoking a host
 binary. Network is isolated, rootfs read-only, writes go only to bounded
 staging. The existing generic process container is reverified before start
 and the Python executor's atomic publication is reused (including partial
-changes from a nonzero exit; the exit and publication are reported separately). Publication retains bounded file
-contents, directory structure and executable bits; canonical permissions remain
-private, not a byte-for-byte filesystem metadata copy.
+changes from a nonzero exit; the exit and publication are reported separately).
+If file contents, directory structure and executable flags are unchanged, the
+canonical tree is not exchanged and the response reports no publication.
+Otherwise existing ordinary permission bits are retained, with an explicit
+executable flag change translated to owner execute or clearing all execute
+bits. New files and directories use private modes. Other chmod/metadata
+effects are not transported; this is not a byte-for-byte filesystem copy.
 The manual command uses a 60-second run budget, bounded stdout/stderr and the
 same cancellation generation as Desktop. Cancellation, timeout or output
 overflow requests stop of the owned container and verifies stop and removal

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import stat
 import subprocess
 import threading
 from dataclasses import replace
@@ -85,6 +86,32 @@ def test_owner_terminal_general_argv_requires_exact_trusted_intent():
     assert len(seen) == 1
 
 
+def test_owner_terminal_no_publication_is_successful_if_exit_zero():
+    binding = WorkspaceBinding("workspace", "principal", "session", "revision", "environment")
+    command = "pwd"
+    outcome = WorkspacePythonOutcome(
+        "finished", b"/workspace", b"", 0, True, None, "none", changed_paths=frozenset()
+    )
+    tool = WorkspaceTerminalRunTool(
+        python_executor=SimpleNamespace(
+            profile=object(),
+            workspace=object(),
+            limits=object(),
+            max_output_bytes=1000,
+            staging_pool=None,
+            execute_owner_command=lambda *args, **kwargs: outcome,
+        )
+    )
+    request = replace(
+        ToolRequest("workspace_terminal_run", {"command": command, "cwd_mode": "session_root"}),
+        workspace_binding=binding,
+        owner_terminal_intent=OwnerTerminalIntent("principal", "session", command, lambda: False),
+    )
+    result = tool.handle(request)
+    assert result.ok and result.data["publication"] == "none"
+    assert result.data["changed_paths"] == []
+
+
 @pytest.mark.parametrize(
     "stop,remove,expected",
     [(True, True, "finished"), (False, True, "unknown"), (True, False, "unknown")],
@@ -140,6 +167,17 @@ def test_owner_terminal_real_rootless_publication_and_stop(tmp_path: Path):
                 workspace, "e2e", "chat-e2e", executor.environment_revision
             ).bind()
 
+        (workspace.root / ".git").mkdir(mode=0o755)
+        (workspace.root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        (workspace.root / ".git" / "HEAD").chmod(0o644)
+        (workspace.root / "existing.txt").write_text("untouched")
+        (workspace.root / "existing.txt").chmod(0o640)
+        initial = workspace.capture(bind(), limits=executor.limits)
+        pwd = executor.execute_owner_command(bind(), ("pwd",), timeout=60, cancelled=lambda: False)
+        assert pwd.exit_code == 0 and pwd.stdout.strip() == b"/workspace", pwd
+        assert pwd.publication == "none" and not pwd.changed_paths, pwd
+        assert workspace.capture(bind(), limits=executor.limits) == initial
+
         result = executor.execute_owner_command(
             bind(),
             ("python", "-c", "open('terminal-file.txt','w').write('verified')"),
@@ -152,6 +190,10 @@ def test_owner_terminal_real_rootless_publication_and_stop(tmp_path: Path):
             and result.publication == "published"
         ), result
         assert (workspace.root / "terminal-file.txt").read_text() == "verified"
+        assert stat.S_IMODE((workspace.root / ".git").stat().st_mode) == 0o755
+        assert stat.S_IMODE((workspace.root / ".git" / "HEAD").stat().st_mode) == 0o644
+        assert stat.S_IMODE((workspace.root / "existing.txt").stat().st_mode) == 0o640
+        assert stat.S_IMODE((workspace.root / "terminal-file.txt").stat().st_mode) == 0o600
         result = executor.execute_owner_command(
             bind(),
             ("cat", "terminal-file.txt"),
@@ -159,6 +201,7 @@ def test_owner_terminal_real_rootless_publication_and_stop(tmp_path: Path):
             cancelled=lambda: False,
         )
         assert result.exit_code == 0 and result.stdout == b"verified", result
+        assert result.publication == "none" and not result.changed_paths, result
         result = executor.execute_owner_command(
             bind(),
             ("python", "-c", "open('/terminal-ro-probe.txt','w').write('x')"),
@@ -258,3 +301,66 @@ def test_final_publication_guard_refuses_without_exchange(tmp_path):
     assert workspace.capture(binding, limits=limits) == snapshot
     assert stage._state == "settled"
     assert sorted(parent.iterdir()) == sorted([workspace.root, stage.root])
+
+
+def test_owner_terminal_noop_keeps_source_identity_and_modes(tmp_path, monkeypatch):
+    workspace, profile, pool, _, _, binding = _executor_fixture(tmp_path, monkeypatch)
+    (workspace.root / "sub").chmod(0o755)
+    (workspace.root / "sub" / "mode.txt").write_text("original")
+    (workspace.root / "sub" / "mode.txt").chmod(0o640)
+    executor = RootlessPythonExecutor(
+        profile, workspace, WorkspaceLimits(1024, 4096, 20, 8), 1024, staging_pool=pool
+    )
+    before = workspace.capture(binding, limits=executor.limits)
+    _stub_lifecycle(monkeypatch, attached=None, finished_exit=0)
+    monkeypatch.setattr(
+        "core.workspace_python_execution._collect",
+        lambda *args, **kwargs: _AttachedCapture(b"/workspace", b"", 0, None),
+    )
+    monkeypatch.setattr(type(pool), "release", lambda *args: None, raising=False)
+    result = executor.execute_owner_command(binding, ("pwd",), timeout=60, cancelled=lambda: False)
+    assert result.state == "finished" and result.exit_code == 0
+    assert result.publication == "none" and not result.changed_paths
+    assert workspace.capture(binding, limits=executor.limits) == before
+
+
+def test_owner_terminal_changed_content_keeps_modes_and_explicit_executable(tmp_path, monkeypatch):
+    from tests.test_workspace_process_execution import _fake_create
+
+    workspace, profile, pool, _, _, binding = _executor_fixture(tmp_path, monkeypatch)
+    (workspace.root / "sub").chmod(0o755)
+    for name in ("unchanged", "changed", "executable"):
+        f = workspace.root / "sub" / name
+        f.write_text("before")
+        f.chmod(0o644)
+    executor = RootlessPythonExecutor(
+        profile, workspace, WorkspaceLimits(1024, 4096, 20, 8), 1024, staging_pool=pool
+    )
+    _stub_lifecycle(monkeypatch, attached=None, finished_exit=0)
+    staged = []
+
+    def create(*args, **kwargs):
+        prepared = _fake_create(*args, **kwargs)
+        staged.append(prepared.stage.root)
+        return prepared
+
+    def collect(*args, **kwargs):
+        (staged[0] / "sub" / "changed").write_text("after")
+        (staged[0] / "sub" / "executable").chmod(0o755)
+        (staged[0] / "new").write_text("new")
+        return _AttachedCapture(b"created", b"", 0, None)
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_process_container", create)
+    monkeypatch.setattr("core.workspace_python_execution._collect", collect)
+    monkeypatch.setattr(type(pool), "release", lambda *args: None, raising=False)
+    result = executor.execute_owner_command(
+        binding, ("python", "-c", "pass"), timeout=60, cancelled=lambda: False
+    )
+    assert result.publication == "published"
+    assert result.changed_paths == frozenset({"sub/changed", "sub/executable", "new"})
+    assert (workspace.root / "sub" / "changed").read_text() == "after"
+    assert stat.S_IMODE((workspace.root / "sub").stat().st_mode) == 0o755
+    assert stat.S_IMODE((workspace.root / "sub" / "unchanged").stat().st_mode) == 0o644
+    assert stat.S_IMODE((workspace.root / "sub" / "changed").stat().st_mode) == 0o644
+    assert stat.S_IMODE((workspace.root / "sub" / "executable").stat().st_mode) == 0o744
+    assert stat.S_IMODE((workspace.root / "new").stat().st_mode) == 0o600

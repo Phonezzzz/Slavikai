@@ -87,6 +87,7 @@ class BoundedPublication:
     changed_paths: frozenset[str]
     retired_host: Path | None
     snapshot_sha256: str | None
+    published: bool = True
 
 
 @dataclass(frozen=True)
@@ -384,6 +385,7 @@ class ManagedWorkspace:
         publication_operation: ToolOperation | None = None,
         pre_exchange_guard: Callable[[], None] | None = None,
         output_guard: Callable[[WorkspaceSnapshot, WorkspaceSnapshot], None] | None = None,
+        preserve_owner_modes: bool = False,
     ) -> BoundedPublication:
         """После settlement переносит только validated bytes в trusted host stage.
 
@@ -429,6 +431,22 @@ class ManagedWorkspace:
                     raise WorkspaceConflict("bounded output is still changing")
             finally:
                 os.close(fd)
+            if preserve_owner_modes:
+                if marker is not None or output_guard is not None:
+                    raise WorkspaceUnavailable(
+                        "owner terminal publication cannot carry another intent"
+                    )
+                if snapshot.files == output.files and snapshot.directories == output.directories:
+                    # Staging deliberately strips non-executable mode bits.
+                    # If the logical output is unchanged, leave the original
+                    # tree (including inodes, metadata and revision) intact.
+                    if self.capture(snapshot.binding, limits=limits) != snapshot:
+                        raise WorkspaceConflict("workspace source changed before settlement")
+                    if pre_exchange_guard is not None:
+                        pre_exchange_guard()
+                    # The bounded worker stage is consumed, so the existing
+                    # release path may dispose it; no canonical exchange.
+                    return BoundedPublication(frozenset(), None, None, published=False)
             host_stage = self.stage(output)
             try:
                 if output_guard is not None:
@@ -436,6 +454,10 @@ class ManagedWorkspace:
                     # trusted private stage; the ordinary staging transport
                     # deliberately converts files/dirs to 0600/0700.
                     _restore_unchanged_modes(snapshot, output, host_stage.root)
+                elif preserve_owner_modes:
+                    _restore_unchanged_modes(
+                        snapshot, output, host_stage.root, preserve_existing=True
+                    )
                 _, changed, digest = self._publish(
                     snapshot,
                     host_stage,
@@ -542,9 +564,13 @@ class ManagedWorkspace:
 
 
 def _restore_unchanged_modes(
-    source: WorkspaceSnapshot, collected: WorkspaceSnapshot, stage_root: Path
+    source: WorkspaceSnapshot,
+    collected: WorkspaceSnapshot,
+    stage_root: Path,
+    *,
+    preserve_existing: bool = False,
 ) -> None:
-    """Preserve existing permission bits for the Git-only final guard.
+    """Preserve existing ordinary modes for trusted Git and owner publication.
 
     Use descriptor-relative nofollow access inside the private, fresh trusted
     stage. No special permission bits are copied. Any difference remaining at
@@ -557,7 +583,7 @@ def _restore_unchanged_modes(
     unchanged = common_dirs | {
         path
         for path in before_files.keys() & after_files.keys()
-        if before_files[path] == after_files[path]
+        if preserve_existing or before_files[path] == after_files[path]
     }
     root_fd = _directory(stage_root)
     try:
@@ -566,6 +592,12 @@ def _restore_unchanged_modes(
             mode = old_modes[path]
             if mode & 0o7000:
                 raise WorkspaceUnavailable("special file mode cannot be preserved")
+            if preserve_existing and path in before_files:
+                # The worker transport represents only the executable bit.
+                # Preserve all original other permission bits and never
+                # grant new group/other execute permission from staged data.
+                if before_files[path].executable != after_files[path].executable:
+                    mode = mode | 0o100 if after_files[path].executable else mode & ~0o111
             parts = Path(path).parts
             current = os.dup(root_fd)
             try:
