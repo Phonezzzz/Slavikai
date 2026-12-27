@@ -330,3 +330,18 @@ def test_runtime_required_observation_cannot_fit_is_over_budget() -> None:
     result = run_context_pipeline(history, budget_chars=300, retain_observations=True)
     assert result.over_budget
     assert any("fact " in m.content for m in result.messages if m.role == "tool")
+
+
+def test_runtime_recompaction_does_not_nest_early_observation_prefix() -> None:
+    history = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+        *_tool_pair("early", "fact " + "x" * 3000, "workspace_read"),
+        *_tool_pair("second", "second " + "y" * 3000, "workspace_read"),
+        *_tool_pair("tail", "tail " + "z" * 500, "workspace_read"),
+    ]
+    first = run_context_pipeline(history, budget_chars=2500, retain_observations=True)
+    early = next(m for m in first.messages if m.tool_call_id == "early")
+    grown = [*first.messages, *_tool_pair("next", "new " + "z" * 800, "workspace_read")]
+    second = run_context_pipeline(grown, budget_chars=2500, retain_observations=True)
+    assert next(m for m in second.messages if m.tool_call_id == "early") == early

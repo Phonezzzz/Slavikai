@@ -317,6 +317,7 @@ def _retain_early_observations(
             or call.role != "assistant"
             or not call.tool_calls
             or len(call.tool_calls) != 1
+            or not isinstance(call.tool_calls[0], dict)
             or tool_index != call_index + 1
             or observation.tool_call_id != call.tool_calls[0].get("id")
         ):
@@ -330,7 +331,12 @@ def _retain_early_observations(
         observed.add(content)
         # Keep small results intact; truncate larger ones only if it saves
         # characters. The original source call + ID remains adjacent.
-        if len(content) > OBSERVATION_CHARS:
+        # A previously compacted prefix remains bounded and must not be
+        # nested/truncated again on a later compaction of a checkpoint.
+        # The marker is not authority: even a forged marker only avoids
+        # another truncation within this same fixed size bound.
+        already_bounded = content.startswith(OBSERVATION_PREFIX) and len(content) <= 768
+        if len(content) > OBSERVATION_CHARS and not already_bounded:
             preview = (
                 f"{OBSERVATION_PREFIX} tool={tool_names[0]}; "
                 f"literal first {OBSERVATION_CHARS} of {len(content)} chars; "
