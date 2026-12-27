@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 import uuid
 from pathlib import Path
 from typing import Final
@@ -135,6 +136,7 @@ def call(
     """
     effective_timeout = timeout if timeout is not None else capability_deadline(capability)
     rid = request_id if request_id is not None else uuid.uuid4().hex
+    deadline = time.monotonic() + effective_timeout
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(effective_timeout)
@@ -148,8 +150,31 @@ def call(
                     params=params,
                 )
             )
-            reader = conn.makefile("rb")
-            frame = read_frame(reader)
+            # This client sends exactly one request. Signal EOF early so
+            # the daemon can settle the connection without waiting for the
+            # caller to return (especially on the STOP/liveness reserve).
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                # A peer may already have answered and closed. Still read
+                # any buffered response rather than erase a valid result.
+                pass
+            with conn.makefile("rb") as reader:
+                frame = read_frame(reader)
+                if frame is not None:
+                    # In the current daemon EOF and reservation release
+                    # share one admission lock. Wait only within the
+                    # original call budget; a slow/legacy peer may not
+                    # close promptly. A cleanup-only timeout/reset cannot
+                    # erase the response we already received, and no
+                    # operation is repeated.
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        try:
+                            conn.settimeout(remaining)
+                            reader.read(1)
+                        except OSError:
+                            pass
     except TimeoutError as exc:
         raise BridgeClientError(
             "request_timeout", "bridge did not answer within the timeout"

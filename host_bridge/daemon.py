@@ -685,10 +685,17 @@ class HostBridgeDaemon:
         try:
             self._handle(conn, priority_only=priority_only, _class_holder=class_holder)
         finally:
+            # One-shot clients observe EOF as connection settlement. Close
+            # and release the slot under the same admission lock: accept
+            # cannot observe an already closed socket as still admitted.
+            # The reader is already closed and no new frame can dispatch.
             with self._admission_lock:
-                self._live_connections -= 1
-                if not class_holder[0]:
-                    self._ordinary_connections -= 1
+                try:
+                    conn.close()
+                finally:
+                    self._live_connections -= 1
+                    if not class_holder[0]:
+                        self._ordinary_connections -= 1
 
     def _try_promote_connection(self, priority_only: bool) -> bool:
         """Promote a reserve connection once an ordinary slot frees.
@@ -775,7 +782,9 @@ class HostBridgeDaemon:
         priority_only: bool = False,
         _class_holder: list[bool] | None = None,
     ) -> bool:
-        with conn:
+        # The admitted wrapper owns socket closure and slot accounting;
+        # this reader must settle first, even on exceptions.
+        with conn.makefile("rb") as reader:
             try:
                 peer = self._peer_cred_fn(conn)
             except (BridgeConfigError, OSError):
@@ -786,7 +795,6 @@ class HostBridgeDaemon:
                 self._close_gracefully(conn)
                 return priority_only
             conn.settimeout(self._request_timeout_s)
-            reader = conn.makefile("rb")
             while not self._stop.is_set():
                 try:
                     frame = read_frame(reader)

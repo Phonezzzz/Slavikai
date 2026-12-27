@@ -371,6 +371,50 @@ def test_client_side_timeout_is_typed(tmp_path: Path) -> None:
         thread.join(timeout=2.0)
 
 
+def test_one_shot_cleanup_timeout_keeps_received_response_without_retry(monkeypatch, tmp_path):
+    sent: list[bytes] = []
+    timeouts: list[float] = []
+    shutdowns: list[int] = []
+
+    class LateCloseReader(io.BytesIO):
+        def read(self, size=-1):
+            assert size == 1
+            raise TimeoutError("legacy peer did not settle the connection")
+
+    class LegacySocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def settimeout(self, value):
+            timeouts.append(value)
+
+        def connect(self, _path):
+            pass
+
+        def sendall(self, payload):
+            sent.append(payload)
+
+        def shutdown(self, how):
+            shutdowns.append(how)
+
+        def makefile(self, mode):
+            assert mode == "rb"
+            return LateCloseReader(encode_success({"stopped": True}, "req-1"))
+
+    monkeypatch.setattr(client.socket, "socket", lambda *_: LegacySocket())
+    monkeypatch.setattr(client.time, "monotonic", iter([100.0, 100.75]).__next__)
+    result = client.call(
+        tmp_path / "fake.sock", "host.process.stop", request_id="req-1", timeout=1.0
+    )
+    assert result == {"stopped": True}
+    assert len(sent) == 1
+    assert shutdowns == [socket.SHUT_WR]
+    assert timeouts == [1.0, 0.25]
+
+
 # --- error-size bound and typed-error preservation (PR #195 rework) ---
 
 

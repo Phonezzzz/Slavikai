@@ -102,6 +102,61 @@ def test_daemon_connection_cap_refuses_excess_and_recovers(tmp_path: Path) -> No
         thread.join(timeout=2.0)
 
 
+def test_one_shot_response_waits_for_reserve_release_before_next_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    daemon = HostBridgeDaemon(socket_path, max_connections=1, request_timeout_s=2.0)
+    thread = _start_daemon(daemon)
+    original_handle = daemon._handle
+    settling = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    results: list[dict[str, object]] = []
+    errors: list[BaseException] = []
+    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def hold_cleanup(conn, *, priority_only=False, _class_holder=None):
+        result = original_handle(conn, priority_only=priority_only, _class_holder=_class_holder)
+        if priority_only and not settling.is_set():
+            settling.set()
+            assert release.wait(5.0)
+        return result
+
+    def ping_once():
+        try:
+            results.append(client.ping(socket_path, timeout=5.0))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(daemon, "_handle", hold_cleanup)
+    ping_thread = threading.Thread(target=ping_once, daemon=True)
+    try:
+        held.connect(str(socket_path))
+        _wait_for(lambda: daemon._live_connections == 1)
+        ping_thread.start()
+        assert settling.wait(5.0)
+        # Healthy one-shot client must not expose the response while its
+        # reserve socket is still counted, even when cleanup is delayed.
+        assert not completed.wait(0.25)
+        assert daemon._live_connections == 2
+        release.set()
+        assert completed.wait(5.0)
+        assert not errors and results == [{"pong": True}]
+        assert daemon._live_connections == 1
+        with pytest.raises(client.BridgeClientError) as excinfo:
+            client.call(socket_path, "host.process.stop", params={}, timeout=2.0)
+        assert excinfo.value.code not in {"bridge_capacity_exceeded", "connection_closed"}
+    finally:
+        release.set()
+        ping_thread.join(timeout=5.0)
+        held.close()
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
 # --- daemon dispatch worker admission -----------------------------------
 
 
