@@ -832,7 +832,7 @@ class CanonicalAtomStore:
         rows = self.conn.execute(
             "SELECT DISTINCT stable_key FROM atom_claim_source "
             f"WHERE source_kind = 'memory.edit' AND stable_key IN ({placeholders})",
-            stable_keys,
+            tuple(stable_keys),
         ).fetchall()
         return {str(row[0]) for row in rows}
 

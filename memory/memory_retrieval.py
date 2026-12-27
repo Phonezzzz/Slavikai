@@ -255,10 +255,12 @@ def rank_atoms_explained(
         key=lambda atom: len(substantive & _lexical_terms(lexical_text(atom))),
         reverse=True,
     )
-    for atom in edited_candidates[:top_k]:
-        ranked.append(atom)
-        basis.append(RankedAtomBasis(stable_key=atom.stable_key, basis="fallback", score=None))
-        seen.add(atom.stable_key)
+    for edited_atom in edited_candidates[:top_k]:
+        ranked.append(edited_atom)
+        basis.append(
+            RankedAtomBasis(stable_key=edited_atom.stable_key, basis="fallback", score=None)
+        )
+        seen.add(edited_atom.stable_key)
     try:
         semantic = vector_index.search(
             query,

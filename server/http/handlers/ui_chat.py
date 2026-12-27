@@ -278,16 +278,16 @@ async def _drain_live_computer_events(
     expected_incarnation: str | None,
 ) -> None:
     """Drain actual Gateway observations while the producer runs."""
-    drain = getattr(agent, "drain_computer_events", None)
-    if not callable(drain):
-        return
-    raw_events = drain()
-    if not isinstance(raw_events, list):
-        return
-    events: list[dict[str, JSONValue]] = [item for item in raw_events if isinstance(item, dict)]
-    if not events:
-        return
     try:
+        drain = getattr(agent, "drain_computer_events", None)
+        if not callable(drain):
+            return
+        raw_events = drain()
+        if not isinstance(raw_events, list):
+            return
+        events: list[dict[str, JSONValue]] = [item for item in raw_events if isinstance(item, dict)]
+        if not events:
+            return
         appended = await hub.append_computer_events(
             session_id,
             events,
@@ -308,6 +308,16 @@ async def _drain_live_computer_events(
         )
     except (SessionReplacedError, KeyError):
         return
+    except Exception:  # noqa: BLE001 - supplementary telemetry cannot change a committed effect
+        log_event(
+            logger,
+            logging.WARNING,
+            "chat.computer_activity_publish_failed",
+            "Could not publish computer activity; execution result is unchanged",
+            component="ui_chat",
+            state="failed",
+            reason_code="computer_activity_publish_failed",
+        )
 
 
 async def _publish_auto_progress_while(
@@ -3938,6 +3948,7 @@ async def _handle_ui_approval_continue_impl(
                 )
                 try:
                     response = await asyncio.shield(worker)
+                    started = True
                 except asyncio.CancelledError:
                     generation.token.set()
                     try:
