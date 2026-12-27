@@ -959,6 +959,23 @@ class AgentRoutingMixin:
             verification_label = canonical.verification.outcome.value
             if canonical.ui_label == "UNVERIFIED":
                 text = "Действие выполнено, результат не подтверждён"
+                # An incomplete browser research run is not an executed
+                # answer. Report the failed observation, not the generic
+                # mutation outcome or the model's unverified analysis.
+                content_reads = [
+                    item.result
+                    for item in outcome.loop_result.tool_calls
+                    if item.call.name == "desktop_browser"
+                    and item.call.arguments.get("operation") in ("read", "snapshot")
+                ]
+                if (
+                    content_reads
+                    and not content_reads[-1].ok
+                    and outcome.verification is not None
+                    and outcome.verification.error == content_reads[-1].error
+                ):
+                    reason = content_reads[-1].error or "browser_content_observation_failed"
+                    text = f"Не удалось получить содержимое страницы: {reason}. Анализ не завершён."
                 # E02-T06 rework round 3: известный отказ rollback
                 # (неудачная очистка запущенных процессов) не должен
                 # скрываться неизвестностью основного результата —

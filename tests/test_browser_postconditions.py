@@ -2968,3 +2968,114 @@ def test_desktop_user_response_browser_state_done_after_resume(tmp_path, monkeyp
     assert canonical.communication_class == "final_success"
     _user_text, report = _split_user_response(response.text)
     assert report["verifier"]["status"] == "ok"
+
+
+def test_browser_start_is_verified_by_same_session_observation() -> None:
+    verifier = VerifierRuntime()
+    start = _call("start", {"operation": "start", "pages": []})
+    visit = _call("open", {"operation": "navigate", "page_id": PAGE, "verified": True})
+    for evaluate in (verifier.verify_desktop_observations, verifier.verify_browser_postconditions):
+        verified = evaluate([start, visit])
+        assert verified is not None and verified.ok
+        # A later session cannot prove that the earlier one started.
+        new_session = evaluate([start, _call("close", {"changed": True, "verified": True}), visit])
+        assert new_session is not None and not new_session.ok
+        failed_read = evaluate([start, _call("read", {}, ok=False)])
+        assert failed_read is not None and not failed_read.ok
+
+
+def test_desktop_repository_research_consumes_native_tool_result(tmp_path, monkeypatch) -> None:
+    # Synthetic repository content: no live network, credentials, or execution.
+    monkeypatch.chdir(tmp_path)
+    goal = (
+        "Privet https://github.com/pickle-com/credential-enclave.git "
+        "kak dumaesh vnedrit li tebe takoe?"
+    )
+    url = "https://github.com/pickle-com/credential-enclave"
+    docs = "Synthetic README: stores approved secrets behind a bounded credential handle."
+    calls = [
+        ToolCall(id="start", name="desktop_browser", arguments={"operation": "start"}),
+        ToolCall(id="open", name="desktop_browser", arguments={"operation": "open", "url": url}),
+        ToolCall(
+            id="read",
+            name="desktop_browser",
+            arguments={"operation": "read", "page_id": PAGE, "selector": "main"},
+        ),
+    ]
+
+    class ResearchBrain(_BrowserBrain):
+        def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+            if self._index == len(calls):
+                assert any(m.role == "tool" and docs in m.content for m in messages)
+                assert any(m.role == "user" and goal in m.content for m in messages)
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="README описывает ограниченный credential handle; стоит проверить seam.",
+                )
+            return super().generate(messages, config=config, tools=tools)
+
+    invoked = []
+
+    def handler(request: ToolRequest) -> ToolResult:
+        operation = request.args["operation"]
+        invoked.append(operation)
+        if operation == "start":
+            return ToolResult.success({"operation": "start", "pages": []})
+        if operation == "open":
+            return ToolResult.success(
+                {"operation": "navigate", "page_id": PAGE, "url": url, "verified": True}
+            )
+        assert operation == "read"
+        return ToolResult.success({"operation": "read", "page_id": PAGE, "output": docs})
+
+    agent = _DesktopBrowserAgent(tmp_path, calls, handler=handler)
+    agent.brain = ResearchBrain(calls)
+    agent.set_session_context("session", set())
+    agent.set_runtime_state(
+        mode="desktop", active_plan=None, active_task=None, enforce_plan_guard=False
+    )
+    try:
+        # No pre-approved arbitrary execution. Only builtin browser
+        # navigation/read policy is applicable to this synthetic task.
+        response = agent.respond([LLMMessage(role="user", content=goal)])
+        assert invoked == ["start", "open", "read"]
+        assert response.runtime_result.canonical_outcome.ui_label == "DONE"
+        assert "README описывает ограниченный credential handle" in response.text
+        assert not agent.session_context_busy()
+    finally:
+        agent.close()
+
+
+def test_navigation_does_not_hide_failed_repository_content_read() -> None:
+    verifier = VerifierRuntime()
+    visit = _call("open", {"operation": "navigate", "page_id": PAGE, "verified": True})
+    failed = _call("read", {}, ok=False, error="README unavailable")
+    result = verifier.verify_desktop_observations([visit, failed])
+    assert result is not None and not result.ok
+    assert result.error == "README unavailable"
+    recovered = verifier.verify_desktop_observations(
+        [visit, failed, _call("read", {"page_id": PAGE, "text": "source"})]
+    )
+    assert recovered is not None and recovered.ok
+
+
+def test_unconfirmed_repository_read_reports_actual_failure(tmp_path, monkeypatch) -> None:
+    url = "https://github.com/pickle-com/credential-enclave"
+    calls = [
+        ToolCall(id="nav", name="desktop_browser", arguments={"operation": "navigate", "url": url}),
+        ToolCall(
+            id="read", name="desktop_browser", arguments={"operation": "read", "page_id": PAGE}
+        ),
+    ]
+
+    def handler(request: ToolRequest) -> ToolResult:
+        if request.args.get("operation") == "read":
+            return ToolResult.failure("README unavailable")
+        return _fake_browser_handler(request)
+
+    response, _ = _run_desktop_agent_response(
+        tmp_path, monkeypatch, calls, "sync", [], handler=handler
+    )
+    assert response.runtime_result.canonical_outcome.ui_label == "UNVERIFIED"
+    assert "README unavailable" in response.text
+    assert "Анализ не завершён" in response.text

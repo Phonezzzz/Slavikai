@@ -237,6 +237,31 @@ def _desktop_change_is_verified(
             for verify_args, _ in verifications
         )
     if name == "desktop_browser":
+        if args.get("operation") == "start":
+            # A browser session has no page_id at start. Observe a real page
+            # in the same live session, before any operation that could
+            # replace/close that session. A bare successful start is not proof.
+            for later_name, later_args, later_result in later:
+                if later_name != "desktop_browser":
+                    continue
+                operation = later_args.get("operation")
+                if operation in ("close", "start", "login_handoff"):
+                    break
+                observed_page = later_result.data.get("page_id")
+                if (
+                    later_result.ok
+                    and isinstance(observed_page, str)
+                    and bool(observed_page)
+                    and (
+                        _browser_observation_confirms(later_args, later_result)
+                        or (
+                            operation in ("open", "new_tab", "navigate")
+                            and later_result.data.get("verified") is True
+                        )
+                    )
+                ):
+                    return True
+            return False
         page_id = result.data.get("page_id")
         if not isinstance(page_id, str):
             return False
@@ -416,6 +441,39 @@ class VerifierRuntime:
                 reason=effective_attempts[-1][3].error or "desktop_state_change_failed",
                 duration_seconds=time.monotonic() - start,
             )
+        # A browser research path can navigate successfully and still fail
+        # to read the requested information. Do not let setup verification
+        # hide the final failed content observation. This is intentionally
+        # limited to navigation/observation-only browser runs: a failed
+        # optional read after a separately verified mutation is different.
+        if all(
+            name == "desktop_browser"
+            and args.get("operation")
+            in (
+                "start",
+                "open",
+                "new_tab",
+                "navigate",
+                "read",
+                "snapshot",
+                "find",
+                "wait",
+                "tabs",
+                "switch_tab",
+                "close",
+                "close_tab",
+            )
+            for name, args, _ in calls
+        ):
+            content_attempts = [
+                result for _, args, result in calls if args.get("operation") in ("read", "snapshot")
+            ]
+            if content_attempts and not content_attempts[-1].ok:
+                return _desktop_observation_result(
+                    status=VerificationStatus.FAILED,
+                    reason=content_attempts[-1].error or "browser_content_observation_failed",
+                    duration_seconds=time.monotonic() - start,
+                )
         if successful_changes:
             effective_changes = [
                 (index, name, args, result)
