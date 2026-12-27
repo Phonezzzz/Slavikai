@@ -109,7 +109,10 @@ def test_ui_workspace_root_select_applies_without_approval_in_index(tmp_path) ->
     asyncio.run(run())
 
 
-def test_ui_workspace_root_select_requires_approval_in_yolo() -> None:
+def test_ui_workspace_root_select_requires_approval_in_yolo(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-workspace"
+    outside.mkdir()
+
     async def run() -> None:
         client = await _create_client(DummyAgent())
         try:
@@ -135,7 +138,7 @@ def test_ui_workspace_root_select_requires_approval_in_yolo() -> None:
             response = await client.post(
                 "/ui/api/workspace/root/select",
                 headers={"X-Slavik-Session": session_id},
-                json={"root_path": "/"},
+                json={"root_path": str(outside)},
             )
             assert response.status == 202
             payload = await response.json()
@@ -721,6 +724,14 @@ def test_ui_workspace_terminal_and_create_require_approval() -> None:
             status_payload = await status_resp.json()
             session_id = status_payload.get("session_id")
             assert isinstance(session_id, str)
+            refused = await client.post(
+                "/ui/api/workspace/terminal/run",
+                headers={"X-Slavik-Session": session_id},
+                json={"command": "pwd", "cwd_mode": "session_root"},
+            )
+            assert refused.status == 409
+            assert (await refused.json())["error"]["code"] == "terminal_mode_read_only"
+            await client.server.app["ui_hub"].set_session_workflow(session_id, mode="act")
 
             terminal_resp = await client.post(
                 "/ui/api/workspace/terminal/run",
@@ -1155,9 +1166,10 @@ def test_ui_completed_process_failure_preserves_diagnostics() -> None:
         client = await _create_client(FailedProcessAgent())
         try:
             status = await (await client.get("/ui/api/status")).json()
+            await client.server.app["ui_hub"].set_session_workflow(status["session_id"], mode="act")
             for endpoint, args in [
                 ("run", {"path": "result.py"}),
-                ("terminal/run", {"command": "python result.py"}),
+                ("terminal/run", {"command": "pwd"}),
             ]:
                 response = await client.post(
                     f"/ui/api/workspace/{endpoint}",

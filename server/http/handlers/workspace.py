@@ -1168,6 +1168,41 @@ async def _call_workspace_tool(
                     security_snapshot=security_snapshot,
                     workspace_root_snapshot=session_root,
                 )
+                if tool_name == "workspace_terminal_run" and mode in {"ask", "plan"}:
+                    return error_response(
+                        status=409,
+                        message=(
+                            "Режим обсуждения/плана не выполняет команды. "
+                            "Выберите Act, Auto или Desktop."
+                        ),
+                        error_type="invalid_request_error",
+                        code="terminal_mode_read_only",
+                    ), ""
+                if tool_name == "workspace_terminal_run" and mode in {"act", "auto"}:
+                    general_owner_terminal = (
+                        security_snapshot[1].get("profile") == "yolo"
+                        and _require_owner(request) is None
+                        and callable(getattr(agent, "call_owner_terminal", None))
+                    )
+                    if not general_owner_terminal:
+                        from tools.workspace_tools import TERMINAL_DIAGNOSTIC_PROFILE
+
+                        try:
+                            terminal_argv = tuple(
+                                shlex.split(str((args or {}).get("command") or ""))
+                            )
+                        except ValueError:
+                            terminal_argv = ()
+                        if not TERMINAL_DIAGNOSTIC_PROFILE.permits(terminal_argv):
+                            return error_response(
+                                status=409,
+                                message=(
+                                    "В этом режиме доступны только pwd, ls, ls -la. "
+                                    "Произвольные команды требуют разрешённого командного режима."
+                                ),
+                                error_type="invalid_request_error",
+                                code="terminal_command_not_available",
+                            ), ""
                 agent.set_session_context(session_id, approved_categories)
                 if tool_name == "workspace_terminal_run" and mode == "desktop":
                     # A manual terminal command in an explicitly selected

@@ -195,6 +195,7 @@ export function WorkspaceIde({
   const hasUnsavedChanges = Boolean(activeTab && activeTab.content !== activeTab.savedContent);
   const decisionState = getDecisionDisplayState(decision, decisionBusy, decisionError);
   const isDecisionBlocking = decisionState.isBlocking;
+  const terminalModeReadOnly = mode === 'ask' || mode === 'plan';
 
   const requestHeaders = useMemo(() => {
     if (!sessionId) {
@@ -858,7 +859,7 @@ export function WorkspaceIde({
 
   const handleTerminalSubmit = async () => {
     const command = terminalInput.trim();
-    if (!command || terminalBusy || isDecisionBlocking || generationActive) {
+    if (!command || terminalBusy || isDecisionBlocking || generationActive || terminalModeReadOnly) {
       return;
     }
     setTerminalInput('');
@@ -1186,7 +1187,9 @@ export function WorkspaceIde({
         {computerTab === 'terminal' && (
           <div className="h-full flex flex-col" data-computer-tab-content="terminal">
             <div className="px-3 py-2 text-xs text-zinc-400 border-b border-zinc-800">
-              {mode === 'desktop'
+              {terminalModeReadOnly
+                ? 'Read-only discussion or plan · choose Act, Auto or Desktop to execute commands'
+                : mode === 'desktop'
                 ? 'Desktop target · only commands allowed by Desktop Policy'
                 : (mode === 'act' || mode === 'auto') && sessionYoloActive && sessionSafeMode === false
                   ? 'Managed workspace · argv-only commands require a qualified isolated backend'
@@ -1213,7 +1216,7 @@ export function WorkspaceIde({
                     void handleTerminalSubmit();
                   }
                 }}
-                disabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive}
+                disabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive || terminalModeReadOnly}
                 placeholder="command..."
                 className="flex-1 bg-transparent outline-none text-xs font-mono text-zinc-300 placeholder-zinc-600 disabled:opacity-50"
               />
@@ -1315,7 +1318,7 @@ export function WorkspaceIde({
               terminalHeight={terminalHeight}
               terminalLines={terminalLines}
               terminalInput={terminalInput}
-              terminalInputDisabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive}
+              terminalInputDisabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive || terminalModeReadOnly}
               terminalEndRef={terminalEndRef}
               readOnly={!sessionYoloActive}
               onSelectTab={setActiveFileId}
