@@ -350,11 +350,13 @@ def test_auto_resume_keeps_repo_verification_obligation(tmp_path, monkeypatch):
     agent = _PresetAgent()
     agent._brain = BatchBrain([calls("echo"), calls("network")])
     dispatched = []
-    agent.tool_registry.register(
-        "echo",
-        lambda request, seen=dispatched: seen.append(request.name) or ToolResult.success({}),
-        capability="read",
-    )
+
+    def write_fixture(request):
+        dispatched.append(request.name)
+        (tmp_path / "mutation.txt").write_text("actual state change", encoding="utf-8")
+        return ToolResult.success({"output": "written"})
+
+    agent.tool_registry.register("echo", write_fixture, capability="write")
     agent.tool_registry.register(
         "network",
         lambda request, seen=dispatched: seen.append(request.name) or ToolResult.success({}),
@@ -1439,3 +1441,21 @@ def test_auto_run_cancelled_during_typed_verification_is_not_done(tmp_path, monk
     assert outcome.status == AutoRunStatus.CANCELLED
     assert outcome.canonical_outcome is None
     assert agent.last_auto_state["error"] == "cancelled_by_user"
+
+
+def test_auto_read_only_exception_requires_positive_effect_classification(tmp_path, monkeypatch):
+    agent = _PresetAgent()
+    agent.tool_registry.register(
+        "echo",
+        lambda request: ToolResult.success({"output": "read"}),
+        capability="read",
+    )
+    # A missing/unrecognized effect classification cannot grant the
+    # process-free exception even when a descriptor claims "read".
+    monkeypatch.setattr(agent.tool_registry, "classify_call", lambda name, args: "unknown")
+    (tmp_path / ".git").mkdir()
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "unknown effects", run_root_override=tmp_path
+    )
+    assert outcome.status == AutoRunStatus.FAILED_VERIFIER
+    assert outcome.verifier.error == "canonical_repo_verifier_unavailable"

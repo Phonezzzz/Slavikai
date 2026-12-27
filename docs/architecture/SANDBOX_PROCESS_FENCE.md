@@ -36,9 +36,17 @@ API `is_repo_workspace` использует консервативный `.git`
 или worktree file), без вызова Git/config. Это прежний scope самого workspace top-level,
 а не Git health check. При GIT_DIR/GIT_WORK_TREE/common-dir/config overrides
 контекст неоднозначен и также требует repository verification, без раскрытия env values.
-Положительный marker требует repository verification; неуспех
-запуска probe не используется как доказательство, что verifier можно пропустить.
-Наличие Makefile с canonical check по-прежнему выбирает required process verifier.
+Положительный marker требует repository verification для прогона с
+изменением состояния или неизвестными эффектами; неуспех запуска probe
+не используется как доказательство, что verifier можно пропустить.
+Наличие Makefile с canonical check по-прежнему выбирает required process verifier
+для таких прогонов. В Auto полностью наблюдённый read-only прогон с
+содержательным ответом, нулём файловых эффектов и без явных postconditions
+не запускает посторонний Makefile: process verifier здесь неприменим, а не
+PASSED. Неизвестная capability, сбой инструмента, неполная история
+(включая утраченный префикс после restart) или зафиксированные эффекты
+не дают права воспользоваться этим исключением. Plan/Computer и
+явно заданные условия проверки этим правилом не меняются.
 Process-free response/tool observation criteria остаются отдельными существующими criteria.
 
 ## Сохраняемые границы
@@ -205,8 +213,9 @@ terminal acceptance остаются target. Required process verifier оста�
   того же snapshot, который пойдёт в контейнер (executor вычисляет
   sha256 snapshot'ного `Makefile` до `pool.prepare`).
   Несовпадение или удаление файла даёт ERROR `verifier_criterion_changed`,
-  никогда PASSED. Решение о том, что проверка обязательна, живёт вместе
-  с критерием до конца run и переживает resume: если критерий был
+  никогда PASSED. Решение о том, что process verifier обязателен для
+  изменяющего или неполностью наблюдённого run, живёт вместе с критерием
+  до конца run и переживает resume: если критерий был
   зафиксирован, а `Makefile` к концу run исчез, `_verify_after_loop`
   возвращает ERROR `verifier_criterion_changed`, а не `None`; если
   репозиторий был без критерия на старте, тот же frame обязывает

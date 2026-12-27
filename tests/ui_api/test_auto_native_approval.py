@@ -337,7 +337,10 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
                 "network-original-1",
                 "network-original-2",
             ]
-            assert agent.last_auto_state["status"] == "failed_verifier"
+            # Three actual read-only calls don't authorize or require the
+            # unrelated repository Makefile process verifier.
+            assert agent.last_auto_state["status"] == "completed"
+            assert agent.last_auto_state["verifier"] is None
             repeated = await client.post(
                 "/ui/api/decision/respond",
                 headers=headers,
@@ -353,5 +356,148 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
             await client.close()
             if cleanup != "close":
                 agent.close()
+
+    asyncio.run(run())
+
+
+def test_http_repository_research_three_approvals_preserve_answer_and_never_execute(
+    tmp_path, monkeypatch
+):
+    """Real Auto HTTP dispatch/approval path; only the network and model are fixtures."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Makefile").write_text("check:\n\t@false\n", encoding="utf-8")
+    goal = (
+        "Privet https://github.com/pickle-com/credential-enclave.git "
+        "kak dumaesh vnedrit li tebe takoe?"
+    )
+    urls = [
+        "https://github.com/pickle-com/credential-enclave",
+        "https://api.github.com/repos/pickle-com/credential-enclave/readme",
+        "https://api.github.com/repos/pickle-com/credential-enclave/contents",
+    ]
+    outputs = ["fixture description", "fixture README", "fixture source tree"]
+    executed = []
+    final = "Из fixture README и source tree: сравнить границы credential handle."
+
+    class ResearchBrain(Brain):
+        supports_native_tools = True
+
+        def __init__(self):
+            self.generation_count = 0
+
+        def generate(self, messages, config=None, tools=None):
+            self.generation_count += 1
+            assert any(m.role == "user" and goal in m.content for m in messages)
+            observed = [m for m in messages if m.role == "tool"]
+            assert [m.tool_call_id for m in observed] == [
+                f"web-{index}" for index in range(len(observed))
+            ]
+            for index, m in enumerate(observed):
+                assert outputs[index] in m.content
+            if len(observed) == len(urls):
+                return LLMResult(usage=LLMUsage(0, 0, 0), text=final)
+            index = len(observed)
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="",
+                tool_calls=[
+                    ToolCall(id=f"web-{index}", name="web", arguments={"query": urls[index]})
+                ],
+            )
+
+    brain = ResearchBrain()
+    agent = AutoNativeAgent(
+        brain=brain,
+        enable_tools={"safe_mode": True, "web": True},
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+    def read(request):
+        url = request.args["query"]
+        index = urls.index(url)
+        executed.append(url)
+        return ToolResult.success({"output": outputs[index], "url": url, "status": 200})
+
+    agent.tool_registry.register(
+        "web",
+        read,
+        enabled=True,
+        capability="read",
+        risk_classes=["read", "network", "external_side_effect"],
+        description="Read URL",
+        parameters_schema={"type": "object"},
+        chat_exposed=True,
+    )
+
+    async def run():
+        client = await _create_client(agent)
+        try:
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.server.app["ui_hub"].set_workspace_root(session, str(tmp_path))
+            enabled = await client.post(
+                "/ui/api/session/security",
+                headers=await _session_security_headers(client, headers),
+                json={"tools": {"state": {"web": True}}},
+            )
+            assert enabled.status == 200
+            assert (
+                await client.post("/ui/api/mode", headers=headers, json={"mode": "auto"})
+            ).status == 200
+            response = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": goal}
+            )
+            payload = await response.json()
+            assert response.status == 200, payload
+            run_id = agent.last_auto_state["run_id"]
+            decision = payload["decision"]
+
+            async def approve(decision_id):
+                return await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session,
+                        "decision_id": decision_id,
+                        "choice": "approve_once",
+                    },
+                )
+
+            for index in range(len(urls)):
+                assert decision is not None, (
+                    agent.last_auto_state,
+                    executed,
+                    brain.generation_count,
+                    payload["messages"][-1],
+                )
+                assert decision["status"] == "pending"
+                assert agent.last_approval_request.required_categories == ["NETWORK_RISK"]
+                assert executed == urls[:index]
+                decided = decision["id"]
+                response = await approve(decided)
+                payload = await response.json()
+                assert response.status == 200, payload
+                assert executed == urls[: index + 1]
+                replay = await approve(decided)
+                assert replay.status == 409, await replay.json()
+                assert executed == urls[: index + 1]
+                assert agent.last_auto_state["run_id"] == run_id
+                assert agent.approved_categories == set()
+                if index + 1 < len(urls):
+                    decision = payload["decision"]
+                    assert decision["id"] != decided
+            assert agent.last_auto_state["status"] == "completed"
+            assert agent.last_auto_state["verifier"] is None
+            assert agent.last_auto_state["execution_metrics"]["files_touched"] == 0
+            assert brain.generation_count == 4
+            messages = await client.server.app["ui_hub"].get_messages(session, lane="chat")
+            assert sum(final in msg.get("content", "") for msg in messages) == 1
+            assert agent._pending_chat_approval is None
+        finally:
+            await client.close()
+            agent.close()
 
     asyncio.run(run())

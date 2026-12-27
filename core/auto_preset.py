@@ -1143,6 +1143,27 @@ class AutoPresetRunner:
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
                 _record_stop(TerminalReason.ABORTED, state_changing=loop_changed_state)
                 return _budget_stop_outcome(self.parent, budget_stop, skill=_skill_state(state))
+            # A positively classified informational run does not need
+            # to execute a repository's unrelated Makefile. Keep the
+            # pinned criterion and mandatory verification for any actual
+            # or unknown effect, any explicit check, or incomplete history.
+            read_only_complete = (
+                bool(loop_result.tool_calls)
+                and not prior_changed
+                and not expected_postconditions
+                and frame.file_effects.count == 0
+                and (
+                    frame.restored is None
+                    or (not frame.restored.prior_effects and frame.restored.tool_calls_used == 0)
+                )
+                and not _loop_changed_state(loop_result)
+                and all(
+                    item.result.ok
+                    and self.parent.tool_registry.classify_call(item.call.name, item.call.arguments)
+                    == "read_only"
+                    for item in loop_result.tool_calls
+                )
+            )
             verification = self._verify_after_loop(
                 run_id=run_id_value,
                 goal=goal,
@@ -1153,6 +1174,7 @@ class AutoPresetRunner:
                 criterion_sha256=frame.verifier_criterion_sha256,
                 criterion_rejected=frame.verifier_criterion_rejected,
                 repo_verification_required=frame.repo_verification_required,
+                read_only_complete=read_only_complete,
                 principal_id=frame.principal_id,
                 session_id=frame.session_id,
             )
@@ -1781,6 +1803,7 @@ class AutoPresetRunner:
         criterion_sha256: str | None = None,
         criterion_rejected: bool = False,
         repo_verification_required: bool = False,
+        read_only_complete: bool = False,
         principal_id: str | None = None,
         session_id: str | None = None,
     ) -> VerificationResult | None:
@@ -1794,9 +1817,11 @@ class AutoPresetRunner:
         ``auto_no_observable_result`` instead of completing: the user
         got neither an answer nor an executed action.
 
-        The criterion decision is stored with the criterion itself: once
-        ``criterion_sha256`` was fixed before the loop, verification is
-        mandatory until the end of the run. A Makefile deleted afterwards
+        A proven read-only run with a substantive answer and no expected
+        effect is process-free, even inside a repository. The criterion
+        decision is fixed at start and remains mandatory for runs that may
+        change state, have an explicit postcondition, or lack full history.
+        A Makefile deleted afterwards
         (or changed, or replaced on the staged snapshot) fails with
         ``verifier_criterion_changed`` — never ``None``. A criterion that
         existed at start but was rejected by the bounded read fails with
@@ -1813,7 +1838,7 @@ class AutoPresetRunner:
         staged snapshot; the executor re-checks the criterion hash on
         those exact bytes before any process starts.
         """
-        if not loop_result.tool_calls:
+        if not loop_result.tool_calls or read_only_complete:
             if not (loop_result.text or "").strip():
                 reason = "auto_no_observable_result"
                 return VerificationResult(
