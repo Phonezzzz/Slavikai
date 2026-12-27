@@ -541,6 +541,16 @@ def test_confirmed_memory_recalled_on_cold_agent_without_chat_history(tmp_path, 
         edited_context = reopened._build_context_messages(messages, messages[0].content)
         assert "nova43" in edited_context[0].content
         assert "quasar42" not in edited_context[0].content
+        # A warm semantic index full of old records must not starve the
+        # newly edited canonical value that currently has no vector.
+        monkeypatch.setattr(
+            "memory.vector_index.VectorIndex.load_local_model",
+            lambda _self, _name: DummyModel(),
+        )
+        reopened.vectors.encode_text("warm")
+        warm_context = reopened._build_context_messages(messages, messages[0].content)
+        assert "nova43" in warm_context[0].content
+        assert "quasar42" not in warm_context[0].content
         revised_atom = reopened._canonical_store.get_by_id(saved.atom_id)
         assert revised_atom is not None
         preview = manager.preview(revised_atom.atom_id, revised_atom.revision)

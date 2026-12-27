@@ -219,6 +219,7 @@ def rank_atoms_explained(
     namespace: str,
     top_k: int,
     allow_vector_runtime_init: bool,
+    edited_keys: set[str] | None = None,
 ) -> tuple[list[CanonicalAtom], RankExplanation]:
     if not atoms or top_k <= 0:
         return [], RankExplanation(ranked=())
@@ -230,6 +231,31 @@ def rank_atoms_explained(
     unknown_path_results = 0
     duplicate_results = 0
     vector_error: str | None = None
+    # An explicitly edited value has no current vector until an authorized
+    # reindex. Reserve relevant lexical hits before competing semantic rows.
+    # Do not use the historical key here: it can contain the replaced value.
+    query_terms = _lexical_terms(query)
+    substantive = {term for term in query_terms if len(term) >= 4}
+    edited_candidates = [
+        atom
+        for atom in atoms
+        if atom.stable_key in (edited_keys or set())
+        and substantive
+        & _lexical_terms(atom.summary_text + " " + json.dumps(atom.value_json, ensure_ascii=False))
+    ]
+    edited_candidates.sort(
+        key=lambda atom: len(
+            substantive
+            & _lexical_terms(
+                atom.summary_text + " " + json.dumps(atom.value_json, ensure_ascii=False)
+            )
+        ),
+        reverse=True,
+    )
+    for atom in edited_candidates[:top_k]:
+        ranked.append(atom)
+        basis.append(RankedAtomBasis(stable_key=atom.stable_key, basis="fallback", score=None))
+        seen.add(atom.stable_key)
     try:
         semantic = vector_index.search(
             query,
@@ -247,6 +273,8 @@ def rank_atoms_explained(
 
     semantic_examined = 0
     for result in semantic:
+        if len(ranked) >= top_k:
+            break
         semantic_examined += 1
         atom = key_to_atom.get(result.path)
         if atom is None:
@@ -531,6 +559,7 @@ def build_memory_capsule(
         namespace="atoms",
         top_k=config.top_k,
         allow_vector_runtime_init=allow_vector_runtime_init,
+        edited_keys=store.edited_atom_keys([atom.stable_key for atom in filtered]),
     )
     ranked_keys = [atom.stable_key for atom in ranked]
     sources_by_key = store.sources_for_atoms(ranked_keys)
