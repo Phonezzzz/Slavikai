@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from core.git_observation_command import GIT_OBSERVATION_COMMAND
 from core.managed_workspace import WorkspaceStage
 from core.rootless_staging import BoundedStage
 from shared.workspace_binding import (
@@ -267,7 +268,7 @@ class PreparedPythonContainer:
 
 @dataclass(frozen=True)
 class PreparedCommandContainer:
-    """Контейнер штатного process verifier: только ["make", "check"]."""
+    """Container for a fixed qualified verifier or Git observation command."""
 
     container_id: str
     name: str
@@ -987,7 +988,17 @@ class RootlessPodmanProfile:
         создания контейнера при неквалифицированном command-профиле.
         Confinement — тот же, что у Python-пути.
         """
-        if list(argv) != list(CANONICAL_CHECK_COMMAND):
+        if tuple(argv) != CANONICAL_CHECK_COMMAND:
+            raise WorkspaceUnavailable("isolated command is not allowlisted")
+        return self._create_fixed_command_container(bounded, CANONICAL_CHECK_COMMAND)
+
+    def create_git_observation_container(self, bounded: BoundedStage) -> PreparedCommandContainer:
+        return self._create_fixed_command_container(bounded, GIT_OBSERVATION_COMMAND)
+
+    def _create_fixed_command_container(
+        self, bounded: BoundedStage, argv: tuple[str, ...]
+    ) -> PreparedCommandContainer:
+        if argv not in (CANONICAL_CHECK_COMMAND, GIT_OBSERVATION_COMMAND):
             raise WorkspaceUnavailable("isolated command is not allowlisted")
         if self.command_revision is None:
             raise WorkspaceUnavailable("command execution profile is not qualified")
@@ -1003,7 +1014,7 @@ class RootlessPodmanProfile:
         if stage_signature[:2] != stage.identity:
             raise WorkspaceUnavailable("workspace stage identity changed")
         name = f"slavikai-workspace-{uuid.uuid4().hex}"
-        command = list(CANONICAL_CHECK_COMMAND)
+        command = list(argv)
         result = self._admit(
             [
                 "create",
@@ -1081,11 +1092,13 @@ class RootlessPodmanProfile:
         )
 
     def verify_created_command(self, prepared: PreparedCommandContainer) -> None:
+        if prepared.command not in (CANONICAL_CHECK_COMMAND, GIT_OBSERVATION_COMMAND):
+            raise WorkspaceUnavailable("isolated command is not allowlisted")
         self._verify_created(
             prepared,
             profile_revision=self.command_revision,
             image=QUALIFIED_COMMAND_IMAGE,
-            command=list(CANONICAL_CHECK_COMMAND),
+            command=list(prepared.command),
         )
 
     def verify_created_process(self, prepared: PreparedProcessContainer) -> None:

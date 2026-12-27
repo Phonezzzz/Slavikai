@@ -84,7 +84,9 @@ export function GitPanel({
         setStatus(null);
       } else {
         setStatus(result);
-        if (result.staged.length || result.unstaged.length || result.conflicted.length) {
+        if (typeof result.diff === 'string') {
+          setDiff(result.diff);
+        } else if (result.staged.length || result.unstaged.length || result.conflicted.length) {
           try {
             const patch = await fetchWorkspaceGitDiff(requestHeaders, controller.signal);
             if (mountedRef.current && statusGenerationRef.current === generation) setDiff(patch);
@@ -245,7 +247,7 @@ export function GitPanel({
     label: string,
     onClick: () => void,
     disabled: boolean,
-  ) => (
+  ) => status?.writeAvailable === true ? (
     <button
       onClick={onClick}
       disabled={disabled}
@@ -253,7 +255,7 @@ export function GitPanel({
     >
       {label}
     </button>
-  );
+  ) : null;
 
   return (
     <div className="h-full overflow-auto px-3 py-3" data-computer-tab-content="git-panel">
@@ -293,6 +295,9 @@ export function GitPanel({
             </button>
           </div>
 
+          {status.ok && status.writeAvailable !== true ? (
+            <p className="text-xs text-zinc-500">Read-only Git observation. Stage, unstage and commit require a qualified mutation backend.</p>
+          ) : null}
           {!status.ok ? (
             <div className="text-xs text-red-400">
               {status.error || 'Git error'}
@@ -346,6 +351,7 @@ export function GitPanel({
                 <pre aria-label="Git diff" className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded border border-zinc-800 p-2 text-xs text-zinc-300">{diff}</pre>
               ) : null}
 
+              {status.writeAvailable === true ? <>
               <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800/80 pt-2">
                 {status.unstaged.length > 0 || status.untracked.length > 0 ? (
                   <button
@@ -389,6 +395,7 @@ export function GitPanel({
                   {actionBusy ? 'Committing...' : 'Commit'}
                 </button>
               </div>
+              </> : null}
             </>
           )}
 

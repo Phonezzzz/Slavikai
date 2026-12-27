@@ -1395,6 +1395,26 @@ def create_app(
 
     app["managed_workspace_pool"] = workspace_pool
 
+    if (
+        workspace_pool is not None
+        and workspace_profile is not None
+        and workspace_limits is not None
+        and staging_pool is not None
+        and computer_config.capture_output_bytes is not None
+    ):
+        from functools import partial
+
+        from server.http.common.workspace_git import observe_workspace_git
+
+        app["workspace_git_observer"] = partial(
+            observe_workspace_git,
+            pool=workspace_pool,
+            profile=workspace_profile,
+            limits=workspace_limits,
+            staging_pool=staging_pool,
+            max_output_bytes=computer_config.capture_output_bytes,
+        )
+
     if agent is None:
 
         def _factory(scope: AgentScope, main_config: ModelConfig | None) -> AgentProtocol:

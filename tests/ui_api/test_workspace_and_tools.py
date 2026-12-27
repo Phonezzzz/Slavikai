@@ -1175,3 +1175,49 @@ def test_ui_completed_process_failure_preserves_diagnostics() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_ui_workspace_git_observation_without_selected_model(tmp_path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+
+    async def run() -> None:
+        app = create_app(
+            agent=None,
+            max_request_bytes=1_000_000,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token=TEST_API_TOKEN, browser_auth_mode="token"),
+        )
+        calls = []
+
+        def observe(selected, principal, session):
+            calls.append((selected, principal, session))
+            return {
+                "ok": True,
+                "error": None,
+                "branch": "main",
+                "write_available": False,
+                "diff": "-old\n+new",
+            }
+
+        app["workspace_git_observer"] = observe
+        client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
+        await client.start_server()
+        try:
+            status = await (await client.get("/ui/api/status")).json()
+            session = status["session_id"]
+            hub: UIHub = app["ui_hub"]
+            await hub.set_workspace_root(session, str(root))
+            headers = {"X-Slavik-Session": session}
+            response = await client.get("/ui/api/workspace/git/status", headers=headers)
+            assert response.status == 200
+            assert (await response.json())["diff"] == "-old\n+new"
+            response = await client.get("/ui/api/workspace/git-diff", headers=headers)
+            assert response.status == 200
+            assert (await response.json())["diff"] == "-old\n+new"
+            assert len(calls) == 2
+            assert all(call[0] == root and call[1] and call[2] == session for call in calls)
+        finally:
+            await client.close()
+
+    asyncio.run(run())

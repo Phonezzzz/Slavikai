@@ -435,6 +435,8 @@ export type GitFileEntry = {
 
 export type GitStatusResult = {
   ok: boolean;
+  writeAvailable?: boolean;
+  diff?: string;
   error?: string | null;
   branch: string | null;
   upstream: string | null;
@@ -468,6 +470,8 @@ export const fetchWorkspaceGitStatus = async (
       : [];
   return {
     ok: data.ok === true,
+    writeAvailable: data.write_available === true,
+    diff: typeof data.diff === 'string' ? data.diff : undefined,
     error: typeof data.error === 'string' ? data.error : null,
     branch: typeof data.branch === 'string' ? data.branch : null,
     upstream: typeof data.upstream === 'string' ? data.upstream : null,

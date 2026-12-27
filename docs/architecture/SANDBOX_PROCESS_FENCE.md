@@ -14,7 +14,8 @@ security qualification приложения.
 - native `shell`, `workspace_run`, `workspace_terminal_run`;
 - manual PTY create/reuse, input и resize;
 - process verifier: explicit packet command и Git repo probe — кроме узкого исключения штатного verifier ниже;
-- manual workspace Git status/diff/stage/unstage/commit и GitHub clone/import;
+- manual workspace Git status/diff/stage/unstage/commit и GitHub clone/import
+  (исключение для изолированного status/diff описано ниже);
 - command/check/tests/diff/process patch в `ContainerComputerBackend`, включая direct runner.
 
 Отказ происходит после действующих auth/mode/target/policy/safe-mode/path checks,
@@ -271,3 +272,32 @@ interactive PTY and arbitrary host commands remain unavailable. This is a
 narrow diagnostic path, not a general managed terminal or evidence of live
 Podman qualification. STOP via chat cancellation is currently implemented for
 the explicit Desktop manual command, not the synchronous Sandbox diagnostic.
+
+## Исключение: ручное чтение Git status и diff
+
+Для выбранного managed workspace текущего principal разрешена только
+фиксированная программа наблюдения `GIT_OBSERVATION_COMMAND` в уже
+квалифицированном pinned command image. HTTP read endpoints не требуют
+выбранной LLM. Перед запуском захватывается owned session incarnation,
+проверяется соответствие выбранного root managed workspace, снимается
+bounded snapshot, включая локальный каталог `.git`. Повторная проверка
+incarnation до выдачи результата запрещает передачу данных successor.
+
+Программа выполняет строго заданные Git status porcelain v2 и отдельные
+staged/unstaged diff без user-controlled аргументов, external diff,
+textconv, fsmonitor, hooks, global/system Git config или network.
+Допускается только самостоятельный репозиторий с поддерживаемой локальной
+конфигурацией; linked worktrees, alternates, submodules, незнакомые
+config keys, пропущенные границы ресурсов или неизвестный исход дают
+явный отказ. Наблюдение не публикует staged bytes в canonical workspace.
+
+Один snapshot даёт status и обе части diff, UI показывает именно эти
+данные. Наличие Git проверяется результатом реального запуска; при
+отсутствии подходящего образа/профиля, невозможности capture, ошибки
+команды, неполном выводе или неподтверждённом settlement успех не заявляется.
+Файловый режим legacy roots остаётся доступным без process admission.
+Git stage/unstage/commit и clone/import не входят в это исключение,
+остаются fenced. Запуск на host не допускается.
+
+Проверки parser и trusted command возможны на синтетическом repo; это не
+доказательство live qualification образа и rootless deployment.

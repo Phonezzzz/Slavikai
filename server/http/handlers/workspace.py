@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import shlex
@@ -442,7 +443,16 @@ async def handle_ui_workspace_git_diff(request: web.Request) -> web.Response:
     root_path = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root_path, web.Response):
         return root_path
-    diff, error = _workspace_git_diff(root_path)
+    observer = request.app.get("workspace_git_observer")
+    if observer is None:
+        diff, error = _workspace_git_diff(root_path)
+    else:
+        observation = await asyncio.to_thread(observer, root_path, principal_id, session_id)
+        diff_raw, error_raw = observation.get("diff"), observation.get("error")
+        diff = diff_raw if isinstance(diff_raw, str) else ""
+        error = error_raw if isinstance(error_raw, str) else None
+        if observation.get("ok") is not True:
+            error = error or "Git observation unavailable."
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
     response = json_response(
@@ -512,7 +522,12 @@ async def handle_ui_workspace_git_status(request: web.Request) -> web.Response:
     root_path = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root_path, web.Response):
         return root_path
-    result = git_status(root_path)
+    observer = request.app.get("workspace_git_observer")
+    result = (
+        await asyncio.to_thread(observer, root_path, principal_id, session_id)
+        if observer is not None
+        else git_status(root_path)
+    )
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
     response = json_response(

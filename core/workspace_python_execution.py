@@ -1023,6 +1023,47 @@ class RootlessCommandExecutor:
             validate=validate,
         )
 
+    def observe_git(self, binding: WorkspaceBinding, *, timeout: float) -> WorkspacePythonOutcome:
+        """Fixed read-only Git observation on the qualified command image.
+
+        No verifier criterion is reused and no output is published. Linked
+        worktrees, submodules, external object stores and nested repositories
+        cannot be represented faithfully by a standalone bounded snapshot.
+        """
+        if not self.is_available():
+            return unavailable_python_execution()
+
+        def validate(snapshot: WorkspaceSnapshot) -> None:
+            if ".git" not in snapshot.directories:
+                raise WorkspaceUnavailable("standalone Git repository required")
+            paths = set(snapshot.directories) | {item.path for item in snapshot.files}
+            if any(
+                path
+                in {
+                    ".git/commondir",
+                    ".git/gitdir",
+                    ".git/config.worktree",
+                    ".git/objects/info/alternates",
+                    ".git/objects/info/http-alternates",
+                    ".gitmodules",
+                }
+                or (not path.startswith(".git/") and path.endswith("/.git"))
+                for path in paths
+            ):
+                raise WorkspaceUnavailable("linked or nested Git repository unavailable")
+
+        def admit(snapshot: WorkspaceSnapshot, bounded: BoundedStage) -> PreparedContainer:
+            return self.profile.create_git_observation_container(bounded)
+
+        return self._runner()._execute_isolated(
+            binding,
+            timeout=timeout,
+            capture=None,
+            admit=admit,
+            publish=False,
+            validate=validate,
+        )
+
     def _runner(self) -> _IsolatedRunner:
         return _IsolatedRunner(
             profile=self.profile,
