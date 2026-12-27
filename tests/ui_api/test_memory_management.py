@@ -505,13 +505,26 @@ def test_confirmed_edit_exact_revision_no_model_and_principal_isolation(monkeypa
             }
             denied = await client.post(route, headers=headers, json={**payload, "confirm": False})
             assert denied.status == 400
+            # Same closed query contract as the other Memory management routes:
+            # shared pagination parsing applies to all of them, but the
+            # mutation always targets the exact body atom/revision.
+            for query, code in (
+                ({"unknown": "1"}, "unknown_query_parameter"),
+                ({"limit": "101"}, "memory_page_limit_invalid"),
+                ([("cursor", "x"), ("cursor", "y")], "memory_page_cursor_invalid"),
+            ):
+                refused = await client.post(route, headers=headers, params=query, json=payload)
+                assert refused.status == 400
+                assert (await refused.json())["error"]["code"] == code
             foreign = await client.post(
                 route,
                 headers=headers,
                 json={**payload, "atom_id": owner.atom_id, "revision": owner.revision},
             )
             assert foreign.status == 404
-            confirmed = await client.post(route, headers=headers, json=payload)
+            confirmed = await client.post(
+                route, headers=headers, params={"limit": "1", "cursor": "opaque"}, json=payload
+            )
             assert confirmed.status == 200, await confirmed.text()
             data = await confirmed.json()
             assert data["item"]["value_json"] == payload["value_json"]
