@@ -684,6 +684,10 @@ def _service_properties(xdg: Path, config: Path) -> list[str]:
     props = [f"--property={key}={value}" for key, value in settings.items()]
     props.append(f"--property=WorkingDirectory={REPO}")
     props.append(f"--property=Environment=XDG_RUNTIME_DIR={xdg}")
+    # systemd's user manager does not propagate the caller's synthetic HOME.
+    # The fixture creates its allowlisted roots under Path.home(); pass that
+    # same home to this transient test unit, never change the manager's HOME.
+    props.append(f"--property=Environment=HOME={Path.home()}")
     props.append(f"--property=Environment=SLAVIK_HOST_BRIDGE_CONFIG={config}")
     # Confinement+broker are default-on in the daemon; this fixture
     # exercises the T09 unit profile only (the split boundary has
@@ -692,6 +696,18 @@ def _service_properties(xdg: Path, config: Path) -> list[str]:
     props.append("--property=Environment=SLAVIK_HOST_BRIDGE_CONFINEMENT=disabled")
     props.append("--property=Environment=SLAVIK_HOST_BRIDGE_BROKER=disabled")
     return props
+
+
+def test_service_properties_propagate_fixture_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synthetic_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(synthetic_home))
+    props = _service_properties(tmp_path / "xdg", tmp_path / "host-bridge.json")
+    assert [prop for prop in props if prop.startswith("--property=Environment=HOME=")] == [
+        f"--property=Environment=HOME={synthetic_home}"
+    ]
+    assert all(f"--property={key}={value}" in props for key, value in EXPECTED_SETTINGS.items())
 
 
 def _start_service(unit: str, xdg: Path, config: Path) -> None:
