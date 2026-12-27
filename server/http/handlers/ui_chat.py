@@ -288,7 +288,7 @@ async def _drain_live_computer_events(
     if not events:
         return
     try:
-        await hub.append_computer_events(
+        appended = await hub.append_computer_events(
             session_id,
             events,
             principal_id=principal_id,
@@ -300,9 +300,7 @@ async def _drain_live_computer_events(
                 "type": "computer.activity",
                 "payload": {
                     "session_id": session_id,
-                    "computer_event_delta": (await hub.get_computer_events(session_id))[
-                        -len(events) :
-                    ],
+                    "computer_event_delta": appended,
                 },
             },
             principal_id=principal_id,

@@ -2890,9 +2890,9 @@ class UIHub:
         *,
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
-    ) -> None:
+    ) -> list[dict[str, JSONValue]]:
         if not events:
-            return
+            return []
         async with self._lock:
             # Bound append: successor refuses typed/missing.
             state = self._check_incarnation_locked(
@@ -2901,12 +2901,14 @@ class UIHub:
             if state is None:
                 if expected_incarnation is not None:
                     raise KeyError("session not found")
-                return
-            state.computer_events.extend(
+                return []
+            appended = [
                 _bounded_computer_event(event) for event in events if isinstance(event, Mapping)
-            )
+            ][-MAX_COMPUTER_EVENTS:]
+            state.computer_events.extend(appended)
             if len(state.computer_events) > MAX_COMPUTER_EVENTS:
                 state.computer_events = state.computer_events[-MAX_COMPUTER_EVENTS:]
+            return [dict(event) for event in appended]
 
     async def get_workspace_root(self, session_id: str) -> str | None:
         async with self._lock:
