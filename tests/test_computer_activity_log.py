@@ -80,18 +80,23 @@ def test_post_call_records_duration_ms(log: ComputerActivityLog) -> None:
     assert events[1]["duration_ms"] >= 0
 
 
-def test_pre_call_returns_float_timestamp(log: ComputerActivityLog) -> None:
-    result = log.pre_call(ToolRequest("workspace_list", {"path": ""}))
-    assert isinstance(result, float)
-    assert result > 0
+def test_pre_call_returns_correlated_monotonic_timestamp(log: ComputerActivityLog) -> None:
+    call_id, timestamp = log.pre_call(ToolRequest("workspace_list", {"path": ""}))
+    assert isinstance(call_id, str) and len(call_id) == 32
+    assert isinstance(timestamp, float) and timestamp > 0
+    assert log.drain()[0]["call_id"] == call_id
 
 
-def test_unknown_tool_maps_to_tool_started_kind(log: ComputerActivityLog) -> None:
+def test_unknown_tool_has_distinct_correlated_finish_kind(log: ComputerActivityLog) -> None:
     request = ToolRequest("some_unknown_tool", {})
     ctx = log.pre_call(request)
     log.post_call(request, ToolResult.success({}), ctx)
     events = log.drain()
-    assert events[1]["kind"] == "tool_started"
+    assert events[0]["kind"] == "tool_started"
+    assert events[1]["kind"] == "tool_finished"
+    assert events[0]["call_id"] == events[1]["call_id"]
+    assert events[1]["ok"] is True
+    assert isinstance(events[1]["duration_ms"], int) and events[1]["duration_ms"] >= 0
 
 
 def test_each_tool_call_appends_two_events(log: ComputerActivityLog) -> None:
