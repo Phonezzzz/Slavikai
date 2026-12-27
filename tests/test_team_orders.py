@@ -210,3 +210,55 @@ def test_fresh_main_after_restart(tmp_path, monkeypatch, capsys):
     assert calls[0] == ("fetch", "origin", "main")
     assert "fresh" in capsys.readouterr().out
     assert o.history(o.ROOT)[0]["base"] == "fresh"
+
+
+def test_cross_engine_scope_shows_all_notices_without_impersonation(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("SLAVIKAI_ENGINE", raising=False)
+    monkeypatch.setenv("SLAVIKAI_ORDER_SCOPE", "cross-engine")
+    data = (
+        line()
+        + line(version=2, state="retired", proof="notice")
+        + line(id="ORD-002", proof="notice", targets=["execution"], text="execution notice")
+        + line(id="ORD-003", proof="notice", targets=["interaction"], text="interaction notice")
+        + line(id="ORD-004", proof="notice", targets=["intelligence"], text="intelligence notice")
+    )
+    monkeypatch.setattr(o, "at", lambda base: data)
+    args = (tmp_path / "private", "base", "dot/owner-batch", "sha")
+    o.gate(*args)
+    out = capsys.readouterr().out
+    assert all(f"{engine} notice" in out for engine in o.ENGINES)
+    assert "ORD-001" not in out
+    assert o.history(args[0]) == []
+    with pytest.raises(ValueError, match="cross-engine.*ack"):
+        o.acknowledge(*args, "ORD-002@1")
+    assert o.history(args[0]) == []
+
+
+def test_cross_engine_scope_cannot_skip_queue_proof(tmp_path, monkeypatch):
+    monkeypatch.delenv("SLAVIKAI_ENGINE", raising=False)
+    monkeypatch.setenv("SLAVIKAI_ORDER_SCOPE", "cross-engine")
+    monkeypatch.setenv("ORDER_MANUAL_REASON", "must not bypass queue by changing scope")
+    monkeypatch.setattr(o, "at", lambda base: line(targets=["execution"]))
+    args = (tmp_path / "private", "base", "dot/owner-batch", "sha")
+    with pytest.raises(ValueError, match="cross-engine.*queue"):
+        o.gate(*args)
+    assert o.history(args[0]) == []
+
+
+@pytest.mark.parametrize(
+    "branch, explicit_engine, scope",
+    [
+        ("pr-execution-demo", "", "cross-engine"),
+        ("pr-governance-demo", "", "cross-engine"),
+        ("dot/owner-batch", "intelligence", "cross-engine"),
+        ("dot/owner-batch", "", "unknown"),
+    ],
+)
+def test_cross_engine_scope_is_explicit_and_unambiguous(
+    tmp_path, monkeypatch, branch, explicit_engine, scope
+):
+    monkeypatch.setenv("SLAVIKAI_ENGINE", explicit_engine)
+    monkeypatch.setenv("SLAVIKAI_ORDER_SCOPE", scope)
+    monkeypatch.setattr(o, "at", lambda base: line(proof="notice"))
+    with pytest.raises(ValueError, match="SLAVIKAI_ORDER_SCOPE"):
+        o.gate(tmp_path / "private", "base", branch, "sha")

@@ -94,6 +94,15 @@ def engine(branch: str) -> str:
     return inferred or explicit
 
 
+def cross_engine_scope(branch: str, who: str) -> bool:
+    scope = os.getenv("SLAVIKAI_ORDER_SCOPE", "")
+    if not scope:
+        return False
+    if scope != "cross-engine" or who or branch.startswith("pr-governance-"):
+        raise ValueError("SLAVIKAI_ORDER_SCOPE conflicts with engine or governance classification")
+    return True
+
+
 def record(
     root: Path,
     order: Order,
@@ -145,14 +154,22 @@ def show(rows: list[Order], who: str) -> list[Order]:
 
 def deliver(root: Path, base: str, branch: str, sha: str) -> list[Order]:
     who = engine(branch)
+    cross_engine = cross_engine_scope(branch, who)
     data = at(base)
     if not data and not git("ls-tree", base, "--", REGISTER):
         print("No orders register on this base yet.")
         return []
-    rows = show(active(data), who)
+    orders = active(data)
+    rows = show(orders, who)
+    if cross_engine:
+        # Aggregate display is not attribution to another engine. Queue-proof
+        # orders cannot be satisfied by this notice-only classification.
+        if any(row["proof"] == "queue" for row in orders):
+            raise ValueError("cross-engine scope cannot satisfy active queue proof")
+        return []
     if not who:
         if branch.startswith("pr-governance-"):
-            return [r for r in active(data) if r["proof"] == "queue"]
+            return [r for r in orders if r["proof"] == "queue"]
         raise ValueError("Set SLAVIKAI_ENGINE=execution, interaction or intelligence")
     for row in rows:
         record(root, row, who, "delivered", base, branch, sha)
@@ -170,6 +187,8 @@ def history(root: Path) -> list[sqlite3.Row]:
 
 def acknowledge(root: Path, base: str, branch: str, sha: str, key: str) -> None:
     who = engine(branch)
+    if cross_engine_scope(branch, who):
+        raise ValueError("cross-engine scope cannot acknowledge on behalf of an engine")
     for row in show(active(at(base)), who):
         if key == f"{row['id']}@{row['version']}":
             record(root, row, who, "acknowledged", base, branch, sha)
