@@ -850,6 +850,7 @@ export default function App() {
               sessionSafeMode={runtime.sessionSecuritySummary.safeMode}
               messages={[]}
               computerEvents={runtime.computerEvents}
+              generationActive={transport.generationActive}
               statusMessage={statusMessage ?? streamWarning}
               onBackToChat={() => {
                 overlays.setRepositoryPanelOpen(false);

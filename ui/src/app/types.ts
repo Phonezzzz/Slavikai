@@ -2,6 +2,7 @@ export type ChatRole = 'user' | 'assistant' | 'system';
 export type MessageLane = 'chat' | 'workspace';
 
 export type ComputerActivityEvent = {
+  call_id?: string;
   kind: string;
   tool: string;
   ts: number;

@@ -21,6 +21,7 @@ type WorkspaceSessionScreenProps = {
   sessionSafeMode: boolean | null;
   messages: CanvasMessage[];
   computerEvents: ComputerActivityEvent[];
+  generationActive?: boolean;
   statusMessage: string | null;
   mode: SessionMode;
   activePlan: PlanEnvelope | null;
@@ -52,6 +53,7 @@ export function WorkspaceSessionScreen({
   sessionSafeMode,
   messages,
   computerEvents,
+  generationActive,
   statusMessage,
   mode,
   activePlan,
@@ -80,6 +82,7 @@ export function WorkspaceSessionScreen({
       sessionSafeMode={sessionSafeMode}
       messages={messages}
       computerEvents={computerEvents}
+      generationActive={generationActive}
       statusMessage={statusMessage}
       onBackToChat={onBackToChat}
       onOpenSessionDrawer={onOpenSessionDrawer}

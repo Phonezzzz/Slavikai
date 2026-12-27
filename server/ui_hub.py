@@ -79,6 +79,13 @@ def _bounded_computer_event(event: Mapping[str, object]) -> dict[str, JSONValue]
         if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
         else 0,
     }
+    call_id = event.get("call_id")
+    if (
+        isinstance(call_id, str)
+        and len(call_id) == 32
+        and all(c in "0123456789abcdef" for c in call_id)
+    ):
+        normalized["call_id"] = call_id
     ok = event.get("ok")
     if isinstance(ok, bool):
         normalized["ok"] = ok

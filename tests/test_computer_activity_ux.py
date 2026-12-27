@@ -1234,3 +1234,79 @@ def test_computer_tab_data_attributes_present() -> None:
     assert "data-computer-tab-content=" in content, (
         "Tab content areas must carry data-computer-tab-content attribute"
     )
+
+
+def test_generic_tool_records_matching_start_and_finish_with_elapsed_time(monkeypatch) -> None:
+    log = ComputerActivityLog()
+    request = ToolRequest(name="desktop_browser")
+    ticks = iter([100.0, 100.125])
+    monkeypatch.setattr("core.computer_activity_log.time.monotonic", lambda: next(ticks))
+    context = log.pre_call(request)
+    (start,) = log.drain()
+    log.post_call(request, ToolResult.failure("test denial"), context)
+    (finish,) = log.drain()
+    assert start["kind"] == "tool_started"
+    assert finish["kind"] == "tool_finished"
+    assert start["call_id"] == finish["call_id"]
+    assert finish["duration_ms"] == 125
+    assert finish["ok"] is False
+    summary = build_computer_activity_summary([start, finish])
+    assert summary["tools_started"] == 1
+    assert summary["tools_finished"] == 1
+    assert summary["errors_count"] == 1
+
+
+def test_legacy_generic_completion_is_not_counted_as_another_start() -> None:
+    summary = build_computer_activity_summary(
+        [
+            {"kind": "tool_started", "tool": "desktop_browser", "ts": 1.0},
+            {"kind": "tool_started", "tool": "desktop_browser", "ts": 2.0, "ok": False},
+        ]
+    )
+    assert summary["tools_started"] == summary["tools_finished"] == summary["errors_count"] == 1
+
+
+def test_live_drain_publishes_actual_events_before_tool_finishes() -> None:
+    from server.http.handlers.ui_chat import _drain_live_computer_events
+
+    async def run() -> None:
+        hub = _make_hub()
+        session_id = await hub.get_or_create_session(None, "p1")
+        log = ComputerActivityLog()
+        agent = MagicMock()
+        agent.drain_computer_events = log.drain
+        request = ToolRequest(name="desktop_browser")
+        context = log.pre_call(request)
+        await _drain_live_computer_events(
+            hub=hub,
+            session_id=session_id,
+            agent=agent,
+            principal_id="p1",
+            expected_incarnation=None,
+        )
+        events = await hub.get_computer_events(session_id)
+        assert len(events) == 1
+        assert events[0]["kind"] == "tool_started"
+        assert "ok" not in events[0]
+        log.post_call(request, ToolResult.success(), context)
+        await _drain_live_computer_events(
+            hub=hub,
+            session_id=session_id,
+            agent=agent,
+            principal_id="p1",
+            expected_incarnation=None,
+        )
+        await _drain_live_computer_events(
+            hub=hub,
+            session_id=session_id,
+            agent=agent,
+            principal_id="p1",
+            expected_incarnation=None,
+        )
+        events = await hub.get_computer_events(session_id)
+        assert len(events) == 2
+        assert events[0]["call_id"] == events[1]["call_id"]
+        assert events[1]["kind"] == "tool_finished"
+        assert events[1]["ok"] is True
+
+    asyncio.run(run())

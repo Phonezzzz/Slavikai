@@ -1119,6 +1119,7 @@ export function useSessionTransport({
     let cancelled = false;
     initialLoadBoundaryRef.current = beginSnapshotLoad();
     let messagesRefreshChain: Promise<void> = Promise.resolve();
+    let computerEventVersion = 0;
     const refreshMessagesSnapshot = (): Promise<void> => {
       // Serialize snapshot reloads so an older response cannot land after
       // a newer one. The server consumes its pending resync when queueing
@@ -1138,6 +1139,7 @@ export function useSessionTransport({
             }
           }
           const boundary = beginSnapshotLoad();
+          const activityCapture = computerEventVersion;
           try {
             const sessionResponse = await fetch(
               `/ui/api/sessions/${encodeURIComponent(activeSessionId)}`,
@@ -1150,7 +1152,10 @@ export function useSessionTransport({
             if (cancelled) {
               return;
             }
-            const session = (sessionPayload as { session?: { messages?: unknown } }).session;
+            const session = (sessionPayload as { session?: { messages?: unknown; computer_events?: unknown } }).session;
+            if (session?.computer_events !== undefined && activityCapture === computerEventVersion) {
+              onRuntimePayload({ computer_events: session.computer_events });
+            }
             applySessionPayload(
               { messages: session?.messages },
               { applyDisplay: false, applyRuntime: false, snapshotBoundary: boundary },
@@ -1687,6 +1692,11 @@ export function useSessionTransport({
           epochAuthoritative: true,
         });
         onRuntimePayload(payload);
+        return;
+      }
+      if (envelope.type === 'computer.activity') {
+        computerEventVersion += 1;
+        onRuntimePayload({ computer_event_delta: (payload as { computer_event_delta?: unknown }).computer_event_delta });
         return;
       }
       if (envelope.type === 'auto.progress') {

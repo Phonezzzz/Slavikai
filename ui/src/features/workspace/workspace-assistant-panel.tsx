@@ -41,6 +41,7 @@ type WorkspaceAssistantPanelProps = {
   ) => Promise<void> | void;
   messages: CanvasMessage[];
   computerEvents?: ComputerActivityEvent[];
+  generationActive?: boolean;
   terminalPendingText: string | null;
   onSendFeedback?: (interactionId: string, rating: 'good' | 'bad') => Promise<boolean>;
 };
@@ -57,6 +58,7 @@ export function WorkspaceAssistantPanel({
   onDecisionRespond,
   messages,
   computerEvents = [],
+  generationActive = false,
   terminalPendingText,
   onSendFeedback,
 }: WorkspaceAssistantPanelProps) {
@@ -157,7 +159,9 @@ export function WorkspaceAssistantPanel({
           <span className="rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 text-[11px] uppercase tracking-wide text-zinc-400">
             {modeLabel}
           </span>
-          <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+          <StatusBadge tone={generationActive && status.status === 'idle' ? 'active' : status.tone}>
+            {generationActive && status.status === 'idle' ? 'Task running' : status.label}
+          </StatusBadge>
         </div>
         {status.goal || status.stepLabel || status.detail || status.updatedAtLabel ? (
           <div className="space-y-0.5 px-3 pb-2">
@@ -197,26 +201,29 @@ export function WorkspaceAssistantPanel({
       </header>
 
       {computerEvents.length > 0 ? (
-        <div className="border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-2 max-h-40 overflow-auto space-y-0.5">
-          {computerEvents.slice(-20).map((ev, idx) => (
-            <div
-              key={`${ev.ts}-${idx}`}
-              className={`flex items-center gap-2 text-[11px] font-mono ${ev.ok === false ? 'text-red-400' : 'text-zinc-500'}`}
-            >
-              <span className={`shrink-0 w-16 ${ev.ok === false ? 'text-red-400' : 'text-emerald-500'}`}>
-                {ev.kind}
-              </span>
-              <span className="truncate text-zinc-400">
-                {ev.path ?? ev.command ?? ev.tool}
-              </span>
-              {ev.duration_ms !== undefined ? (
-                <span className="shrink-0 text-zinc-500">{ev.duration_ms}ms</span>
-              ) : null}
-            </div>
-          ))}
+        <div className="min-h-0 flex-1 overflow-auto border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-2 space-y-2" aria-label="Tool activity">
+          {computerEvents.filter((ev) => !ev.call_id || ev.ok !== undefined ||
+            !computerEvents.some((other) => other.call_id === ev.call_id && other.ok !== undefined)
+          ).slice(-50).map((ev, idx) => {
+            const status = ev.ok === true ? 'Tool returned OK' : ev.ok === false ? 'Failed' :
+              ev.kind === 'tool_started' ? 'Started · completion not observed' : 'Outcome unknown';
+            return (
+              <div key={ev.call_id ?? `${ev.ts}-${idx}`} className="min-w-0 rounded border border-zinc-800 px-2 py-1.5 text-xs">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                  <span className="font-medium break-all text-zinc-200">{ev.tool || 'Unknown tool'}</span>
+                  <span className={ev.ok === false ? 'text-rose-300' : ev.ok ? 'text-emerald-300' : 'text-amber-300'}>{status}</span>
+                  {ev.duration_ms !== undefined ? <span className="text-zinc-400">{ev.duration_ms} ms</span> : null}
+                  {ev.ts > 0 ? <time className="text-zinc-500">{new Date(ev.ts * 1000).toLocaleTimeString()}</time> : null}
+                </div>
+                {ev.path || ev.command ? <pre className="mt-1 whitespace-pre-wrap break-all text-zinc-400">{ev.path ?? ev.command}</pre> : null}
+                {ev.error ? <p className="mt-1 whitespace-pre-wrap break-all text-rose-300">{ev.error}</p> : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
 
+      {renderItems.length === 0 && computerEvents.length > 0 ? null : (
       <div className="flex-1 min-h-0 overflow-auto px-3 py-3 space-y-2" data-scrollbar="always">
         {renderItems.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
@@ -224,8 +231,8 @@ export function WorkspaceAssistantPanel({
             <p className="text-sm text-zinc-300">
               {status.status === 'unknown'
                 ? 'Статус неизвестен: работа может ещё идти, но сервер прислал непонятное состояние.'
-                : status.isActive
-                  ? `${status.label}. The agent is working; progress will appear here.`
+                : (status.isActive || generationActive)
+                  ? `The agent is working; progress will appear here.`
                   : 'Nothing running yet.'}
             </p>
             <p className="max-w-sm text-xs leading-5 text-zinc-500">
@@ -357,6 +364,7 @@ export function WorkspaceAssistantPanel({
         )}
       </div>
 
+      )}
       {terminalPendingText ? (
         <div className="border-t border-zinc-800/80 px-3 py-2 text-xs text-amber-300">
           {terminalPendingText}

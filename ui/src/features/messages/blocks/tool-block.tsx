@@ -1,5 +1,5 @@
 import { useLanguage } from '../../../app/language';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Info, CheckCircle2, ChevronDown, Loader2, Wrench, XCircle } from 'lucide-react';
 
 import { useTraceDetails } from '../use-trace-details';
@@ -50,7 +50,26 @@ const readPayload = (call: Record<string, unknown>): unknown => {
 
 export function ToolBlock({ traceId, summary, open, onToggle, report, activity, neutral }: ToolBlockProps) {
   const { t } = useLanguage();
-  const { loading, error, diagnostics } = useTraceDetails(open, traceId);
+  const probeRef = useRef<HTMLSpanElement>(null);
+  const [probe, setProbe] = useState(false);
+  useEffect(() => {
+    if (!neutral || probe) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setProbe(true);
+      return;
+    }
+    const node = probeRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        setProbe(true);
+      }
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [neutral, probe]);
+  const { loading, error, diagnostics } = useTraceDetails(open || (Boolean(neutral) && probe), traceId);
 
   const detailBody = useMemo(() => {
     const toolCalls = diagnostics?.toolCalls ?? [];
@@ -161,6 +180,12 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
   }, [activity]);
 
   if (neutral) {
+    // A trace identifier alone is not evidence that response details exist.
+    // Probe the scoped endpoint before offering the optional disclosure.
+    const hasDetails = Boolean(report || diagnostics?.toolCalls.length || diagnostics?.events.length);
+    if (!hasDetails) {
+      return probe ? null : <span aria-hidden="true" ref={probeRef} className="block h-px w-px" />;
+    }
     return (
       <div>
         <button type="button" className="inline-flex items-center gap-1 px-0 py-0.5 text-[11px] text-zinc-500 transition-colors duration-150 hover:text-zinc-300" title={t(summary)}

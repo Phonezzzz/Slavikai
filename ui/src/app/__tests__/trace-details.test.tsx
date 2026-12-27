@@ -94,7 +94,7 @@ it('treats 404 from both sources as neutral no-details', async () => {
   expect(screen.queryByText(/Details unavailable/)).toBeNull();
 });
 
-it('opens saved trace calls on demand without claiming tool use in history', async () => {
+it('shows saved trace control only after evidence without claiming tool use in history', async () => {
   const traceId = 'saved';
   const request = vi.fn(async (url: string) => new Response(JSON.stringify(
     url.includes('/tool-calls/') ? { tool_calls: [{ tool_name: 'read_file' }] } : { events: [] },
@@ -106,8 +106,18 @@ it('opens saved trace calls on demand without claiming tool use in history', asy
     meta: { messageId: 'm', lane: 'chat', traceId, isFinal: true, mwvReport: null },
   }} />);
   expect(screen.queryByText('Execution')).toBeNull();
-  expect(request).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Response details' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Response details' }));
   await screen.findByText('read_file');
   expect(request.mock.calls.map(([url]) => url)).toContain(`/ui/api/tool-calls/${traceId}`);
+});
+
+it('does not show response details for an empty stored trace', async () => {
+  const request = vi.fn(async () => new Response('{}'));
+  vi.stubGlobal('fetch', request);
+  await act(async () => {
+    render(<ToolBlock {...props} open={false} report={null} neutral />);
+  });
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByText('No details.')).toBeNull();
 });

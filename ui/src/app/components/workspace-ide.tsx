@@ -67,6 +67,7 @@ type WorkspaceIdeProps = {
   sessionSafeMode: boolean | null;
   messages: CanvasMessage[];
   computerEvents?: ComputerActivityEvent[];
+  generationActive?: boolean;
   statusMessage?: string | null;
   onBackToChat: () => void;
   onOpenSessionDrawer: () => void;
@@ -105,6 +106,7 @@ export function WorkspaceIde({
   sessionSafeMode,
   messages,
   computerEvents = [],
+  generationActive,
   statusMessage,
   onBackToChat,
   onOpenSessionDrawer,
@@ -1146,6 +1148,7 @@ export function WorkspaceIde({
             onDecisionRespond={onDecisionRespond}
             messages={messages}
             computerEvents={computerEvents}
+      generationActive={generationActive}
             terminalPendingText={terminalPendingText}
             onSendFeedback={onSendFeedback}
           />

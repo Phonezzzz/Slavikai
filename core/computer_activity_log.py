@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import time
+import uuid
 from dataclasses import dataclass, field
+from threading import Lock
 
 from shared.models import JSONValue, ToolRequest, ToolResult
 
@@ -17,7 +19,7 @@ _TOOL_TO_EVENT: dict[str, str] = {
 
 
 def _event_for_tool(tool_name: str) -> str:
-    return _TOOL_TO_EVENT.get(tool_name, "tool_started")
+    return _TOOL_TO_EVENT.get(tool_name, "tool_finished")
 
 
 @dataclass
@@ -30,16 +32,22 @@ class ComputerActivityLog:
 
     _events: list[dict[str, JSONValue]] = field(default_factory=list)
 
-    def pre_call(self, request: ToolRequest) -> float:
+    _lock: Lock = field(default_factory=Lock, repr=False)
+
+    def pre_call(self, request: ToolRequest) -> tuple[str, float]:
         ts = time.time()
-        self._events.append(
-            {
-                "kind": "tool_started",
-                "tool": request.name,
-                "ts": ts,
-            }
-        )
-        return ts
+        call_id = uuid.uuid4().hex
+        start = time.monotonic()
+        with self._lock:
+            self._events.append(
+                {
+                    "kind": "tool_started",
+                    "tool": request.name,
+                    "ts": ts,
+                    "call_id": call_id,
+                }
+            )
+        return (call_id, start)
 
     def post_call(
         self,
@@ -48,15 +56,18 @@ class ComputerActivityLog:
         context: object | None,
     ) -> None:
         ts = time.time()
-        start_ts = context if isinstance(context, float) else ts
         kind = _event_for_tool(request.name)
         entry: dict[str, JSONValue] = {
             "kind": kind,
             "tool": request.name,
             "ok": result.ok,
             "ts": ts,
-            "duration_ms": round((ts - start_ts) * 1000),
         }
+        if isinstance(context, tuple) and len(context) == 2:
+            call_id, start = context
+            if isinstance(call_id, str) and isinstance(start, float):
+                entry["call_id"] = call_id
+                entry["duration_ms"] = round(max(0, time.monotonic() - start) * 1000)
         raw_path = request.args.get("path")
         if isinstance(raw_path, str) and raw_path:
             entry["path"] = raw_path
@@ -65,12 +76,14 @@ class ComputerActivityLog:
             entry["command"] = raw_command
         if not result.ok and result.error:
             entry["error"] = result.error
-        self._events.append(entry)
+        with self._lock:
+            self._events.append(entry)
 
     def drain(self) -> list[dict[str, JSONValue]]:
-        events = list(self._events)
-        self._events.clear()
-        return events
+        with self._lock:
+            events = list(self._events)
+            self._events.clear()
+            return events
 
 
 def build_computer_activity_summary(
@@ -95,7 +108,7 @@ def build_computer_activity_summary(
         kind = ev.get("kind")
         ok = ev.get("ok")
 
-        if kind == "tool_started":
+        if kind == "tool_started" and not isinstance(ok, bool):
             tools_started += 1
             continue
 

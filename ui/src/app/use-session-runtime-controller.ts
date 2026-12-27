@@ -452,6 +452,7 @@ export function useSessionRuntimeController({
     setSessionMode('unknown');
     setActivePlan(null);
     setActiveTask(null);
+    setComputerEvents([]);
     setAutoState(null);
     setPlanCancel(null);
     setModeTransitions(null);
@@ -493,7 +494,8 @@ export function useSessionRuntimeController({
     return value
       .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
       .map((item) => ({
-        kind: typeof item.kind === 'string' ? item.kind : 'tool_started',
+        kind: typeof item.kind === 'string' ? item.kind : 'unknown',
+        call_id: typeof item.call_id === 'string' ? item.call_id : undefined,
         tool: typeof item.tool === 'string' ? item.tool : '',
         ts: typeof item.ts === 'number' ? item.ts : 0,
         ok: typeof item.ok === 'boolean' ? item.ok : undefined,
@@ -671,6 +673,7 @@ export function useSessionRuntimeController({
       auto_state?: unknown;
       mode_transitions?: unknown;
       computer_events?: unknown;
+      computer_event_delta?: unknown;
       plan_cancel?: unknown;
     };
     if (body.mode !== undefined || body.active_plan !== undefined || body.active_task !== undefined
@@ -736,6 +739,15 @@ export function useSessionRuntimeController({
     }
     if (body.computer_events !== undefined) {
       setComputerEvents(parseComputerEvents(body.computer_events));
+    }
+    if (body.computer_event_delta !== undefined) {
+      setComputerEvents((previous) => {
+        const keyed = new Map(previous.map((event) => [JSON.stringify(event), event]));
+        for (const event of parseComputerEvents(body.computer_event_delta)) {
+          keyed.set(JSON.stringify(event), event);
+        }
+        return [...keyed.values()].slice(-200);
+      });
     }
     if (body.plan_cancel !== undefined && !stalePlanGroup) {
       observeWorkflow('planCancel', parsePlanCancel(body.plan_cancel));

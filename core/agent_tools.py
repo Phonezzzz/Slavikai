@@ -1170,15 +1170,15 @@ class AgentToolsMixin:
 
         def _combined_pre_call(request: ToolRequest) -> object | None:
             main_ctx = pre_call(request) if pre_call else None
-            if computer_log is not None:
-                computer_log.pre_call(request)
-            return main_ctx
+            computer_ctx = computer_log.pre_call(request) if computer_log is not None else None
+            return (main_ctx, computer_ctx)
 
         def _post_call(request: ToolRequest, result: ToolResult, context: object | None) -> None:
+            main_ctx, computer_ctx = context if isinstance(context, tuple) else (context, None)
             if post_call:
-                post_call(request, result, context)
+                post_call(request, result, main_ctx)
             if computer_log is not None:
-                computer_log.post_call(request, result, context)
+                computer_log.post_call(request, result, computer_ctx)
             self._track_tool_error(request, result)
 
         combined_pre: Callable[[ToolRequest], object | None] | None

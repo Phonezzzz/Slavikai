@@ -269,6 +269,49 @@ async def _drain_auto_progress(
                     return
 
 
+async def _drain_live_computer_events(
+    *,
+    hub: UIHub,
+    session_id: str,
+    agent: object,
+    principal_id: str | None,
+    expected_incarnation: str | None,
+) -> None:
+    """Drain actual Gateway observations while the producer runs."""
+    drain = getattr(agent, "drain_computer_events", None)
+    if not callable(drain):
+        return
+    raw_events = drain()
+    if not isinstance(raw_events, list):
+        return
+    events: list[dict[str, JSONValue]] = [item for item in raw_events if isinstance(item, dict)]
+    if not events:
+        return
+    try:
+        await hub.append_computer_events(
+            session_id,
+            events,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
+        await hub.publish(
+            session_id,
+            {
+                "type": "computer.activity",
+                "payload": {
+                    "session_id": session_id,
+                    "computer_event_delta": (await hub.get_computer_events(session_id))[
+                        -len(events) :
+                    ],
+                },
+            },
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
+    except (SessionReplacedError, KeyError):
+        return
+
+
 async def _publish_auto_progress_while(
     *,
     hub: UIHub,
@@ -279,10 +322,14 @@ async def _publish_auto_progress_while(
     expected_incarnation: str | None = None,
 ) -> None:
     """Публикует auto.progress в hub параллельно с выполнением auto-run."""
-    drain = getattr(agent, "drain_auto_progress_events", None)
-    if not callable(drain):
-        return
     while not stop_event.is_set():
+        await _drain_live_computer_events(
+            hub=hub,
+            session_id=session_id,
+            agent=agent,
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
         await _drain_auto_progress(
             hub=hub,
             session_id=session_id,
@@ -1996,9 +2043,14 @@ async def _handle_ui_send_impl(
                     )
                 finally:
                     stream_finished.set()
-                    if not auto_progress_task.done():
-                        auto_progress_task.cancel()
-                        await asyncio.gather(auto_progress_task, return_exceptions=True)
+                    await asyncio.gather(auto_progress_task, return_exceptions=True)
+                    await _drain_live_computer_events(
+                        hub=hub,
+                        session_id=session_id,
+                        agent=agent,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
             else:
                 agent_response = agent.respond(llm_messages, **auto_capture_args)
                 response_raw = agent_response.text
@@ -3875,6 +3927,17 @@ async def _handle_ui_approval_continue_impl(
                 await _recheck()
                 with workspace_root_context(session_root):
                     worker = asyncio.create_task(asyncio.to_thread(resume_call))
+                resume_finished = asyncio.Event()
+                resume_progress = asyncio.create_task(
+                    _publish_auto_progress_while(
+                        hub=hub,
+                        session_id=session_id,
+                        agent=agent,
+                        stop_event=resume_finished,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
+                )
                 try:
                     response = await asyncio.shield(worker)
                 except asyncio.CancelledError:
@@ -3888,6 +3951,16 @@ async def _handle_ui_approval_continue_impl(
                     raise
                 except ChatApprovalUnavailable as exc:
                     return not_started(str(exc))
+                finally:
+                    resume_finished.set()
+                    await asyncio.gather(resume_progress, return_exceptions=True)
+                    await _drain_live_computer_events(
+                        hub=hub,
+                        session_id=session_id,
+                        agent=agent,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=expected_incarnation,
+                    )
                 started = True
                 await record_plan_quota_outcome(
                     hub,
