@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -125,6 +126,7 @@ def browse_directories(
     policy_profile: str,
     workspace_root: Path,
     max_entries: int = MAX_BROWSE_ENTRIES,
+    allowed_path: Callable[[Path], bool] | None = None,
 ) -> dict[str, JSONValue]:
     base: Path
     if policy_profile == "sandbox":
@@ -142,7 +144,9 @@ def browse_directories(
     if len(normalized) > MAX_WORKSPACE_ROOT_CHARS:
         raise ValueError("Путь слишком длинный.")
     candidate = (base / normalized).resolve() if normalized else base
-    if is_private_runtime_path(candidate):
+    if is_private_runtime_path(candidate) or (
+        allowed_path is not None and not allowed_path(candidate)
+    ):
         raise ValueError("Путь вне разрешённой области просмотра.")
 
     try:
@@ -180,7 +184,11 @@ def browse_directories(
             resolved = full_path.resolve()
         except OSError:
             continue
-        if is_private_runtime_path(resolved) or not resolved.is_dir():
+        if (
+            is_private_runtime_path(resolved)
+            or not resolved.is_dir()
+            or (allowed_path is not None and not allowed_path(resolved))
+        ):
             continue
         if full_path.is_symlink():
             try:

@@ -732,6 +732,7 @@ class ManagedWorkspacePool:
         protected_root: Path | None = None,
         execution_state_root: Path | None = None,
         readonly_pool_root: Path | None = None,
+        retired_state_roots: tuple[Path, ...] = (),
     ) -> None:
         if ".." in root.parts:
             raise WorkspaceUnavailable("managed workspace parent must be canonical")
@@ -740,14 +741,22 @@ class ManagedWorkspacePool:
         if not self.root.is_relative_to(self.protected_root):
             raise WorkspaceUnavailable("workspace namespace must be inside protected state")
         self.execution_state_root = (execution_state_root or self.protected_root).absolute()
-        self.readonly_pool_root = readonly_pool_root.absolute() if readonly_pool_root else None
+        self.readonly_pool_roots = tuple(
+            dict.fromkeys(
+                ((readonly_pool_root.absolute(),) if readonly_pool_root else ())
+                + tuple(root / "workspaces" for root in retired_state_roots)
+            )
+        )
+        self.readonly_pool_roots = tuple(
+            root for root in self.readonly_pool_roots if root != self.root
+        )
         # Both data and execution control state remain fenced. The only
         # permitted additional root is an explicitly selected read-only
         # same-principal directory from the retired/inactive namespace.
         self.protected_roots = tuple(
             dict.fromkeys(
                 (self.protected_root, self.execution_state_root)
-                + ((self.readonly_pool_root.parent,) if self.readonly_pool_root else ())
+                + tuple(root.parent for root in self.readonly_pool_roots)
             )
         )
         self._owners: dict[str, ManagedWorkspace] = {}
@@ -866,20 +875,26 @@ class ManagedWorkspacePool:
             raise WorkspaceUnavailable("canonical workspace principal is required")
         return self.root / ("workspace-" + hashlib.sha256(principal_id.encode()).hexdigest())
 
+    def readonly_roots(self, principal_id: str) -> tuple[Path, ...]:
+        if not principal_id or principal_id != principal_id.strip():
+            return ()
+        return tuple(
+            child
+            for root in self.readonly_pool_roots
+            if (child := self._readonly_root(root, principal_id)) is not None
+        )
+
     def readonly_root(self, principal_id: str) -> Path | None:
-        if (
-            self.readonly_pool_root is None
-            or not principal_id
-            or principal_id != principal_id.strip()
-        ):
-            return None
+        return next(iter(self.readonly_roots(principal_id)), None)
+
+    def _readonly_root(self, root: Path, principal_id: str) -> Path | None:
         # No lease/binding or creation in the inactive pool; only an existing
         # private directory for the authenticated principal can be inspected.
-        root = self.readonly_pool_root
         child = root / ("workspace-" + hashlib.sha256(principal_id.encode()).hexdigest())
         try:
             if root.resolve() != root or child.resolve() != child:
                 return None
+            _private_directory(root.parent.lstat())
             fd = _directory(root)
             try:
                 _private_directory(os.fstat(fd))
@@ -909,12 +924,13 @@ class ManagedWorkspacePool:
         expected = self.expected_root(principal_id)
         if selected == expected:
             return self.for_principal(principal_id).root
-        readonly = self.readonly_root(principal_id)
-        if selected == readonly:
+        if selected in self.readonly_roots(principal_id):
             return selected
         for protected_root in self.protected_roots:
-            protected = protected_root.resolve()
-            if selected.is_relative_to(protected) or protected.is_relative_to(selected):
-                raise WorkspaceUnavailable("workspace root overlaps protected managed namespace")
+            for protected in (protected_root, protected_root.resolve()):
+                if selected.is_relative_to(protected) or protected.is_relative_to(selected):
+                    raise WorkspaceUnavailable(
+                        "workspace root overlaps protected managed namespace"
+                    )
         # File-only legacy inspection не становится process admission.
         return selected

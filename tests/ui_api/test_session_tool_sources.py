@@ -19,8 +19,8 @@ def test_owned_session_tool_sources_use_captured_override_not_value_difference(
             hub = client.app["ui_hub"]
             for who in ["owner", "member"]:
                 session = await hub.create_session(principal_id_for_email(who + "@example.com"))
-                project_root = tmp_path / "project"
-                project_root.mkdir(exist_ok=True)
+                principal = await hub.get_session_principal_id(session)
+                project_root = client.app["managed_workspace_pool"].for_principal(principal).root
                 await hub.set_workspace_root(session, str(project_root))
                 await hub.set_session_tools_state(
                     session, tools_state={"fs": defaults["fs"], "web": False}

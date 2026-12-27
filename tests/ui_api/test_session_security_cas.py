@@ -28,8 +28,8 @@ def test_missing_security_precondition_never_changes_saved_configuration(
         try:
             hub = client.app["ui_hub"]
             sid = await hub.create_session(principal_id_for_email(who + "@example.com"))
-            project_root = tmp_path / "project"
-            project_root.mkdir(exist_ok=True)
+            principal = await hub.get_session_principal_id(sid)
+            project_root = client.app["managed_workspace_pool"].for_principal(principal).root
             await hub.set_workspace_root(sid, str(project_root))
             before = hub._storage.load_sessions()
             response = await client.post(
@@ -57,8 +57,8 @@ def test_security_cas_keeps_first_writer_and_survives_restart(monkeypatch, tmp_p
             principal = principal_id_for_email(who + "@example.com")
             sid = await hub.create_session(principal)
             other = await hub.create_session(principal)
-            project_root = tmp_path / "project"
-            project_root.mkdir(exist_ok=True)
+            principal = await hub.get_session_principal_id(sid)
+            project_root = client.app["managed_workspace_pool"].for_principal(principal).root
             await hub.set_workspace_root(sid, str(project_root))
             headers = {"Cf-Access-Jwt-Assertion": who, "X-Slavik-Session": sid}
             a = await client.get("/ui/api/session/security", headers=headers)
@@ -148,8 +148,8 @@ def test_http_combined_storage_failure_never_publishes_configuration(monkeypatch
             hub = client.app["ui_hub"]
             principal = principal_id_for_email("owner@example.com")
             sid = await hub.create_session(principal)
-            project_root = tmp_path / "project"
-            project_root.mkdir(exist_ok=True)
+            principal = await hub.get_session_principal_id(sid)
+            project_root = client.app["managed_workspace_pool"].for_principal(principal).root
             await hub.set_workspace_root(sid, str(project_root))
             headers = {"Cf-Access-Jwt-Assertion": "owner", "X-Slavik-Session": sid}
             read = await client.get("/ui/api/session/security", headers=headers)
@@ -188,8 +188,8 @@ def test_competing_http_requests_with_one_binding_have_one_winner(monkeypatch, t
         try:
             hub = client.app["ui_hub"]
             sid = await hub.create_session(principal_id_for_email("owner@example.com"))
-            project_root = tmp_path / "project"
-            project_root.mkdir(exist_ok=True)
+            principal = await hub.get_session_principal_id(sid)
+            project_root = client.app["managed_workspace_pool"].for_principal(principal).root
             await hub.set_workspace_root(sid, str(project_root))
             headers = {"Cf-Access-Jwt-Assertion": "owner", "X-Slavik-Session": sid}
             read = await client.get("/ui/api/session/security", headers=headers)

@@ -302,3 +302,149 @@ def test_rootless_configuration_keeps_existing_file_workspace_without_migration(
     legacy.close()
     asyncio.run(verify(ambiguous=True))
     assert (other_root / "old.txt").read_text() == "configured files"
+
+
+def test_retired_rootless_namespace_stays_fenced_across_configuration_changes(
+    tmp_path, monkeypatch
+):
+    from server.http.app import create_app
+    from server.http.common.request_identity import VerifiedAccessClaims
+    from tests.test_cloudflare_access import StubAccessVerifier
+
+    from .fakes import _session_security_headers
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("server.http_api.WORKSPACE_ROOT", tmp_path / "sandbox" / "project")
+    monkeypatch.setattr("server.http.app.load_model_configs", lambda: None)
+    rootless_state = tmp_path / "old-engine"
+    rootless_state.mkdir(mode=0o700)
+    new_state = tmp_path / "new-engine"
+    new_state.mkdir(mode=0o700)
+    outside = tmp_path / "external"
+    outside.mkdir()
+    for key, value in {
+        "BACKEND": "container",
+        "CONTAINER_ENGINE": "podman",
+        "CONTAINER_IMAGE": "unqualified-synthetic",
+        "ROOTLESS_STATE": str(rootless_state),
+        "STAGING_SLOT_BYTES": "2097152",
+        "STAGING_SLOT_INODES": "64",
+        "STAGING_SLOTS": "2",
+    }.items():
+        monkeypatch.setenv("SLAVIK_COMPUTER_" + key, value)
+    for suffix in ("FILE_BYTES", "TOTAL_BYTES", "ENTRIES", "DEPTH", "OUTPUT_BYTES"):
+        monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_" + suffix, "1024")
+
+    auth = HttpAuthConfig(
+        api_token=TEST_API_TOKEN,
+        browser_auth_mode="cloudflare",
+        cloudflare_access_issuer="https://example.cloudflareaccess.com",
+        cloudflare_access_aud="test",
+        owner_email="owner@example.com",
+    )
+
+    def make_app():
+        return create_app(
+            auth_config=auth,
+            ui_storage=InMemoryUISessionStorage(),
+            cloudflare_access_verifier=StubAccessVerifier(
+                {
+                    "owner": VerifiedAccessClaims(email="owner@example.com"),
+                    "member": VerifiedAccessClaims(email="member@example.com"),
+                }
+            ),
+        )
+
+    async def open_session(client, who):
+        headers = {"Cf-Access-Jwt-Assertion": who, "Sec-Fetch-Site": "same-origin"}
+        response = await client.post("/ui/api/sessions", headers=headers)
+        assert response.status == 200, await response.text()
+        session = (await response.json())["session"]
+        headers["X-Slavik-Session"] = session["session_id"]
+        return headers, Path(session["workspace_root"])
+
+    async def select(client, headers, path):
+        return await client.post(
+            "/ui/api/workspace/root/select", headers=headers, json={"root_path": str(path)}
+        )
+
+    async def verify():
+        async with TestClient(TestServer(make_app())) as client:
+            owner, old_owner_root = await open_session(client, "owner")
+            member, old_member_root = await open_session(client, "member")
+            assert old_owner_root.parent == rootless_state / "workspaces"
+            assert old_member_root.parent == rootless_state / "workspaces"
+            for who, root in (("owner", old_owner_root), ("member", old_member_root)):
+                (root / "private.txt").write_text(who)
+                (root / "private-directory").mkdir()
+        for config in (None, new_state):
+            if config is None:
+                for key in ("BACKEND", "CONTAINER_ENGINE", "CONTAINER_IMAGE", "ROOTLESS_STATE"):
+                    monkeypatch.delenv("SLAVIK_COMPUTER_" + key)
+                for key in (
+                    "STAGING_SLOT_BYTES",
+                    "STAGING_SLOT_INODES",
+                    "STAGING_SLOTS",
+                    "CAPTURE_FILE_BYTES",
+                    "CAPTURE_TOTAL_BYTES",
+                    "CAPTURE_ENTRIES",
+                    "CAPTURE_DEPTH",
+                    "CAPTURE_OUTPUT_BYTES",
+                ):
+                    monkeypatch.delenv("SLAVIK_COMPUTER_" + key)
+            else:
+                for key, value in {
+                    "BACKEND": "container",
+                    "CONTAINER_ENGINE": "podman",
+                    "CONTAINER_IMAGE": "unqualified-synthetic",
+                    "ROOTLESS_STATE": str(config),
+                    "STAGING_SLOT_BYTES": "2097152",
+                    "STAGING_SLOT_INODES": "64",
+                    "STAGING_SLOTS": "2",
+                }.items():
+                    monkeypatch.setenv("SLAVIK_COMPUTER_" + key, value)
+                for suffix in ("FILE_BYTES", "TOTAL_BYTES", "ENTRIES", "DEPTH", "OUTPUT_BYTES"):
+                    monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_" + suffix, "1024")
+            async with TestClient(TestServer(make_app())) as client:
+                for who, own, foreign in (
+                    ("owner", old_owner_root, old_member_root),
+                    ("member", old_member_root, old_owner_root),
+                ):
+                    headers, current = await open_session(client, who)
+                    assert current != own
+                    profile = "yolo" if who == "owner" else "index"
+                    policy = {"profile": profile}
+                    if profile == "yolo":
+                        policy.update({"yolo_confirm": True, "yolo_confirm_text": "YOLO"})
+                    security = await client.post(
+                        "/ui/api/session/security",
+                        headers=await _session_security_headers(client, headers),
+                        json={"policy": policy},
+                    )
+                    assert security.status == 200, await security.text()
+                    assert (await select(client, headers, foreign)).status == 409
+                    browse = await client.get(
+                        "/ui/api/workspace/browse", headers=headers, params={"path": str(foreign)}
+                    )
+                    assert browse.status == 400
+                    if who == "member":
+                        assert (await select(client, headers, outside)).status == 409
+                    if who == "owner":
+                        security = await client.post(
+                            "/ui/api/session/security",
+                            headers=await _session_security_headers(client, headers),
+                            json={"policy": {"profile": "sandbox"}},
+                        )
+                        assert security.status == 200, await security.text()
+                    result = await select(client, headers, own)
+                    assert result.status == 200, await result.text()
+                    read = await client.get(
+                        "/ui/api/workspace/file?path=private.txt", headers=headers
+                    )
+                    assert read.status == 200, await read.text()
+                    assert (await read.json())["content"] == who
+        assert (old_owner_root / "private.txt").read_text() == "owner"
+        assert (old_member_root / "private.txt").read_text() == "member"
+
+    asyncio.run(verify())

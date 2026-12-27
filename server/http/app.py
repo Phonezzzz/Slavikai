@@ -37,6 +37,7 @@ from config.http_server_config import (
     resolve_http_server_config,
 )
 from config.model_store import load_model_configs
+from config.workspace_namespaces import remembered_workspace_states
 from core.bridge_effect_recorder import BridgeEffectRecorder
 from core.bridge_effect_store import BridgeEffectStore
 from core.desktop_policy import DesktopPolicyStore
@@ -1182,6 +1183,19 @@ def create_app(
     staging_pool: RootlessStagePool | None = None
     workspace_startup: dict[str, object]
     file_state = (api.PROJECT_ROOT / ".run").resolve() / "file-workspace-state"
+    configured_state = (
+        Path(computer_config.rootless_state_root)
+        if computer_config.rootless_state_root is not None
+        else None
+    )
+    if configured_state is not None:
+        sandbox = (api.PROJECT_ROOT / "sandbox").resolve()
+        if configured_state.is_relative_to(sandbox) or sandbox.is_relative_to(configured_state):
+            raise ValueError("Rootless state must not overlap ordinary sandbox resources")
+    remembered_states = remembered_workspace_states(
+        file_state.parent, configured_state, read_only=resolved_effects_disabled
+    )
+    retired_states = tuple(root for root in remembered_states if root != configured_state)
 
     def _namespace_has_data(root: Path) -> bool:
         # Bounded inspection of trusted state only. Unknown or suspicious
@@ -1246,7 +1260,9 @@ def create_app(
             not same_namespace and existing_file_data and existing_configured_data
         )
         if same_namespace:
-            workspace_pool = ManagedWorkspacePool(configured_namespace, protected_root=state_root)
+            workspace_pool = ManagedWorkspacePool(
+                configured_namespace, protected_root=state_root, retired_state_roots=retired_states
+            )
         elif existing_file_data:
             _qualify_file_state()
             workspace_pool = ManagedWorkspacePool(
@@ -1254,12 +1270,14 @@ def create_app(
                 protected_root=file_state,
                 execution_state_root=state_root,
                 readonly_pool_root=configured_namespace,
+                retired_state_roots=retired_states,
             )
         else:
             workspace_pool = ManagedWorkspacePool(
                 configured_namespace,
                 protected_root=state_root,
                 readonly_pool_root=file_namespace,
+                retired_state_roots=retired_states,
             )
         file_bytes = computer_config.capture_file_bytes
         total_bytes = computer_config.capture_total_bytes
@@ -1340,7 +1358,9 @@ def create_app(
             try:
                 _qualify_file_state()
                 workspace_pool = ManagedWorkspacePool(
-                    file_state / "workspaces", protected_root=file_state
+                    file_state / "workspaces",
+                    protected_root=file_state,
+                    retired_state_roots=retired_states,
                 )
             except (WorkspaceUnavailable, OSError):
                 log_event(
@@ -1457,6 +1477,11 @@ def create_app(
     app["workspace_execution_probe"] = _workspace_execution_probe
 
     def _workspace_root_policy(principal_id: str, selected: str | None) -> str | None:
+        own_root = principal_workspace_root(
+            principal_id=principal_id,
+            owner_principal_id=owner_principal_id,
+            legacy_workspace_root=api.WORKSPACE_ROOT,
+        ).resolve()
         if workspace_pool is not None:
             # A stored foreign legacy path cannot become readable merely
             # because this installation now has a managed pool.
@@ -1468,9 +1493,17 @@ def create_app(
             ):
                 selected = None
             try:
-                return str(
-                    workspace_pool.resolve_root(principal_id, Path(selected) if selected else None)
+                root = workspace_pool.resolve_root(
+                    principal_id, Path(selected) if selected else None
                 )
+                if (
+                    principal_id != owner_principal_id
+                    and not root.is_relative_to(own_root)
+                    and root != workspace_pool.expected_root(principal_id)
+                    and root not in workspace_pool.readonly_roots(principal_id)
+                ):
+                    raise WorkspaceUnavailable("Member workspace must be principal-owned")
+                return str(root)
             except (WorkspaceUnavailable, OSError):
                 if selected is not None:
                     raise
@@ -1492,6 +1525,24 @@ def create_app(
             owner_principal_id=owner_principal_id,
             legacy_workspace_root=api.WORKSPACE_ROOT,
         )
+        if selected is not None and any(
+            Path(selected).resolve().is_relative_to(root)
+            or root.is_relative_to(Path(selected).resolve())
+            for root in remembered_states
+        ):
+            raise WorkspaceUnavailable("Workspace overlaps protected managed namespace")
+        if (
+            selected is not None
+            and principal_id != owner_principal_id
+            and not Path(selected).resolve().is_relative_to(own_root.resolve())
+        ):
+            if not is_foreign_principal_workspace(
+                Path(selected),
+                principal_id=principal_id,
+                owner_principal_id=owner_principal_id,
+                legacy_workspace_root=api.WORKSPACE_ROOT,
+            ):
+                raise WorkspaceUnavailable("Member workspace must be principal-owned")
         if selected is not None and not is_foreign_principal_workspace(
             Path(selected),
             principal_id=principal_id,
@@ -1535,6 +1586,7 @@ def create_app(
         return str(desktop_root)
 
     app["managed_workspace_pool"] = workspace_pool
+    app["remembered_workspace_states"] = remembered_states
 
     if (
         workspace_pool is not None

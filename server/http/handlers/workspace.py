@@ -73,7 +73,7 @@ from server.http_api import (
     _workspace_root_for_session,
 )
 from server.observability import correlation_fields, log_event
-from server.principal_storage import principal_storage_paths
+from server.principal_storage import is_foreign_principal_workspace, principal_storage_paths
 from server.ui_hub import (
     MAX_WORKSPACE_ROOT_CHARS,
     SessionReplacedError,
@@ -111,19 +111,38 @@ def _resolve_owned_root_candidate(
     request: web.Request, session_id: str, path_raw: str, *, policy_profile: str
 ) -> Path:
     pool = request.app.get("managed_workspace_pool")
+    principal = _agent_scope(request, session_id).principal_id
+    owner = _owner_principal_id(request.app["auth_config"])
     if isinstance(pool, ManagedWorkspacePool):
-        principal = _agent_scope(request, session_id).principal_id
         candidate = pool.resolve_root(principal, Path(path_raw).expanduser())
-        if candidate.parent == pool.root.resolve() or candidate == pool.readonly_root(principal):
+        if candidate == pool.expected_root(principal) or candidate in pool.readonly_roots(
+            principal
+        ):
             return candidate
+    else:
+        candidate = Path(path_raw).expanduser().resolve()
+        if any(
+            candidate.is_relative_to(root) or root.is_relative_to(candidate)
+            for root in request.app.get("remembered_workspace_states", ())
+        ):
+            raise WorkspaceUnavailable("Workspace overlaps protected managed namespace")
     # Sandbox candidates must stay inside the caller's own fallback
     # root (owner: legacy sandbox/project; member: its hashed
     # sandbox-principals root), not the shared legacy root and not a
     # foreign member tree.
     principal_root = api._principal_workspace_root(
-        _agent_scope(request, session_id).principal_id,
-        _owner_principal_id(request.app["auth_config"]),
+        principal,
+        owner,
     )
+    if is_foreign_principal_workspace(
+        candidate,
+        principal_id=principal,
+        owner_principal_id=owner,
+        legacy_workspace_root=api.WORKSPACE_ROOT,
+    ):
+        raise WorkspaceUnavailable("Workspace belongs to another principal")
+    if principal != owner and not candidate.is_relative_to(principal_root.resolve()):
+        raise WorkspaceUnavailable("Member workspace must be principal-owned")
     return _resolve_workspace_root_candidate(
         path_raw, policy_profile=policy_profile, workspace_root=principal_root
     )
@@ -505,11 +524,37 @@ async def handle_ui_workspace_browse(request: web.Request) -> web.Response:
     workspace_root = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(workspace_root, web.Response):
         return workspace_root
+    principal = principal_id
+    owner = _owner_principal_id(request.app["auth_config"])
+    pool = request.app.get("managed_workspace_pool")
+    protected = set(request.app.get("remembered_workspace_states", ()))
+    if isinstance(pool, ManagedWorkspacePool):
+        protected.update(pool.protected_roots)
+    if principal != owner:
+        profile = "sandbox"
+
+    def browse_allowed(path: Path) -> bool:
+        if path.is_relative_to(workspace_root) and (
+            principal != owner
+            or isinstance(pool, ManagedWorkspacePool)
+            and workspace_root in (pool.expected_root(principal), *pool.readonly_roots(principal))
+        ):
+            return True
+        if is_foreign_principal_workspace(
+            path,
+            principal_id=principal,
+            owner_principal_id=owner,
+            legacy_workspace_root=api.WORKSPACE_ROOT,
+        ):
+            return False
+        return not any(path.is_relative_to(root) for root in protected)
+
     try:
         result = browse_directories(
             path_raw,
             policy_profile=profile,
             workspace_root=workspace_root,
+            allowed_path=browse_allowed,
         )
     except ValueError as exc:
         return error_response(
