@@ -186,9 +186,9 @@ def test_real_qualified_git_observer_opt_in(tmp_path: Path) -> None:
                 timeout=30,
                 **kwargs,
             )
-            assert result.state == "finished"
-            assert result.exit_code == 0 and result.publication == "published"
-            assert not result.cleanup_warning
+            assert result.state == "finished", (operation, result)
+            assert result.exit_code == 0 and result.publication == "published", (operation, result)
+            assert not result.cleanup_warning, (operation, result)
             assert result.changed_paths is not None
             assert all(path.startswith(".git/") for path in result.changed_paths)
 
