@@ -169,6 +169,29 @@ def test_file_only_default_roots_and_legacy_selection_without_process_admission(
                 data = await root.json()
                 assert data["managed_root_path"] == str(expected[who])
                 assert data["file_operations"] == "managed"
+            # Explicit Desktop entry uses the separate displayed default;
+            # returning to Agent restores the same protected managed root.
+            desktop = await client.post(
+                "/ui/api/mode", headers=sessions["owner"], json={"mode": "desktop"}
+            )
+            assert desktop.status == 200
+            assert (await desktop.json())["workspace_root"] == str(legacy)
+            actual = await client.get("/ui/api/workspace/root", headers=sessions["owner"])
+            desktop_root = await actual.json()
+            assert desktop_root["root_path"] == str(legacy)
+            assert desktop_root["file_operations"] == "desktop"
+            assert desktop_root["managed_root_path"] is None
+            denied = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=sessions["owner"],
+                json={"root_path": str(expected["owner"])},
+            )
+            assert denied.status == 409
+            back = await client.post(
+                "/ui/api/mode", headers=sessions["owner"], json={"mode": "ask"}
+            )
+            assert back.status == 200, await back.text()
+            assert (await back.json())["workspace_root"] == str(expected["owner"])
             # Foreign managed namespace and legacy owner root both refused.
             for path in (expected["owner"], legacy):
                 denied = await client.post(

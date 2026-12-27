@@ -350,7 +350,9 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             security_snapshot = await _load_effective_session_security(
                 hub=hub, session_id=session_id
             )
-            workspace_root_snapshot = await _workspace_root_for_session(hub, session_id)
+            workspace_root_snapshot = await _workspace_root_for_session(
+                hub, session_id, target_mode=next_mode
+            )
         workflow_kwargs: _ModeWorkflowArgs = {}
         if next_mode == "ask":
             workflow_kwargs = {"mode": "ask", "active_task": None}
@@ -441,10 +443,20 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                 workspace_root_snapshot=workspace_root_snapshot,
                 workflow_snapshot=updated,
             )
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
+    effective_root = await _workspace_root_for_session(hub, session_id)
+    if (
+        refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    ) is not None:
+        return refusal
     response = json_response(
         {
             "ok": True,
             "session_id": session_id,
+            "workspace_root": str(effective_root),
             "mode": _normalize_mode_value(updated.get("mode"), default="ask"),
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),

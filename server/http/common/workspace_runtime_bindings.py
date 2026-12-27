@@ -33,7 +33,12 @@ class WorkspaceRuntimeBindings:
         return self.workspace_root_getter()
 
     async def workspace_root_for_session(
-        self, hub: UIHub, session_id: str, *, principal_id: str | None = None
+        self,
+        hub: UIHub,
+        session_id: str,
+        *,
+        principal_id: str | None = None,
+        target_mode: str | None = None,
     ) -> Path:
         try:
             return await workspace_paths.workspace_root_for_session(
@@ -42,6 +47,7 @@ class WorkspaceRuntimeBindings:
                 fallback_root=self._workspace_root(),
                 principal_id=principal_id,
                 owner_principal_id=hub.legacy_principal_id,
+                target_mode=target_mode,
             )
         except WorkspaceUnavailable as exc:
             raise web.HTTPConflict(

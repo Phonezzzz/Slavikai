@@ -22,6 +22,7 @@ async def workspace_root_for_session(
     fallback_root: Path,
     principal_id: str | None = None,
     owner_principal_id: str | None = None,
+    target_mode: str | None = None,
 ) -> Path:
     """Effective workspace root for a session.
 
@@ -46,7 +47,11 @@ async def workspace_root_for_session(
             owner_principal_id=resolved_owner,
             legacy_workspace_root=fallback_root,
         )
-    stored_root = await hub.get_workspace_root(session_id)
+    stored_root = (
+        await hub.get_workspace_root(session_id, target_mode=target_mode)
+        if target_mode is not None
+        else await hub.get_workspace_root(session_id)
+    )
     if isinstance(stored_root, str) and stored_root.strip():
         candidate = Path(stored_root).expanduser().resolve()
         if not is_private_runtime_path(candidate) and candidate.is_dir():

@@ -1444,6 +1444,34 @@ def create_app(
                 pass
         return str(own_root)
 
+    def _workspace_target_root_policy(
+        principal_id: str, selected: str | None, mode: str
+    ) -> str | None:
+        # Desktop is an explicit, owner-only host target and cannot operate
+        # on protected managed state. Retain the sandbox selection unchanged
+        # in storage so returning to Agent restores it. A user-selected
+        # external project remains the selected path subject to Desktop policy.
+        if (
+            mode != "desktop"
+            or principal_id != owner_principal_id
+            or workspace_pool is None
+            or selected is None
+        ):
+            return selected
+        root = Path(selected)
+        managed = workspace_pool.for_principal(principal_id).root
+        if root != managed:
+            return selected
+        desktop_root = principal_workspace_root(
+            principal_id=principal_id,
+            owner_principal_id=owner_principal_id,
+            legacy_workspace_root=api.WORKSPACE_ROOT,
+        )
+        if desktop_root.resolve() != desktop_root.absolute():
+            raise WorkspaceUnavailable("desktop default root must be canonical")
+        desktop_root.mkdir(parents=True, exist_ok=True)
+        return str(desktop_root)
+
     app["managed_workspace_pool"] = workspace_pool
 
     if (
@@ -1747,6 +1775,7 @@ def create_app(
         storage=resolved_ui_storage,
         default_model_getter=_default_session_model,
         workspace_root_policy=_workspace_root_policy,
+        workspace_target_root_policy=_workspace_target_root_policy,
         legacy_principal_id=owner_principal_id,
         legacy_principal_aliases=_legacy_owner_principal_aliases(),
         on_session_pruned=_on_session_pruned,

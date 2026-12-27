@@ -1503,6 +1503,7 @@ class UIHub:
         on_session_pruned: Callable[[str, str], None] | None = None,
         default_model_getter: Callable[[], tuple[str, str] | None] | None = None,
         workspace_root_policy: Callable[[str, str | None], str | None] | None = None,
+        workspace_target_root_policy: Callable[[str, str | None, str], str | None] | None = None,
         lock: asyncio.Lock | None = None,
         active_generation_provider: (
             Callable[[str], ActiveGenerationSnapshot | None] | None
@@ -1516,6 +1517,7 @@ class UIHub:
         # normal boot performs all of those exactly as before.
         self._read_only = read_only
         self._workspace_root_policy = workspace_root_policy
+        self._workspace_target_root_policy = workspace_target_root_policy
         self._storage: UISessionStorage = storage or InMemoryUISessionStorage()
         normalized_legacy_principal = legacy_principal_id.strip()
         self._legacy_principal_id = normalized_legacy_principal or DEFAULT_LEGACY_PRINCIPAL_ID
@@ -2910,14 +2912,19 @@ class UIHub:
                 state.computer_events = state.computer_events[-MAX_COMPUTER_EVENTS:]
             return [dict(event) for event in appended]
 
-    async def get_workspace_root(self, session_id: str) -> str | None:
+    async def get_workspace_root(
+        self, session_id: str, *, target_mode: str | None = None
+    ) -> str | None:
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
                 return None
             principal, root = state.principal_id, state.workspace_root
+            mode = target_mode or state.mode
         policy = self._workspace_root_policy
-        return policy(principal, root) if policy is not None else root
+        selected = policy(principal, root) if policy is not None else root
+        target_policy = self._workspace_target_root_policy
+        return target_policy(principal, selected, mode) if target_policy is not None else selected
 
     async def set_workspace_root(
         self,

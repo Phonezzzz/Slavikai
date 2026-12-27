@@ -55,6 +55,7 @@ import type {
 
 type WorkflowSnapshot = {
   mode: SessionMode;
+  workspaceRoot?: string;
   activePlan: PlanEnvelope | null;
   activeTask: TaskExecutionState | null;
   autoState?: AutoState | null;
@@ -234,6 +235,7 @@ const setSessionModeRemote = async (
   }
   return {
     mode: parseSessionMode((payload as { mode?: unknown }).mode),
+    workspaceRoot: parseWorkspaceRoot((payload as { workspace_root?: unknown }).workspace_root) || undefined,
     activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
@@ -1306,6 +1308,7 @@ export function useSessionRuntimeController({
     workflowVersionRef.current += 1;
     observeWorkflow('mode', snapshot.mode);
     setSessionMode(snapshot.mode);
+    if (snapshot.workspaceRoot) setWorkspaceRoot(snapshot.workspaceRoot);
     observeWorkflow('activePlan', snapshot.activePlan);
     setActivePlan(snapshot.activePlan);
     observeWorkflow('activeTask', snapshot.activeTask);

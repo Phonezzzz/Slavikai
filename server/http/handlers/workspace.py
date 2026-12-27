@@ -256,6 +256,18 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    pool = request.app.get("managed_workspace_pool")
+    if (
+        _normalize_mode_value(workflow.get("mode"), default="ask") == "desktop"
+        and isinstance(pool, ManagedWorkspacePool)
+        and target_root.is_relative_to(pool.protected_root)
+    ):
+        return error_response(
+            status=409,
+            message="Managed workspace is protected from Desktop. Switch to Agent mode first.",
+            error_type="invalid_request_error",
+            code="workspace_unavailable",
+        )
     current_root = await _workspace_root_for_session(hub, session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
@@ -1950,9 +1962,11 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
     root_path = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root_path, web.Response):
         return root_path
+    workflow = await hub.get_session_workflow(session_id)
+    desktop_mode = _normalize_mode_value(workflow.get("mode"), default="ask") == "desktop"
     managed_root: Path | None = None
     pool = request.app.get("managed_workspace_pool")
-    if isinstance(pool, ManagedWorkspacePool):
+    if isinstance(pool, ManagedWorkspacePool) and not desktop_mode:
         try:
             managed_root = pool.for_principal(principal_id).root
         except (WorkspaceUnavailable, OSError):
@@ -1966,7 +1980,13 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
             "root_path": str(root_path),
             "policy": policy,
             "managed_root_path": str(managed_root) if managed_root is not None else None,
-            "file_operations": "managed" if root_path == managed_root else "legacy_read_only",
+            "file_operations": (
+                "desktop"
+                if desktop_mode
+                else "managed"
+                if root_path == managed_root
+                else "legacy_read_only"
+            ),
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
