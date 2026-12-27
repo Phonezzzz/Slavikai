@@ -1950,6 +1950,13 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
     root_path = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root_path, web.Response):
         return root_path
+    managed_root: Path | None = None
+    pool = request.app.get("managed_workspace_pool")
+    if isinstance(pool, ManagedWorkspacePool):
+        try:
+            managed_root = pool.for_principal(principal_id).root
+        except (WorkspaceUnavailable, OSError):
+            pass
     _, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
@@ -1958,6 +1965,8 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
             "session_id": session_id,
             "root_path": str(root_path),
             "policy": policy,
+            "managed_root_path": str(managed_root) if managed_root is not None else None,
+            "file_operations": "managed" if root_path == managed_root else "legacy_read_only",
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id

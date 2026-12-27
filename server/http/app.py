@@ -1261,6 +1261,30 @@ def create_app(
                 )
     else:
         workspace_startup = {"state": "not_configured"}
+        # Files have an independent, principal-owned managed namespace.
+        # A file-only pool never supplies a process executor, environment
+        # revision, or qualification. Legacy selected roots remain
+        # available for UI inspection; we do not import/move their bytes.
+        if agent is None:
+            file_state = api.PROJECT_ROOT / ".run" / "file-workspace-state"
+            try:
+                if file_state.resolve() != file_state.absolute():
+                    raise WorkspaceUnavailable("file workspace state must be canonical")
+                file_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+                workspace_pool = ManagedWorkspacePool(
+                    file_state / "workspaces", protected_root=file_state
+                )
+            except (WorkspaceUnavailable, OSError):
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "workspace.files_unavailable",
+                    "Managed file workspace unavailable",
+                    component="managed_workspace",
+                    state="unavailable",
+                    reason_code="managed_workspace_unavailable",
+                    exc_info=True,
+                )
     app["workspace_execution_startup"] = workspace_startup
 
     # E08 authenticated diagnostics: current workspace readiness probe.
@@ -1360,11 +1384,26 @@ def create_app(
 
     def _workspace_root_policy(principal_id: str, selected: str | None) -> str | None:
         if workspace_pool is not None:
-            if selected is None and workspace_profile is None:
-                return None
-            return str(
-                workspace_pool.resolve_root(principal_id, Path(selected) if selected else None)
-            )
+            # A stored foreign legacy path cannot become readable merely
+            # because this installation now has a managed pool.
+            if selected is not None and is_foreign_principal_workspace(
+                Path(selected),
+                principal_id=principal_id,
+                owner_principal_id=owner_principal_id,
+                legacy_workspace_root=api.WORKSPACE_ROOT,
+            ):
+                selected = None
+            try:
+                return str(
+                    workspace_pool.resolve_root(principal_id, Path(selected) if selected else None)
+                )
+            except (WorkspaceUnavailable, OSError):
+                if selected is not None:
+                    raise
+                # If management itself failed, leave the prior fallback
+                # inspection lane available, but Gateway still refuses file
+                # mutations without a trusted binding.
+                pass
         # No managed pool: principals must not share the legacy
         # sandbox/project root. The owner keeps it; everyone else
         # falls back to sandbox-principals/<hash>/project, outside

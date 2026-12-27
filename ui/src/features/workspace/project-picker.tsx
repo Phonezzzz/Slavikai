@@ -55,6 +55,8 @@ export function ProjectPicker({
 }: ProjectPickerProps) {
   const browserSubject = useBrowserSubject();
   const [browsePath, setBrowsePath] = useState(workspaceRoot || '');
+  const [managedRoot, setManagedRoot] = useState<string | null>(null);
+  const [fileOperations, setFileOperations] = useState<'managed' | 'legacy_read_only' | null>(null);
   const [browseResult, setBrowseResult] = useState<BrowseResult | null>(null);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [browseLoading, setBrowseLoading] = useState(false);
@@ -87,6 +89,26 @@ export function ProjectPicker({
   useEffect(() => {
     void loadBrowse(browsePath || '');
   }, []);
+
+  useEffect(() => {
+    setManagedRoot(null);
+    setFileOperations(null);
+    if (!sessionId) return;
+    const controller = new AbortController();
+    const session = sessionId;
+    void fetch('/ui/api/workspace/root', {
+      headers: { [sessionHeader]: session }, signal: controller.signal, cache: 'no-store',
+    }).then(async response => {
+      if (!response.ok) return;
+      const data = await response.json() as { session_id?: unknown; managed_root_path?: unknown; file_operations?: unknown };
+      if (controller.signal.aborted || data.session_id !== session) return;
+      if (typeof data.managed_root_path === 'string') setManagedRoot(data.managed_root_path);
+      if (data.file_operations === 'managed' || data.file_operations === 'legacy_read_only') {
+        setFileOperations(data.file_operations);
+      }
+    }).catch(() => { /* Keep unknown status honest. */ });
+    return () => controller.abort();
+  }, [sessionId, sessionHeader, workspaceRoot]);
 
   const filteredEntries = browseResult
     ? browseResult.entries.filter((e) =>
@@ -166,6 +188,18 @@ export function ProjectPicker({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        {fileOperations !== null ? (
+          <div className="border-b border-zinc-800/80 px-4 py-2 text-xs text-zinc-400">
+            {fileOperations === 'managed'
+              ? 'Managed files: Agent can read and make permitted file changes. Process execution requires separate qualification.'
+              : 'Selected project is available for inspection only. Agent file changes require the managed workspace; no project files are moved when switching.'}
+            {managedRoot && managedRoot !== workspaceRoot ? (
+              <button type="button" className="mt-2 block rounded-md border border-zinc-700 px-2 py-1 text-zinc-200"
+                disabled={loading} onClick={() => onApplyRoot(managedRoot)}>Open managed workspace</button>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="border-b border-zinc-800/80 px-4 py-2">
           <input
