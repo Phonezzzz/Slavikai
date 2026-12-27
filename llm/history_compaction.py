@@ -19,8 +19,9 @@ preserved set переживает сжатие всегда, выброшенн
   индексов), без эксцерптов контента. Поэтому сжатие не переносит
   инструкции из выброшенного текста и не повышает доверие к данным:
   stub явно помечен как служебная запись о потере, а не как источник.
-  Runtime может сохранить первые две уникальные ранние read-наблюдения
-  в исходной tool-паре с ограниченным буквальным префиксом (untrusted data).
+  Runtime может сохранить до двух уникальных ранних read-наблюдений
+  в исходной tool-паре с ограниченным буквальным префиксом (untrusted data),
+  только если они помещаются в бюджет вместе с обязательным preserved set.
   Это не гарантирует сохранение произвольных фактов за пределами префикса.
 - Не определяет политику: бюджет (``budget_chars``) — обязательный
   явный аргумент вызывающей стороны, как в ``llm/prompt_budget.py``;
@@ -59,6 +60,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from itertools import combinations
 
 from llm.preserved_selection import COMPACTION_STUB_PREFIX, PreservedSelection
 from llm.prompt_budget import BudgetUnit, message_chars
@@ -150,9 +152,9 @@ def compact_history(
             сторона помечает как preserved (обязательства, approvals).
             Tool-пара сохраняется целиком, если помечено любое её
             сообщение.
-        retain_observations: сохранить bounded ранние read-наблюдения
-            в исходной роли tool. При невозможности влезть с ними
-            в бюджет результат явно over_budget.
+        retain_observations: по возможности сохранить bounded ранние
+            read-наблюдения в исходной роли tool. Они не входят в
+            обязательный preserved set и уступают ему при нехватке бюджета.
 
     Returns:
         ``CompactionResult``: новая история (исходная не мутируется) и
@@ -198,14 +200,52 @@ def compact_history(
             kept_positions=tuple(range(len(messages))),
         )
 
-    # Runtime opt-in: reserve bounded early observations in their original
-    # tool role, not in the role-user metadata stub. Explicitly preserved
-    # messages and the current tool pair remain byte-for-byte unchanged.
     original_messages = tuple(messages)
-    observations: tuple[int, ...] = ()
     if retain_observations:
-        messages, observations = _retain_early_observations(messages, sizes, preserved_marks)
-        sizes = [message_chars(message) for message in messages]
+        previews, observations = _retain_early_observations(messages, sizes, preserved_marks)
+        # These observations are optional preferences, not caller-authorized
+        # preserved facts. Try the largest feasible subset, oldest first for
+        # equal cardinality. A rejected preview never alters its original
+        # message or the omission metadata. There are at most two candidates
+        # (three non-empty subsets), so the work remains bounded.
+        for count in range(len(observations), 0, -1):
+            for selected in combinations(observations, count):
+                candidate = tuple(
+                    previews[i] if i in selected else message
+                    for i, message in enumerate(original_messages)
+                )
+                result = _compact_units(
+                    candidate,
+                    original_messages=original_messages,
+                    original_chars=original_chars,
+                    budget_chars=budget_chars,
+                    preserved_marks=preserved_marks,
+                    observations=selected,
+                )
+                if not result.report.over_budget:
+                    return result
+    # The canonical compaction path without optional reservations is the
+    # final attempt: true mandatory overflow still reports over_budget.
+    return _compact_units(
+        original_messages,
+        original_messages=original_messages,
+        original_chars=original_chars,
+        budget_chars=budget_chars,
+        preserved_marks=preserved_marks,
+        observations=(),
+    )
+
+
+def _compact_units(
+    messages: tuple[LLMMessage, ...],
+    *,
+    original_messages: tuple[LLMMessage, ...],
+    original_chars: int,
+    budget_chars: int,
+    preserved_marks: set[int],
+    observations: tuple[int, ...],
+) -> CompactionResult:
+    sizes = [message_chars(message) for message in messages]
     units = _build_units(messages, sizes, preserved_marks | set(observations))
     preserved_chars = sum(unit.chars for unit in units if unit.preserved)
 

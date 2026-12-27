@@ -320,6 +320,42 @@ def test_runtime_preserves_bounded_early_read_observations_without_elevating_tru
     )
 
 
+@pytest.mark.parametrize(
+    ("budget", "expected_retained"),
+    [(500, ()), (1200, ("early",)), (2000, ("early", "second"))],
+)
+def test_runtime_early_observations_are_budgeted_preferences(
+    budget: int, expected_retained: tuple[str, ...]
+) -> None:
+    history = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+        *_tool_pair("early", "fact " + "x" * 3000, "workspace_read"),
+        *_tool_pair("second", "second " + "y" * 3000, "workspace_read"),
+        *_tool_pair("latest", "tail", "workspace_read"),
+    ]
+    result = run_context_pipeline(history, budget_chars=budget, retain_observations=True)
+    assert not result.over_budget
+    assert result.budget_report.total_chars <= budget
+    assert result.messages[:2] == tuple(history[:2])
+    assert result.messages[-2:] == tuple(history[-2:])
+    assert (
+        tuple(
+            m.tool_call_id
+            for m in result.messages
+            if m.role == "tool" and m.tool_call_id != "latest"
+        )
+        == expected_retained
+    )
+    if len(expected_retained) < 2:
+        assert any(m.content.startswith(COMPACTION_STUB_PREFIX) for m in result.messages)
+    for i, message in enumerate(result.messages):
+        if message.role == "tool":
+            assert result.messages[i - 1].tool_calls[0]["id"] == message.tool_call_id
+    assert run_context_pipeline(history, budget_chars=budget, retain_observations=True) == result
+    assert len(history[3].content) > 3000
+
+
 def test_runtime_required_observation_cannot_fit_is_over_budget() -> None:
     history = [
         LLMMessage(role="system", content="policy"),
@@ -327,9 +363,30 @@ def test_runtime_required_observation_cannot_fit_is_over_budget() -> None:
         *_tool_pair("early", "fact " + "x" * 3000, "workspace_read"),
         *_tool_pair("latest", "tail", "workspace_read"),
     ]
-    result = run_context_pipeline(history, budget_chars=300, retain_observations=True)
+    # Explicit caller preserve is mandatory, unlike opportunistic read retention.
+    result = run_context_pipeline(
+        history, budget_chars=300, preserve_indices=[3], retain_observations=True
+    )
     assert result.over_budget
-    assert any("fact " in m.content for m in result.messages if m.role == "tool")
+    assert result.messages == tuple(history)
+
+
+def test_runtime_omits_expensive_first_observation_but_retains_second() -> None:
+    history = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+        *_tool_pair("early", "fact " + "x" * 3000, "workspace_read"),
+        *_tool_pair("second", "second unique fact", "workspace_read"),
+        *_tool_pair("latest", "tail", "workspace_read"),
+    ]
+    result = run_context_pipeline(history, budget_chars=600, retain_observations=True)
+    assert not result.over_budget
+    assert result.messages[:2] == tuple(history[:2])
+    assert result.messages[-2:] == tuple(history[-2:])
+    assert any(
+        m.tool_call_id == "second" and m.content == "second unique fact" for m in result.messages
+    )
+    assert not any(m.tool_call_id == "early" for m in result.messages)
 
 
 def test_runtime_recompaction_does_not_nest_early_observation_prefix() -> None:

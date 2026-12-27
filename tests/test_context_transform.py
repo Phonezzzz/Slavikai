@@ -191,6 +191,36 @@ def test_preserved_set_over_known_budget_fails_closed() -> None:
     assert last.over_budget is True
 
 
+def test_optional_observation_pressure_does_not_fail_known_budget_transform() -> None:
+    history = (
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                {
+                    "id": "early",
+                    "type": "function",
+                    "function": {"name": "workspace_read", "arguments": "{}"},
+                }
+            ],
+        ),
+        LLMMessage(role="tool", content="fact " + "x" * 3000, tool_call_id="early"),
+        LLMMessage(role="assistant", content="tail"),
+    )
+    transform = _transform(route_budget=_budget(500))
+    result = transform(_View(1, False, history))
+    assert isinstance(result, GenerationTransformResult)
+    assert result.messages[:2] == history[:2]
+    assert result.messages[-1] == history[-1]
+    last = transform.summary().last
+    assert last is not None
+    assert last.state == "transformed"
+    assert last.over_budget is False
+    assert last.final_chars is not None and last.final_chars <= 500
+
+
 def test_missing_preserved_manifest_entry_fails_closed() -> None:
     manifest = PreservedManifest.build([("postcondition", "tests", "tests must pass")])
     transform = _transform(route_budget=_budget(10_000), preserved_manifest=manifest)
