@@ -68,6 +68,8 @@ type WorkspaceIdeProps = {
   messages: CanvasMessage[];
   computerEvents?: ComputerActivityEvent[];
   generationActive?: boolean;
+  canCancelRun?: boolean;
+  onCancelRun?: () => Promise<boolean>;
   statusMessage?: string | null;
   onBackToChat: () => void;
   onOpenSessionDrawer: () => void;
@@ -107,6 +109,8 @@ export function WorkspaceIde({
   messages,
   computerEvents = [],
   generationActive,
+  canCancelRun,
+  onCancelRun,
   statusMessage,
   onBackToChat,
   onOpenSessionDrawer,
@@ -835,7 +839,7 @@ export function WorkspaceIde({
 
   const handleTerminalSubmit = async () => {
     const command = terminalInput.trim();
-    if (!command || terminalBusy || isDecisionBlocking) {
+    if (!command || terminalBusy || isDecisionBlocking || generationActive) {
       return;
     }
     setTerminalInput('');
@@ -852,14 +856,17 @@ export function WorkspaceIde({
       }
       setTerminalLines((prev) => {
         const next = [...prev];
-        if (result.stdout.trim()) {
-          next.push(result.stdout.trim());
+        if (result.stdout) {
+          next.push(result.stdout);
         }
-        if (result.stderr.trim()) {
-          next.push(`stderr: ${result.stderr.trim()}`);
+        if (result.stderr) {
+          next.push(`stderr: ${result.stderr}`);
+        }
+        if (result.error) {
+          next.push(`error: ${result.error}`);
         }
         next.push(
-          `[${terminalTimestamp()}] exit=${result.exitCode} cwd=${result.cwd || workspaceRoot || '.'}`,
+          `[${terminalTimestamp()}] exit=${result.exitCode ?? 'unknown'} cwd=${result.cwd || 'unknown'}`,
         );
         return next;
       });
@@ -1148,7 +1155,7 @@ export function WorkspaceIde({
             onDecisionRespond={onDecisionRespond}
             messages={messages}
             computerEvents={computerEvents}
-      generationActive={generationActive}
+            generationActive={generationActive}
             terminalPendingText={terminalPendingText}
             onSendFeedback={onSendFeedback}
           />
@@ -1156,6 +1163,11 @@ export function WorkspaceIde({
 
         {computerTab === 'terminal' && (
           <div className="h-full flex flex-col" data-computer-tab-content="terminal">
+            <div className="px-3 py-2 text-xs text-zinc-400 border-b border-zinc-800">
+              {mode === 'desktop'
+                ? 'Desktop target · only commands allowed by Desktop Policy'
+                : 'Managed workspace · read-only commands: pwd, ls, ls -la'}
+            </div>
             <div className="flex-1 overflow-auto px-3 py-2 font-mono text-xs text-zinc-400">
               {terminalLines.map((line, idx) => (
                 <div key={idx} className="whitespace-pre-wrap break-all leading-5">{line}</div>
@@ -1177,12 +1189,18 @@ export function WorkspaceIde({
                     void handleTerminalSubmit();
                   }
                 }}
-                disabled={!sessionId || terminalBusy || isDecisionBlocking}
+                disabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive}
                 placeholder="command..."
                 className="flex-1 bg-transparent outline-none text-xs font-mono text-zinc-300 placeholder-zinc-600 disabled:opacity-50"
               />
               {terminalBusy ? (
                 <span className="text-zinc-500 text-xs shrink-0">running…</span>
+              ) : null}
+              {mode === 'desktop' && terminalBusy && canCancelRun && onCancelRun ? (
+                <button type="button" className="rounded border border-rose-700 px-2 py-1 text-xs text-rose-300"
+                  onClick={() => { void onCancelRun(); }}>
+                  STOP active Run
+                </button>
               ) : null}
             </div>
           </div>
@@ -1273,7 +1291,7 @@ export function WorkspaceIde({
               terminalHeight={terminalHeight}
               terminalLines={terminalLines}
               terminalInput={terminalInput}
-              terminalInputDisabled={!sessionId || terminalBusy || isDecisionBlocking}
+              terminalInputDisabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive}
               terminalEndRef={terminalEndRef}
               readOnly={!sessionYoloActive}
               onSelectTab={setActiveFileId}

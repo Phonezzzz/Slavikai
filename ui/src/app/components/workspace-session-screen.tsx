@@ -22,6 +22,8 @@ type WorkspaceSessionScreenProps = {
   messages: CanvasMessage[];
   computerEvents: ComputerActivityEvent[];
   generationActive?: boolean;
+  canCancelRun?: boolean;
+  onCancelRun?: () => Promise<boolean>;
   statusMessage: string | null;
   mode: SessionMode;
   activePlan: PlanEnvelope | null;
@@ -54,6 +56,8 @@ export function WorkspaceSessionScreen({
   messages,
   computerEvents,
   generationActive,
+  canCancelRun,
+  onCancelRun,
   statusMessage,
   mode,
   activePlan,
@@ -83,6 +87,8 @@ export function WorkspaceSessionScreen({
       messages={messages}
       computerEvents={computerEvents}
       generationActive={generationActive}
+      canCancelRun={canCancelRun}
+      onCancelRun={onCancelRun}
       statusMessage={statusMessage}
       onBackToChat={onBackToChat}
       onOpenSessionDrawer={onOpenSessionDrawer}

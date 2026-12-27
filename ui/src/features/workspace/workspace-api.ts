@@ -187,7 +187,8 @@ export const postWorkspaceCommandRunnerRun = async (
   pendingApproval: boolean;
   stdout: string;
   stderr: string;
-  exitCode: number;
+  exitCode: number | null;
+  error: string | null;
   cwd: string;
   cwdMode: 'session_root' | 'sandbox';
 }> => {
@@ -204,7 +205,8 @@ export const postWorkspaceCommandRunnerRun = async (
       pendingApproval: true,
       stdout: '',
       stderr: '',
-      exitCode: 0,
+      exitCode: null,
+      error: null,
       cwd: '',
       cwdMode,
     };
@@ -216,7 +218,8 @@ export const postWorkspaceCommandRunnerRun = async (
     pendingApproval: false,
     stdout: getString(payload, 'stdout') ?? '',
     stderr: getString(payload, 'stderr') ?? '',
-    exitCode: getNumber(payload, 'exit_code') ?? 0,
+    exitCode: getNumber(payload, 'exit_code') ?? null,
+    error: getString(payload, 'error') ?? null,
     cwd: getString(payload, 'cwd') ?? '',
     cwdMode: getString(payload, 'cwd_mode') === 'sandbox' ? 'sandbox' : 'session_root',
   };

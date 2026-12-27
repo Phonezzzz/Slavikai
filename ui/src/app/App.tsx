@@ -851,6 +851,8 @@ export default function App() {
               messages={[]}
               computerEvents={runtime.computerEvents}
               generationActive={transport.generationActive}
+              canCancelRun={transport.canCancelGeneration}
+              onCancelRun={transport.handleCancelChat}
               statusMessage={statusMessage ?? streamWarning}
               onBackToChat={() => {
                 overlays.setRepositoryPanelOpen(false);
