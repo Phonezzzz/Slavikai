@@ -128,3 +128,47 @@ def test_observation_executor_validates_snapshot_and_never_publishes(tmp_path: P
     ):
         assert executor.observe_git(binding, timeout=15) is marker
         admit.assert_called_once_with(marker)
+
+
+def test_real_qualified_git_observer_opt_in(tmp_path: Path) -> None:
+    import os
+
+    from core.managed_workspace import ManagedWorkspace, WorkspaceAccess, WorkspaceLimits
+    from core.workspace_python_execution import RootlessCommandExecutor
+    from tests import qualified_e2e_state
+
+    if os.environ.get("SLAVIK_RUN_QUALIFIED_VERIFIER_E2E") != "1":
+        pytest.skip(
+            "qualified Git observer needs opt-in real rootless Podman and pinned command image"
+        )
+    profile, pool = qualified_e2e_state.qualify_run_with_pool()
+    try:
+        assert profile.command_revision is not None
+        parent = tmp_path / "managed"
+        parent.mkdir(mode=0o700)
+        workspace = ManagedWorkspace.create(parent, principal_id="git-observation-e2e")
+        _repo(workspace.root)
+        (workspace.root / "edit.txt").write_text("staged\n")
+        _git(workspace.root, "add", "edit.txt")
+        (workspace.root / "edit.txt").write_text("unstaged\n")
+        before = (workspace.root / ".git/index").read_bytes()
+        executor = RootlessCommandExecutor(
+            profile, workspace, WorkspaceLimits(65536, 1048576, 250, 12), 65536, pool
+        )
+        binding = WorkspaceAccess(
+            workspace, "git-observation-e2e", "test", executor.environment_revision
+        ).bind()
+        outcome = executor.observe_git(binding, timeout=30)
+        assert outcome.state == "finished"
+        assert outcome.exit_code == 0
+        assert outcome.publication == "none"
+        assert not outcome.cleanup_warning
+        observation = _parse_observation(outcome.stdout)
+        assert "+staged" in observation["diff"]
+        assert "+unstaged" in observation["diff"]
+        assert (workspace.root / ".git/index").read_bytes() == before
+        names = profile.control(["ps", "--all", "--format", "{{.Names}}"]).stdout.decode().split()
+        assert not any(name.startswith("slavikai-workspace-") for name in names)
+    finally:
+        pool.close()
+        qualified_e2e_state.release_run(profile.state_root)
