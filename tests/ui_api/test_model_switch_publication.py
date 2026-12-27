@@ -28,7 +28,11 @@ def test_catalog_cannot_switch_during_result_publication(monkeypatch, tmp_path, 
         client, app, session, _ = await client_and_session(config)
         hub = app["ui_hub"]
         await hub.set_session_model(session, config.provider, config.model)
-        await hub.set_workspace_root(session, str(tmp_path))
+        # The installation root now contains a protected managed-file state
+        # directory. Use a standalone ordinary project, not its ancestor.
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        await hub.set_workspace_root(session, str(project_root))
         entered, release = asyncio.Event(), asyncio.Event()
         original_append = hub.append_message
         original_workflow = hub.set_session_workflow_if_current

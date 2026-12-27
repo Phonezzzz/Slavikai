@@ -906,7 +906,7 @@ class ManagedWorkspacePool:
         if selected is None:
             return self.for_principal(principal_id).root
         selected = selected.resolve()
-        expected = self.expected_root(principal_id).resolve()
+        expected = self.expected_root(principal_id)
         if selected == expected:
             return self.for_principal(principal_id).root
         readonly = self.readonly_root(principal_id)
