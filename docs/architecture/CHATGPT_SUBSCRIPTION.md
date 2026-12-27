@@ -22,6 +22,40 @@ OpenAI. Для self-hosted VM OpenAI описывает отдельную пе�
 [OAuth callback](https://developers.openai.com/siwc/token-sharing-open-source/sign-in),
 [Self-hosted VM](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms).
 
+### Удалённый клиент (включая Android)
+
+`GET /ui/api/chatgpt-plan` от подтверждённого Cloudflare-владельца возвращает
+`authorization_modes: ["host_loopback"]` при включённом локальном подключении,
+или `[]` при недоступном. Это описание транспорта, не гарантия допуска
+аккаунта и не утверждение, что браузер клиента находится на хосте сервера.
+`POST /ui/api/chatgpt-plan/authorize` принимает необязательное поле
+`authorization_mode`; `host_loopback` (включая отсутствие поля для старого
+веб-клиента) возвращает `authorization_url` и `authorization_mode: "host_loopback"`.
+Запрос режима `native` получает `409 chatgpt_plan_native_authorization_unavailable`
+без запуска слушателя, замены pending-попытки, выдачи URL или обращения к OpenAI.
+Для выключенного подключения сохраняется `503 chatgpt_plan_unavailable`;
+неизвестный режим при включённом подключении отклоняется (`400`).
+Все действующие требования к Access, роли владельца и origin сохраняются.
+
+На 27.12.2026 в официальном [SIWC sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+для OSS-клиента указан HTTP callback на `127.0.0.1` с путём `/auth/callback`;
+может варьироваться только порт, а URI внутри одной попытки должен совпадать.
+[Self-hosted VM](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms)
+описывает другой процесс: локальная авторизация и защищённый перенос credentials
+того же аккаунта/workspace (например по SSH), с отдельным host ID и refresh на VM.
+Эта документация не описывает произвольный HTTPS/app-link callback, device-code
+для SIWC или relay кода через HTTP API SlavikAI. Перенос защищённого credential
+record, если когда-либо потребуется, — отдельный security contract, не этот
+API; relay, импорт/экспорт raw-токенов и обход ограничения не реализованы.
+Для платного или удалённо размещённого приложения действует отдельное требование
+проверить допуск ([обзор SIWC](https://developers.openai.com/siwc/token-sharing-open-source)).
+
+Android не должен открывать host-loopback URL на телефоне. Доступный вариант —
+подключить аккаунт с браузера на компьютере сервера, после чего обновить
+статус аккаунтов на телефоне. Уже сохранённый доступ и его выбор в существующей
+сессии не меняются. Нативное подключение нового аккаунта с удалённого браузера
+не поддержано; это не полный функциональный паритет onboarding.
+
 ## Привязка и границы исполнения
 
 Подключением управляет подтверждённый Cloudflare-владелец в Settings. Регистрация

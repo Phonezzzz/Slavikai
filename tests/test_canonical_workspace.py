@@ -2871,3 +2871,45 @@ def test_dir_has_visible_children_conservative_on_cap(monkeypatch, tmp_path: Pat
     assert hid_node.get("has_children") is True
     assert hid_node.get("children") == []
     assert hid_node.get("children_truncated") is True
+
+
+def test_owner_terminal_expected_binding_is_checked_at_gateway_dispatch(tmp_path):
+    from shared.models import OwnerTerminalIntent
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    observed = []
+
+    class Terminal:
+        def handle(self, request):
+            observed.append(request.workspace_binding)
+            return ToolResult.success()
+
+    registry.register(
+        "workspace_terminal_run", Terminal(), capability="exec", risk_classes=["execute"]
+    )
+    gateway = _gateway(registry, access=access)
+    original_binding = access.bind()
+
+    def request(expected):
+        return ToolRequest(
+            "workspace_terminal_run",
+            {"command": "pwd", "cwd_mode": "session_root"},
+            owner_terminal_intent=OwnerTerminalIntent(
+                "alice", "chat-a", "pwd", lambda: False, expected
+            ),
+        )
+
+    # A different session publishes after the UI checked the target but before
+    # the worker obtains its scoped Gateway binding.
+    with workspace.mutation(original_binding):
+        (workspace.root / "change.txt").write_text("another session")
+    with workspace_root_context(workspace.root):
+        refused = gateway.call(request(original_binding))
+        assert not refused.ok
+        assert refused.meta["reason_code"] == "workspace_conflict"
+        assert refused.meta["execution_started"] is False
+        assert observed == []
+        current_binding = access.bind()
+        assert gateway.call(request(current_binding)).ok
+        assert observed == [current_binding]

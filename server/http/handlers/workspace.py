@@ -50,6 +50,13 @@ from server.http.common.workspace_git import (
     parse_git_operation_paths,
 )
 from server.http.common.workspace_paths import browse_directories
+from server.http.common.workspace_target import (
+    ExpectedWorkspaceTarget,
+    current_target,
+    parse_expected_target,
+    target_refusal,
+    verify_target,
+)
 from server.http_api import (
     POLICY_PROFILES,
     UI_SESSION_HEADER,
@@ -83,7 +90,7 @@ from server.ui_hub import (
 )
 from shared.command_safety import is_hard_unsafe_command
 from shared.models import JSONValue, ToolRequest, ToolResult
-from shared.workspace_binding import WorkspaceUnavailable
+from shared.workspace_binding import WorkspaceBinding, WorkspaceConflict, WorkspaceUnavailable
 from tools.workspace_tools import (
     ListFilesTool,
     ReadFileTool,
@@ -408,6 +415,39 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
     return response
 
 
+def _expected_workspace_target(
+    payload: dict[str, JSONValue],
+) -> ExpectedWorkspaceTarget | None | web.Response:
+    try:
+        return parse_expected_target(dict(payload))
+    except ValueError as exc:
+        return error_response(
+            status=400,
+            message=str(exc),
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+
+
+async def _verify_expected_workspace_target(
+    request: web.Request,
+    hub: UIHub,
+    session_id: str,
+    principal_id: str,
+    incarnation: str,
+    root: Path,
+    expected: ExpectedWorkspaceTarget,
+) -> web.Response | None:
+    selection = await hub.capture_owned_workspace_selection(session_id, principal_id)
+    if selection is None:
+        return _session_not_found_response()
+    if selection[0] != incarnation:
+        return _session_replaced_response()
+    if not verify_target(request, expected, root, principal_id, session_id, selection):
+        return target_refusal()
+    return None
+
+
 async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
@@ -419,6 +459,28 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
     if isinstance(captured, web.Response):
         return captured
     principal_id, incarnation = captured
+    expected: ExpectedWorkspaceTarget | None = None
+    if request.can_read_body:
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
+        if set(payload) != {"expected_target"}:
+            return error_response(
+                status=400,
+                message="Only expected_target is accepted in the index request body.",
+                error_type="invalid_request_error",
+                code="invalid_request_error",
+            )
+        parsed = _expected_workspace_target(payload)
+        if isinstance(parsed, web.Response):
+            return parsed
+        expected = parsed
+    if expected is not None:
+        if owner_error := _require_owner(request):
+            return owner_error
+        if expected.snapshot_sha256 is not None:
+            return target_refusal()
     workflow = await hub.get_session_workflow(session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
@@ -432,17 +494,62 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
     root_path = await _workspace_root_for_session(hub, session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
+    if expected is not None:
+        if refusal := await _verify_expected_workspace_target(
+            request, hub, session_id, principal_id, incarnation, root_path, expected
+        ):
+            return refusal
     agent_scope = _agent_scope(request, session_id)
     storage = principal_storage_paths(
         principal_id=agent_scope.principal_id,
         owner_principal_id=_owner_principal_id(request.app["auth_config"]),
         memory_root=api.PROJECT_ROOT / "memory",
     )
+    index_started = False
     try:
-        stats = _index_workspace_root(
-            root_path,
-            vectors_db_path=storage.vectors_db,
-            access=_key_access_for_request(request),
+        binding = expected.binding(principal_id, session_id) if expected is not None else None
+        if binding is not None:
+            pool = request.app.get("managed_workspace_pool")
+            if not isinstance(pool, ManagedWorkspacePool):
+                return target_refusal()
+            owner = pool.for_principal(principal_id, create=False)
+            if owner.root != root_path or not pool.owns(principal_id, owner):
+                return target_refusal()
+            # Hold the managed inspection revision across the synchronous
+            # index effect; a different session cannot publish meanwhile.
+            with owner.inspection(binding):
+                index_started = True
+                stats = _index_workspace_root(
+                    root_path,
+                    vectors_db_path=storage.vectors_db,
+                    access=_key_access_for_request(request),
+                )
+        else:
+            index_started = True
+            stats = _index_workspace_root(
+                root_path,
+                vectors_db_path=storage.vectors_db,
+                access=_key_access_for_request(request),
+            )
+    except (WorkspaceUnavailable, OSError) as exc:
+        if expected is None:
+            raise
+        if not index_started and isinstance(exc, WorkspaceUnavailable):
+            return target_refusal()
+        # Admission is separate from index execution: an I/O failure once
+        # indexing has started can follow an embedding call or committed
+        # vector upsert. Never describe that uncertainty as a stale target
+        # which the client should refresh and submit again.
+        return error_response(
+            status=500,
+            message=(
+                "Index operation failed; effects may have occurred. "
+                "Inspect index state before retry."
+                if index_started
+                else "Workspace inspection failed; index operation did not start."
+            ),
+            error_type="internal_error",
+            code="workspace_index_failed",
         )
     except ValueError as exc:
         return error_response(
@@ -581,6 +688,7 @@ async def handle_ui_workspace_git_status(request: web.Request) -> web.Response:
     if isinstance(scope, web.Response):
         return scope
     session_id, principal_id, incarnation = scope
+    selection = await hub.capture_owned_workspace_selection(session_id, principal_id)
     root_path = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root_path, web.Response):
         return root_path
@@ -601,11 +709,41 @@ async def handle_ui_workspace_git_status(request: web.Request) -> web.Response:
         )
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
+    target: dict[str, JSONValue] | None = None
+    observed = result.pop("observed_binding", None)
+    digest = result.pop("snapshot_sha256", None)
+    if (
+        selection is not None
+        and selection == await hub.capture_owned_workspace_selection(session_id, principal_id)
+        and isinstance(observed, dict)
+        and isinstance(digest, str)
+        and result.get("write_available") is True
+    ):
+        try:
+            binding = WorkspaceBinding(**observed)
+            target = current_target(
+                request,
+                root_path,
+                principal_id,
+                session_id,
+                selection,
+                observed_binding=binding,
+                snapshot_sha256=digest,
+            ).to_payload()
+        except (OSError, WorkspaceUnavailable, TypeError):
+            result["write_available"] = False
+    # A qualified observation whose selection/revision no longer matches is
+    # still an observation, but cannot advertise a current writable target.
+    if observed is not None and target is None:
+        result["write_available"] = False
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
             "root_path": str(root_path),
             **result,
+            "target": target,
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -628,10 +766,11 @@ async def _prepare_git_mutation(
     paths: list[str] | None = None,
     all_files: bool = False,
     message: str | None = None,
+    expected: ExpectedWorkspaceTarget | None = None,
 ) -> str | None | web.Response:
     service = request.app.get("workspace_git_mutations")
     if not isinstance(service, GitMutationService):
-        return None
+        return target_refusal() if expected is not None else None
     root = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root, web.Response):
         return root
@@ -645,6 +784,13 @@ async def _prepare_git_mutation(
             error_type="invalid_request_error",
             code="git_write_policy_denied",
         )
+    if expected is not None:
+        if expected.snapshot_sha256 is None or expected.binding(principal_id, session_id) is None:
+            return target_refusal()
+        if refusal := await _verify_expected_workspace_target(
+            request, hub, session_id, principal_id, incarnation, root, expected
+        ):
+            return refusal
     try:
         # Capture before forming the approval packet. The ticket is issued
         # only for this owned incarnation, root, revision and exact operation.
@@ -657,7 +803,11 @@ async def _prepare_git_mutation(
             paths=paths,
             all_files=all_files,
             message=message,
+            expected_binding=expected.binding(principal_id, session_id) if expected else None,
+            expected_snapshot_sha256=expected.snapshot_sha256 if expected else None,
         )
+    except WorkspaceConflict:
+        return target_refusal()
     except (OSError, WorkspaceUnavailable, ValueError):
         return error_response(
             status=409,
@@ -772,6 +922,9 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    expected = _expected_workspace_target(payload)
+    if isinstance(expected, web.Response):
+        return expected
     ticket = await _prepare_git_mutation(
         request,
         hub,
@@ -781,6 +934,7 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
         "stage",
         paths=paths,
         all_files=all_files,
+        expected=expected,
     )
     if isinstance(ticket, web.Response):
         return ticket
@@ -793,6 +947,7 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
             "paths": paths,
             "all": all_files,
             "git_ticket": ticket,
+            **({"expected_target": expected.to_payload()} if expected is not None else {}),
         },
         principal_id=principal_id,
         incarnation=incarnation,
@@ -813,6 +968,11 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="git_write_policy_denied",
             )
+        if expected is not None:
+            if refusal := await _verify_expected_workspace_target(
+                request, hub, session_id, principal_id, incarnation, root_path, expected
+            ):
+                return refusal
         # No await between ownership recheck and publication: session
         # replacement cannot interleave with this bounded manual command.
         ok, msg = service.execute(
@@ -870,6 +1030,9 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    expected = _expected_workspace_target(payload)
+    if isinstance(expected, web.Response):
+        return expected
     ticket = await _prepare_git_mutation(
         request,
         hub,
@@ -879,6 +1042,7 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
         "unstage",
         paths=paths,
         all_files=all_files,
+        expected=expected,
     )
     if isinstance(ticket, web.Response):
         return ticket
@@ -891,6 +1055,7 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
             "paths": paths,
             "all": all_files,
             "git_ticket": ticket,
+            **({"expected_target": expected.to_payload()} if expected is not None else {}),
         },
         principal_id=principal_id,
         incarnation=incarnation,
@@ -911,6 +1076,11 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="git_write_policy_denied",
             )
+        if expected is not None:
+            if refusal := await _verify_expected_workspace_target(
+                request, hub, session_id, principal_id, incarnation, root_path, expected
+            ):
+                return refusal
         # No await between ownership recheck and publication: session
         # replacement cannot interleave with this bounded manual command.
         ok, msg = service.execute(
@@ -965,8 +1135,18 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    expected = _expected_workspace_target(payload)
+    if isinstance(expected, web.Response):
+        return expected
     ticket = await _prepare_git_mutation(
-        request, hub, session_id, principal_id, incarnation, "commit", message=message.strip()
+        request,
+        hub,
+        session_id,
+        principal_id,
+        incarnation,
+        "commit",
+        message=message.strip(),
+        expected=expected,
     )
     if isinstance(ticket, web.Response):
         return ticket
@@ -975,7 +1155,11 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
         hub,
         session_id,
         "commit",
-        {"message": message.strip(), "git_ticket": ticket},
+        {
+            "message": message.strip(),
+            "git_ticket": ticket,
+            **({"expected_target": expected.to_payload()} if expected is not None else {}),
+        },
         principal_id=principal_id,
         incarnation=incarnation,
     )
@@ -995,6 +1179,11 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="git_write_policy_denied",
             )
+        if expected is not None:
+            if refusal := await _verify_expected_workspace_target(
+                request, hub, session_id, principal_id, incarnation, root_path, expected
+            ):
+                return refusal
         # No await between ownership recheck and publication: session
         # replacement cannot interleave with this bounded manual command.
         ok, msg = service.execute(
@@ -1137,6 +1326,7 @@ async def _call_workspace_tool(
     raw_input: str,
     principal_id: str,
     incarnation: str,
+    expected: ExpectedWorkspaceTarget | None = None,
 ) -> tuple[ToolResult | web.Response, str]:
     """Run a workspace mutation tool bound to the incarnation.
 
@@ -1155,6 +1345,11 @@ async def _call_workspace_tool(
         session_root = await _workspace_root_for_session(hub, session_id)
         if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
             return refusal, ""
+        if expected is not None:
+            if refusal := await _verify_expected_workspace_target(
+                request, hub, session_id, principal_id, incarnation, session_root, expected
+            ):
+                return refusal, ""
         set_runtime_workspace_root(session_root)
         try:
             try:
@@ -1267,6 +1462,11 @@ async def _call_workspace_tool(
             # to this dispatch.
             if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
                 return refusal, ""
+            if expected is not None:
+                if refusal := await _verify_expected_workspace_target(
+                    request, hub, session_id, principal_id, incarnation, session_root, expected
+                ):
+                    return refusal, ""
             try:
                 if tool_name == "desktop_shell":
                     result = await run_manual_desktop_terminal(
@@ -1277,6 +1477,7 @@ async def _call_workspace_tool(
                         incarnation=incarnation,
                         args=args or {},
                         desktop_rules=rules,
+                        expected_selection=expected.selection if expected else None,
                     )
                 elif (
                     tool_name == "workspace_terminal_run"
@@ -1292,13 +1493,36 @@ async def _call_workspace_tool(
                         principal_id=principal_id,
                         incarnation=incarnation,
                         args=args or {},
+                        expected_selection=expected.selection if expected else None,
+                        expected_binding=expected.binding(principal_id, session_id)
+                        if expected
+                        else None,
                     )
                 else:
-                    result = agent.call_tool(
-                        tool_name,
-                        args=args or {},
-                        raw_input=raw_input,
-                    )
+                    # In the existing synchronous read-only diagnostic lane,
+                    # lock the expected managed revision across Gateway bind
+                    # and the read. No general Owner authority is added here.
+                    binding = expected.binding(principal_id, session_id) if expected else None
+                    if binding is not None:
+                        pool = request.app.get("managed_workspace_pool")
+                        if not isinstance(pool, ManagedWorkspacePool):
+                            return target_refusal(), ""
+                        try:
+                            owner = pool.for_principal(principal_id, create=False)
+                            if owner.root != session_root or not pool.owns(principal_id, owner):
+                                return target_refusal(), ""
+                            with owner.inspection(binding):
+                                result = agent.call_tool(
+                                    tool_name, args=args or {}, raw_input=raw_input
+                                )
+                        except (OSError, WorkspaceUnavailable):
+                            return target_refusal(), ""
+                    else:
+                        result = agent.call_tool(
+                            tool_name,
+                            args=args or {},
+                            raw_input=raw_input,
+                        )
             except ApprovalRequired as exc:
                 # The tool did not execute; publishing the
                 # approval decision is the mutation, and it binds
@@ -1326,6 +1550,11 @@ async def _call_workspace_tool(
                         "args": dict(args or {}),
                         "raw_input": raw_input,
                         "session_id": session_id,
+                        **(
+                            {"expected_target": expected.to_payload()}
+                            if expected is not None
+                            else {}
+                        ),
                     },
                     workflow_context=_decision_workflow_context(
                         mode=mode,
@@ -1333,6 +1562,17 @@ async def _call_workspace_tool(
                         active_task=active_task,
                     ),
                 )
+                if expected is not None and tool_name == "workspace_terminal_run":
+                    # The target-bound diagnostic packet is one-call only;
+                    # never turn a stale target into a broad session category.
+                    options = decision.get("options")
+                    if isinstance(options, list):
+                        decision["options"] = [
+                            option
+                            for option in options
+                            if isinstance(option, dict)
+                            and option.get("id") in {"approve_once", "reject"}
+                        ]
                 await _set_current_plan_step_status(
                     hub=hub,
                     session_id=session_id,
@@ -2175,6 +2415,16 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    expected = _expected_workspace_target(payload)
+    if isinstance(expected, web.Response):
+        return expected
+    if expected is not None:
+        if owner_error := _require_owner(request):
+            return owner_error
+        if expected.snapshot_sha256 is not None:
+            return target_refusal()
+        if expected.mode != "desktop" and expected.binding(principal_id, session_id) is None:
+            return target_refusal()
     command = command_raw.strip()
     cwd_mode = cwd_mode_raw.strip()
     tool_result_or_error, root_path = await _call_workspace_tool(
@@ -2187,16 +2437,28 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
         raw_input=f"ui:workspace_terminal_run {command}",
         principal_id=principal_id,
         incarnation=incarnation,
+        expected=expected,
     )
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
     tool_result = tool_result_or_error
+    meta = tool_result.meta or {}
+    if (
+        expected is not None
+        and not tool_result.ok
+        and meta.get("reason_code") == "workspace_conflict"
+        and meta.get("execution_started") is False
+        and tool_result.data.get("publication") in (None, "none")
+    ):
+        return target_refusal()
     if (
         not tool_result.ok
         and type(tool_result.data.get("exit_code")) is not int
         and not isinstance(tool_result.data.get("publication"), str)
     ):
         reason = (tool_result.meta or {}).get("reason_code")
+        if expected is not None and reason == "workspace_conflict":
+            return target_refusal()
         return error_response(
             status=503 if reason == "sandbox_execution_unavailable" else 400,
             message=tool_result.error or "Не удалось выполнить команду command runner.",
@@ -2239,6 +2501,7 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
     if isinstance(scope, web.Response):
         return scope
     session_id, principal_id, incarnation = scope
+    selection = await hub.capture_owned_workspace_selection(session_id, principal_id)
     root_path = await _workspace_read_root(hub, session_id, principal_id, incarnation)
     if isinstance(root_path, web.Response):
         return root_path
@@ -2256,10 +2519,23 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
     _, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
+    target: dict[str, JSONValue] | None = None
+    if selection is not None and selection == await hub.capture_owned_workspace_selection(
+        session_id, principal_id
+    ):
+        try:
+            target = current_target(
+                request, root_path, principal_id, session_id, selection
+            ).to_payload()
+        except (OSError, WorkspaceUnavailable):
+            pass
+    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+        return refusal
     response = json_response(
         {
             "session_id": session_id,
             "root_path": str(root_path),
+            "target": target,
             "policy": policy,
             "managed_root_path": str(managed_root) if managed_root is not None else None,
             "readonly_root_path": str(readonly_root) if readonly_root is not None else None,

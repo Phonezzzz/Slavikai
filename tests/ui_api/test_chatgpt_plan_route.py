@@ -75,6 +75,7 @@ class Verifier:
 class Plan:
     def __init__(self) -> None:
         self.connected = True
+        self.begin_calls: list[tuple[str, str | None, bool]] = []
 
     def authorization_status(self, principal: str) -> None:
         assert principal == OWNER
@@ -112,6 +113,7 @@ class Plan:
         self, principal: str, account_id: str | None = None, *, reconsent: bool = False
     ) -> str:
         assert (principal, account_id, reconsent) == (OWNER, None, False)
+        self.begin_calls.append((principal, account_id, reconsent))
         return "https://auth.openai.com/api/accounts/authorize"
 
     def close(self) -> None:
@@ -285,3 +287,77 @@ async def _assert_plan_routes() -> None:
             json={"model": "slavik", "messages": [{"role": "user", "content": "test"}]},
         )
         assert automation.status == 404
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_chatgpt_plan_authorization_modes_are_explicit_and_native_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, enabled: bool
+) -> None:
+    monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("SLAVIK_CHATGPT_PLAN_LOCAL", "true" if enabled else "false")
+    plan = Plan()
+    monkeypatch.setattr("server.http.app.ChatGPTPlan", lambda _directory: plan)
+
+    async def scenario() -> None:
+        app = create_app(
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(
+                api_token="automation-token",
+                browser_auth_mode="cloudflare",
+                cloudflare_access_issuer="https://example.cloudflareaccess.com",
+                cloudflare_access_aud="aud",
+                owner_email="owner@example.com",
+            ),
+            cloudflare_access_verifier=Verifier(),
+        )
+        async with TestClient(TestServer(app)) as client:
+            path = "/ui/api/chatgpt-plan"
+            origin = str(client.make_url("/").origin())
+            owner = {"Cf-Access-Jwt-Assertion": "owner", "Origin": origin}
+            before = await client.get(path, headers=owner)
+            assert before.status == 200 and before.headers["Cache-Control"] == "no-store"
+            subject = await before.json()
+            status_modes = ["host_loopback"] if enabled else []
+            for headers in (
+                {"Cf-Access-Jwt-Assertion": "member", "Origin": origin},
+                {"Authorization": "Bearer automation-token", "Origin": origin},
+                {**owner, "Origin": "https://elsewhere.test"},
+            ):
+                refused = await client.post(
+                    f"{path}/authorize", headers=headers, json={"authorization_mode": "native"}
+                )
+                assert refused.status in {401, 403, 404}
+            response = await client.post(
+                f"{path}/authorize", headers=owner, json={"authorization_mode": "native"}
+            )
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.status == (409 if enabled else 503)
+            failure = await response.json()
+            assert failure["error"]["code"] == (
+                "chatgpt_plan_native_authorization_unavailable"
+                if enabled
+                else "chatgpt_plan_unavailable"
+            )
+            assert "authorization_url" not in failure
+            assert plan.begin_calls == []
+            assert subject["authorization_modes"] == status_modes
+            after = await client.get(path, headers=owner)
+            assert await after.json() == subject
+            if enabled:
+                for invalid in (None, {}, ["host_loopback"], "custom"):
+                    response = await client.post(
+                        f"{path}/authorize", headers=owner, json={"authorization_mode": invalid}
+                    )
+                    assert response.status == 400
+                assert plan.begin_calls == []
+                for payload in ({}, {"authorization_mode": "host_loopback"}):
+                    success = await client.post(f"{path}/authorize", headers=owner, json=payload)
+                    assert success.status == 200
+                    result = await success.json()
+                    assert result["authorization_url"].startswith("https://auth.openai.com/")
+                    assert result["authorization_mode"] == "host_loopback"
+                assert plan.begin_calls == [(OWNER, None, False)] * 2
+            else:
+                assert plan.begin_calls == []
+
+    asyncio.run(scenario())

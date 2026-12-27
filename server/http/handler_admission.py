@@ -147,6 +147,7 @@ _OTHER_GET_PATHS: frozenset[str] = frozenset(
         "/ui/api/sessions/{session_id}/route-options",
         "/ui/api/sessions/{session_id}/output",
         "/ui/api/sessions/{session_id}/runs/recovery",
+        "/ui/api/sessions/{session_id}/runs/by-request",
         "/ui/api/sessions/{session_id}/runs/{run_id}/projection",
         "/ui/api/sessions/{session_id}/runs/{run_id}/recovery-evidence",
         "/ui/api/settings",

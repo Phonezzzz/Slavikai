@@ -119,6 +119,9 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/ui/api/sessions", sessions.handle_ui_sessions_create)
     app.router.add_get("/ui/api/sessions/{session_id}/runs/recovery", recovery.handle_recovery_runs)
     app.router.add_get(
+        "/ui/api/sessions/{session_id}/runs/by-request", recovery.handle_run_by_request
+    )
+    app.router.add_get(
         "/ui/api/sessions/{session_id}/runs/{run_id}/recovery-evidence",
         recovery.handle_recovery_evidence,
     )

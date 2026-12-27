@@ -1259,7 +1259,14 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
         return _session_replaced_response()
     if messages is None:
         return _session_not_found_response()
-    return json_response({"session_id": session_id, "lane": lane, "messages": messages})
+    return json_response(
+        {
+            "session_id": session_id,
+            "lane": lane,
+            "messages": list(messages),
+            "history_revision": messages.revision,
+        }
+    )
 
 
 async def _capture_owned_incarnation(

@@ -18,6 +18,7 @@ from core.desktop_runtime import DesktopExecutionControl, DesktopRunCoordinator
 from server.http.common.chat_cancellation import ChatGenerationAlreadyActive
 from server.ui_hub import SessionReplacedError
 from shared.models import JSONValue, ToolResult
+from shared.workspace_binding import WorkspaceBinding, WorkspaceConflict
 
 
 async def _run_manual_terminal(
@@ -29,6 +30,8 @@ async def _run_manual_terminal(
     incarnation: str,
     args: dict[str, JSONValue],
     desktop_rules: list[DesktopApprovalRule] | None = None,
+    expected_selection: tuple[str, str, str, str] | None = None,
+    expected_binding: WorkspaceBinding | None = None,
 ) -> ToolResult:
     desktop = desktop_rules is not None
     coordinator = request.app["desktop_run_coordinator"] if desktop else None
@@ -52,6 +55,11 @@ async def _run_manual_terminal(
                 lambda: registry.start_now(
                     session_id=session_id, stream_id=uuid.uuid4().hex, manual_terminal=True
                 ),
+                expected_workspace_selection=expected_selection,
+            )
+        except WorkspaceConflict:
+            return ToolResult.failure(
+                "Workspace target changed.", meta={"reason_code": "workspace_conflict"}
             )
         except (SessionReplacedError, KeyError, ChatGenerationAlreadyActive):
             return ToolResult.failure("Session changed or already has an active operation.")
@@ -74,9 +82,16 @@ async def _run_manual_terminal(
                 if generation.token.is_set():
                     return ToolResult.failure("Terminal command cancelled before execution.")
                 if not desktop:
-                    owner_result: ToolResult = agent.call_owner_terminal(
-                        args=args, cancelled=generation.token.is_set
-                    )
+                    if expected_binding is not None:
+                        owner_result: ToolResult = agent.call_owner_terminal(
+                            args=args,
+                            cancelled=generation.token.is_set,
+                            expected_binding=expected_binding,
+                        )
+                    else:
+                        owner_result = agent.call_owner_terminal(
+                            args=args, cancelled=generation.token.is_set
+                        )
                     return owner_result
                 # Refresh persistent Desktop policy in the worker itself,
                 # immediately before Gateway dispatch, so a revocation while
@@ -94,7 +109,15 @@ async def _run_manual_terminal(
 
         try:
             worker = await hub.run_if_incarnation_current(
-                session_id, principal_id, incarnation, admit_worker
+                session_id,
+                principal_id,
+                incarnation,
+                admit_worker,
+                expected_workspace_selection=expected_selection,
+            )
+        except WorkspaceConflict:
+            return ToolResult.failure(
+                "Workspace target changed.", meta={"reason_code": "workspace_conflict"}
             )
         except (SessionReplacedError, KeyError):
             return ToolResult.failure("Session changed before terminal dispatch.")
@@ -149,6 +172,7 @@ async def run_manual_desktop_terminal(
     incarnation: str,
     args: dict[str, JSONValue],
     desktop_rules: list[DesktopApprovalRule],
+    expected_selection: tuple[str, str, str, str] | None = None,
 ) -> ToolResult:
     return await _run_manual_terminal(
         request,
@@ -158,6 +182,7 @@ async def run_manual_desktop_terminal(
         incarnation=incarnation,
         args=args,
         desktop_rules=desktop_rules,
+        expected_selection=expected_selection,
     )
 
 
@@ -169,6 +194,8 @@ async def run_manual_owner_sandbox_terminal(
     principal_id: str,
     incarnation: str,
     args: dict[str, JSONValue],
+    expected_selection: tuple[str, str, str, str] | None = None,
+    expected_binding: WorkspaceBinding | None = None,
 ) -> ToolResult:
     """The authenticated Owner + YOLO gate is checked by the HTTP caller and Agent."""
     return await _run_manual_terminal(
@@ -178,4 +205,6 @@ async def run_manual_owner_sandbox_terminal(
         principal_id=principal_id,
         incarnation=incarnation,
         args=args,
+        expected_selection=expected_selection,
+        expected_binding=expected_binding,
     )

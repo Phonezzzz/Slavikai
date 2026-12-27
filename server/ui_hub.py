@@ -759,6 +759,14 @@ class _SubscriberState:
     resync_reason: str = "subscriber_overflow"
 
 
+class SessionHistory(list[dict[str, JSONValue]]):
+    """History and opaque revision read under one hub lock."""
+
+    def __init__(self, messages: list[dict[str, JSONValue]], revision: str) -> None:
+        super().__init__(messages)
+        self.revision = revision
+
+
 @dataclass(frozen=True)
 class SessionSecuritySnapshot:
     profile: PolicyProfile
@@ -779,6 +787,9 @@ class _SessionState:
     # stale request is in flight to bind.
     incarnation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     messages: list[dict[str, JSONValue]] = field(default_factory=list)
+    # Process-local CAS changes on every history mutation, including ABA.
+    # Restoring/importing a session mints a fresh revision.
+    history_revision: str = field(default_factory=lambda: uuid.uuid4().hex)
     output_text: str | None = None
     output_updated_at: str | None = None
     files: list[str] = field(default_factory=list)
@@ -808,6 +819,7 @@ class _SessionState:
     title_override: str | None = None
     folder_id: str | None = None
     workspace_root: str | None = None
+    workspace_selection_revision: str = field(default_factory=lambda: uuid.uuid4().hex)
     policy_profile: PolicyProfile = "sandbox"
     tools_state: dict[str, bool] | None = None
     security_revision: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -1839,12 +1851,33 @@ class UIHub:
                 return None
             return state.incarnation_id
 
+    @staticmethod
+    def _workspace_selection(state: _SessionState) -> tuple[str, str, str, str]:
+        return (
+            state.incarnation_id,
+            state.workspace_selection_revision,
+            state.security_revision,
+            state.mode,
+        )
+
+    async def capture_owned_workspace_selection(
+        self, session_id: str, principal_id: str
+    ) -> tuple[str, str, str, str] | None:
+        """Opaque root/mode/security selection CAS scoped to the current session."""
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None or state.principal_id != self._normalize_principal_id(principal_id):
+                return None
+            return self._workspace_selection(state)
+
     async def run_if_incarnation_current(
         self,
         session_id: str,
         principal_id: str,
         expected_incarnation: str,
         action: Callable[[], _ActionResult],
+        *,
+        expected_workspace_selection: tuple[str, str, str, str] | None = None,
     ) -> _ActionResult:
         """Run a synchronous action iff the incarnation is current.
 
@@ -1866,6 +1899,13 @@ class UIHub:
             )
             if state is None:
                 raise KeyError(session_id)
+            if (
+                expected_workspace_selection is not None
+                and self._workspace_selection(state) != expected_workspace_selection
+            ):
+                from shared.workspace_binding import WorkspaceConflict
+
+                raise WorkspaceConflict("workspace target selection changed")
             return action()
 
     async def delete_owned_session_incarnation(
@@ -1979,7 +2019,7 @@ class UIHub:
         lane: MessageLane = "chat",
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
-    ) -> list[dict[str, JSONValue]] | None:
+    ) -> SessionHistory | None:
         async with self._lock:
             # Bound read: a successor installed after ownership was
             # verified refuses typed (same principal) or as missing
@@ -1990,7 +2030,9 @@ class UIHub:
             )
             if state is None:
                 return None
-            return self._messages_for_lane(state.messages, lane=lane)
+            return SessionHistory(
+                self._messages_for_lane(state.messages, lane=lane), state.history_revision
+            )
 
     async def get_chat_thread(self, session_id: str) -> ChatThread | None:
         async with self._lock:
@@ -2835,6 +2877,7 @@ class UIHub:
                 "updated_at": state.updated_at,
                 "status": status_value,
                 "messages": chat_messages,
+                "history_revision": state.history_revision,
                 "workspace_messages": workspace_messages,
                 "lane_stats": {
                     "chat_message_count": chat_count,
@@ -3005,6 +3048,7 @@ class UIHub:
             if not state_created and state.workspace_root == normalized:
                 return
             state.workspace_root = normalized
+            state.workspace_selection_revision = uuid.uuid4().hex
             state.updated_at = _utc_iso_now()
             if await self._persist_session_locked(session_id):
                 raise asyncio.CancelledError()
@@ -3630,6 +3674,8 @@ class UIHub:
                             state.updated_at,
                         ) = previous
                         raise
+                    if state.mode != previous[0]:
+                        state.workspace_selection_revision = uuid.uuid4().hex
                     self._prune_sessions_locked(keep_session_id=session_id)
                     payload = _workflow_payload(
                         session_id,
@@ -4211,6 +4257,8 @@ class UIHub:
                         state.updated_at,
                     ) = previous
                     raise
+                if state.mode != previous[0]:
+                    state.workspace_selection_revision = uuid.uuid4().hex
                 # Cancellation may have arrived while waiting, but
                 # the write itself landed: memory and storage already
                 # agree on the new fact, so it stays installed and
@@ -4387,6 +4435,7 @@ class UIHub:
                 # report success without persisting or publishing.
                 state.messages = previous_messages
                 raise
+            state.history_revision = uuid.uuid4().hex
             self._prune_sessions_locked(keep_session_id=session_id)
             subscribers = list(state.subscribers.values())
             event = self._build_event(
@@ -4424,6 +4473,150 @@ class UIHub:
             # final (a retry would hit the idempotent early return).
             raise asyncio.CancelledError()
         return dict(normalized_message), history
+
+    def _regeneration_history_locked(
+        self,
+        state: _SessionState,
+        *,
+        expected_revision: str,
+        assistant_message_id: str,
+        parent_user_message_id: str,
+    ) -> list[dict[str, JSONValue]]:
+        messages = self._messages_for_lane(state.messages, lane="chat")
+        if (
+            state.history_revision != expected_revision
+            or len(messages) < 2
+            or messages[-1].get("role") != "assistant"
+            or messages[-1].get("message_id") != assistant_message_id
+            or messages[-1].get("parent_user_message_id") != parent_user_message_id
+            or messages[-2].get("role") != "user"
+            or messages[-2].get("message_id") != parent_user_message_id
+            or sum(m.get("message_id") == assistant_message_id for m in state.messages) != 1
+            or sum(m.get("message_id") == parent_user_message_id for m in state.messages) != 1
+        ):
+            raise MessageHistoryConflictError("Regeneration target/history changed")
+        return messages
+
+    async def capture_regeneration_history(
+        self,
+        session_id: str,
+        *,
+        principal_id: str,
+        expected_incarnation: str,
+        expected_revision: str,
+        assistant_message_id: str,
+        parent_user_message_id: str,
+    ) -> list[dict[str, JSONValue]]:
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                raise KeyError("session not found")
+            return self._regeneration_history_locked(
+                state,
+                expected_revision=expected_revision,
+                assistant_message_id=assistant_message_id,
+                parent_user_message_id=parent_user_message_id,
+            )
+
+    async def replace_regenerated_response(
+        self,
+        session_id: str,
+        response: dict[str, JSONValue],
+        *,
+        principal_id: str,
+        expected_incarnation: str,
+        expected_revision: str,
+        assistant_message_id: str,
+        parent_user_message_id: str,
+        cancellation_token: asyncio.Event,
+    ) -> SessionHistory | None:
+        """CAS the final answer and output in a single persisted session snapshot.
+
+        STOP and the CAS share the hub/registry lock: cancellation before
+        admission leaves the old response intact. Once the write is admitted
+        it is settled exactly like an ordinary message append. Storage failure
+        cannot install or publish the candidate. Existing clients see the new
+        answer then removal via two existing must-deliver events, never a
+        committed empty history between those events.
+        """
+        normalized = _normalize_message_payload(response)
+        _check_message_bounds(normalized)
+        if (
+            normalized.get("role") != "assistant"
+            or normalized.get("lane") != "chat"
+            or normalized.get("parent_user_message_id") != parent_user_message_id
+            or normalized.get("message_id") == assistant_message_id
+        ):
+            raise ValueError("Invalid regenerated response")
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                raise KeyError("session not found")
+            self._regeneration_history_locked(
+                state,
+                expected_revision=expected_revision,
+                assistant_message_id=assistant_message_id,
+                parent_user_message_id=parent_user_message_id,
+            )
+            if cancellation_token.is_set():
+                return None
+            if any(
+                message.get("message_id") == normalized["message_id"] for message in state.messages
+            ):
+                raise ValueError("Regeneration message id already exists")
+            next_messages = [
+                normalized
+                if (
+                    message.get("message_id") == assistant_message_id
+                    and _normalize_message_lane(message.get("lane"), default="chat") == "chat"
+                )
+                else message
+                for message in state.messages
+            ]
+            now = _utc_iso_now()
+            next_state = replace(
+                state,
+                messages=next_messages,
+                history_revision=uuid.uuid4().hex,
+                output_text=_bounded_session_output(cast(str, normalized["content"])),
+                output_updated_at=now,
+                updated_at=now,
+            )
+            cancelled = await self._persist_session_state_locked_uninterruptible(
+                session_id, next_state
+            )
+            self._sessions[session_id] = next_state
+            self._prune_sessions_locked(keep_session_id=session_id)
+            subscribers = list(next_state.subscribers.values())
+            events = [
+                self._build_event(
+                    "message.append",
+                    {"session_id": session_id, "lane": "chat", "message": dict(normalized)},
+                ),
+                self._build_event(
+                    "messages.removed",
+                    {
+                        "session_id": session_id,
+                        "lane": "chat",
+                        "message_ids": [assistant_message_id],
+                    },
+                ),
+            ]
+            for event in events:
+                self._append_event_record_locked(next_state, event)
+            history = SessionHistory(
+                self._messages_for_lane(next_state.messages, lane="chat"),
+                next_state.history_revision,
+            )
+        for event in events:
+            self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            raise asyncio.CancelledError()
+        return history
 
     async def delete_last_message_pair(
         self,
@@ -4496,6 +4689,7 @@ class UIHub:
             except Exception:
                 state.messages = previous_messages
                 raise
+            state.history_revision = uuid.uuid4().hex
             self._prune_sessions_locked(keep_session_id=session_id)
             subscribers = list(state.subscribers.values())
             event = self._build_event(

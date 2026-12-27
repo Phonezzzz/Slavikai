@@ -21,6 +21,10 @@ from server.http.common.singleton_headers import (
 )
 from shared.models import JSONValue
 
+# SIWC OSS authorization requires a loopback callback on the host running
+# the browser. The service currently listens only on the server host.
+_HOST_LOOPBACK = "host_loopback"
+
 
 def chatgpt_plan_context(request: web.Request) -> tuple[ChatGPTPlan, str] | None:
     identity = _request_identity(request)
@@ -112,7 +116,9 @@ async def handle_chatgpt_plan_status(request: web.Request) -> web.Response:
         return chatgpt_plan_forbidden()
     except ChatGPTPlanError as exc:
         if exc.code == "chatgpt_plan_unavailable":
-            return _private(json_response({"status": "unavailable", "accounts": []}))
+            return _private(
+                json_response({"status": "unavailable", "accounts": [], "authorization_modes": []})
+            )
         return chatgpt_plan_error(exc)
     return _private(
         json_response(
@@ -120,6 +126,7 @@ async def handle_chatgpt_plan_status(request: web.Request) -> web.Response:
                 "status": "enabled",
                 "accounts": list(accounts),
                 "authorization_status": authorization_status,
+                "authorization_modes": [_HOST_LOOPBACK],
             }
         )
     )
@@ -158,16 +165,27 @@ async def handle_chatgpt_plan_authorize(request: web.Request) -> web.Response:
             return payload
         account = payload.get("account_id")
         reconsent = payload.get("reconsent", False)
+        mode = payload.get("authorization_mode", _HOST_LOOPBACK)
         if (account is not None and not isinstance(account, str)) or not isinstance(
             reconsent, bool
         ):
+            return _invalid_payload()
+        if mode == "native":
+            # Never start the host callback for a remote native browser.
+            # No supported native transport/credential handoff in this deployment.
+            raise ChatGPTPlanError(
+                "chatgpt_plan_native_authorization_unavailable",
+                "Для подключения откройте SlavikAI в браузере на компьютере сервера.",
+                status=409,
+            )
+        if mode != _HOST_LOOPBACK:
             return _invalid_payload()
         url = await asyncio.to_thread(plan.begin, principal, account, reconsent=reconsent)
     except PermissionError:
         return chatgpt_plan_forbidden()
     except ChatGPTPlanError as exc:
         return chatgpt_plan_error(exc)
-    return _private(json_response({"authorization_url": url}))
+    return _private(json_response({"authorization_url": url, "authorization_mode": _HOST_LOOPBACK}))
 
 
 async def handle_chatgpt_plan_disconnect(request: web.Request) -> web.Response:

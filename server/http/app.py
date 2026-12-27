@@ -1600,6 +1600,7 @@ def create_app(
         return str(desktop_root)
 
     app["managed_workspace_pool"] = workspace_pool
+    app["workspace_target_staging_pool"] = staging_pool
     app["remembered_workspace_states"] = remembered_states
 
     if (

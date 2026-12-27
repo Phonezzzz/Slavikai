@@ -273,6 +273,10 @@ class ToolGateway:
         workspace_access = self.workspace_access
         try:
             binding = self._workspace_binding(request)
+            intent = request.owner_terminal_intent
+            if intent is not None and intent.expected_binding is not None:
+                if binding != intent.expected_binding:
+                    raise WorkspaceConflict("observed workspace binding changed")
             if (
                 self.approved_workspace_binding is not None
                 and binding != self.approved_workspace_binding

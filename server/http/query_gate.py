@@ -196,6 +196,7 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
     ("DELETE", "/ui/api/folders/{folder_id}"): frozenset({}),
     ("GET", "/ui/api/sessions"): frozenset({}),
     ("POST", "/ui/api/sessions"): frozenset({}),
+    ("GET", "/ui/api/sessions/{session_id}/runs/by-request"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/runs/recovery"): frozenset(
         {
             "after",

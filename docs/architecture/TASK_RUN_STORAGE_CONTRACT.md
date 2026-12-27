@@ -799,3 +799,40 @@ recovery_prior_state и recovery_occurred_at для recovery_required.
 after=next_cursor; пустой результат имеет next_cursor=null. Каждая страница
 читается в отдельном SQLite snapshot, состав может измениться между запросами.
 Ответ no-store, без текста задачи, проверки workspace, изменения состояния и replay.
+
+### Корреляция браузерной отправки с каноническим Run
+
+`GET /ui/api/sessions/{session_id}/runs/by-request` принимает один
+`Idempotency-Key` той же исходной отправки `POST /ui/api/chat/send`.
+Это read-only lookup, а не новый admission. Scope происходит из
+проверенного principal и существующей принадлежащей ему session;
+ответ не кэшируется, не возвращает goal или исходный ключ.
+Foreign/missing session имеют одинаковый 404. При замене incarnation
+во время чтения результат не публикуется.
+
+Поддерживаются нормализованные короткие literal keys (1–127 символов,
+например client UUID). Длинные ключи, исторически усечённый префикс и
+digest-spelled aliases не служат корреляцией: точность старого
+admission для них нельзя установить без дополнительных доказательств.
+На такой запрос, как и на пустой/дублированный header, возвращается 400.
+Body и query также отклоняются. Клиент сохраняет тот же ключ исходной
+попытки отдельно от prompt/history и не подменяет его stream/Auto ID.
+
+Ответ — `{correlation: "correlated", task_run_id, state, version}` при
+наличии записи принятого запроса. `task_run_id` возвращается только из
+`TaskRunStore`, не из вычисления UUID или last-run эвристики. `state` и
+`version` — снимок сохранённого lifecycle, а не operational status
+provider/host. Для канонического typed outcome/evidence клиент читает
+существующий `/runs/{run_id}/projection` с этим UUID. Повреждение
+lifecycle даёт typed 409; отказ DB — typed 503, не empty-success.
+
+Если корреляции нет, возвращается
+`{correlation: "unknown", task_run_id: null, state: null, version: null}`.
+Она может отсутствовать до durable admission, в legacy/command
+Plan/Act/Desktop paths, либо при отсутствии исходного client key.
+Unknown не подтверждает, что эффекта или работы не было, не разрешает
+автоматический повтор, STOP по guessed UUID или принятие результата.
+Reopen/recovery сохраняет исходную запись и ID, порядок/idempotency
+dispatch и существующий STOP target по stream_id не меняются.
+Не добавляются discovery чужих клиентских ключей или новый lifecycle для
+путей, ранее не использовавших TaskRunStore.

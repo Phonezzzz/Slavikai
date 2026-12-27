@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from typing import cast
 from uuid import UUID
 
@@ -15,8 +16,15 @@ from server.http.common.auth import (
     _request_principal_id,
     _session_not_found_response,
 )
+from server.http.common.idempotency import (
+    MAX_IDEMPOTENCY_KEY_CHARS,
+    duplicate_idempotency_key_refusal,
+    durable_ui_request_key,
+    read_idempotency_key_header,
+)
 from server.http.common.query_params import parse_int_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
+from server.http.common.singleton_headers import AmbiguousHeaderError
 from server.ui_hub import UIHub
 from shared.models import JSONValue
 from shared.task_run import (
@@ -252,6 +260,86 @@ def _run_projection_corrupt_response() -> web.Response:
         error_type="invalid_request_error",
         code="run_projection_corrupt",
     )
+
+
+async def handle_run_by_request(request: web.Request) -> web.Response:
+    """Resolve the actual durable chat admission by its exact request key.
+
+    Never match a transient stream ID, legacy Auto ID, goal, time, or
+    latest run. A missing record is intentionally unknown: the request
+    may be in flight before admission, be an unsupported lane, or have
+    failed. It is not proof of no effects and must not authorize retry.
+    """
+    session_id = request.match_info["session_id"]
+    hub = cast(UIHub, request.app["ui_hub"])
+    denied = await _ensure_session_owned(request, hub, session_id)
+    if denied is not None:
+        return denied
+    principal = _request_principal_id(request)
+    assert principal is not None
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal)
+    if incarnation is None:
+        return _session_not_found_response()
+    try:
+        key, legacy_key = read_idempotency_key_header(request)
+    except AmbiguousHeaderError:
+        status, code, message = duplicate_idempotency_key_refusal()
+        return error_response(
+            status=status,
+            code=code,
+            message=message,
+            error_type="invalid_request_error",
+        )
+    # A legacy admission historically truncated long keys to 128
+    # characters. Looking up one of these prefixes can return the
+    # wrong run. Digest-encoded literals may also be ambiguous against
+    # historical literal keys. Support the unambiguous short keys
+    # minted by the UI/native client; never fall back to a legacy key.
+    if key is None or legacy_key is not None or len(key) >= MAX_IDEMPOTENCY_KEY_CHARS:
+        return error_response(
+            status=400,
+            message="Требуется непустой короткий Idempotency-Key исходной отправки.",
+            error_type="invalid_request_error",
+            code="invalid_run_request_key",
+        )
+    store = cast(TaskRunStore, request.app["task_run_store"])
+    try:
+        run = await asyncio.to_thread(
+            store.find_by_request,
+            RunScope(principal, session_id),
+            durable_ui_request_key("ui.chat.send", session_id, key),
+        )
+        if run is not None and (
+            str(UUID(run.task_run_id)) != run.task_run_id
+            or not isinstance(run.state, RunState)
+            or type(run.version) is not int
+            or run.version < 0
+        ):
+            raise ValueError("unreadable run binding")
+    except (RuntimeError, ValueError):
+        return _run_projection_corrupt_response()
+    except sqlite3.Error:
+        return error_response(
+            status=503,
+            message="Состояние запуска временно недоступно.",
+            error_type="configuration_error",
+            code="run_correlation_unavailable",
+        )
+    # A concurrently replaced/deleted session does not get the
+    # predecessor's lookup result. No session is created.
+    current_incarnation = await hub.capture_owned_session_incarnation(session_id, principal)
+    if current_incarnation != incarnation:
+        return _session_not_found_response()
+
+    payload: dict[str, JSONValue] = {
+        "correlation": "correlated" if run is not None else "unknown",
+        "task_run_id": run.task_run_id if run is not None else None,
+        "state": run.state.value if run is not None else None,
+        "version": run.version if run is not None else None,
+    }
+    response = json_response(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 async def handle_run_projection(request: web.Request) -> web.Response:

@@ -50,6 +50,7 @@ from server.http.common.chat_payload import (
 from server.http.common.idempotency import (
     IdempotencyStore,
     duplicate_idempotency_key_refusal,
+    durable_ui_request_key,
     fingerprint_json_payload,
     idempotency_refusal,
     read_idempotency_key_header,
@@ -140,6 +141,7 @@ from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PreferencesStore
 from server.ui_hub import (
+    MAX_MESSAGE_ID_CHARS,
     MessageHistoryConflictError,
     SessionReplacedError,
     UIHub,
@@ -592,6 +594,9 @@ async def _handle_ui_send_impl(
     idempotency_active = False
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
+    regeneration: dict[str, str] | None = None
+    regeneration_history: list[dict[str, JSONValue]] | None = None
+    regeneration_dispatched = False
     # Incarnation admission binding, captured at resolve below
     # (or threaded in by the decision resume delegate, which
     # captured it at decision ownership): every hub mutation and
@@ -748,6 +753,27 @@ async def _handle_ui_send_impl(
             expected_incarnation=incarnation,
         )
 
+    async def _cancel_regeneration_pause() -> None:
+        pending = getattr(agent, "last_approval_resume_payload", None)
+        identity = pending.get("continuation_id") if isinstance(pending, dict) else None
+        if isinstance(identity, str) and agent is not None:
+            # This Ask pause was never bound to a durable approval or UI
+            # decision. Revoke the local continuation rather than orphan it.
+            await asyncio.to_thread(agent.cancel_chat_approval, identity)
+
+    async def _capture_regeneration() -> list[dict[str, JSONValue]]:
+        assert regeneration is not None and session_id is not None and incarnation is not None
+        return await _bound(
+            hub.capture_regeneration_history(
+                session_id,
+                principal_id=bound_principal_id,
+                expected_incarnation=incarnation,
+                expected_revision=regeneration["history_revision"],
+                assistant_message_id=regeneration["assistant_message_id"],
+                parent_user_message_id=regeneration["parent_user_message_id"],
+            )
+        )
+
     try:
         if not isinstance(payload, dict):
             return error_response(
@@ -756,6 +782,41 @@ async def _handle_ui_send_impl(
                 error_type="invalid_request_error",
                 code="invalid_json",
             )
+
+        if "regenerate" in payload:
+            raw_target = payload["regenerate"]
+            required = {"assistant_message_id", "parent_user_message_id", "history_revision"}
+            if (
+                lane != "chat"
+                or not idempotency_enabled
+                or not isinstance(raw_target, dict)
+                or set(raw_target) != required
+                or any(
+                    not isinstance(value, str)
+                    or not value
+                    or value.strip() != value
+                    or len(value) > MAX_MESSAGE_ID_CHARS
+                    for value in raw_target.values()
+                )
+                or not isinstance(raw_target.get("history_revision"), str)
+                or len(cast(str, raw_target["history_revision"])) != 32
+                or any(
+                    char not in "0123456789abcdef"
+                    for char in cast(str, raw_target["history_revision"])
+                )
+                or header_key is None
+            ):
+                return error_response(
+                    status=400,
+                    message="Regeneration requires a target, history revision and Idempotency-Key.",
+                    error_type="invalid_request_error",
+                    code="invalid_regeneration_request",
+                )
+            regeneration = {key: cast(str, value) for key, value in raw_target.items()}
+            # Never resolve/create a session on regeneration. The owning
+            # handler had to capture this existing target before reading body.
+            if expected_session_id is None or expected_incarnation is None:
+                return _session_not_found_response()
 
         content_raw = payload.get("content")
         if not isinstance(content_raw, str):
@@ -831,6 +892,19 @@ async def _handle_ui_send_impl(
                 code="payload_too_large",
             )
 
+        if regeneration is not None and (
+            content_raw.strip().startswith("/") or force_canvas or web_search
+        ):
+            return error_response(
+                status=409,
+                message=(
+                    "Regeneration supports an ordinary Ask answer, not commands, "
+                    "forced canvas or web search."
+                ),
+                error_type="invalid_request_error",
+                code="regeneration_unsupported",
+            )
+
         if expected_incarnation is not None and expected_session_id is not None:
             # Resume delegate: admission was bound by the decision
             # handler at ownership. Resolve must not create or
@@ -874,8 +948,25 @@ async def _handle_ui_send_impl(
                     "lane": lane,
                     "attachments": attachments,
                     "bypass_root_gate": bypass_root_gate,
+                    **(
+                        {
+                            "regenerate": regeneration,
+                            "regeneration_scope": {
+                                "principal_id": bound_principal_id,
+                                "incarnation": incarnation,
+                            },
+                        }
+                        if regeneration is not None
+                        else {}
+                    ),
                 }
             )
+            # Both ordinary sends and regeneration atomically claim the same
+            # live idempotency key namespace. Some legacy modes do not admit a
+            # durable TaskRun, so splitting the cache permits reuse of their
+            # live key and even a race before either request reaches the Run
+            # store. The additional fingerprint scope (not storage key) fences
+            # regeneration receipts against a successor incarnation/principal.
             await _recheck()
             idempotency_state, replay = await idempotency_store.begin(
                 endpoint=idempotency_endpoint,
@@ -909,7 +1000,44 @@ async def _handle_ui_send_impl(
                 # (DOT P2 on #377). The stored result itself - messages,
                 # decision, trace - is replayed unchanged.
                 replay_payload = dict(replay.payload)
-                if "artifacts" in replay_payload and replay_payload.get("lane") in (
+                if regeneration is not None and replay_payload.get("regeneration") is not None:
+                    assert incarnation is not None
+                    snapshot = await _bound(
+                        hub.get_session(
+                            session_id,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
+                        )
+                    )
+                    if snapshot is None:
+                        return _session_not_found_response()
+                    # The immutable receipt describes the earlier commit;
+                    # all mutable presentation comes from one current cut.
+                    for field in (
+                        "messages",
+                        "history_revision",
+                        "workspace_messages",
+                        "output",
+                        "files",
+                        "artifacts",
+                        "decision",
+                        "selected_model",
+                        "mode",
+                        "active_plan",
+                        "active_task",
+                        "auto_state",
+                        "run_stop",
+                        "plan_cancel",
+                        "active_generation",
+                        "generation_snapshot_seq",
+                        "generation_snapshot_epoch",
+                        "computer_events",
+                    ):
+                        replay_payload[field] = snapshot.get(field)
+                    replay_payload["trace_id"] = None
+                    replay_payload["approval_request"] = None
+                    replay_payload["mwv_report"] = None
+                elif "artifacts" in replay_payload and replay_payload.get("lane") in (
                     None,
                     "chat",
                 ):
@@ -939,9 +1067,6 @@ async def _handle_ui_send_impl(
                     code=code,
                 )
             idempotency_active = True
-        key_source = json.dumps(
-            [idempotency_endpoint, session_id, idempotency_key or uuid.uuid4().hex]
-        )
         # A run admitted before exact key identity carries the legacy
         # (truncated) identity of a long key; checked against the
         # durable store before admission below. A caller-supplied
@@ -951,10 +1076,48 @@ async def _handle_ui_send_impl(
         if durable_request_key is None and idempotency_enabled:
             legacy_key = header_legacy_key
             if legacy_key is not None:
-                legacy_durable_request_key = hashlib.sha256(
-                    json.dumps([idempotency_endpoint, session_id, legacy_key]).encode()
-                ).hexdigest()
-        durable_request_key = durable_request_key or hashlib.sha256(key_source.encode()).hexdigest()
+                legacy_durable_request_key = durable_ui_request_key(
+                    idempotency_endpoint, session_id, legacy_key
+                )
+        durable_request_key = durable_request_key or durable_ui_request_key(
+            idempotency_endpoint, session_id, idempotency_key or uuid.uuid4().hex
+        )
+        if regeneration is not None:
+            existing_store: TaskRunStore = request.app["task_run_store"]
+            existing_scope = RunScope(bound_principal_id, session_id)
+            if existing_store.find_by_request(existing_scope, durable_request_key) is not None:
+                await _abort_idempotency()
+                return error_response(
+                    status=409,
+                    message=(
+                        "This send identity was already admitted; inspect history and Run, "
+                        "do not replay."
+                    ),
+                    error_type="conflict_error",
+                    code="task_run_continuation_unavailable",
+                )
+            regeneration_history = await _capture_regeneration()
+            original_user = regeneration_history[-2]
+            if (
+                original_user.get("content") != content_raw
+                or original_user.get("attachments", []) != attachments
+            ):
+                raise MessageHistoryConflictError("Original user message does not match")
+            current_workflow = await _sandwich(hub.get_session_workflow(session_id))
+            existing_decision = _normalize_ui_decision(
+                await _sandwich(hub.get_session_decision(session_id)), session_id=session_id
+            )
+            if _normalize_mode_value(
+                current_workflow.get("mode"), default="ask"
+            ) != "ask" or _decision_is_pending_blocking(existing_decision):
+                await _abort_idempotency()
+                return error_response(
+                    status=409,
+                    message="Regeneration needs Ask mode without a pending decision.",
+                    error_type="conflict_error",
+                    code="regeneration_unsupported",
+                )
+
         command = content_raw.strip().split()[0].lower() if content_raw.strip() else ""
         if command in {"/end-session", "/end_session"} and attachments:
             await _abort_idempotency()
@@ -1077,6 +1240,14 @@ async def _handle_ui_send_impl(
             return plan_quota_locked_response(selected_model["provider"])
         workflow = await _sandwich(hub.get_session_workflow(session_id))
         mode = _normalize_mode_value(workflow.get("mode"), default="ask")
+        if regeneration is not None and mode != "ask":
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Regeneration requires Ask mode.",
+                error_type="conflict_error",
+                code="regeneration_unsupported",
+            )
         if root_context is not None and (mode, selected_model) != root_context[:2]:
             return error_response(
                 status=409,
@@ -1121,6 +1292,14 @@ async def _handle_ui_send_impl(
                     error_type="invalid_request_error",
                     code="task_run_context_changed",
                 )
+        if regeneration is not None and requires_root_gate:
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Regeneration cannot start a root approval.",
+                error_type="conflict_error",
+                code="regeneration_unsupported",
+            )
         if requires_root_gate and not bypass_root_gate:
             existing_decision = _normalize_ui_decision(
                 await _sandwich(hub.get_session_decision(session_id)),
@@ -1345,6 +1524,13 @@ async def _handle_ui_send_impl(
             # typed refusal, not a context change.
             await _recheck()
             current_workflow = await hub.get_session_workflow(session_id)
+            if regeneration is not None:
+                await _capture_regeneration()
+                existing_decision = _normalize_ui_decision(
+                    await _sandwich(hub.get_session_decision(session_id)), session_id=session_id
+                )
+                if _decision_is_pending_blocking(existing_decision):
+                    return False
             current = (
                 not pending_session_end(await hub.get_session_decision(session_id))
                 and _normalize_mode_value(current_workflow.get("mode"), default="ask") == mode
@@ -1412,7 +1598,18 @@ async def _handle_ui_send_impl(
                         code="idempotency_key_reused",
                     )
             if mode in {"ask", "auto"} and not command_lane:
-                accepted_history = await _sandwich(hub.get_messages(session_id, lane=lane))
+                if regeneration is not None:
+                    accepted_history = await _capture_regeneration()
+                    if getattr(agent, "last_approval_resume_payload", None) is not None:
+                        await _abort_idempotency()
+                        return error_response(
+                            status=409,
+                            message="Regeneration cannot supersede a pending continuation.",
+                            error_type="conflict_error",
+                            code="regeneration_unsupported",
+                        )
+                else:
+                    accepted_history = await _sandwich(hub.get_messages(session_id, lane=lane))
                 request_binding: dict[str, JSONValue] = {
                     "content": content_raw,
                     "attachments": attachments,
@@ -1429,6 +1626,7 @@ async def _handle_ui_send_impl(
                     ).hexdigest(),
                     "workspace_root": str(session_root),
                     "endpoint": idempotency_endpoint,
+                    **({"regenerate": regeneration} if regeneration is not None else {}),
                 }
                 # Run admission is an external durable effect keyed
                 # by principal+session: recheck immediately before
@@ -1526,7 +1724,13 @@ async def _handle_ui_send_impl(
                             expected_incarnation=incarnation,
                         )
                     )
-            if admitted_run is not None:
+            if regeneration is not None:
+                # No append and no delete: use the original prompt/attachments
+                # as the last model input, not the answer being regenerated.
+                original_history = await _capture_regeneration()
+                user_message = original_history[-2]
+                dispatch_history = original_history[:-1]
+            elif admitted_run is not None:
                 try:
                     dispatch_history = await _bound(
                         hub.append_message_with_history(
@@ -1580,7 +1784,8 @@ async def _handle_ui_send_impl(
             await _recheck()
             if admitted_run is not None and (
                 not await admission_context_current()
-                or await _sandwich(hub.get_messages(session_id, lane=lane)) != dispatch_history
+                or await _sandwich(hub.get_messages(session_id, lane=lane))
+                != (accepted_history if regeneration is not None else dispatch_history)
             ):
                 await _abort_idempotency()
                 return error_response(
@@ -1700,7 +1905,8 @@ async def _handle_ui_send_impl(
             await _activity("agent.respond.start", lane)
             if admitted_run is not None and (
                 not await admission_context_current()
-                or await _sandwich(hub.get_messages(session_id, lane=lane)) != dispatch_history
+                or await _sandwich(hub.get_messages(session_id, lane=lane))
+                != (accepted_history if regeneration is not None else dispatch_history)
             ):
                 await _abort_idempotency()
                 return error_response(
@@ -1724,6 +1930,11 @@ async def _handle_ui_send_impl(
             # respond call on, the effect is committed on the
             # captured incarnation.
             await _recheck()
+            if regeneration is not None:
+                await _capture_regeneration()
+                if active_generation.token.is_set():
+                    raise _ChatGenerationCancelled
+                regeneration_dispatched = True
             response_raw: str
             agent_response: AgentResponse | None = None
             auto_capture_args = (
@@ -1764,6 +1975,8 @@ async def _handle_ui_send_impl(
                         stream_iterator,
                         active_generation.token,
                     ):
+                        if regeneration is not None and stream_done_received:
+                            raise RuntimeError("Regeneration stream emitted an event after Done")
                         if isinstance(stream_item, ResponseProduced):
                             if not isinstance(stream_item.response, AgentResponse):
                                 raise TypeError("ResponseProduced requires AgentResponse")
@@ -1776,6 +1989,13 @@ async def _handle_ui_send_impl(
                                 generation_cancelled = True
                                 active_generation.token.set()
                                 continue
+                            if regeneration is not None and (
+                                stream_item.finish_reason not in {None, "stop"}
+                                or agent_response is None
+                            ):
+                                raise RuntimeError(
+                                    "Regeneration stream lacks a confirmed terminal result"
+                                )
                             stream_done_received = True
                             continue
                         if isinstance(stream_item, Error):
@@ -1783,6 +2003,8 @@ async def _handle_ui_send_impl(
                             stream_error_code = stream_item.code
                             stream_typed_error = _typed_error_payload(stream_item.typed_error)
                         elif active_generation.token.is_set():
+                            continue
+                        if regeneration is not None:
                             continue
                         if isinstance(stream_item, StreamEvent) and not isinstance(
                             stream_item,
@@ -2108,6 +2330,7 @@ async def _handle_ui_send_impl(
             )
             if (
                 admitted_run is not None
+                and regeneration is None
                 and getattr(agent, "last_approval_source_endpoint", None) == "chat.tool_continue"
             ):
                 pending_payload = agent.last_approval_resume_payload
@@ -2167,6 +2390,7 @@ async def _handle_ui_send_impl(
             )
             if (
                 mode == "ask"
+                and regeneration is None
                 and admitted_run is not None
                 and submitted_report is not None
                 and agent_response.ordinary_ask
@@ -2183,6 +2407,139 @@ async def _handle_ui_send_impl(
                     expected_version=admitted_run.version,
                     report=submitted_report,
                 )
+            if regeneration is not None:
+                assert admitted_run is not None and incarnation is not None
+                # A nonordinary result is not replacement evidence. The Ask
+                # continuation is local, never bind it or publish its decision
+                # on this unsupported path; explicitly cancel the exact pause.
+                pending = getattr(agent, "last_approval_resume_payload", None)
+                user_auth = _serialize_user_auth_request(
+                    getattr(agent, "last_user_auth_request", None)
+                )
+                await _cancel_regeneration_pause()
+                if active_generation.token.is_set():
+                    raise _ChatGenerationCancelled
+                if (
+                    generation_error is not None
+                    or agent_response.failure is not None
+                    or not agent_response.ordinary_ask
+                    or submitted_report is None
+                    or not proven_provider_success(agent_response)
+                    or not response_text.strip()
+                    or decision is not None
+                    or approval_request is not None
+                    or user_auth is not None
+                    or pending is not None
+                ):
+                    await _complete_idempotency_error(
+                        status=409,
+                        message="No confirmed ordinary answer; original conversation not replaced.",
+                        error_type="conflict_error",
+                        code="regeneration_not_confirmed",
+                    )
+                    return error_response(
+                        status=409,
+                        message="No confirmed ordinary answer; original conversation not replaced.",
+                        error_type="conflict_error",
+                        code="regeneration_not_confirmed",
+                    )
+                replacement = hub.create_message(
+                    role="assistant",
+                    content=response_text,
+                    lane="chat",
+                    trace_id=trace_id,
+                    parent_user_message_id=regeneration["parent_user_message_id"],
+                    message_id=f"regenerated-{admitted_run.task_run_id}",
+                )
+                try:
+                    replaced_history = await hub.replace_regenerated_response(
+                        session_id,
+                        replacement,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                        expected_revision=regeneration["history_revision"],
+                        assistant_message_id=regeneration["assistant_message_id"],
+                        parent_user_message_id=regeneration["parent_user_message_id"],
+                        cancellation_token=active_generation.token,
+                    )
+                except SessionReplacedError:
+                    await _abort_idempotency()
+                    return _session_replaced_response()
+                except KeyError:
+                    await _abort_idempotency()
+                    return _session_not_found_response()
+                if replaced_history is None:
+                    raise _ChatGenerationCancelled
+                # Only a persisted, CAS-bound replacement permits ordinary
+                # acceptance. The durable run and replacement message identity
+                # allow reconciliation after losing the HTTP response.
+                run_completion_confirmed = False
+                try:
+                    admitted_run = run_store.accept_ordinary_ask(
+                        run_scope,
+                        admitted_run.task_run_id,
+                        expected_version=admitted_run.version,
+                        report=submitted_report,
+                    )
+                    run_completion_confirmed = admitted_run.state == RunState.COMPLETED
+                except Exception:  # noqa: BLE001
+                    # The history commit is already authoritative independent
+                    # of the other database's lifecycle settlement.
+                    logger.exception("Regenerated answer persisted; Run acceptance unconfirmed")
+                response_regeneration: dict[str, JSONValue] = {
+                    "status": "replaced",
+                    "old_assistant_message_id": regeneration["assistant_message_id"],
+                    "parent_user_message_id": regeneration["parent_user_message_id"],
+                    "assistant_message_id": replacement["message_id"],
+                    "task_run_id": admitted_run.task_run_id,
+                    "run_completion_confirmed": run_completion_confirmed,
+                    "history_revision": replaced_history.revision,
+                }
+                output = await _committed_read(
+                    hub.get_session_output(session_id),
+                    {"content": response_text, "updated_at": None},
+                )
+                artifacts = await _committed_read(hub.get_session_artifacts(session_id), [])
+                files = await _committed_read(hub.get_session_files(session_id), [])
+                workspace_messages = await _committed_read(
+                    hub.get_messages(session_id, lane="workspace"), workspace_messages_payload
+                )
+                current_workflow = await _committed_read(
+                    hub.get_session_workflow(session_id), workflow
+                )
+                model = await _committed_model(selected_model)
+                if replaced_foreign:
+                    return _session_not_found_response()
+                response_payload_regeneration: dict[str, JSONValue] = {
+                    "session_id": session_id,
+                    "lane": "chat",
+                    "messages": list(replaced_history),
+                    "history_revision": replaced_history.revision,
+                    "workspace_messages": workspace_messages,
+                    "output": output,
+                    "files": files or [],
+                    "artifacts": artifacts or [],
+                    "display": {"target": "chat", "artifact_id": None, "forced": False},
+                    "decision": None,
+                    "selected_model": model,
+                    "trace_id": trace_id,
+                    "approval_request": None,
+                    "mwv_report": mwv_report,
+                    "mode": _normalize_mode_value(current_workflow.get("mode"), default="ask"),
+                    "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
+                    "active_task": _normalize_task_payload(current_workflow.get("active_task")),
+                    "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                    "run_stop": current_workflow.get("run_stop"),
+                    "plan_cancel": current_workflow.get("plan_cancel"),
+                    "active_generation": current_workflow.get("active_generation"),
+                    "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
+                    "generation_snapshot_epoch": current_workflow.get("generation_snapshot_epoch"),
+                    "regeneration": response_regeneration,
+                }
+                await _complete_idempotency(response_payload_regeneration, status=200)
+                response = json_response(response_payload_regeneration)
+                response.headers[UI_SESSION_HEADER] = session_id
+                return response
             latest_auto_state = _normalize_auto_state(getattr(agent, "last_auto_state", None))
             drain_auto_progress = getattr(agent, "drain_auto_progress_events", None)
             if callable(drain_auto_progress):
@@ -2646,7 +3003,9 @@ async def _handle_ui_send_impl(
         await _activity("agent.respond.cancelled", lane)
         messages = await _committed_read(
             hub.get_messages(session_id, lane="chat"),
-            dispatch_history if lane == "chat" else chat_messages_payload,
+            (regeneration_history if regeneration_history is not None else dispatch_history)
+            if lane == "chat"
+            else chat_messages_payload,
         )
         workspace_messages = await _committed_read(
             hub.get_messages(session_id, lane="workspace"),
@@ -2706,6 +3065,14 @@ async def _handle_ui_send_impl(
         response = json_response(response_payload_cancelled)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
+    except MessageHistoryConflictError:
+        await _abort_idempotency()
+        return error_response(
+            status=409,
+            message="Regeneration target/history changed; refresh the conversation.",
+            error_type="conflict_error",
+            code="regeneration_target_changed",
+        )
     except _IncarnationRefusal as refusal:
         # Pre-commit refusal: nothing of the successor was started,
         # mutated or published, and the idempotency entry this
@@ -2778,6 +3145,10 @@ async def _handle_ui_send_impl(
     finally:
         set_runtime_workspace_root(None)
         try:
+            if regeneration_dispatched:
+                # Also clean up on storage/projection errors before the normal
+                # result branch could settle the Ask's local continuation.
+                await _cancel_regeneration_pause()
             if status_opened and session_id is not None and not error:
                 # Bound reset: a successor keeps its own status.
                 await _bound_committed(

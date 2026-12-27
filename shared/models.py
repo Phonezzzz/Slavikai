@@ -38,6 +38,7 @@ class OwnerTerminalIntent:
     session_id: str
     command: str
     cancelled: Callable[[], bool] = field(repr=False, compare=False)
+    expected_binding: WorkspaceBinding | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

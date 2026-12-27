@@ -21,6 +21,7 @@ from core.desktop_policy import (
     DesktopPolicyStore,
     RuleSource,
 )
+from core.managed_workspace import ManagedWorkspacePool
 from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import (
     _owner_principal_id,
@@ -52,6 +53,7 @@ from server.http.common.workspace_git import (
     git_unstage,
     parse_git_operation_paths,
 )
+from server.http.common.workspace_target import ExpectedWorkspaceTarget, verify_target
 from server.http.handlers.ui_chat import (
     _drain_auto_progress,
     handle_ui_approval_continue,
@@ -106,6 +108,7 @@ from server.principal_storage import principal_storage_paths
 from server.ui_hub import SessionReplacedError, workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.task_run import RunScope
+from shared.workspace_binding import WorkspaceUnavailable
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
 
 _log = logging.getLogger(__name__)
@@ -191,6 +194,13 @@ def _normalize_message_lane(value: object) -> Literal["chat", "workspace"]:
         if normalized == "workspace":
             return "workspace"
     return "chat"
+
+
+def _ticketed_git_packet(resume_payload: dict[str, JSONValue]) -> bool:
+    # A qualified packet remains one-shot even after the in-memory service
+    # disappears or restarts. A null ticket belongs only to the compatible
+    # unqualified legacy path; a malformed non-null ticket cannot downgrade.
+    return resume_payload.get("git_ticket") is not None or "expected_target" in resume_payload
 
 
 def _decision_is_expired(decision: dict[str, JSONValue]) -> bool:
@@ -618,11 +628,15 @@ async def _complete_ui_decision(
     }
     effective_choice = choice
     tool_source_endpoint = ""
+    ticketed_git_packet = False
     if decision_type == "tool_approval":
         context_raw = current_decision.get("context")
         context = context_raw if isinstance(context_raw, dict) else {}
         source_endpoint_raw = context.get("source_endpoint")
         tool_source_endpoint = source_endpoint_raw if isinstance(source_endpoint_raw, str) else ""
+        resume_raw = context.get("resume_payload")
+        if tool_source_endpoint == "workspace.git" and isinstance(resume_raw, dict):
+            ticketed_git_packet = _ticketed_git_packet(resume_raw)
         if tool_source_endpoint == "workspace.tool" and not _decision_categories(current_decision):
             return error_response(
                 status=404,
@@ -751,7 +765,10 @@ async def _complete_ui_decision(
             )
     if (
         tool_source_endpoint == "workspace.git"
-        and isinstance(request.app.get("workspace_git_mutations"), GitMutationService)
+        and (
+            ticketed_git_packet
+            or isinstance(request.app.get("workspace_git_mutations"), GitMutationService)
+        )
         and choice not in {"approve_once", "reject"}
     ):
         return error_response(
@@ -792,6 +809,25 @@ async def _complete_ui_decision(
         resume_payload = resume_payload_raw if isinstance(resume_payload_raw, dict) else {}
 
         required_categories = _decision_categories(current_decision)
+        git_service = request.app.get("workspace_git_mutations")
+        qualified_git = source_endpoint == "workspace.git" and (
+            _ticketed_git_packet(resume_payload) or isinstance(git_service, GitMutationService)
+        )
+        if qualified_git:
+            # Never grant a session category or Desktop rule for a one-use
+            # Git packet, even when the service vanished after outer validation.
+            if _require_owner(request) is not None or choice != "approve_once":
+                return {
+                    "ok": False,
+                    "error": "git_approval_scope_changed",
+                    "source_endpoint": source_endpoint,
+                }
+            if not isinstance(git_service, GitMutationService):
+                return {
+                    "ok": False,
+                    "error": "git_mutation_unavailable",
+                    "source_endpoint": source_endpoint,
+                }
         proposed_raw = current_decision.get("proposed_action")
         proposed = proposed_raw if isinstance(proposed_raw, dict) else {}
         scope_raw = proposed.get("scope")
@@ -809,6 +845,18 @@ async def _complete_ui_decision(
             source_endpoint == "workspace.tool"
             and resume_payload.get("tool_name") == "desktop_shell"
         )
+        bound_diagnostic = (
+            source_endpoint == "workspace.tool"
+            and resume_payload.get("tool_name") == "workspace_terminal_run"
+            and "expected_target" in resume_payload
+        )
+        if bound_diagnostic and (_require_owner(request) is not None or choice != "approve_once"):
+            return {
+                "ok": False,
+                "error": "workspace_target_changed",
+                "source_endpoint": source_endpoint,
+            }
+
         if manual_terminal and (
             _require_owner(request) is not None
             or choice not in {"approve_once", "approve_session"}
@@ -932,9 +980,9 @@ async def _complete_ui_decision(
             }
 
         try:
-            if manual_terminal:
-                # The exact manual command grant is installed only after
-                # revalidation under the session lock, below.
+            if manual_terminal or qualified_git:
+                # A manual Desktop grant follows revalidation below; a Git
+                # packet is authorized only via its original one-use ticket.
                 pass
             elif desktop_scope is not None and choice in {
                 "approve_once",
@@ -1227,6 +1275,30 @@ async def _complete_ui_decision(
                             "message": "Git approval payload invalid.",
                         },
                     }
+                if "expected_target" in resume_payload:
+                    try:
+                        expected = ExpectedWorkspaceTarget.parse(resume_payload["expected_target"])
+                    except ValueError:
+                        return {
+                            "ok": False,
+                            "error": "workspace_target_changed",
+                            "source_endpoint": source_endpoint,
+                        }
+                    selection = await hub.capture_owned_workspace_selection(
+                        session_id, principal_id
+                    )
+                    if (
+                        selection is None
+                        or selection[0] != incarnation
+                        or not verify_target(
+                            request, expected, session_root, principal_id, session_id, selection
+                        )
+                    ):
+                        return {
+                            "ok": False,
+                            "error": "workspace_target_changed",
+                            "source_endpoint": source_endpoint,
+                        }
                 ok, msg = service.execute(
                     ticket,
                     session_root,
@@ -1242,6 +1314,16 @@ async def _complete_ui_decision(
                     "ok": ok,
                     "source_endpoint": source_endpoint,
                     "data": {"operation": operation, "message": msg},
+                }
+
+            if qualified_git or _ticketed_git_packet(resume_payload):
+                # The qualified backend may have disappeared while the
+                # decision was waiting on root/ownership/policy reads.
+                # Never reinterpret a bound packet through legacy Git stubs.
+                return {
+                    "ok": False,
+                    "error": "git_mutation_unavailable",
+                    "source_endpoint": source_endpoint,
                 }
 
             if operation == "stage":
@@ -1366,6 +1448,41 @@ async def _complete_ui_decision(
                     workspace_root_snapshot=session_root,
                 )
                 agent.set_session_context(session_id, one_call_categories)
+                expected_terminal_target: ExpectedWorkspaceTarget | None = None
+                if (
+                    tool_name in {"desktop_shell", "workspace_terminal_run"}
+                    and "expected_target" in resume_payload
+                ):
+                    try:
+                        expected_terminal_target = ExpectedWorkspaceTarget.parse(
+                            resume_payload["expected_target"]
+                        )
+                    except ValueError:
+                        return {
+                            "ok": False,
+                            "error": "workspace_target_changed",
+                            "source_endpoint": source_endpoint,
+                        }
+                    selection = await hub.capture_owned_workspace_selection(
+                        session_id, principal_id
+                    )
+                    if (
+                        selection is None
+                        or selection[0] != incarnation
+                        or not verify_target(
+                            request,
+                            expected_terminal_target,
+                            session_root,
+                            principal_id,
+                            session_id,
+                            selection,
+                        )
+                    ):
+                        return {
+                            "ok": False,
+                            "error": "workspace_target_changed",
+                            "source_endpoint": source_endpoint,
+                        }
                 if tool_name == "desktop_shell":
                     if (
                         mode != "desktop"
@@ -1421,13 +1538,40 @@ async def _complete_ui_decision(
                             incarnation=incarnation,
                             args=normalized_args,
                             desktop_rules=desktop_rules,
+                            expected_selection=expected_terminal_target.selection
+                            if expected_terminal_target is not None
+                            else None,
                         )
                     else:
-                        result = agent.call_tool(
-                            tool_name,
-                            args=normalized_args,
-                            raw_input=raw_input,
+                        binding = (
+                            expected_terminal_target.binding(principal_id, session_id)
+                            if expected_terminal_target is not None
+                            else None
                         )
+                        if binding is not None:
+                            pool = request.app.get("managed_workspace_pool")
+                            try:
+                                if not isinstance(pool, ManagedWorkspacePool):
+                                    raise WorkspaceUnavailable("managed workspace absent")
+                                owner = pool.for_principal(principal_id, create=False)
+                                if owner.root != session_root or not pool.owns(principal_id, owner):
+                                    raise WorkspaceUnavailable("managed workspace changed")
+                                with owner.inspection(binding):
+                                    result = agent.call_tool(
+                                        tool_name, args=normalized_args, raw_input=raw_input
+                                    )
+                            except WorkspaceUnavailable:
+                                return {
+                                    "ok": False,
+                                    "error": "workspace_target_changed",
+                                    "source_endpoint": source_endpoint,
+                                }
+                        else:
+                            result = agent.call_tool(
+                                tool_name,
+                                args=normalized_args,
+                                raw_input=raw_input,
+                            )
                 except ApprovalRequired as exc:
                     approval_payload = _serialize_approval_request(exc.request)
                     return {

@@ -1260,7 +1260,13 @@ class RootlessCommandExecutor:
             validate=validate,
         )
 
-    def observe_git(self, binding: WorkspaceBinding, *, timeout: float) -> WorkspacePythonOutcome:
+    def observe_git(
+        self,
+        binding: WorkspaceBinding,
+        *,
+        timeout: float,
+        expected_snapshot_sha256: str | None = None,
+    ) -> WorkspacePythonOutcome:
         """Fixed read-only Git observation on the qualified command image.
 
         No verifier criterion is reused and no output is published. Linked
@@ -1271,6 +1277,11 @@ class RootlessCommandExecutor:
             return unavailable_python_execution()
 
         def validate(snapshot: WorkspaceSnapshot) -> None:
+            if (
+                expected_snapshot_sha256 is not None
+                and _snapshot_sha256(snapshot) != expected_snapshot_sha256
+            ):
+                raise WorkspaceConflict("observed Git snapshot changed")
             if ".git" not in snapshot.directories:
                 raise WorkspaceUnavailable("standalone Git repository required")
             paths = set(snapshot.directories) | {item.path for item in snapshot.files}

@@ -21,7 +21,7 @@ from core.rootless_staging import RootlessStagePool
 from core.workspace_python_execution import RootlessCommandExecutor
 from shared.models import JSONValue
 from shared.sandbox_execution import SANDBOX_EXECUTION_MESSAGE
-from shared.workspace_binding import WorkspaceBinding, WorkspaceUnavailable
+from shared.workspace_binding import WorkspaceBinding, WorkspaceConflict, WorkspaceUnavailable
 
 
 def _unavailable_status(error: str = SANDBOX_EXECUTION_MESSAGE) -> dict[str, JSONValue]:
@@ -153,7 +153,9 @@ def observe_workspace_git(
         binding = WorkspaceAccess(
             owner, principal_id, session_id, executor.environment_revision
         ).bind()
-        outcome = executor.observe_git(binding, timeout=15)
+        snapshot = owner.capture(binding, limits=limits)
+        digest = _snapshot_sha256(snapshot)
+        outcome = executor.observe_git(binding, timeout=15, expected_snapshot_sha256=digest)
         if (
             outcome.state != "finished"
             or outcome.execution_started is not True
@@ -165,11 +167,22 @@ def observe_workspace_git(
             return _unavailable_status("Git observation unavailable or incomplete.")
         result = _parse_observation(outcome.stdout)
         try:
-            validate_git_snapshot(owner.capture(binding, limits=limits))
+            current = owner.capture(binding, limits=limits)
+            if _snapshot_sha256(current) != digest:
+                raise WorkspaceConflict("observed Git snapshot changed")
+            validate_git_snapshot(snapshot)
         except (OSError, WorkspaceUnavailable):
             pass
         else:
             result["write_available"] = True
+            result["observed_binding"] = {
+                "workspace_id": binding.workspace_id,
+                "principal_id": binding.principal_id,
+                "session_id": binding.session_id,
+                "revision": binding.revision,
+                "environment_revision": binding.environment_revision,
+            }
+            result["snapshot_sha256"] = digest
         return result
     except (OSError, WorkspaceUnavailable, ValueError, TypeError):
         return _unavailable_status("Git observation unavailable or incomplete.")
@@ -231,13 +244,20 @@ class GitMutationService:
         paths: list[str] | None = None,
         all_files: bool = False,
         message: str | None = None,
+        expected_binding: WorkspaceBinding | None = None,
+        expected_snapshot_sha256: str | None = None,
     ) -> str:
         command = git_mutation_command(operation, paths=paths, all_files=all_files, message=message)
         executor = self._executor(root, principal)
         binding = WorkspaceAccess(
             executor.workspace, principal, session, executor.environment_revision
         ).bind()
+        if expected_binding is not None and binding != expected_binding:
+            raise WorkspaceConflict("observed workspace binding changed")
         snapshot = executor.workspace.capture(binding, limits=self.limits)
+        digest = _snapshot_sha256(snapshot)
+        if expected_snapshot_sha256 is not None and digest != expected_snapshot_sha256:
+            raise WorkspaceConflict("observed Git snapshot changed")
         validate_git_snapshot(snapshot)
         ticket = uuid.uuid4().hex
         now = time.monotonic()
@@ -248,7 +268,7 @@ class GitMutationService:
             if len(self._tickets) >= 128:
                 raise WorkspaceUnavailable("too many pending Git operations")
             self._tickets[ticket] = _GitMutationTicket(
-                root, binding, incarnation, _snapshot_sha256(snapshot), command[-1], now + 600
+                root, binding, incarnation, digest, command[-1], now + 600
             )
         return ticket
 

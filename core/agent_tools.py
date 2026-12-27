@@ -107,6 +107,7 @@ from shared.task_run import (
     TaskRun,
 )
 from shared.tool_capture import CaptureBinding
+from shared.workspace_binding import WorkspaceBinding
 from tools.tool_registry import ExecutionMode
 from tools.workspace_tools import MAX_FILE_BYTES, WORKSPACE_ROOT
 
@@ -1517,6 +1518,7 @@ class AgentToolsMixin:
         *,
         args: dict[str, JSONValue],
         cancelled: Callable[[], bool],
+        expected_binding: WorkspaceBinding | None = None,
     ) -> ToolResult:
         """Authenticated manual Owner entrypoint; not model or category resume."""
         context = self._approval_context()
@@ -1534,7 +1536,7 @@ class AgentToolsMixin:
             "workspace_terminal_run",
             args=args,
             owner_terminal_intent=OwnerTerminalIntent(
-                self.user_id, context.session_id, command, cancelled
+                self.user_id, context.session_id, command, cancelled, expected_binding
             ),
         )
         return self._call_tool_logged("ui:owner_terminal", request)

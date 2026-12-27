@@ -349,3 +349,72 @@ def test_git_mutation_ticket_is_scoped_exact_and_consumed_once(tmp_path: Path) -
         assert len(calls) == 1
         assert calls[0][1]["paths"] == ["edit.txt"]
         assert len(calls[0][1]["snapshot_sha256"]) == 64
+
+
+def test_expected_git_snapshot_and_revision_refused_before_ticket(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from core.managed_workspace import (
+        ManagedWorkspace,
+        WorkspaceAccess,
+        WorkspaceLimits,
+        _snapshot_sha256,
+    )
+    from server.http.common.workspace_git import GitMutationService
+    from shared.workspace_binding import WorkspaceConflict
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    _repo(owner.root)
+    limits = WorkspaceLimits(65536, 1048576, 250, 12)
+    service = GitMutationService(
+        pool=None, profile=None, limits=limits, staging_pool=None, max_output_bytes=65536
+    )
+    executor = SimpleNamespace(workspace=owner, environment_revision="env")
+    binding = WorkspaceAccess(owner, "alice", "s1", "env").bind()
+    digest = _snapshot_sha256(owner.capture(binding, limits=limits))
+    # Direct index modification after observation is detected even if the
+    # managed revision has not changed. No ticket may cover the new snapshot.
+    (owner.root / "edit.txt").write_text("different\n")
+    _git(owner.root, "add", "edit.txt")
+    with patch.object(service, "_executor", return_value=executor):
+        with pytest.raises(WorkspaceConflict):
+            service.prepare(
+                owner.root,
+                "alice",
+                "s1",
+                "i1",
+                "commit",
+                message="old",
+                expected_binding=binding,
+                expected_snapshot_sha256=digest,
+            )
+        assert not service._tickets
+        current_digest = _snapshot_sha256(owner.capture(binding, limits=limits))
+        with owner.mutation(binding):
+            pass
+        with pytest.raises(WorkspaceConflict):
+            service.prepare(
+                owner.root,
+                "alice",
+                "s1",
+                "i1",
+                "commit",
+                message="old",
+                expected_binding=binding,
+                expected_snapshot_sha256=current_digest,
+            )
+        assert not service._tickets
+        fresh = WorkspaceAccess(owner, "alice", "s1", "env").bind()
+        ticket = service.prepare(
+            owner.root,
+            "alice",
+            "s1",
+            "i1",
+            "commit",
+            message="new",
+            expected_binding=fresh,
+            expected_snapshot_sha256=current_digest,
+        )
+        assert service._tickets[ticket].snapshot_sha256 == current_digest

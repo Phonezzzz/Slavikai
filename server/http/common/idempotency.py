@@ -256,6 +256,15 @@ def idempotency_refusal(state: str) -> tuple[int, str, str] | None:
     )
 
 
+def durable_ui_request_key(endpoint: str, session_id: str, normalized_key: str) -> str:
+    """Existing durable UI admission identity, shared by send and lookup.
+
+    Keep the JSON encoding stable for records admitted before the lookup
+    endpoint existed. The key is correlation metadata, never authorization.
+    """
+    return hashlib.sha256(json.dumps([endpoint, session_id, normalized_key]).encode()).hexdigest()
+
+
 def fingerprint_json_payload(value: dict[str, JSONValue]) -> str:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
