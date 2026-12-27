@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 from core.batch_review import BatchReviewer
 from core.response_preferences import ResponsePreferences, compose_response_preferences
 from llm.context_checkpoint import MemoryProvenanceRef
+from memory.canonical_aggregator import atom_display_summary
 from memory.claim_extractor import ClaimExtractor
 from memory.memory_retrieval import build_memory_capsule as build_memory_capsule_payload
 from memory.memory_retrieval import display_atom_key
@@ -772,7 +773,7 @@ class AgentMemoryMixin:
                         (
                             f"- [{atom.claim_type.value}] "
                             f"{display_atom_key(atom.stable_key, edited_pinned)}: "
-                            f"{atom.summary_text}",
+                            + atom_display_summary(atom, edited=atom.stable_key in edited_pinned),
                             MemoryProvenanceRef(atom.stable_key, atom.revision or None),
                         )
                         for atom in pinned_atoms
@@ -793,7 +794,7 @@ class AgentMemoryMixin:
             )
             session_entries: list[tuple[str, MemoryProvenanceRef | None]] = []
             for atom in session_atoms:
-                summary_text = atom.summary_text
+                summary_text = atom_display_summary(atom, edited=atom.stable_key in edited_sessions)
                 value = atom.value_json
                 if isinstance(value, dict):
                     raw_text = value.get("text")

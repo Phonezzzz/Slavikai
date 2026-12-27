@@ -220,3 +220,32 @@ def test_repeat_after_contradict_in_batch_does_not_resolve_conflict(tmp_path) ->
     assert atoms[0].status is AtomStatus.CONFLICT
     assert atoms[0].support_count == 1
     assert atoms[0].contradict_count == 1
+
+
+def test_edited_summary_keeps_an_old_token_when_owner_accepts_it_as_content(tmp_path):
+    import json
+    from dataclasses import replace
+
+    from memory.canonical_aggregator import atom_display_summary
+    from memory.vector_index import VectorIndex
+
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    vectors = VectorIndex(str(tmp_path / "vectors.db"))
+    store.bind_vectors(vectors.db_path)
+    try:
+        aggregate = CanonicalAggregator(store)
+        previous = aggregate.upsert_claim(
+            replace(_claim(value="old", created_at=utc_now_iso()), stable_key="fact:old")
+        )
+        accepted = {"value": "old is the actual accepted value in a quote"}
+        corrected = store.edit_confirmed(
+            previous.atom_id, previous.revision, accepted, "Owner accepted this quotation"
+        )
+        assert atom_display_summary(corrected, edited=True) == corrected.summary_text
+        # The generated identity prefix is removed, not matching tokens from
+        # accepted value. Internal stable key and provenance stay available.
+        polluted = replace(corrected, summary_text=f"{corrected.stable_key}={json.dumps(accepted)}")
+        assert atom_display_summary(polluted, edited=True) == json.dumps(accepted)
+    finally:
+        store.close()
+        vectors.close()

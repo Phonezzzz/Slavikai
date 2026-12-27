@@ -541,6 +541,58 @@ def test_confirmed_memory_recalled_on_cold_agent_without_chat_history(tmp_path, 
         edited_context = reopened._build_context_messages(messages, messages[0].content)
         assert "nova43" in edited_context[0].content
         assert "quasar42" not in edited_context[0].content
+
+        # A later accepted claim on the same identity (new source) must not
+        # regenerate the previous stable key as the pinned factual summary.
+        from shared.canonical_atom_models import AtomStatus, Claim, utc_now_iso
+
+        assert reopened._canonical_store.set_pinned(saved.stable_key, True)
+        current = reopened._canonical_store.get_by_id(saved.atom_id)
+        assert current is not None
+        support = Claim(
+            claim_type=current.claim_type,
+            stable_key=saved.stable_key,
+            value_json=current.value_json,
+            confidence=current.confidence,
+            summary_text="project codename nova43",
+            is_explicit=True,
+            source_kind="chat.explicit_remember",
+            source_id="support-after-edit",
+            created_at=utc_now_iso(),
+        )
+        supported = reopened._canonical_aggregator.upsert_claim(support)
+        assert supported.stable_key == saved.stable_key
+        assert supported.summary_text == "project codename nova43"
+
+        from dataclasses import replace
+
+        contradicted = reopened._canonical_aggregator.upsert_claim(
+            replace(support, source_id="conflict", value_json={"text": "another claim"})
+        )
+        assert contradicted.status is AtomStatus.CONFLICT
+        assert contradicted.summary_text == supported.summary_text
+        resolved = reopened._canonical_aggregator.resolve_conflict(
+            stable_key=saved.stable_key, action="activate"
+        )
+        assert resolved is not None
+        assert resolved.summary_text == supported.summary_text
+        changed = reopened._canonical_aggregator.resolve_conflict(
+            stable_key=saved.stable_key,
+            action="set_value",
+            value_json={"text": "project codename nova43 corrected"},
+        )
+        assert changed is not None and "quasar42" not in changed.summary_text
+
+        # Simulate an existing row polluted by the previous deterministic
+        # summary implementation. Rendering still must not resurrect its key.
+        old_summary = f"{saved.stable_key}=" + json.dumps(
+            changed.value_json, ensure_ascii=False, sort_keys=True
+        )
+        reopened._canonical_store.upsert(replace(changed, summary_text=old_summary))
+        pinned_context = reopened._build_context_messages(messages, messages[0].content)
+        assert "nova43" in pinned_context[0].content
+        assert "quasar42" not in pinned_context[0].content
+
         # A warm semantic index full of old records must not starve the
         # newly edited canonical value that currently has no vector.
         monkeypatch.setattr(

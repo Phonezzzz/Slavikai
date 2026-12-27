@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from memory.canonical_aggregator import atom_display_summary
 from memory.canonical_atom_store import AtomClaimSource, CanonicalAtomStore
 from memory.vector_index import VectorIndex
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, ClaimType
@@ -236,20 +237,22 @@ def rank_atoms_explained(
     # Do not use the historical key here: it can contain the replaced value.
     query_terms = _lexical_terms(query)
     substantive = {term for term in query_terms if len(term) >= 4}
+    edited_keys = edited_keys or set()
+
+    def lexical_text(atom: CanonicalAtom) -> str:
+        edited = atom.stable_key in edited_keys
+        key = "" if edited else atom.stable_key
+        return f"{key} {atom_display_summary(atom, edited=edited)} " + json.dumps(
+            atom.value_json, ensure_ascii=False, sort_keys=True
+        )
+
     edited_candidates = [
         atom
         for atom in atoms
-        if atom.stable_key in (edited_keys or set())
-        and substantive
-        & _lexical_terms(atom.summary_text + " " + json.dumps(atom.value_json, ensure_ascii=False))
+        if atom.stable_key in edited_keys and substantive & _lexical_terms(lexical_text(atom))
     ]
     edited_candidates.sort(
-        key=lambda atom: len(
-            substantive
-            & _lexical_terms(
-                atom.summary_text + " " + json.dumps(atom.value_json, ensure_ascii=False)
-            )
-        ),
+        key=lambda atom: len(substantive & _lexical_terms(lexical_text(atom))),
         reverse=True,
     )
     for atom in edited_candidates[:top_k]:
@@ -314,13 +317,7 @@ def rank_atoms_explained(
         query_terms = _lexical_terms(query)
         fallback = sorted(
             atoms,
-            key=lambda atom: len(
-                query_terms
-                & _lexical_terms(
-                    f"{atom.stable_key} {atom.summary_text} "
-                    + json.dumps(atom.value_json, ensure_ascii=False, sort_keys=True)
-                )
-            ),
+            key=lambda atom: len(query_terms & _lexical_terms(lexical_text(atom))),
             reverse=True,
         )
         for atom in fallback:

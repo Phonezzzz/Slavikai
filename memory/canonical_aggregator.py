@@ -72,7 +72,10 @@ class CanonicalAggregator:
                         unchanged[claim.stable_key] = existing
                         continue
                 sources.append((claim, self._relation(existing, claim)))
-                pending[claim.stable_key] = self._merge_claim(existing, claim)
+                edited = existing is not None and bool(
+                    self._store.edited_atom_keys([claim.stable_key])
+                )
+                pending[claim.stable_key] = self._merge_claim(existing, claim, edited=edited)
             written = {
                 atom.stable_key: atom
                 for atom in self._store.upsert_many(
@@ -96,7 +99,9 @@ class CanonicalAggregator:
         return "contradict"
 
     @staticmethod
-    def _merge_claim(existing: CanonicalAtom | None, claim: Claim) -> CanonicalAtom:
+    def _merge_claim(
+        existing: CanonicalAtom | None, claim: Claim, *, edited: bool = False
+    ) -> CanonicalAtom:
         if existing is None:
             return CanonicalAtom(
                 atom_id=f"atom-{uuid.uuid4().hex}",
@@ -132,7 +137,7 @@ class CanonicalAggregator:
                 contradict_count=existing.contradict_count + 1,
                 last_seen_at=_latest(existing.last_seen_at, claim.created_at),
                 status=AtomStatus.CONFLICT,
-                summary_text=_deterministic_summary(existing.stable_key, existing.value_json),
+                summary_text=_merge_summary(existing, edited=edited),
             )
 
         if _values_equal(existing.value_json, claim.value_json):
@@ -151,7 +156,7 @@ class CanonicalAggregator:
                 contradict_count=existing.contradict_count,
                 last_seen_at=_latest(existing.last_seen_at, claim.created_at),
                 status=next_status,
-                summary_text=_deterministic_summary(existing.stable_key, existing.value_json),
+                summary_text=_merge_summary(existing, edited=edited),
             )
 
         downgraded_confidence = max(0.0, min(existing.confidence, claim.confidence) - 0.15)
@@ -166,7 +171,7 @@ class CanonicalAggregator:
             contradict_count=existing.contradict_count + 1,
             last_seen_at=_latest(existing.last_seen_at, claim.created_at),
             status=AtomStatus.CONFLICT,
-            summary_text=_deterministic_summary(existing.stable_key, existing.value_json),
+            summary_text=_merge_summary(existing, edited=edited),
         )
 
     def resolve_conflict(
@@ -181,20 +186,20 @@ class CanonicalAggregator:
             current = self._store.get_by_stable_key(stable_key)
             if current is None:
                 return None
+            edited = bool(self._store.edited_atom_keys([stable_key]))
             if action == "activate":
                 return self._store.resolve_conflict(
                     stable_key=stable_key,
                     resolution=AtomStatus.ACTIVE,
                     value_json=current.value_json,
-                    summary_text=summary_text
-                    or _deterministic_summary(current.stable_key, current.value_json),
+                    summary_text=summary_text or _merge_summary(current, edited=edited),
                 )
             if action == "deprecate":
                 return self._store.resolve_conflict(
                     stable_key=stable_key,
                     resolution=AtomStatus.DEPRECATED,
                     value_json=current.value_json,
-                    summary_text=summary_text or current.summary_text,
+                    summary_text=summary_text or atom_display_summary(current, edited=edited),
                 )
             if action == "set_value":
                 if value_json is None:
@@ -204,7 +209,7 @@ class CanonicalAggregator:
                     resolution=AtomStatus.ACTIVE,
                     value_json=value_json,
                     summary_text=summary_text
-                    or _deterministic_summary(current.stable_key, value_json),
+                    or _deterministic_summary("" if edited else current.stable_key, value_json),
                 )
             raise ValueError(f"Неизвестный action: {action}")
 
@@ -221,7 +226,25 @@ def _deterministic_summary(stable_key: str, value_json: object) -> str:
     compact_value = json.dumps(value_json, ensure_ascii=False, sort_keys=True)
     if len(compact_value) > 200:
         compact_value = compact_value[:200]
-    return f"{stable_key}={compact_value}"
+    return f"{stable_key}={compact_value}" if stable_key else compact_value
+
+
+def atom_display_summary(atom: CanonicalAtom, *, edited: bool) -> str:
+    """Preserve reviewed text; repair the exact old generated-key format.
+
+    An atom's identity may include its prior value. Never treat that identity
+    as a factual summary after an explicit edit. Do not remove occurrences
+    inside the actual accepted value or arbitrary user-authored summary.
+    """
+    if edited and atom.summary_text == _deterministic_summary(atom.stable_key, atom.value_json):
+        return _deterministic_summary("", atom.value_json)
+    return atom.summary_text
+
+
+def _merge_summary(atom: CanonicalAtom, *, edited: bool) -> str:
+    if edited:
+        return atom_display_summary(atom, edited=True)
+    return _deterministic_summary(atom.stable_key, atom.value_json)
 
 
 def touch_last_seen_iso() -> str:
