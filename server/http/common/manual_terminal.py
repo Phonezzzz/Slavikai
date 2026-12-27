@@ -13,6 +13,7 @@ from typing import Any
 
 from aiohttp import web
 
+from core.desktop_policy import DesktopApprovalRule
 from core.desktop_runtime import DesktopExecutionControl, DesktopRunCoordinator
 from server.http.common.chat_cancellation import ChatGenerationAlreadyActive
 from server.ui_hub import SessionReplacedError
@@ -27,6 +28,7 @@ async def run_manual_desktop_terminal(
     principal_id: str,
     incarnation: str,
     args: dict[str, JSONValue],
+    desktop_rules: list[DesktopApprovalRule],
 ) -> ToolResult:
     coordinator = request.app["desktop_run_coordinator"]
     control = getattr(agent, "desktop_execution_control", None)
@@ -45,7 +47,9 @@ async def run_manual_desktop_terminal(
                 session_id,
                 principal_id,
                 incarnation,
-                lambda: registry.start_now(session_id=session_id, stream_id=uuid.uuid4().hex),
+                lambda: registry.start_now(
+                    session_id=session_id, stream_id=uuid.uuid4().hex, manual_desktop=True
+                ),
             )
         except (SessionReplacedError, KeyError, ChatGenerationAlreadyActive):
             return ToolResult.failure("Session changed or already has an active operation.")
@@ -55,22 +59,53 @@ async def run_manual_desktop_terminal(
             )
         except (SessionReplacedError, KeyError):
             return ToolResult.failure("Session changed before terminal dispatch.")
-        control.bind(generation.token)
-        worker = asyncio.create_task(
-            asyncio.to_thread(
-                agent.call_tool, "desktop_shell", args=args, raw_input="ui:desktop_shell"
-            )
-        )
+
+        # Publication above awaits. Recheck and commit dispatch under the
+        # incarnation lock: a replacement during publication cannot start
+        # the worker. The caller still owns its scoped Agent lock, excluding
+        # same-incarnation mode, root and session-security changes.
+        def admit_worker() -> asyncio.Task[ToolResult]:
+            control.bind(generation.token)
+
+            def call() -> ToolResult:
+                if generation.token.is_set():
+                    return ToolResult.failure("Desktop command cancelled before execution.")
+                # Refresh persistent Desktop policy in the worker itself,
+                # immediately before Gateway dispatch, so a revocation while
+                # the worker was queued is not bypassed by a stale snapshot.
+                # Session/once rules belong only to the scoped locked call.
+                agent.set_desktop_policy_context(desktop_rules, principal_id)
+                if generation.token.is_set():
+                    return ToolResult.failure("Desktop command cancelled before execution.")
+                result: ToolResult = agent.call_tool(
+                    "desktop_shell", args=args, raw_input="ui:desktop_shell"
+                )
+                return result
+
+            return asyncio.create_task(asyncio.to_thread(call))
+
         try:
-            # Do not release the physical host lease on client disconnect
-            # while the thread might still be running a process.
+            worker = await hub.run_if_incarnation_current(
+                session_id, principal_id, incarnation, admit_worker
+            )
+        except (SessionReplacedError, KeyError):
+            return ToolResult.failure("Session changed before terminal dispatch.")
+        try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
             generation.token.set()
-            try:
-                await asyncio.shield(worker)
-            except Exception:
-                pass  # The cancelled HTTP request cannot deliver a ToolResult.
+            # Even repeated cancellation/disconnect must not release the
+            # physical host lease before the blocking worker has settled.
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    generation.token.set()
+                except Exception:
+                    break
+            if not worker.cancelled():
+                # Consume the worker exception if it settled with one.
+                worker.exception()
             raise
     finally:
         control.clear()

@@ -1335,7 +1335,7 @@ async def _complete_ui_decision(
                             }
                     # Once grants never enter persistent/session storage. The
                     # runtime receives them for exactly this call then clears.
-                    set_policy([*desktop_rules, manual_rule], principal_id)
+                    desktop_rules = [*desktop_rules, manual_rule]
                     await _recheck()
                 try:
                     normalized_args = {
@@ -1349,6 +1349,7 @@ async def _complete_ui_decision(
                             principal_id=principal_id,
                             incarnation=incarnation,
                             args=normalized_args,
+                            desktop_rules=desktop_rules,
                         )
                     else:
                         result = agent.call_tool(

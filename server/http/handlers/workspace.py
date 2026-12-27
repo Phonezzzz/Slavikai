@@ -975,7 +975,6 @@ async def _call_workspace_tool(
                         raise RuntimeError("Desktop policy context unavailable")
                     scope = _agent_scope(request, session_id)
                     rules = await request.app["session_store"].get_desktop_rules(scope)
-                    set_policy(rules, principal_id)
             except Exception:  # noqa: BLE001
                 log_event(
                     api.logger,
@@ -1008,6 +1007,7 @@ async def _call_workspace_tool(
                         principal_id=principal_id,
                         incarnation=incarnation,
                         args=args or {},
+                        desktop_rules=rules,
                     )
                 else:
                     result = agent.call_tool(

@@ -231,3 +231,209 @@ def test_terminal_refuses_before_dispatch_when_runtime_context_cannot_load(tmp_p
             await client.close()
 
     asyncio.run(run())
+
+
+def test_replacement_during_generation_publication_refuses_queued_terminal(
+    tmp_path: Path, monkeypatch
+):
+    from server.ui_hub import UIHub
+    from server.ui_session_storage import PersistedSession
+
+    original = UIHub.publish_generation_snapshot
+    replaced = False
+
+    async def publish_and_replace(
+        self, session_id, *, principal_id=None, expected_incarnation=None
+    ):
+        nonlocal replaced
+        await original(
+            self, session_id, principal_id=principal_id, expected_incarnation=expected_incarnation
+        )
+        if replaced:
+            return
+        replaced = True
+        await self.import_sessions(
+            [
+                PersistedSession(
+                    session_id=session_id,
+                    principal_id=principal_id,
+                    created_at="2026-12-27T00:00:00",
+                    updated_at="2026-12-27T00:00:00",
+                    status="idle",
+                    decision=None,
+                    messages=[],
+                )
+            ],
+            principal_id=principal_id,
+            mode="merge",
+        )
+
+    monkeypatch.setattr(UIHub, "publish_generation_snapshot", publish_and_replace)
+    root = tmp_path / "workspace"
+    root.mkdir()
+
+    async def run():
+        agent = TerminalAgent(root)
+        client = await _create_client(agent)
+        try:
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            hub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session, str(root))
+            await hub.set_session_workflow(session, mode="desktop")
+            response = await client.post(
+                "/ui/api/workspace/terminal/run",
+                headers={"X-Slavik-Session": session},
+                json={"command": "pwd"},
+            )
+            assert response.status != 200
+            assert replaced
+            assert not agent.calls
+            assert await client.server.app["chat_cancellation_registry"].snapshot(session) is None
+            coordinator = client.server.app["desktop_run_coordinator"]
+            assert coordinator.try_acquire()
+            coordinator.release()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_manual_terminal_repeated_cancellation_keeps_lease_until_worker_settles(tmp_path: Path):
+    import threading
+    from types import SimpleNamespace
+
+    import pytest
+
+    from core.desktop_runtime import DesktopRunCoordinator
+    from server.http.common.chat_cancellation import ChatCancellationRegistry
+    from server.http.common.manual_terminal import run_manual_desktop_terminal
+    from server.ui_hub import UIHub
+    from server.ui_session_storage import PersistedSession
+    from shared.models import ToolResult
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowAgent(TerminalAgent):
+        def call_tool(self, name, args=None, raw_input=None, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return ToolResult.success({"output": "done"})
+
+    async def run():
+        lock = asyncio.Lock()
+        registry = ChatCancellationRegistry(lock=lock)
+        hub = UIHub(lock=lock, active_generation_provider=registry.snapshot_now)
+        await hub.import_sessions(
+            [
+                PersistedSession(
+                    session_id="manual",
+                    principal_id="owner",
+                    created_at="2026-12-27T00:00:00",
+                    updated_at="2026-12-27T00:00:00",
+                    status="idle",
+                    decision=None,
+                    messages=[],
+                )
+            ],
+            principal_id="owner",
+            mode="merge",
+        )
+        incarnation = await hub.capture_owned_session_incarnation("manual", "owner")
+        coordinator = DesktopRunCoordinator()
+        request = SimpleNamespace(
+            app={
+                "desktop_run_coordinator": coordinator,
+                "chat_cancellation_registry": registry,
+                "ui_hub": hub,
+            }
+        )
+        task = asyncio.create_task(
+            run_manual_desktop_terminal(
+                request,
+                SlowAgent(tmp_path),
+                session_id="manual",
+                principal_id="owner",
+                incarnation=incarnation,
+                args={"argv": ["pwd"]},
+                desktop_rules=[],
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            assert not coordinator.try_acquire()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert coordinator.try_acquire()
+        coordinator.release()
+
+    asyncio.run(run())
+
+
+def test_terminal_refreshes_persistent_desktop_policy_at_dispatch(tmp_path: Path, monkeypatch):
+    from core.desktop_policy import DesktopApprovalRule, DesktopApprovalScope, DesktopPolicyStore
+    from server.ui_hub import UIHub
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    store = DesktopPolicyStore(tmp_path / "private" / "desktop_policy.json")
+    original = UIHub.publish_generation_snapshot
+
+    class PersistentPolicyAgent(TerminalAgent):
+        def set_desktop_policy_context(self, rules, principal_id):
+            self.desktop_policy = DesktopPolicyRuntime(
+                [
+                    *store.list_rules(subject_principal_id=principal_id),
+                    *rules,
+                ]
+            )
+
+    async def publish_and_revoke(self, session_id, *, principal_id=None, expected_incarnation=None):
+        await original(
+            self, session_id, principal_id=principal_id, expected_incarnation=expected_incarnation
+        )
+        store.add_rule(
+            DesktopApprovalRule.create(
+                effect="deny",
+                source="persistent",
+                scope=DesktopApprovalScope(
+                    tool="desktop_shell",
+                    action="execute",
+                    target_pattern=str(root),
+                    # Persistent policy cannot grant command-level execution;
+                    # a deny covering this Desktop action is allowed.
+                ),
+                description="Owner revocation during generation publication",
+                subject_principal_id=principal_id,
+            )
+        )
+
+    monkeypatch.setattr(UIHub, "publish_generation_snapshot", publish_and_revoke)
+
+    async def run():
+        agent = PersistentPolicyAgent(root)
+        client = await _create_client(agent, desktop_policy_store=store)
+        try:
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            hub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session, str(root))
+            await hub.set_session_workflow(session, mode="desktop")
+            response = await client.post(
+                "/ui/api/workspace/terminal/run",
+                headers={"X-Slavik-Session": session},
+                json={"command": "pwd"},
+            )
+            body = await response.json()
+            assert response.status == 400
+            assert "POLICY_DENY" in body["error"]["message"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())

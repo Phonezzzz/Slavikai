@@ -1716,6 +1716,11 @@ def create_app(
         # recreated or imported under the same id never inherits the
         # previous incarnation's approvals (import sanitization
         # would be bypassed), model override, terminal or agent.
+        # A queued or in-flight generation belongs to the old incarnation.
+        # This callback holds the shared hub/registry lock, so the successor
+        # cannot inherit an uncancelled worker. In particular a queued manual
+        # Desktop command checks this token before dispatch.
+        chat_cancellation_registry.cancel_manual_desktop_now(session_id)
         scope = AgentScope(principal_id=principal_id, session_id=session_id)
         provider.schedule_release(scope)
         # Паузы canonical plan loop хранятся отдельно от Agent: без
