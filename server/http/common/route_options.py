@@ -9,6 +9,7 @@ quota is never fabricated.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import cast
 
 from config.model_store import load_fallback_route_configs
@@ -96,6 +97,28 @@ def apply_route_options(
 ) -> ModelConfig:
     parsed = options if isinstance(options, SessionRouteOptions) else options_from_dict(options)
     return apply_session_options(config, parsed)
+
+
+def config_for_route_identity(
+    *,
+    provider: str,
+    model: str,
+    configured: ModelConfig | None,
+    build_config: Callable[[str, str], ModelConfig],
+    options: SessionRouteOptions | dict[str, JSONValue] | None = None,
+) -> ModelConfig:
+    """Retain operator limits and provider-specific config only on exact identity.
+
+    The configured default is the authoritative route (including egress and
+    budget), not just a model-id label. Never carry it to another provider/model.
+    Key delegation is still checked at each dispatch against this resolved config.
+    """
+    base = (
+        configured
+        if configured is not None and (configured.provider, configured.model) == (provider, model)
+        else build_config(provider, model)
+    )
+    return apply_route_options(base, options)
 
 
 def fallback_payload() -> dict[str, JSONValue]:

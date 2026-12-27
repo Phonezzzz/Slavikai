@@ -40,7 +40,7 @@ from server.http.common.auth import (
 )
 from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.responses import error_response as _error_response
-from server.http.common.route_options import apply_route_options
+from server.http.common.route_options import config_for_route_identity
 from server.http.common.ui_runtime import _set_current_plan_step_status
 from server.http.common.ui_settings import (
     CUSTOM_PROVIDER_PREFIX,
@@ -422,9 +422,12 @@ async def _sync_session_runtime_override(
         if await hub.get_session_model(session_id) != selected_model:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
         options_state = await hub.get_session_model_and_options(session_id)
-        main_config = apply_route_options(
-            _build_model_config(provider, model_id),
-            options_state[1] if options_state is not None else None,
+        main_config = config_for_route_identity(
+            provider=provider,
+            model=model_id,
+            configured=await store.get_global_main(),
+            build_config=_build_model_config,
+            options=options_state[1] if options_state is not None else None,
         )
         # Commit the override bound to the incarnation that owns
         # the selected model now: a foreign or absent successor

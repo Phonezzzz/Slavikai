@@ -74,6 +74,80 @@ def test_deepseek_flash_options_persist_and_apply_to_runtime(monkeypatch) -> Non
     asyncio.run(run())
 
 
+def test_matching_route_preserves_configured_budget_on_selection_and_send(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_models",
+        lambda provider, **kwargs: (["same", "other"], None),
+    )
+    configured = ModelConfig(
+        provider="local",
+        model="same",
+        base_url="http://127.0.0.1:8080/v1/chat/completions",
+        api_key="fixture-only-key",
+        system_prompt="fixture system",
+        input_budget_chars=16000,
+        context_limit_tokens=32000,
+        context_limit_source="route_configuration",
+        max_tokens=1000,
+        temperature=0.2,
+    )
+
+    class RecordingAgent(DummyAgent):
+        def reconfigure_models(self, main_config, *args, **kwargs):
+            self.main_config = main_config
+
+    async def run() -> None:
+        agent = RecordingAgent()
+        client = await _create_client(agent)
+        try:
+            app = client.server.app
+            await app["runtime_model_state"].set_global_main(configured)
+            session_id = await _session_id(client)
+            headers = {"X-Slavik-Session": session_id}
+            # Explicit same identity select must change only session options.
+            selected = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "local", "model": "same", "options": {"thinking_enabled": True}},
+            )
+            assert selected.status == 200
+            assert "fixture-only-key" not in await selected.text()
+            effective = await app["runtime_model_resolver"].resolve_main(session_id)
+            assert effective.input_budget_chars == 16000
+            assert effective.max_tokens == 1000
+            assert effective.thinking_enabled is True
+            response = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "fixture"}
+            )
+            assert response.status == 200, await response.text()
+            assert agent.main_config == effective
+            # Reconstructed route after override dropped retains exact configured identity.
+            await app["runtime_model_state"].clear_session_override(session_id)
+            assert await app["runtime_model_resolver"].resolve_main(session_id) == effective
+            # A different model on the same provider must not inherit config/key/budget.
+            changed = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "local", "model": "other", "options": None},
+            )
+            assert changed.status == 200
+            actual = await app["runtime_model_resolver"].resolve_main(session_id)
+            assert actual.model == "other"
+            assert actual.api_key is None and actual.base_url is None
+            assert actual.input_budget_chars is None and actual.max_tokens is None
+            assert actual.system_prompt is None
+            # Next send must not rehydrate any of the default's fields.
+            response = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "fixture other"}
+            )
+            assert response.status == 200, await response.text()
+            assert agent.main_config == actual
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_route_options_persist_and_apply_to_runtime(monkeypatch) -> None:
     _catalog(monkeypatch)
 

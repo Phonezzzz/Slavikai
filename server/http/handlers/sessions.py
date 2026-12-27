@@ -39,7 +39,7 @@ from server.http.common.query_params import (
 from server.http.common.responses import download_response, error_response, json_response
 from server.http.common.route_options import (
     InvalidRouteOptionsError,
-    apply_route_options,
+    config_for_route_identity,
     options_from_dict,
     options_to_dict,
     parse_route_options_payload,
@@ -695,8 +695,12 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             code="model_not_found",
             details=details,
         )
-    model_config = apply_route_options(
-        api._build_model_config(provider, model_raw), effective_options
+    model_config = config_for_route_identity(
+        provider=provider,
+        model=model_raw,
+        configured=await runtime_model_state.get_global_main(),
+        build_config=api._build_model_config,
+        options=effective_options,
     )
     if model_lock.locked():
         return error_response(
@@ -847,7 +851,13 @@ async def handle_ui_session_route_options(request: web.Request) -> web.Response:
     config = None
     if selected is not None:
         try:
-            config = api._build_model_config(selected["provider"], selected["model"])
+            store = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
+            config = config_for_route_identity(
+                provider=selected["provider"],
+                model=selected["model"],
+                configured=await store.get_global_main(),
+                build_config=api._build_model_config,
+            )
         except ValueError:
             config = None
     if config is None:
@@ -862,6 +872,9 @@ async def handle_ui_session_route_options(request: web.Request) -> web.Response:
         and is_chatgpt_plan_provider(config.provider)
         and await hub.get_plan_quota_lock(principal_id, config.provider) is not None
     )
+    refusal = await _incarnation_refusal(hub, session_id, principal_id, incarnation)
+    if refusal is not None:
+        return refusal
     payload = route_options_payload(
         session_id=session_id, config=config, options=options, quota_locked=quota_locked
     )

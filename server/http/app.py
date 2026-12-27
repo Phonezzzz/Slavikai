@@ -97,7 +97,7 @@ from server.http.common.request_identity import (
     CloudflareAccessVerifier,
 )
 from server.http.common.responses import error_response
-from server.http.common.route_options import apply_route_options
+from server.http.common.route_options import apply_route_options, config_for_route_identity
 from server.http.common.run_stop import RunStopCaller
 from server.http.common.runtime_contract import AgentProtocol, SessionApprovalStore
 from server.http.common.runtime_model_state import (
@@ -1859,13 +1859,12 @@ def create_app(
             if default is not None and options is not None:
                 return apply_route_options(default, options)
             return None
-        if default is not None and (default.provider, default.model) == (
-            selected["provider"],
-            selected["model"],
-        ):
-            return apply_route_options(default, options)
-        return apply_route_options(
-            api._build_model_config(selected["provider"], selected["model"]), options
+        return config_for_route_identity(
+            provider=selected["provider"],
+            model=selected["model"],
+            configured=default,
+            build_config=api._build_model_config,
+            options=options,
         )
 
     app["runtime_model_resolver"] = RuntimeModelResolver(
