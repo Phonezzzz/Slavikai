@@ -57,6 +57,7 @@ export function ProjectPicker({
   const [browsePath, setBrowsePath] = useState(workspaceRoot || '');
   const [managedRoot, setManagedRoot] = useState<string | null>(null);
   const [readonlyRoot, setReadonlyRoot] = useState<string | null>(null);
+  const [migrationRequired, setMigrationRequired] = useState(false);
   const [fileOperations, setFileOperations] = useState<'managed' | 'legacy_read_only' | 'desktop' | null>(null);
   const [browseResult, setBrowseResult] = useState<BrowseResult | null>(null);
   const [browseError, setBrowseError] = useState<string | null>(null);
@@ -94,6 +95,7 @@ export function ProjectPicker({
   useEffect(() => {
     setManagedRoot(null);
     setReadonlyRoot(null);
+    setMigrationRequired(false);
     setFileOperations(null);
     if (!sessionId) return;
     const controller = new AbortController();
@@ -102,9 +104,10 @@ export function ProjectPicker({
       headers: { [sessionHeader]: session }, signal: controller.signal, cache: 'no-store',
     }).then(async response => {
       if (!response.ok) return;
-      const data = await response.json() as { session_id?: unknown; managed_root_path?: unknown; readonly_root_path?: unknown; file_operations?: unknown };
+      const data = await response.json() as { session_id?: unknown; managed_root_path?: unknown; readonly_root_path?: unknown; workspace_migration_required?: unknown; file_operations?: unknown };
       if (controller.signal.aborted || data.session_id !== session) return;
       if (typeof data.managed_root_path === 'string') setManagedRoot(data.managed_root_path);
+      setMigrationRequired(data.workspace_migration_required === true);
       if (typeof data.readonly_root_path === 'string') setReadonlyRoot(data.readonly_root_path);
       if (data.file_operations === 'managed' || data.file_operations === 'legacy_read_only' || data.file_operations === 'desktop') {
         setFileOperations(data.file_operations);
@@ -199,6 +202,9 @@ export function ProjectPicker({
               : fileOperations === 'managed'
               ? 'Managed files: Agent can read and make permitted file changes. Process execution requires separate qualification.'
               : 'Selected project is available for inspection only. Agent file changes require the managed workspace; no project files are moved when switching.'}
+            {migrationRequired ? (
+              <p role="status" className="mt-2 text-amber-300">Both workspace stores contain files. Isolated process execution is unavailable until the workspace migration is resolved. No files have been moved.</p>
+            ) : null}
             {readonlyRoot && readonlyRoot !== workspaceRoot ? (
               <button type="button" className="mt-2 block rounded-md border border-zinc-700 px-2 py-1 text-zinc-200"
                 disabled={loading} onClick={() => onApplyRoot(readonlyRoot)}>Inspect other saved workspace (read-only)</button>

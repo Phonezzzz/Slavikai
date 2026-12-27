@@ -794,6 +794,11 @@ class ManagedWorkspacePool:
         os.close(fd)
         return owner
 
+    def expected_root(self, principal_id: str) -> Path:
+        if not principal_id or principal_id != principal_id.strip():
+            raise WorkspaceUnavailable("canonical workspace principal is required")
+        return self.root / ("workspace-" + hashlib.sha256(principal_id.encode()).hexdigest())
+
     def readonly_root(self, principal_id: str) -> Path | None:
         if (
             self.readonly_pool_root is None
@@ -834,8 +839,7 @@ class ManagedWorkspacePool:
         if selected is None:
             return self.for_principal(principal_id).root
         selected = selected.resolve()
-        parent = self.root.resolve()
-        expected = parent / ("workspace-" + hashlib.sha256(principal_id.encode()).hexdigest())
+        expected = self.expected_root(principal_id).resolve()
         if selected == expected:
             return self.for_principal(principal_id).root
         readonly = self.readonly_root(principal_id)

@@ -1983,6 +1983,10 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
             "policy": policy,
             "managed_root_path": str(managed_root) if managed_root is not None else None,
             "readonly_root_path": str(readonly_root) if readonly_root is not None else None,
+            "workspace_migration_required": (
+                request.app.get("workspace_execution_startup", {}).get("reason_code")
+                == "workspace_migration_required"
+            ),
             "file_operations": (
                 "desktop"
                 if desktop_mode

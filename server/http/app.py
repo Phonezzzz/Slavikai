@@ -1521,7 +1521,7 @@ def create_app(
         ):
             return selected
         root = Path(selected)
-        managed = workspace_pool.for_principal(principal_id).root
+        managed = workspace_pool.expected_root(principal_id)
         if root != managed:
             return selected
         desktop_root = principal_workspace_root(
