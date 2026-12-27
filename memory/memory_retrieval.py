@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -205,6 +207,10 @@ class RankExplanation:
         }
 
 
+def _lexical_terms(text: str) -> set[str]:
+    return set(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold()))
+
+
 def rank_atoms_explained(
     query: str,
     atoms: list[CanonicalAtom],
@@ -274,7 +280,22 @@ def rank_atoms_explained(
             break
 
     if len(ranked) < top_k:
-        for atom in atoms:
+        # Cold Ask must not initialize/download embeddings. Rank remaining
+        # canonical content by query overlap instead of recency alone.
+        # Ties retain the filtered atom order (confidence/recency/key).
+        query_terms = _lexical_terms(query)
+        fallback = sorted(
+            atoms,
+            key=lambda atom: len(
+                query_terms
+                & _lexical_terms(
+                    f"{atom.stable_key} {atom.summary_text} "
+                    + json.dumps(atom.value_json, ensure_ascii=False, sort_keys=True)
+                )
+            ),
+            reverse=True,
+        )
+        for atom in fallback:
             if atom.stable_key in seen:
                 continue
             ranked.append(atom)

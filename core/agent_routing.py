@@ -180,6 +180,7 @@ class AgentRoutingMixin:
             source_kind: str,
             source_id: str | None = None,
             lang_hint: str | None = None,
+            deterministic_only: bool = False,
         ) -> dict[str, JSONValue]: ...
         def _log_chat_interaction(
             self,

@@ -254,6 +254,7 @@ class AgentToolsMixin:
             source_kind: str,
             source_id: str | None = None,
             lang_hint: str | None = None,
+            deterministic_only: bool = False,
         ) -> dict[str, JSONValue]: ...
 
     main_config: ModelConfig | None

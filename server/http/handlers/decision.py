@@ -1459,6 +1459,7 @@ async def _complete_ui_decision(
                     edited_text_raw.strip(),
                     source_kind="chat.explicit_remember",
                     source_id=session_id,
+                    deterministic_only=True,
                 )
             try:
                 result = agent.apply_confirmed_memory_save(

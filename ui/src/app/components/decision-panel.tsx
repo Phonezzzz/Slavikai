@@ -70,9 +70,10 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
           if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return [];
           const summary = 'summary_text' in claim ? claim.summary_text : null;
           const stableKey = 'stable_key' in claim ? claim.stable_key : null;
-          if (typeof summary === 'string' && summary.trim()) return [summary.trim()];
-          if (typeof stableKey === 'string' && stableKey.trim()) return [stableKey.trim()];
-          return [];
+          const label = typeof summary === 'string' && summary.trim()
+            ? summary.trim() : typeof stableKey === 'string' ? stableKey.trim() : '';
+          const value = 'value_json' in claim ? JSON.stringify(claim.value_json) : null;
+          return label ? [{ label, value }] : [];
         })
         : []
     ),
@@ -187,8 +188,11 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
             </p>
             {memoryClaimLabels.length > 0 ? (
               <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-zinc-400">
-                {memoryClaimLabels.map((label, index) => (
-                  <li key={`${index}-${label}`}>{label}</li>
+                {memoryClaimLabels.map(({ label, value }, index) => (
+                  <li key={`${index}-${label}`}>
+                    {label}
+                    {value !== null ? <pre className="whitespace-pre-wrap break-all">{value}</pre> : null}
+                  </li>
                 ))}
               </ul>
             ) : null}

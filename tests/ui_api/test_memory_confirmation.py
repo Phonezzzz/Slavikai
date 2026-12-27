@@ -42,8 +42,9 @@ class _MemoryConfirmationAgent(DummyAgent):
         source_kind: str,
         source_id: str | None = None,
         lang_hint: str | None = None,
+        deterministic_only: bool = False,
     ) -> dict[str, JSONValue]:
-        del source_kind, source_id, lang_hint
+        del source_kind, source_id, lang_hint, deterministic_only
         return self._preview(text)
 
     def apply_confirmed_memory_save(

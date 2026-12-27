@@ -59,6 +59,7 @@ describe('DecisionPanel memory save contract', () => {
 
     expect(view.container.textContent).toContain('я предпочитаю короткие ответы');
     expect(view.container.textContent).toContain('Предпочтение: короткие ответы');
+    expect(view.container.textContent).toContain(JSON.stringify({ value: 'короткие ответы' }));
 
     fireEvent.click(view.getByRole('button', { name: 'Изменить и сохранить' }));
     const editor = view.getByRole('textbox') as HTMLTextAreaElement;

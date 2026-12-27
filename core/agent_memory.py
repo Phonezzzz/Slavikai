@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 from core.batch_review import BatchReviewer
 from core.response_preferences import ResponsePreferences, compose_response_preferences
 from llm.context_checkpoint import MemoryProvenanceRef
+from memory.claim_extractor import ClaimExtractor
 from memory.memory_retrieval import build_memory_capsule as build_memory_capsule_payload
 from shared.batch_review_models import (
     BatchReviewRun,
@@ -48,7 +49,6 @@ if TYPE_CHECKING:
     from memory.atom_embedding_index import AtomEmbeddingIndex
     from memory.canonical_aggregator import CanonicalAggregator
     from memory.canonical_atom_store import CanonicalAtomStore
-    from memory.claim_extractor import ClaimExtractor
     from memory.memory_companion_store import MemoryCompanionStore
     from memory.memory_manager import MemoryManager
     from memory.memory_retrieval import RetrievalConfig
@@ -293,6 +293,7 @@ class AgentMemoryMixin:
         source_kind: str,
         source_id: str | None = None,
         lang_hint: str | None = None,
+        deterministic_only: bool = False,
     ) -> dict[str, JSONValue]:
         cleaned = text.strip()
         if not cleaned:
@@ -306,6 +307,7 @@ class AgentMemoryMixin:
             source_kind=source_kind,
             source_id=resolved_source_id,
             lang_hint=lang_hint,
+            deterministic_only=deterministic_only,
         )
         memory_text = _EXPLICIT_MEMORY_PREFIX.sub("", capture_text, count=1).strip()
         return {
@@ -469,6 +471,7 @@ class AgentMemoryMixin:
         source_kind: str,
         source_id: str,
         lang_hint: str | None,
+        deterministic_only: bool = False,
     ) -> list[Claim]:
         payload = ClaimExtractionInput(
             text=text,
@@ -477,9 +480,10 @@ class AgentMemoryMixin:
             lang_hint=lang_hint,
             created_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
         )
+        extractor = ClaimExtractor() if deterministic_only else self._claim_extractor
         return [
             claim
-            for claim in self._claim_extractor.extract(payload)
+            for claim in extractor.extract(payload)
             if self._claim_passes_preview_rating(claim)
         ]
 

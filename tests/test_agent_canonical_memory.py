@@ -460,3 +460,107 @@ def test_prefs_slot_packs_whole_entries_not_truncated_values(tmp_path, monkeypat
     # partial rule the model could misread.
     assert "deploy_rule" not in agent.last_context_text
     assert "never deploy" not in agent.last_context_text
+
+
+def test_confirmed_memory_recalled_on_cold_agent_without_chat_history(tmp_path, monkeypatch):
+    from memory.management import MemoryManagement
+
+    def build(root):
+        root.mkdir(exist_ok=True)
+        return Agent(
+            brain=StaticBrain(),
+            memory_db_path=str(root / "memory.db"),
+            vectors_db_path=str(root / "vectors.db"),
+            memory_companion_db_path=str(root / "mc.db"),
+            memory_inbox_db_path=str(root / "inbox.db"),
+            canonical_atoms_db_path=str(root / "canonical.db"),
+        )
+
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model",
+        lambda _self, _name: DummyModel(),
+    )
+    owner_path = tmp_path / "owner"
+    first = build(owner_path)
+    _confirmed_save(
+        first,
+        "remember my project codename is quasar42",
+        source_kind="chat.explicit_remember",
+        source_id="old-dialog",
+    )
+    for i in range(10):
+        _confirmed_save(
+            first,
+            f"remember unrelated preference item{i}",
+            source_kind="chat.explicit_remember",
+            source_id="old-dialog",
+        )
+    # An unconfirmed proposal must never enter curated recall.
+    first.build_memory_save_preview(
+        "remember rejected codename phantom99",
+        source_kind="chat.explicit_remember",
+        source_id="old-dialog",
+    )
+    assert first._atom_embedding_index.verify_from_store().verified
+    first.close()
+
+    def must_not_initialize(*args, **kwargs):
+        raise AssertionError("cold Ask must not initialize embeddings")
+
+    monkeypatch.setattr("memory.vector_index.VectorIndex.load_local_model", must_not_initialize)
+    reopened = build(owner_path)
+    reopened.runtime_mode = "ask"
+    messages = [LLMMessage(role="user", content="what is my project codename?")]
+    context = reopened._build_context_messages(messages, messages[0].content)
+    assert "quasar42" in context[0].content
+    assert "phantom99" not in context[0].content
+    assert len(context) == 2
+
+    other = build(tmp_path / "other")
+    other.runtime_mode = "ask"
+    other_context = other._build_context_messages(messages, messages[0].content)
+    assert "quasar42" not in other_context[0].content
+    other.close()
+
+    saved = next(
+        atom for atom in reopened._canonical_store.list_atoms() if "quasar42" in atom.stable_key
+    )
+    manager = MemoryManagement(
+        canonical_path=owner_path / "canonical.db",
+        vectors_path=owner_path / "vectors.db",
+        principal_id="local",
+    )
+    try:
+        preview = manager.preview(saved.atom_id, saved.revision)
+        removed = manager.confirm(str(preview["operation_id"]))
+        assert removed.ok
+    finally:
+        manager.close()
+    reopened.close()
+    after_delete = build(owner_path)
+    after_delete.runtime_mode = "ask"
+    context = after_delete._build_context_messages(messages, messages[0].content)
+    assert "quasar42" not in context[0].content
+    assert "phantom99" not in context[0].content
+    assert all("quasar42" not in row.path for row in after_delete.vectors.list_namespace("atoms"))
+    after_delete.close()
+
+
+def test_edited_memory_confirmation_never_runs_model_enrichment(tmp_path, monkeypatch):
+    agent = _build_agent(tmp_path, monkeypatch)
+
+    def unexpected_extract(*args, **kwargs):
+        raise AssertionError("edited confirmation must not consult the model")
+
+    monkeypatch.setattr(agent._claim_extractor, "extract", unexpected_extract)
+    preview = agent.build_memory_save_preview(
+        "my exact codename is quasar42",
+        source_kind="chat.explicit_remember",
+        source_id="edited",
+        deterministic_only=True,
+    )
+    result = agent.apply_confirmed_memory_save(preview, source_kind="chat.explicit_remember")
+    assert result.ok
+    atom = agent._canonical_store.get_by_stable_key("fact:my_exact_codename_is_quasar42")
+    assert atom is not None
+    assert atom.value_json == {"text": "my exact codename is quasar42"}

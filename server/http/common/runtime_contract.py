@@ -188,6 +188,7 @@ class AgentProtocol(Protocol):
         source_kind: str,
         source_id: str | None = None,
         lang_hint: str | None = None,
+        deterministic_only: bool = False,
     ) -> dict[str, JSONValue]: ...
 
     def prepare_session_summary(

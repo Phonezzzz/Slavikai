@@ -483,8 +483,10 @@ class _MemorySaveAgent(_RecordingAgent):
         text = messages[-1].content if messages else ""
         return AgentResponse(build_memory_save_packet(self._preview(text)).to_json())
 
-    def build_memory_save_preview(self, text, *, source_kind, source_id=None, lang_hint=None):
-        del source_kind, source_id, lang_hint
+    def build_memory_save_preview(
+        self, text, *, source_kind, source_id=None, lang_hint=None, deterministic_only=False
+    ):
+        del source_kind, source_id, lang_hint, deterministic_only
         return self._preview(text)
 
     def apply_confirmed_memory_save(self, proposed_action, *, source_kind, source_id=None):
