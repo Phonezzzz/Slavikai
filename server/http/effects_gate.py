@@ -137,6 +137,7 @@ _EFFECT_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/provider-instances"),
         ("POST", "/ui/api/embeddings/download"),
         ("POST", "/ui/api/memory/delete/preview"),
+        ("POST", "/ui/api/memory/edit/confirm"),
         ("POST", "/ui/api/memory/delete/confirm"),
         ("POST", "/ui/api/memory/pin"),
         ("POST", "/ui/api/memory/unpin"),

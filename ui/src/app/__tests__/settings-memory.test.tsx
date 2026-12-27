@@ -176,3 +176,27 @@ it.each([409, 410, 503])('keeps honest failure feedback after confirm HTTP %s wi
   expect(mock.mock.calls.filter(([url]) => url.endsWith('/confirm'))).toHaveLength(1);
   expect(screen.getByText(/one full value/)).toBeTruthy();
 });
+
+it('edits the displayed revision only after explicit confirmation', async () => {
+  let current = item();
+  const mock = setup(async (url, init) => {
+    if (url === '/ui/api/memory/edit/confirm') {
+      const body = JSON.parse(init?.body as string);
+      current = { ...current, revision: 'r2', summary_text: body.summary_text, value_json: body.value_json };
+      return json({ status: 'edited', item: current, subject: 'memory-member', preferences_subject: 'member' });
+    }
+    return json(page([current]));
+  });
+  render(<Settings isOpen onClose={() => undefined} />);
+  const region = await open();
+  fireEvent.click(await within(region).findByRole('button', { name: 'Edit Memory item' }));
+  fireEvent.change(within(region).getByLabelText('Summary'), { target: { value: 'edited summary' } });
+  fireEvent.change(within(region).getByLabelText('Value (JSON)'), { target: { value: '{"text":"edited value"}' } });
+  expect(mock.mock.calls.filter(([url]) => url.endsWith('/edit/confirm'))).toHaveLength(0);
+  fireEvent.click(within(region).getByRole('button', { name: 'Confirm edit' }));
+  await within(region).findByText('Memory updated. Derived embeddings require reindexing.');
+  expect(JSON.parse(mock.mock.calls.find(([url]) => url.endsWith('/edit/confirm'))?.[1]?.body as string)).toEqual({
+    atom_id: 'one', revision: 'r1', summary_text: 'edited summary', value_json: { text: 'edited value' }, confirm: true,
+  });
+  await within(region).findByText('edited summary');
+});

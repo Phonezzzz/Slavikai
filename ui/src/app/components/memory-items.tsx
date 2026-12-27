@@ -34,6 +34,7 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
   const [error, setError] = useState<string | string[] | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [edit, setEdit] = useState<{ item: Item; summary: string; value: string } | null>(null);
   const identity = useRef<string | null>(null);
   const current = useRef(true);
   const generation = useRef(0);
@@ -43,7 +44,7 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
   const check = (data: Record<string, unknown>, first = false) => {
     if (data.preferences_subject !== subject || typeof data.subject !== 'string' || !data.subject
       || (!first && data.subject !== identity.current)) {
-      setItems([]); setCursor(null); setPreview(null); identity.current = null;
+      setItems([]); setCursor(null); setPreview(null); setEdit(null); identity.current = null;
       throw new Error('Account changed. Refresh Settings before viewing Memory.');
     }
   };
@@ -52,7 +53,7 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
     const epoch = generation.current;
     const valid = () => current.current && epoch === generation.current;
     lock.current = true;
-    setLoading(true); setError(null); setPreview(null);
+    setLoading(true); setError(null); setPreview(null); setEdit(null);
     const controller = new AbortController();
     request.current = controller;
     try {
@@ -133,6 +134,49 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
     }
     if (deleted && valid()) await load();
   };
+  const confirmEdit = async () => {
+    if (lock.current || !edit) return;
+    let value: unknown;
+    try {
+      value = JSON.parse(edit.value);
+      if (!edit.summary.trim() || edit.summary.length > 500) throw new Error();
+    } catch {
+      setError('Enter valid JSON and a summary of 1–500 characters.');
+      return;
+    }
+    const epoch = generation.current;
+    const valid = () => current.current && epoch === generation.current;
+    lock.current = true; setBusy(true); setError(null);
+    const writes = pendingWrites.get(subject) ?? new Set<Promise<unknown>>();
+    pendingWrites.set(subject, writes);
+    const operation = fetch('/ui/api/memory/edit/confirm', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ atom_id: edit.item.atom_id, revision: edit.item.revision,
+        summary_text: edit.summary, value_json: value, confirm: true }),
+    }).then(payload);
+    writes.add(operation);
+    let saved = false;
+    try {
+      const data = await operation;
+      if (!valid()) return;
+      check(data);
+      if (data.status !== 'edited' || !isItem(data.item) || data.item.atom_id !== edit.item.atom_id
+        || data.item.revision === edit.item.revision) throw new Error('Memory edit result is unavailable.');
+      setEdit(null);
+      setNotice('Memory updated. Derived embeddings require reindexing.');
+      saved = true;
+    } catch (reason) {
+      if (valid()) {
+        setEdit(null);
+        setError(reason instanceof Error ? reason.message : 'Memory edit result is unavailable.');
+      }
+    } finally {
+      writes.delete(operation);
+      if (!writes.size) pendingWrites.delete(subject);
+      if (valid()) { lock.current = false; setBusy(false); }
+    }
+    if (saved && valid()) await load();
+  };
   return (
     <section aria-label={t("Your Memory")} className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
       <div className="flex items-center justify-between gap-3">
@@ -155,7 +199,24 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
           <p className="whitespace-pre-wrap break-words text-sm text-zinc-200">{item.summary_text || item.stable_key}</p>
           <p className="mt-1 text-xs text-zinc-500">{item.claim_type} · {item.status}{item.pinned ? t(' · Pinned') : ''}</p>
           <pre className="my-2 whitespace-pre-wrap break-all text-xs text-zinc-400">{JSON.stringify(item.value_json, null, 2)}</pre>
-          <button type="button" className={button} disabled={loading || busy || !!preview} onClick={() => void review(item)}>{t("Review deletion")}</button>
+          <button type="button" className={button} disabled={loading || busy || !!preview || !!edit} onClick={() => void review(item)}>{t("Review deletion")}</button>
+          <button type="button" className={`${button} ml-2`} disabled={loading || busy || !!preview || !!edit || item.status === 'deprecated'}
+            onClick={() => { setError(null); setNotice(null); setEdit({ item, summary: item.summary_text, value: JSON.stringify(item.value_json, null, 2) }); }}>{t("Edit Memory item")}</button>
+          {edit?.item.atom_id === item.atom_id ? <div role="group" aria-label={t("Edit Memory item")} className="mt-4 space-y-2 rounded-lg border border-zinc-700 p-3">
+            <label className="block text-xs text-zinc-400">{t("Summary")}
+              <input className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm text-zinc-200" value={edit.summary} maxLength={500}
+                disabled={busy} onChange={(event) => setEdit({ ...edit, summary: event.target.value })} />
+            </label>
+            <label className="block text-xs text-zinc-400">{t("Value (JSON)")}
+              <textarea className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm text-zinc-200" rows={4} value={edit.value}
+                disabled={busy} onChange={(event) => setEdit({ ...edit, value: event.target.value })} />
+            </label>
+            <p className="text-xs text-zinc-400">{t("Confirming replaces the exact saved revision. Existing chat history is unchanged.")}</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={button} disabled={busy} onClick={() => void confirmEdit()}>{t("Confirm edit")}</button>
+              <button type="button" className={button} disabled={busy} onClick={() => setEdit(null)}>{t("Cancel")}</button>
+            </div>
+          </div> : null}
           {preview?.item.atom_id === item.atom_id ? <div role="group" aria-label={t("Deletion preview")} className="mt-4 rounded-lg border border-red-900/60 p-3">
             <h4 className="text-sm text-zinc-100">{t("Delete this Memory item?")}</h4>
             <p className="mt-2 whitespace-pre-wrap break-words text-sm text-zinc-200">{preview.item.summary_text || preview.item.stable_key}</p>
@@ -168,7 +229,7 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
           </div> : null}
         </article>)}
       </div>
-      {cursor ? <button type="button" className={`${button} mt-3`} disabled={loading || busy || !!preview} onClick={() => void load(cursor)}>{t("Load more Memory")}</button> : null}
+      {cursor ? <button type="button" className={`${button} mt-3`} disabled={loading || busy || !!preview || !!edit} onClick={() => void load(cursor)}>{t("Load more Memory")}</button> : null}
     </section>
   );
 }

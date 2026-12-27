@@ -87,6 +87,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post(
         "/ui/api/memory/delete/confirm", memory_management.handle_memory_delete_confirm
     )
+    app.router.add_post("/ui/api/memory/edit/confirm", memory_management.handle_memory_edit_confirm)
     app.router.add_get("/ui/api/memory/conflicts", memory.handle_ui_memory_conflicts)
     app.router.add_get("/ui/api/memory/pinned", memory.handle_ui_memory_pinned)
     app.router.add_post("/ui/api/memory/pin", memory.handle_ui_memory_pin)

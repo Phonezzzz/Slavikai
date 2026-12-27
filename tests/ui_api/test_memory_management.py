@@ -485,3 +485,47 @@ def test_action_log_records_rejected_and_successful_delete_outcomes(monkeypatch,
     ]
     assert all(set(e["args"]) == {"operation_id"} for e in entries)
     assert "member_PRIVATE" not in path.read_text()
+
+
+def test_confirmed_edit_exact_revision_no_model_and_principal_isolation(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    owner, member = _seed(tmp_path, "owner"), _seed(tmp_path, "member")
+
+    async def run():
+        client = await _start()
+        try:
+            route = "/ui/api/memory/edit/confirm"
+            headers = {"Cf-Access-Jwt-Assertion": "member"}
+            payload = {
+                "atom_id": member.atom_id,
+                "revision": member.revision,
+                "summary_text": "new summary",
+                "value_json": {"text": "edited exact value"},
+                "confirm": True,
+            }
+            denied = await client.post(route, headers=headers, json={**payload, "confirm": False})
+            assert denied.status == 400
+            foreign = await client.post(
+                route,
+                headers=headers,
+                json={**payload, "atom_id": owner.atom_id, "revision": owner.revision},
+            )
+            assert foreign.status == 404
+            confirmed = await client.post(route, headers=headers, json=payload)
+            assert confirmed.status == 200, await confirmed.text()
+            data = await confirmed.json()
+            assert data["item"]["value_json"] == payload["value_json"]
+            assert data["item"]["revision"] != member.revision
+            assert data["index_status"] == "pending"
+            replay = await client.post(route, headers=headers, json=payload)
+            assert replay.status == 409
+        finally:
+            await client.close()
+        reopened = await _start()
+        try:
+            items = await reopened.get("/ui/api/memory/items", headers=headers)
+            assert (await items.json())["items"][0]["value_json"] == payload["value_json"]
+        finally:
+            await reopened.close()
+
+    asyncio.run(run())

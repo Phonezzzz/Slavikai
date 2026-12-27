@@ -141,6 +141,7 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
             "limit",
         }
     ),
+    ("POST", "/ui/api/memory/edit/confirm"): frozenset({}),
     ("POST", "/ui/api/memory/delete/confirm"): frozenset(
         {
             "cursor",

@@ -194,6 +194,7 @@ _OTHER_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/feedback"),
         ("POST", "/ui/api/folders"),
         ("POST", "/ui/api/memory/conflicts/resolve"),
+        ("POST", "/ui/api/memory/edit/confirm"),
         ("POST", "/ui/api/memory/delete/confirm"),
         ("POST", "/ui/api/memory/delete/preview"),
         ("POST", "/ui/api/memory/pin"),

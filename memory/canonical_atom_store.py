@@ -825,6 +825,49 @@ class CanonicalAtomStore:
             )
             return True
 
+    def edit_confirmed(
+        self, atom_id: str, expected_revision: str, value_json: JSONValue, summary_text: str
+    ) -> CanonicalAtom:
+        """Replace the reviewed value, never applying an update to a newer revision."""
+        if self._vectors_path is None:
+            raise ValueError("canonical_vector_binding_required")
+        with self.transaction():
+            atom = self.get_by_id(atom_id)
+            if atom is None:
+                raise ValueError("memory_item_not_found")
+            if atom.revision != expected_revision:
+                raise ValueError("memory_revision_conflict")
+            if atom.status is AtomStatus.DEPRECATED:
+                raise ValueError("memory_revision_conflict")
+            self._clear_vector(atom.stable_key)
+            now = utc_now_iso()
+            updated = self.upsert(
+                replace(
+                    atom,
+                    value_json=value_json,
+                    summary_text=summary_text,
+                    status=AtomStatus.ACTIVE,
+                    last_seen_at=now,
+                )
+            )
+            # Preserve historical source ledger; the correction itself is a
+            # distinct user-confirmed source, not a model-derived claim.
+            self.record_claim_source(
+                Claim(
+                    claim_type=atom.claim_type,
+                    stable_key=atom.stable_key,
+                    value_json=value_json,
+                    summary_text=summary_text,
+                    confidence=atom.confidence,
+                    is_explicit=True,
+                    source_kind="memory.edit",
+                    source_id=updated.revision,
+                    created_at=now,
+                ),
+                "support",
+            )
+            return updated
+
     def delete_confirmed(
         self,
         stable_key: str,

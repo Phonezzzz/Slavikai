@@ -215,6 +215,7 @@ _MUTATION_CASES: list[tuple[str, str, dict[str, str]]] = [
     ("POST", "/ui/api/embeddings/download", _cookie_headers()),
     ("POST", "/ui/api/memory/pin", _cookie_headers()),
     ("POST", "/ui/api/memory/delete/confirm", _cookie_headers()),
+    ("POST", "/ui/api/memory/edit/confirm", _cookie_headers()),
     ("POST", "/ui/api/memory/triage/apply", _cookie_headers()),
     ("POST", "/ui/api/tts/speak", _cookie_headers()),
     ("POST", "/ui/api/stt/transcribe", _cookie_headers()),

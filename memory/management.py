@@ -112,6 +112,45 @@ class MemoryManagement:
             ToolRequest(name="memory_delete_confirmed", args={"operation_id": operation_id})
         )
 
+    def edit(
+        self, *, atom_id: str, revision: str, value_json: JSONValue, summary_text: str
+    ) -> ToolResult:
+        # The request-scoped closure carries explicitly reviewed content.
+        # Tool logs receive only the opaque item/revision binding, not value text.
+        def apply(request: ToolRequest) -> ToolResult:
+            if request.args != {"atom_id": atom_id, "revision": revision}:
+                return ToolResult.failure("Memory edit binding mismatch")
+            vectors = VectorIndex(str(self._vectors_path))
+            try:
+                self.store.bind_vectors(vectors.db_path)
+                updated = self.store.edit_confirmed(atom_id, revision, value_json, summary_text)
+                return ToolResult.success(
+                    {"status": "edited", "item": self._item(updated), "index_status": "pending"}
+                )
+            except ValueError as exc:
+                return ToolResult.failure("Memory edit rejected.", meta={"code": str(exc)})
+            finally:
+                vectors.close()
+
+        self.registry.register(
+            "memory_edit_confirmed",
+            apply,
+            capability="write",
+            parameters_schema={
+                "type": "object",
+                "properties": {"atom_id": {"type": "string"}, "revision": {"type": "string"}},
+                "required": ["atom_id", "revision"],
+                "additionalProperties": False,
+            },
+            model_exposed=False,
+            confirmed_decision_only=True,
+        )
+        return ToolGateway(registry=self.registry, confirmed_decision=True).call(
+            ToolRequest(
+                name="memory_edit_confirmed", args={"atom_id": atom_id, "revision": revision}
+            )
+        )
+
     def _delete(self, request: ToolRequest) -> ToolResult:
         operation_id = request.args.get("operation_id")
         if (

@@ -46,7 +46,7 @@ def _error(code: str, status: int = 400) -> web.Response:
 
 
 async def _handle(
-    request: web.Request, action: Literal["list", "preview", "confirm"]
+    request: web.Request, action: Literal["list", "preview", "confirm", "edit"]
 ) -> web.Response:
     principal = _request_principal_id(request)
     if principal is None:
@@ -79,6 +79,20 @@ async def _handle(
             or not all(isinstance(payload[k], str) and payload[k] for k in ("atom_id", "revision"))
         ):
             return _error("memory_payload_invalid")
+    elif action == "edit":
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"atom_id", "revision", "value_json", "summary_text", "confirm"}
+            or payload["confirm"] is not True
+            or not all(
+                isinstance(payload[k], str) and payload[k] and len(payload[k]) <= 128
+                for k in ("atom_id", "revision")
+            )
+            or not isinstance(payload["summary_text"], str)
+            or not payload["summary_text"].strip()
+            or len(payload["summary_text"]) > 500
+        ):
+            return _error("memory_confirmation_required")
     elif action == "confirm":
         if (
             not isinstance(payload, dict)
@@ -117,6 +131,19 @@ async def _handle(
                 if not isinstance(atom_id, str) or not isinstance(revision, str):
                     raise ValueError("memory_payload_invalid")
                 return service.preview(atom_id, revision)
+            if action == "edit":
+                result = service.edit(
+                    atom_id=cast(str, payload["atom_id"]),
+                    revision=cast(str, payload["revision"]),
+                    value_json=cast(JSONValue, payload["value_json"]),
+                    summary_text=cast(str, payload["summary_text"]),
+                )
+                if result.ok:
+                    return {**result.data, "subject": service.subject}
+                code = result.meta.get("code") if isinstance(result.meta, dict) else None
+                if code in {"memory_item_not_found", "memory_revision_conflict"}:
+                    raise ValueError(str(code))
+                raise ValueError("memory_storage_unavailable")
             operation_id = payload["operation_id"]
             if not isinstance(operation_id, str):
                 raise ValueError("memory_payload_invalid")
@@ -145,7 +172,7 @@ async def _handle(
 
 
 async def _private_response(
-    request: web.Request, action: Literal["list", "preview", "confirm"]
+    request: web.Request, action: Literal["list", "preview", "confirm", "edit"]
 ) -> web.Response:
     response = await _handle(request, action)
     response.headers["Cache-Control"] = "no-store"
@@ -163,3 +190,7 @@ async def handle_memory_delete_preview(request: web.Request) -> web.Response:
 
 async def handle_memory_delete_confirm(request: web.Request) -> web.Response:
     return await _private_response(request, "confirm")
+
+
+async def handle_memory_edit_confirm(request: web.Request) -> web.Response:
+    return await _private_response(request, "edit")
