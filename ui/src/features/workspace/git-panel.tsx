@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FolderGit2, RefreshCw } from 'lucide-react';
 import {
   fetchWorkspaceGitStatus,
+  fetchWorkspaceGitDiff,
   postWorkspaceGitStage,
   postWorkspaceGitUnstage,
   postWorkspaceGitCommit,
@@ -31,6 +32,8 @@ export function GitPanel({
 }: GitPanelProps) {
   const [status, setStatus] = useState<GitStatusResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [diff, setDiff] = useState<string | null>(null);
+  const [diffError, setDiffError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [commitMessage, setCommitMessage] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
@@ -51,24 +54,46 @@ export function GitPanel({
   }, []);
 
   const loadStatus = async () => {
-    if (!sessionId || !mountedRef.current) return;
+    if (!mountedRef.current) return;
     abortControllerRef.current?.abort();
+    if (!sessionId) {
+      statusGenerationRef.current += 1;
+      setStatus(null);
+      setLoading(false);
+      setDiff(null);
+      setDiffError(null);
+      setError(null);
+      return;
+    }
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const generation = statusGenerationRef.current + 1;
     statusGenerationRef.current = generation;
     setLoading(true);
     setError(null);
+    setStatus(null);
+    setDiff(null);
+    setDiffError(null);
     try {
       const result = await fetchWorkspaceGitStatus(requestHeaders, controller.signal);
       if (!mountedRef.current || statusGenerationRef.current !== generation) {
         return;
       }
-      if (!result.ok && result.error) {
-        setError(result.error);
+      if (!result.ok) {
+        setError(result.error || 'Git status is unavailable.');
         setStatus(null);
       } else {
         setStatus(result);
+        if (result.staged.length || result.unstaged.length || result.conflicted.length) {
+          try {
+            const patch = await fetchWorkspaceGitDiff(requestHeaders, controller.signal);
+            if (mountedRef.current && statusGenerationRef.current === generation) setDiff(patch);
+          } catch (e) {
+            if (mountedRef.current && statusGenerationRef.current === generation && !controller.signal.aborted) {
+              setDiffError(e instanceof Error ? e.message : 'Git diff is unavailable.');
+            }
+          }
+        }
       }
     } catch (e) {
       if (!mountedRef.current || statusGenerationRef.current !== generation) {
@@ -237,7 +262,11 @@ export function GitPanel({
       ) : loading ? (
         <div className="text-xs text-zinc-500">Loading git status...</div>
       ) : error ? (
-        <div className="text-xs text-red-400">{error}</div>
+        <div className="space-y-2">
+          <div className="text-xs text-red-400">{error}</div>
+          <div className="text-xs text-zinc-500">Files remain available independently of Git execution.</div>
+          <button type="button" onClick={() => void loadStatus()} className="text-xs text-zinc-300 underline">Retry Git status</button>
+        </div>
       ) : !status ? null : (
         <div className="space-y-3">
           <div className="flex items-center justify-between">
@@ -312,6 +341,10 @@ export function GitPanel({
                   ),
               )}
               {fileEntry(status.conflicted, 'Conflicted', 'text-red-400')}
+              {diffError ? <p className="text-xs text-red-400">{diffError}</p> : null}
+              {diff !== null && diff.length > 0 ? (
+                <pre aria-label="Git diff" className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded border border-zinc-800 p-2 text-xs text-zinc-300">{diff}</pre>
+              ) : null}
 
               <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800/80 pt-2">
                 {status.unstaged.length > 0 || status.untracked.length > 0 ? (

@@ -376,3 +376,31 @@ def test_workspace_mutations_current_incarnation_still_apply() -> None:
             workspace_handlers.git_stage = original_stage  # type: ignore[assignment]
 
     asyncio.run(run())
+
+
+def test_workspace_reads_refuse_successors_during_root_resolution() -> None:
+    async def run() -> None:
+        for path in (
+            "/ui/api/workspace/tree",
+            "/ui/api/workspace/file?path=secret.txt",
+            "/ui/api/workspace/git-diff",
+            "/ui/api/workspace/git/status",
+            "/ui/api/workspace/browse",
+            "/ui/api/workspace/root",
+        ):
+            for scenario, expected_status, expected_code in SCENARIOS:
+                app, _agent = _make_send_app()
+                status, payload = await _request(
+                    app,
+                    "get",
+                    path,
+                    arm=lambda app=app, scenario=scenario: _install_after(
+                        app, "get_workspace_root", scenario, **_successor_overrides()
+                    ),
+                )
+                assert status == expected_status, (path, payload)
+                assert payload["error"]["code"] == expected_code
+                assert SUCCESSOR_ROOT not in str(payload)
+                _assert_successor_untouched(app, scenario)
+
+    asyncio.run(run())

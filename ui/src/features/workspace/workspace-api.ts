@@ -83,12 +83,16 @@ export const fetchWorkspaceTree = async (
 
 export const fetchWorkspaceGitDiff = async (
   headers: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<string> => {
-  const { response, payload } = await fetchJson('/ui/api/workspace/git-diff', { headers });
+  const { response, payload } = await fetchJson('/ui/api/workspace/git-diff', { headers, signal });
   if (!response.ok) {
     throwWorkspaceError(payload, 'Failed to load git diff.');
   }
-  return getString(payload, 'diff') ?? '';
+  if (!isRecord(payload) || payload.ok !== true || typeof payload.diff !== 'string') {
+    throw new Error(getString(payload, 'error') ?? 'Git diff is unavailable.');
+  }
+  return payload.diff;
 };
 
 export const fetchWorkspaceFile = async (

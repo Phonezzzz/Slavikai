@@ -11,6 +11,7 @@ import { useRepositoryActions } from '../use-repository-actions';
 
 vi.mock('../../features/workspace/workspace-api', () => ({
   fetchWorkspaceGitStatus: vi.fn(),
+  fetchWorkspaceGitDiff: vi.fn(),
   postWorkspaceGitStage: vi.fn(),
   postWorkspaceGitUnstage: vi.fn(),
   postWorkspaceGitCommit: vi.fn(),
@@ -203,5 +204,29 @@ describe('useRepositoryActions git outcome derivation', () => {
       kind: 'rejected',
       message: 'Git operation cancelled.',
     });
+  });
+});
+
+describe('GitPanel status and diff', () => {
+  it('does not present a refused result as a clean repository', async () => {
+    vi.mocked(workspaceApi.fetchWorkspaceGitStatus).mockResolvedValue({
+      ...cleanStatus, ok: false, error: 'Isolated Git unavailable',
+    });
+    const { container } = renderPanel();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('Isolated Git unavailable');
+      expect(container.textContent).toContain('Files remain available');
+      expect(container.textContent).not.toContain('Clean — no changes.');
+    });
+    expect(workspaceApi.fetchWorkspaceGitDiff).not.toHaveBeenCalled();
+  });
+
+  it('renders actual returned patch with file status', async () => {
+    vi.mocked(workspaceApi.fetchWorkspaceGitStatus).mockResolvedValue({
+      ...cleanStatus, unstaged: [{ path: 'example.txt', status: 'M' }],
+    });
+    vi.mocked(workspaceApi.fetchWorkspaceGitDiff).mockResolvedValue('-old\n+new');
+    const { getByLabelText } = renderPanel();
+    await vi.waitFor(() => expect(getByLabelText('Git diff').textContent).toBe('-old\n+new'));
   });
 });
