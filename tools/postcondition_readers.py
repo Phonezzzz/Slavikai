@@ -47,11 +47,12 @@ hash (schema Q9).
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import psutil
 
@@ -75,7 +76,7 @@ from tools.desktop_system_tools import (
 )
 
 if TYPE_CHECKING:
-    from core.managed_workspace import ManagedWorkspace
+    from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 
 _SYSTEMCTL_PROPERTIES = "Id,LoadState,ActiveState,SubState,UnitFileState,MainPID,Result"
 
@@ -280,16 +281,29 @@ class WorkspaceScopedPostconditionReader:
         workspace_root: Path,
         max_read_bytes: int = 1_048_576,
         workspace_only: bool = False,
+        managed_access: WorkspaceAccess | None = None,
     ) -> None:
         self._desktop = desktop
         self._workspace_security = workspace_security
         self._workspace_root = workspace_root.resolve()
         self._max_read_bytes = max_read_bytes
         self._workspace_only = workspace_only
+        self._managed_access = managed_access
+
+    def _is_workspace_path(self, path: str) -> bool:
+        return Path(path).is_absolute() and Path(os.path.normpath(path)).is_relative_to(
+            self._workspace_root
+        )
+
+    @property
+    def managed_workspace(self) -> bool:
+        return self._managed_access is not None
 
     def _resolve_workspace(self, path: str) -> ResolvedDesktopPath:
         resolved = self._workspace_security.require_not_denied(path)
-        if not resolved.canonical.is_relative_to(self._workspace_root):
+        if not resolved.lexical.is_relative_to(
+            self._workspace_root
+        ) or not resolved.canonical.is_relative_to(self._workspace_root):
             raise PathDeniedError(f"path outside the managed workspace: {path}")
         return resolved
 
@@ -318,6 +332,8 @@ class WorkspaceScopedPostconditionReader:
         return self._desktop.criterion_rejected
 
     def describe_file(self, path: str) -> FileInfo:
+        if self._managed_access is not None and self._is_workspace_path(path):
+            return self._managed_file(path, read=False)
         if not self._workspace_only:
             try:
                 return self._desktop.describe_file(path)
@@ -330,6 +346,8 @@ class WorkspaceScopedPostconditionReader:
         return _describe_resolved(resolved)
 
     def read_file(self, path: str) -> bytes | None:
+        if self._managed_access is not None and self._is_workspace_path(path):
+            return self._managed_file(path, read=True)
         if not self._workspace_only:
             try:
                 return self._desktop.read_file(path)
@@ -340,6 +358,63 @@ class WorkspaceScopedPostconditionReader:
         except (PermissionError, ValueError) as exc:
             raise PathDeniedError(str(exc)) from exc
         return _read_resolved(resolved, self._max_read_bytes)
+
+    @overload
+    def _managed_file(self, path: str, *, read: Literal[False]) -> FileInfo: ...
+    @overload
+    def _managed_file(self, path: str, *, read: Literal[True]) -> bytes | None: ...
+
+    def _managed_file(self, path: str, *, read: bool) -> FileInfo | bytes | None:
+        """Observe only a currently bound, principal-owned managed workspace.
+
+        Never use the lifted security copy for desktop fallback or a
+        sibling. Read bytes on the bounded pinned descriptor, not via a
+        second pathname open; foreign symlink/hardlink targets fail closed.
+        """
+        from tools.workspace_tools import _PinnedWorkspace
+
+        access = self._managed_access
+        assert access is not None
+        try:
+            with access.workspace.inspection(access.bind()):
+                resolved = self._resolve_workspace(path)
+                rel = resolved.lexical.relative_to(self._workspace_root)
+                with _PinnedWorkspace(self._workspace_root) as pinned:
+                    # Inspection holds the owner's lock; also compare the
+                    # pinned descriptor to the independently identity-checked
+                    # root. A pathname replacement cannot turn the verifier
+                    # into a read of another workspace.
+                    root_fd = access.workspace._open_root()
+                    try:
+                        expected, opened = os.fstat(root_fd), os.fstat(pinned.fd)
+                        if (expected.st_dev, expected.st_ino) != (opened.st_dev, opened.st_ino):
+                            raise PathDeniedError("managed workspace root identity changed")
+                    finally:
+                        os.close(root_fd)
+                    try:
+                        fd, actual = pinned.open(rel)
+                    except FileNotFoundError:
+                        # Keep a dangling symlink visible as a directory entry.
+                        return None if read else _describe_resolved(resolved)
+                    try:
+                        self._resolve_workspace(str(self._workspace_root / actual))
+                        info = os.fstat(fd)
+                        regular = stat.S_ISREG(info.st_mode)
+                        if regular and info.st_nlink != 1:
+                            raise PathDeniedError("managed file has external aliases")
+                        if not read:
+                            return FileInfo(True, regular, stat.S_ISDIR(info.st_mode))
+                        if not regular:
+                            raise PathDeniedError("not a regular managed file")
+                        with os.fdopen(os.dup(fd), "rb") as handle:
+                            content = handle.read(self._max_read_bytes + 1)
+                        if len(content) > self._max_read_bytes:
+                            raise FileTooLargeError("managed file exceeds verification read limit")
+                        return content
+                    finally:
+                        os.close(fd)
+        except (PermissionError, ValueError) as exc:
+            raise PathDeniedError(str(exc)) from exc
 
     def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
         if self._workspace_only:
@@ -610,11 +685,43 @@ def make_user_postcondition_reader(
     )
     if workspace is None or protected_root is None:
         return desktop
+    from core.managed_workspace import ManagedWorkspacePool, WorkspaceAccess
+
+    scoped_security = security.without_protected_prefix(Path(protected_root))
+    managed_access = None
+    if isinstance(access, WorkspaceAccess) and isinstance(pool, ManagedWorkspacePool):
+        principal = principal_id or getattr(agent, "user_id", None)
+        session = session_id or getattr(agent, "session_id", None)
+        if (
+            access.principal_id != principal
+            or access.session_id != session
+            or not pool.owns(access.principal_id, access.workspace)
+        ):
+            return None
+        managed_access = access
+        # The file-only pool is deliberately under the application .run/
+        # directory, which is denied wholesale to desktop tools because
+        # it also contains the policy store. The managed access is a
+        # separate principal-owned authority. Lift ONLY this ancestor
+        # check on the scoped copy, never the desktop reader, and only
+        # when the actual policy file is outside the managed root.
+        policy_root = scoped_security.policy_store_root
+        policy_path = scoped_security.policy_store_path
+        root = Path(workspace.root).resolve()
+        if (
+            policy_root is not None
+            and policy_path is not None
+            and root != policy_root
+            and root.is_relative_to(policy_root)
+            and not policy_path.is_relative_to(root)
+        ):
+            scoped_security.policy_store_root = None
     return WorkspaceScopedPostconditionReader(
         desktop,
-        workspace_security=security.without_protected_prefix(Path(protected_root)),
+        workspace_security=scoped_security,
         workspace_root=Path(workspace.root),
         workspace_only=workspace_only,
+        managed_access=managed_access,
     )
 
 

@@ -378,7 +378,31 @@ def _suggest_file_write(
             "so no check can describe the effect",
         )
         return []
+    managed_write = (
+        tool_name in {"workspace_write", "workspace_create"}
+        and getattr(reader, "managed_workspace", False) is True
+    )
+    if managed_write and (
+        not os.path.isabs(path)
+        or result.data.get("path") != path
+        or _path_outside_reader_workspace(reader, path)
+    ):
+        _record_dropped(
+            dropped,
+            f"{tool_name}: managed file effect is outside the bound workspace or unreadable",
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            identity=path,
+        )
+        return []
     if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
+        if managed_write:
+            _record_dropped(
+                dropped,
+                f"{tool_name}: managed file effect cannot be read in the bound workspace",
+                kind=PostconditionKind.FILE_CONTENT_MATCHES,
+                identity=path,
+            )
+            return []
         # F1 (Codex round 6): the reader cannot describe the path —
         # e.g. credentials.json / secrets.json, banned by Desktop
         # security — so both checks would be INCONCLUSIVE and poison
@@ -430,14 +454,14 @@ def _suggest_file_write(
     # the file exists, so file_exists IS the effect.
     existed = result.data.get("existed")
     over_cap = len(content.encode("utf-8")) > MAX_DESKTOP_READ_BYTES
-    if over_cap and overwrites and existed is not False:
+    if over_cap and (managed_write or (overwrites and existed is not False)):
         # F1 (Codex round 13): the drop is REPORTED — a write whose
         # exact content cannot be verified is an unverified effect,
         # not an empty suggestion the runner reads as "no objection".
         _record_dropped(
             dropped,
             f"{tool_name} to {path}: content is over the read cap and the "
-            "file pre-existed, so file_exists alone proves nothing "
+            "file requires exact verification, so file_exists alone proves nothing "
             "about the write",
             kind=PostconditionKind.FILE_CONTENT_MATCHES,
             identity=path,

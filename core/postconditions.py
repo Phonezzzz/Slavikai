@@ -1470,15 +1470,20 @@ def evaluate_file_content_matches(
             reason="file_missing",
             evidence={"path": params.path},
         )
-    text = content.decode("utf-8", errors="replace")
     if params.match == "substring":
+        text = content.decode("utf-8", errors="replace")
         # Legacy file_contains read with Path.read_text(): universal
         # newlines translate CRLF/CR to LF. Keep that normalization
         # for substring; exact keeps byte-exact semantics.
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         matched = params.expected in text
     else:
-        matched = text == params.expected
+        # A lossy decode would certify bytes such as 0xff as U+FFFD.
+        # Compare the exact bytes emitted by UTF-8 text writers.
+        try:
+            matched = content == params.expected.encode("utf-8")
+        except UnicodeEncodeError:
+            matched = False
     if matched:
         return _evaluation(
             postcondition,

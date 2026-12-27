@@ -1945,3 +1945,92 @@ def test_verify_postconditions_cancelled_mid_loop_skips_rest() -> None:
     assert verification2 is not None
     assert verification2.outcome is VerificationOutcome.UNKNOWN
     assert all(not check.passed for check in verification2.checks)
+
+
+def test_managed_reader_preserves_scope_under_policy_store_root(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from core.managed_workspace import ManagedWorkspacePool, WorkspaceAccess
+    from core.postcondition_binding import suggest_postconditions
+
+    state = tmp_path / ".run" / "file-workspace-state"
+    state.mkdir(parents=True, mode=0o700)
+    pool = ManagedWorkspacePool(state / "workspaces", protected_root=state)
+    try:
+        own = pool.for_principal("owner")
+        sibling = pool.for_principal("other")
+        access = WorkspaceAccess(own, "owner", "session")
+        policy = state.parent / "desktop_approvals.json"
+        policy.write_text("policy-private")
+        security = DesktopPathSecurity(
+            home=tmp_path, policy_store_path=policy, protected_paths=(state,)
+        )
+        agent = SimpleNamespace(
+            desktop_security=security,
+            _workspace_access=access,
+            _workspace_pool=pool,
+            user_id="owner",
+            session_id="session",
+        )
+        reader = make_user_postcondition_reader(agent)
+        assert isinstance(reader, WorkspaceScopedPostconditionReader)
+        target = own.root / "note.txt"
+        target.write_bytes(b"\xef\xbf\xbd")
+        assert reader.read_file(str(target)) == b"\xef\xbf\xbd"
+        assert (
+            evaluate_postcondition(
+                _bound(
+                    PostconditionKind.FILE_CONTENT_MATCHES,
+                    FileContentMatchesParams(path=str(target), expected="�", match="exact"),
+                ),
+                reader,
+                now=1.0,
+            ).outcome
+            is CheckOutcome.PASSED
+        )
+        # A lossy UTF-8 decode used to make this wrong byte sequence pass.
+        target.write_bytes(b"\xff")
+        assert (
+            evaluate_postcondition(
+                _bound(
+                    PostconditionKind.FILE_CONTENT_MATCHES,
+                    FileContentMatchesParams(path=str(target), expected="�", match="exact"),
+                ),
+                reader,
+                now=1.0,
+            ).outcome
+            is CheckOutcome.FAILED
+        )
+
+        other = sibling.root / "note.txt"
+        other.write_text("sibling-private")
+        escape = own.root / "escape.txt"
+        escape.symlink_to(other)
+        credential = own.root / "credentials.json"
+        credential.write_text("secret")
+        for denied in (other, policy, escape, credential):
+            with pytest.raises(PathDeniedError):
+                reader.read_file(str(denied))
+        with pytest.raises(PathDeniedError):
+            DesktopPostconditionReader(security).read_file(str(target))
+        # A claimed successful workspace write cannot use a desktop
+        # path or a relative/missing result path as substitute evidence.
+        host = tmp_path / "host.txt"
+        host.write_text("proof")
+        for destination in (str(host), str(other), str(policy), str(escape), "note.txt", None):
+            dropped: list[str] = []
+            assert not suggest_postconditions(
+                tool_name="workspace_write",
+                args={"path": str(target), "content": "proof"},
+                result=ToolResult.success({"path": destination, "existed": True}),
+                reader=reader,
+                dropped=dropped,
+            )
+            assert dropped
+        for principal, session in (("other", "session"), ("owner", "wrong")):
+            assert (
+                make_user_postcondition_reader(agent, principal_id=principal, session_id=session)
+                is None
+            )
+    finally:
+        pool.close()
