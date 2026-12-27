@@ -275,6 +275,7 @@ preflight: guard-main
 	$(MAKE) candidate-check
 	@echo "OK: clean local PR branch passed static checks."
 
+# The order scope is consumed by the admission gate, not the recursive checks.
 .PHONY: git-check
 git-check:
 	@if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
@@ -323,7 +324,7 @@ git-check:
 		exit 1; \
 	fi; \
 	"$(PYTHON)" -m scripts.team.orders gate; \
-	$(MAKE) check; \
+	$(MAKE) check SLAVIKAI_ORDER_SCOPE=; \
 	echo "OK: PR branch is ready to merge."; \
 	echo "Confirm current CI, independent review and acceptance before fast-forward."
 

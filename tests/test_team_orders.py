@@ -1,5 +1,7 @@
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -262,3 +264,87 @@ def test_cross_engine_scope_is_explicit_and_unambiguous(
     monkeypatch.setattr(o, "at", lambda base: line(proof="notice"))
     with pytest.raises(ValueError, match="SLAVIKAI_ORDER_SCOPE"):
         o.gate(tmp_path / "private", "base", branch, "sha")
+
+
+@pytest.mark.parametrize("command_variable", [False, True])
+@pytest.mark.parametrize("proof", ["notice", "queue"])
+def test_git_check_scope_is_confined_to_order_gate(tmp_path, command_variable, proof):
+    project = Path(__file__).resolve().parents[1]
+    source = tmp_path / "source"
+    source.mkdir()
+    makefile = (project / "Makefile").read_text()
+    # Exercise the actual git-check recipe and the actual orders module with
+    # a real local upstream. Replace only the expensive check target with
+    # an environment observation; all preceding admission checks still run.
+    check_target = "check: candidate-check ui-test test\n"
+    assert makefile.count(check_target) == 1
+    (source / "Makefile").write_text(
+        makefile.replace(
+            check_target,
+            'check:\n\t@test -z "$${SLAVIKAI_ORDER_SCOPE-}"\n'
+            '\t@test "$$SCOPE_TEST_SENTINEL" = retained\n'
+            "\t@echo recursive-check-ran\n",
+        )
+    )
+    script = source / "scripts" / "team" / "orders.py"
+    script.parent.mkdir(parents=True)
+    script.write_bytes((project / "scripts" / "team" / "orders.py").read_bytes())
+    register = source / o.REGISTER
+    register.parent.mkdir(parents=True)
+    register.write_bytes(line(proof=proof, text="gate-notice"))
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "MAKEFLAGS",
+            "MFLAGS",
+            "MAKEOVERRIDES",
+            "MAKELEVEL",
+            "SLAVIKAI_ENGINE",
+            "SLAVIKAI_ORDER_SCOPE",
+        }
+    }
+    env.update(
+        PYTHON=sys.executable,
+        SCOPE_TEST_SENTINEL="retained",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL="/dev/null",
+    )
+
+    def git(cwd, *args):
+        subprocess.run(
+            ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
+            cwd=cwd,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+
+    git(source, "init", "--initial-branch=main")
+    git(source, "config", "user.name", "Fixture")
+    git(source, "config", "user.email", "fixture@example.test")
+    git(source, "add", ".")
+    git(source, "commit", "-m", "local fixture")
+    branch = "dot/owner-batch"
+    git(source, "branch", branch)
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", str(source), str(bare))
+    worktree = tmp_path / "worktree"
+    git(tmp_path, "clone", "--branch", branch, str(bare), str(worktree))
+    command = ["make", "git-check"]
+    if command_variable:
+        command.append("SLAVIKAI_ORDER_SCOPE=cross-engine")
+    else:
+        env["SLAVIKAI_ORDER_SCOPE"] = "cross-engine"
+    outcome = subprocess.run(command, cwd=worktree, env=env, text=True, capture_output=True)
+    assert "gate-notice" in outcome.stdout
+    if proof == "queue":
+        assert outcome.returncode != 0
+        assert "cross-engine scope cannot satisfy active queue proof" in outcome.stderr
+        assert "recursive-check-ran" not in outcome.stdout
+        assert "OK: PR branch is ready to merge." not in outcome.stdout
+    else:
+        assert outcome.returncode == 0, outcome.stdout + outcome.stderr
+        assert "recursive-check-ran" in outcome.stdout
+        assert "OK: PR branch is ready to merge." in outcome.stdout
