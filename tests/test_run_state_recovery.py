@@ -330,3 +330,73 @@ def test_the_restarted_run_keeps_the_deadline_it_started_with() -> None:
     started = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
     elapsed = monotonic() - _original_start_monotonic(started)
     assert 95 <= elapsed <= 115
+
+
+@pytest.mark.parametrize("prefix_capability", ["read", "write"])
+def test_a_restarted_run_cannot_hide_prefix_effect_behind_passing_verifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix_capability: str
+) -> None:
+    from core.mwv.models import VerificationStatus
+    from core.run_outcome import VerificationOutcome
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    agent = _agent(tmp_path, PrefixThenPauseBrain())
+    executed = _register_counter(agent)
+    prefix_path = tmp_path / "effect.txt"
+
+    def prefix(request):
+        executed.append(request.name)
+        if prefix_capability == "write":
+            prefix_path.write_text("written", encoding="utf-8")
+        return ToolResult.success({"output": "ok"})
+
+    agent.tool_registry.register(
+        "first_step",
+        prefix,
+        enabled=True,
+        capability=prefix_capability,
+        parameters_schema={"type": "object"},
+    )
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("two steps", capture_binding=binding)
+    assert executed == ["first_step"]
+    assert prefix_path.exists() == (prefix_capability == "write")
+    state = store.run_state(scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    assert state.continuation.prior_state_changing == (prefix_capability == "write")
+    pinned = state.continuation.verifier_criterion_sha256
+    assert pinned is not None
+
+    # Fresh runner cannot recover the prefix's exact tool results. The
+    # sandbox process verifier succeeding on the repository is not proof
+    # of the specific earlier mutation; the read-only prefix is a control.
+    fake_cmd = _FakeCommandExecutor()
+    workspace_binding = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id=scope.principal_id,
+        session_id=scope.session_id,
+        revision="r1",
+        environment_revision=fake_cmd.environment_revision,
+    )
+    fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+    monkeypatch.setattr(
+        fresh, "_verifier_command_executor", lambda *args, **kwargs: (fake_cmd, workspace_binding)
+    )
+    outcome = fresh.resume_durable(CaptureBinding(TaskRunStore(store.path), binding.run))
+    assert executed == ["first_step", "pending_network"]
+    assert outcome.verifier is not None and outcome.verifier.status is VerificationStatus.PASSED
+    assert fake_cmd.calls == [(("make", "-B", "-r", "-f", "Makefile", "check"), pinned)]
+    assert outcome.canonical_outcome is not None
+    final = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert final.outcome is not None
+    derived = run_outcome_from_state(final.outcome)
+    if prefix_capability == "write":
+        assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+        assert not outcome.canonical_outcome.is_full_done
+        assert derived.ui_label == "UNVERIFIED"
+    else:
+        assert outcome.canonical_outcome.is_full_done
+        assert derived.ui_label == "DONE"

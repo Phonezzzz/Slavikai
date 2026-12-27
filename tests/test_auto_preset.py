@@ -1459,3 +1459,39 @@ def test_auto_read_only_exception_requires_positive_effect_classification(tmp_pa
     )
     assert outcome.status == AutoRunStatus.FAILED_VERIFIER
     assert outcome.verifier.error == "canonical_repo_verifier_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("obligation", "expected_error"),
+    [
+        ("none", None),
+        ("repository", "canonical_repo_verifier_unavailable"),
+        ("rejected", "verifier_criterion_rejected"),
+    ],
+)
+def test_read_only_tool_loop_cannot_revoke_initial_verifier_obligation(
+    tmp_path, obligation, expected_error
+):
+    agent = _PresetAgent()
+    agent.tool_registry.register(
+        "echo",
+        lambda request: ToolResult.success({"output": "read"}),
+        capability="read",
+    )
+    if obligation == "repository":
+        (tmp_path / ".git").mkdir()
+    elif obligation == "rejected":
+        (tmp_path / "Makefile").symlink_to(tmp_path / "untrusted-makefile")
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "read the workspace", run_root_override=tmp_path
+    )
+    if expected_error is None:
+        assert outcome.status == AutoRunStatus.COMPLETED
+        assert outcome.verifier is None
+        assert outcome.canonical_outcome is not None
+        assert outcome.canonical_outcome.is_full_done
+        assert "auto v1 final" in outcome.text
+    else:
+        assert outcome.status == AutoRunStatus.FAILED_VERIFIER
+        assert outcome.verifier is not None
+        assert outcome.verifier.error == expected_error

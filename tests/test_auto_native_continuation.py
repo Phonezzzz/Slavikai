@@ -47,6 +47,7 @@ class ApprovalBatchBrain(Brain):
         "expired",
         "skill_cancel",
         "read_only_verifier_unavailable",
+        "read_only_verifier_removed",
     ],
 )
 def test_auto_resume_does_not_repeat_completed_tool(
@@ -128,15 +129,22 @@ def test_auto_resume_does_not_repeat_completed_tool(
             assert cancelled_state["plan"] == original_plan
             assert executions == ["before_approval"]
             return
-        if changed_scope == "read_only_verifier_unavailable":
-            (tmp_path / "Makefile").write_text("check:\n\t@true\n")
+        if changed_scope in {"read_only_verifier_unavailable", "read_only_verifier_removed"}:
+            if changed_scope == "read_only_verifier_removed":
+                (tmp_path / "Makefile").unlink()
             agent.set_session_context("auto-session", {"NETWORK_RISK"})
             outcome = preset.resume(run_id)
-            # Both calls are declared read-only and have completed without
-            # workspace effects. The unrelated repository Makefile does
-            # not turn this informational continuation into a process task.
-            assert outcome.status.value == "completed"
-            assert outcome.verifier is None
+            # A pinned verifier obligation is immutable even when all
+            # completed calls are read-only and approval was resumed.
+            assert outcome.status.value == "failed_verifier"
+            assert outcome.verifier is not None
+            expected = (
+                "verifier_criterion_changed"
+                if changed_scope == "read_only_verifier_removed"
+                else "sandbox_execution_unavailable"
+            )
+            assert outcome.verifier.error == expected
+            assert outcome.verifier.exit_code is None
             assert executions == ["before_approval", "pending_network"]
             assert brain.initial_requests == 1
             return

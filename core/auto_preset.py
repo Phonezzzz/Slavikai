@@ -806,8 +806,15 @@ class AutoPresetRunner:
             if continuation is not None
             else False
         )
-        if frame.restored is not None:
-            prior_changed = prior_changed or frame.restored.prior_state_changing
+        # A durable prefix has facts but not the exact executed-call
+        # payloads required by the typed-effect binder. The file ledger also
+        # carries possible effects if its classification was incomplete.
+        restored_prefix_unverified = frame.restored is not None and (
+            frame.restored.prior_state_changing
+            or not frame.restored.file_effects_complete
+            or bool(frame.restored.touched_paths)
+        )
+        prior_changed = prior_changed or restored_prefix_unverified
 
         def _record_stop(
             terminal_reason: TerminalReason,
@@ -1143,10 +1150,9 @@ class AutoPresetRunner:
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
                 _record_stop(TerminalReason.ABORTED, state_changing=loop_changed_state)
                 return _budget_stop_outcome(self.parent, budget_stop, skill=_skill_state(state))
-            # A positively classified informational run does not need
-            # to execute a repository's unrelated Makefile. Keep the
-            # pinned criterion and mandatory verification for any actual
-            # or unknown effect, any explicit check, or incomplete history.
+            # Only a positively classified informational run is eligible
+            # for the read-only exception. _verify_after_loop must still
+            # enforce any verifier obligation pinned before this loop.
             read_only_complete = (
                 bool(loop_result.tool_calls)
                 and not prior_changed
@@ -1289,6 +1295,18 @@ class AutoPresetRunner:
                             unverified_effects_verification(binding.dropped),
                         ]
                     )
+            if restored_prefix_unverified:
+                # Durable recovery deliberately does not replay or retain the
+                # executed-call payloads of its prefix. Its possible effects
+                # cannot be reconstructed by the suffix binder, nor proved by
+                # an unrelated passing repository check. Keep that missing
+                # proof as explicit UNKNOWN rather than silently publishing DONE.
+                typed_verification = combine_verifications(
+                    [
+                        typed_verification,
+                        unverified_effects_verification(("continuation_prefix_unverified",)),
+                    ]
+                )
             if loop_result.cancelled or (
                 cancellation_token is not None and cancellation_token.is_set()
             ):
@@ -1818,10 +1836,10 @@ class AutoPresetRunner:
         got neither an answer nor an executed action.
 
         A proven read-only run with a substantive answer and no expected
-        effect is process-free, even inside a repository. The criterion
-        decision is fixed at start and remains mandatory for runs that may
-        change state, have an explicit postcondition, or lack full history.
-        A Makefile deleted afterwards
+        effect is process-free only if no verifier obligation was recorded.
+        Once a criterion or repository obligation is fixed before a tool
+        loop, verification remains mandatory until the end of the run;
+        later effect classification cannot revoke it. A Makefile deleted afterwards
         (or changed, or replaced on the staged snapshot) fails with
         ``verifier_criterion_changed`` — never ``None``. A criterion that
         existed at start but was rejected by the bounded read fails with
@@ -1838,7 +1856,12 @@ class AutoPresetRunner:
         staged snapshot; the executor re-checks the criterion hash on
         those exact bytes before any process starts.
         """
-        if not loop_result.tool_calls or read_only_complete:
+        if not loop_result.tool_calls or (
+            read_only_complete
+            and criterion_sha256 is None
+            and not criterion_rejected
+            and not repo_verification_required
+        ):
             if not (loop_result.text or "").strip():
                 reason = "auto_no_observable_result"
                 return VerificationResult(
