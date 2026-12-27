@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
+import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
-from core.managed_workspace import ManagedWorkspacePool, WorkspaceAccess, WorkspaceLimits
+from core.git_observation_command import git_mutation_command
+from core.git_publication_guard import validate_git_snapshot
+from core.managed_workspace import (
+    ManagedWorkspacePool,
+    WorkspaceAccess,
+    WorkspaceLimits,
+    _snapshot_sha256,
+)
 from core.rootless_podman import RootlessPodmanProfile
 from core.rootless_staging import RootlessStagePool
 from core.workspace_python_execution import RootlessCommandExecutor
 from shared.models import JSONValue
 from shared.sandbox_execution import SANDBOX_EXECUTION_MESSAGE
-from shared.workspace_binding import WorkspaceUnavailable
+from shared.workspace_binding import WorkspaceBinding, WorkspaceUnavailable
 
 
 def _unavailable_status(error: str = SANDBOX_EXECUTION_MESSAGE) -> dict[str, JSONValue]:
@@ -152,9 +163,154 @@ def observe_workspace_git(
             or outcome.cleanup_warning
         ):
             return _unavailable_status("Git observation unavailable or incomplete.")
-        return _parse_observation(outcome.stdout)
+        result = _parse_observation(outcome.stdout)
+        try:
+            validate_git_snapshot(owner.capture(binding, limits=limits))
+        except (OSError, WorkspaceUnavailable):
+            pass
+        else:
+            result["write_available"] = True
+        return result
     except (OSError, WorkspaceUnavailable, ValueError, TypeError):
         return _unavailable_status("Git observation unavailable or incomplete.")
+
+
+@dataclass(frozen=True)
+class _GitMutationTicket:
+    root: Path
+    binding: WorkspaceBinding
+    incarnation: str
+    snapshot_sha256: str
+    operation_json: str
+    expires_at: float
+
+
+class GitMutationService:
+    """One-use, in-memory approval binding; absent after process restart.
+
+    Only direct authenticated manual handlers issue tickets. A saved/imported
+    decision or replayed request cannot reconstruct a valid ticket.
+    """
+
+    def __init__(
+        self,
+        *,
+        pool: ManagedWorkspacePool,
+        profile: RootlessPodmanProfile,
+        limits: WorkspaceLimits,
+        staging_pool: RootlessStagePool,
+        max_output_bytes: int,
+    ) -> None:
+        self.pool = pool
+        self.profile = profile
+        self.limits = limits
+        self.staging_pool = staging_pool
+        self.max_output_bytes = max_output_bytes
+        self._lock = threading.Lock()
+        self._tickets: dict[str, _GitMutationTicket] = {}
+
+    def _executor(self, root: Path, principal: str) -> RootlessCommandExecutor:
+        owner = self.pool.for_principal(principal, create=False)
+        if owner.root != root or not self.pool.owns(principal, owner):
+            raise WorkspaceUnavailable("selected managed workspace required")
+        executor = RootlessCommandExecutor(
+            self.profile, owner, self.limits, self.max_output_bytes, self.staging_pool
+        )
+        if not executor.is_available():
+            raise WorkspaceUnavailable("qualified Git mutation unavailable")
+        return executor
+
+    def prepare(
+        self,
+        root: Path,
+        principal: str,
+        session: str,
+        incarnation: str,
+        operation: str,
+        *,
+        paths: list[str] | None = None,
+        all_files: bool = False,
+        message: str | None = None,
+    ) -> str:
+        command = git_mutation_command(operation, paths=paths, all_files=all_files, message=message)
+        executor = self._executor(root, principal)
+        binding = WorkspaceAccess(
+            executor.workspace, principal, session, executor.environment_revision
+        ).bind()
+        snapshot = executor.workspace.capture(binding, limits=self.limits)
+        validate_git_snapshot(snapshot)
+        ticket = uuid.uuid4().hex
+        now = time.monotonic()
+        with self._lock:
+            self._tickets = {
+                key: value for key, value in self._tickets.items() if value.expires_at > now
+            }
+            if len(self._tickets) >= 128:
+                raise WorkspaceUnavailable("too many pending Git operations")
+            self._tickets[ticket] = _GitMutationTicket(
+                root, binding, incarnation, _snapshot_sha256(snapshot), command[-1], now + 600
+            )
+        return ticket
+
+    def execute(
+        self,
+        ticket: str,
+        root: Path,
+        principal: str,
+        session: str,
+        incarnation: str,
+        operation: str,
+        *,
+        paths: list[str] | None = None,
+        all_files: bool = False,
+        message: str | None = None,
+    ) -> tuple[bool, str]:
+        try:
+            operation_json = git_mutation_command(
+                operation, paths=paths, all_files=all_files, message=message
+            )[-1]
+        except ValueError:
+            return False, "Git request no longer matches approved operation."
+        with self._lock:
+            # Do not let a mismatched caller consume another principal's ticket.
+            expected = self._tickets.get(ticket)
+            if (
+                expected is None
+                or expected.root != root
+                or expected.binding.principal_id != principal
+                or expected.binding.session_id != session
+                or expected.incarnation != incarnation
+                or expected.operation_json != operation_json
+                or expected.expires_at <= time.monotonic()
+            ):
+                return False, "Git request no longer matches approved workspace and session."
+            self._tickets.pop(ticket)
+        try:
+            executor = self._executor(root, principal)
+            binding = WorkspaceAccess(
+                executor.workspace, principal, session, executor.environment_revision
+            ).bind()
+            if binding != expected.binding:
+                return False, "Approved workspace changed; request the Git operation again."
+            arguments = json.loads(expected.operation_json)
+            outcome = executor.mutate_git(
+                binding, snapshot_sha256=expected.snapshot_sha256, **arguments
+            )
+            if (
+                outcome.state == "finished"
+                and outcome.exit_code == 0
+                and outcome.publication == "published"
+            ):
+                return True, (
+                    "Git metadata published; cleanup warning, inspect before retry."
+                    if outcome.cleanup_warning
+                    else "Git metadata published."
+                )
+            if outcome.state == "unknown" or outcome.publication == "retained":
+                return False, "Git outcome/cleanup unconfirmed; inspect status before any retry."
+            return False, "Git mutation refused; no confirmed publication."
+        except (OSError, WorkspaceUnavailable, ValueError, TypeError):
+            return False, "Git mutation unavailable; no confirmed publication."
 
 
 def git_stage(

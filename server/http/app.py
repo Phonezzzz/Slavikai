@@ -1545,10 +1545,17 @@ def create_app(
     ):
         from functools import partial
 
-        from server.http.common.workspace_git import observe_workspace_git
+        from server.http.common.workspace_git import GitMutationService, observe_workspace_git
 
         app["workspace_git_observer"] = partial(
             observe_workspace_git,
+            pool=workspace_pool,
+            profile=workspace_profile,
+            limits=workspace_limits,
+            staging_pool=staging_pool,
+            max_output_bytes=computer_config.capture_output_bytes,
+        )
+        app["workspace_git_mutations"] = GitMutationService(
             pool=workspace_pool,
             profile=workspace_profile,
             limits=workspace_limits,

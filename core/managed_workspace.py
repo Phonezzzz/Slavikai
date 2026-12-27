@@ -383,6 +383,7 @@ class ManagedWorkspace:
         already_touched: frozenset[str] = frozenset(),
         publication_operation: ToolOperation | None = None,
         pre_exchange_guard: Callable[[], None] | None = None,
+        output_guard: Callable[[WorkspaceSnapshot, WorkspaceSnapshot], None] | None = None,
     ) -> BoundedPublication:
         """После settlement переносит только validated bytes в trusted host stage.
 
@@ -430,6 +431,11 @@ class ManagedWorkspace:
                 os.close(fd)
             host_stage = self.stage(output)
             try:
+                if output_guard is not None:
+                    # Restore modes on byte-identical paths copied into the
+                    # trusted private stage; the ordinary staging transport
+                    # deliberately converts files/dirs to 0600/0700.
+                    _restore_unchanged_modes(snapshot, output, host_stage.root)
                 _, changed, digest = self._publish(
                     snapshot,
                     host_stage,
@@ -438,6 +444,7 @@ class ManagedWorkspace:
                     already_touched=already_touched,
                     marker=marker,
                     pre_exchange_guard=pre_exchange_guard,
+                    output_guard=output_guard,
                 )
             except BaseException:
                 self._discard_fresh(host_stage)
@@ -474,6 +481,7 @@ class ManagedWorkspace:
         already_touched: frozenset[str] = frozenset(),
         marker: WorkspacePublicationMarker | None = None,
         pre_exchange_guard: Callable[[], None] | None = None,
+        output_guard: Callable[[WorkspaceSnapshot, WorkspaceSnapshot], None] | None = None,
     ) -> tuple[WorkspaceBinding, frozenset[str], str | None]:
         with self._lock, stage.publication():
             self._validate(snapshot.binding)
@@ -494,6 +502,8 @@ class ManagedWorkspace:
                     output = _capture_tree(fd, binding=stage.binding, limits=limits)
                     if _capture_tree(fd, binding=stage.binding, limits=limits) != output:
                         raise WorkspaceConflict("workspace output is still changing")
+                    if output_guard is not None:
+                        output_guard(snapshot, output)
                     changed = changed_workspace_paths(snapshot, output)
                     if (
                         max_files_touched is not None
@@ -529,6 +539,56 @@ class ManagedWorkspace:
                     os.close(fd)
             finally:
                 os.close(parent_fd)
+
+
+def _restore_unchanged_modes(
+    source: WorkspaceSnapshot, collected: WorkspaceSnapshot, stage_root: Path
+) -> None:
+    """Preserve existing permission bits for the Git-only final guard.
+
+    Use descriptor-relative nofollow access inside the private, fresh trusted
+    stage. No special permission bits are copied. Any difference remaining at
+    the final capture must pass the operation-specific guard before exchange.
+    """
+    before_files = {file.path: file for file in source.files}
+    after_files = {file.path: file for file in collected.files}
+    old_modes = {path: stat.S_IMODE(fp[2]) for path, fp in source.fingerprints if path}
+    common_dirs = set(source.directories) & set(collected.directories)
+    unchanged = common_dirs | {
+        path
+        for path in before_files.keys() & after_files.keys()
+        if before_files[path] == after_files[path]
+    }
+    root_fd = _directory(stage_root)
+    try:
+        # Keep parent directories traversable until descendants are restored.
+        for path in sorted(unchanged, key=lambda p: p.count("/"), reverse=True):
+            mode = old_modes[path]
+            if mode & 0o7000:
+                raise WorkspaceUnavailable("special file mode cannot be preserved")
+            parts = Path(path).parts
+            current = os.dup(root_fd)
+            try:
+                for part in parts[:-1]:
+                    child = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=current,
+                    )
+                    os.close(current)
+                    current = child
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                if path in common_dirs:
+                    flags |= os.O_DIRECTORY
+                child = os.open(parts[-1], flags, dir_fd=current)
+                try:
+                    os.fchmod(child, mode)
+                finally:
+                    os.close(child)
+            finally:
+                os.close(current)
+    finally:
+        os.close(root_fd)
 
 
 def _snapshot_sha256(snapshot: WorkspaceSnapshot) -> str:

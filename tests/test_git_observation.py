@@ -167,8 +167,170 @@ def test_real_qualified_git_observer_opt_in(tmp_path: Path) -> None:
         assert "+staged" in observation["diff"]
         assert "+unstaged" in observation["diff"]
         assert (workspace.root / ".git/index").read_bytes() == before
+        from core.managed_workspace import _snapshot_sha256
+
+        def mutate(operation, **kwargs):
+            current = WorkspaceAccess(
+                workspace, "git-observation-e2e", "test", executor.environment_revision
+            ).bind()
+            snapshot = workspace.capture(current, limits=executor.limits)
+            result = executor.mutate_git(
+                current,
+                snapshot_sha256=_snapshot_sha256(snapshot),
+                operation=operation,
+                timeout=30,
+                **kwargs,
+            )
+            assert result.state == "finished"
+            assert result.exit_code == 0 and result.publication == "published"
+            assert not result.cleanup_warning
+            assert result.changed_paths is not None
+            assert all(path.startswith(".git/") for path in result.changed_paths)
+
+        mutate("unstage", paths=["edit.txt"])
+        assert not _git(workspace.root, "diff", "--cached", "--name-only")
+        mutate("stage", paths=["edit.txt"])
+        assert b"edit.txt" in _git(workspace.root, "diff", "--cached", "--name-only")
+        mutate("commit", message="Qualified Git fixture")
+        assert b"Qualified Git fixture" in _git(workspace.root, "log", "-1", "--format=%s")
+        assert (workspace.root / "edit.txt").read_text() == "unstaged\n"
         names = profile.control(["ps", "--all", "--format", "{{.Names}}"]).stdout.decode().split()
         assert not any(name.startswith("slavikai-workspace-") for name in names)
     finally:
         pool.close()
         qualified_e2e_state.release_run(profile.state_root)
+
+
+def test_git_mutations_publish_only_metadata_and_preserve_file_mode(tmp_path: Path) -> None:
+    from core.git_observation_command import git_mutation_command
+    from core.git_publication_guard import guard_git_publication, validate_git_snapshot
+    from core.managed_workspace import ManagedWorkspace, WorkspaceLimits
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    _repo(owner.root)
+    (owner.root / "edit.txt").write_text("changed\n")
+    (owner.root / "edit.txt").chmod(0o644)
+    limits = WorkspaceLimits(65536, 1048576, 250, 12)
+
+    def publish_git(operation, **kwargs):
+        binding = owner.bind(principal_id="alice", session_id="s1")
+        snapshot = owner.capture(binding, limits=limits)
+        branch = validate_git_snapshot(snapshot)
+        stage = owner.stage(snapshot)
+        command = list(git_mutation_command(operation, **kwargs))
+        command[0] = sys.executable
+        command[4] = command[4].replace("/workspace", str(stage.root))
+        stage.begin_process()
+        result = subprocess.run(command, cwd=stage.root, capture_output=True, check=False)
+        assert result.returncode == 0, (operation, result.stderr)
+        stage.mark_settled()
+        publication = owner.publish_bounded(
+            snapshot,
+            stage,
+            limits=limits,
+            output_guard=lambda before, after: guard_git_publication(
+                before, after, operation=operation, branch=branch
+            ),
+        )
+        assert all(path.startswith(".git/") for path in publication.changed_paths)
+        assert (owner.root / "edit.txt").read_text() == "changed\n"
+        assert (owner.root / "edit.txt").stat().st_mode & 0o777 == 0o644
+
+    publish_git("stage", paths=["edit.txt"])
+    assert b"edit.txt" in _git(owner.root, "diff", "--cached", "--name-only")
+    publish_git("unstage", paths=["edit.txt"])
+    assert not _git(owner.root, "diff", "--cached", "--name-only")
+    publish_git("stage", all_files=True)
+    publish_git("commit", message="Approved message")
+    assert b"Approved message" in _git(owner.root, "log", "-1", "--format=%s")
+    assert not _git(owner.root, "status", "--porcelain")
+
+
+def test_git_guard_refuses_non_git_content_and_existing_object_change(tmp_path: Path) -> None:
+    from core.git_publication_guard import guard_git_publication, validate_git_snapshot
+    from core.managed_workspace import ManagedWorkspace, WorkspaceLimits
+    from shared.workspace_binding import WorkspacePublicationScopeExceeded
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    _repo(owner.root)
+    limits = WorkspaceLimits(65536, 1048576, 250, 12)
+    binding = owner.bind(principal_id="alice", session_id="s1")
+    before = owner.capture(binding, limits=limits)
+    branch = validate_git_snapshot(before)
+    stage = owner.stage(before)
+    (stage.root / "edit.txt").write_text("tampered")
+    stage.begin_process()
+    stage.mark_settled()
+    with pytest.raises(WorkspacePublicationScopeExceeded):
+        owner.publish_bounded(
+            before,
+            stage,
+            limits=limits,
+            output_guard=lambda b, a: guard_git_publication(b, a, operation="stage", branch=branch),
+        )
+    assert (owner.root / "edit.txt").read_text() == "first\n"
+
+
+def test_invalid_git_mutation_paths_and_command() -> None:
+    from core.git_observation_command import git_mutation_command, is_git_mutation_command
+
+    for paths in (["../outside"], ["/tmp/out"], [".git/config"], ["./.git/config"]):
+        with pytest.raises(ValueError):
+            git_mutation_command("stage", paths=paths)
+    for operation in ("reset", "push", "checkout", "merge"):
+        with pytest.raises(ValueError):
+            git_mutation_command(operation, all_files=True)
+    command = git_mutation_command("stage", paths=["-d.txt", "with spaces.txt"])
+    assert is_git_mutation_command(command)
+    assert not is_git_mutation_command((*command, "extra"))
+
+
+def test_git_mutation_ticket_is_scoped_exact_and_consumed_once(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from core.managed_workspace import ManagedWorkspace, WorkspaceLimits
+    from core.workspace_python_execution import WorkspacePythonOutcome
+    from server.http.common.workspace_git import GitMutationService
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    _repo(owner.root)
+    service = GitMutationService(
+        pool=None,
+        profile=None,
+        limits=WorkspaceLimits(65536, 1048576, 250, 12),
+        staging_pool=None,
+        max_output_bytes=65536,
+    )
+    calls = []
+
+    def mutate(binding, **kwargs):
+        calls.append((binding, kwargs))
+        return WorkspacePythonOutcome("finished", b"ok\n", b"", 0, True, None, "published")
+
+    executor = SimpleNamespace(workspace=owner, environment_revision="env", mutate_git=mutate)
+    with patch.object(service, "_executor", return_value=executor):
+        ticket = service.prepare(owner.root, "alice", "s1", "i1", "stage", paths=["edit.txt"])
+        assert not service.execute(
+            ticket, owner.root, "bob", "s1", "i1", "stage", paths=["edit.txt"]
+        )[0]
+        assert not service.execute(
+            ticket, owner.root, "alice", "s1", "i2", "stage", paths=["edit.txt"]
+        )[0]
+        assert not service.execute(
+            ticket, owner.root, "alice", "s1", "i1", "commit", message="different"
+        )[0]
+        assert service.execute(
+            ticket, owner.root, "alice", "s1", "i1", "stage", paths=["edit.txt"]
+        )[0]
+        assert not service.execute(
+            ticket, owner.root, "alice", "s1", "i1", "stage", paths=["edit.txt"]
+        )[0]
+        assert len(calls) == 1
+        assert calls[0][1]["paths"] == ["edit.txt"]
+        assert len(calls[0][1]["snapshot_sha256"]) == 64

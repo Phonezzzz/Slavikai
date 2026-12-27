@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from core.git_observation_command import GIT_OBSERVATION_COMMAND
+from core.git_observation_command import GIT_OBSERVATION_COMMAND, is_git_mutation_command
 from core.managed_workspace import WorkspaceStage
 from core.rootless_staging import BoundedStage
 from shared.workspace_binding import (
@@ -995,10 +995,20 @@ class RootlessPodmanProfile:
     def create_git_observation_container(self, bounded: BoundedStage) -> PreparedCommandContainer:
         return self._create_fixed_command_container(bounded, GIT_OBSERVATION_COMMAND)
 
+    def create_git_mutation_container(
+        self, bounded: BoundedStage, argv: tuple[str, ...]
+    ) -> PreparedCommandContainer:
+        if not is_git_mutation_command(argv):
+            raise WorkspaceUnavailable("isolated Git mutation command is not allowlisted")
+        return self._create_fixed_command_container(bounded, argv)
+
     def _create_fixed_command_container(
         self, bounded: BoundedStage, argv: tuple[str, ...]
     ) -> PreparedCommandContainer:
-        if argv not in (CANONICAL_CHECK_COMMAND, GIT_OBSERVATION_COMMAND):
+        if argv not in (
+            CANONICAL_CHECK_COMMAND,
+            GIT_OBSERVATION_COMMAND,
+        ) and not is_git_mutation_command(argv):
             raise WorkspaceUnavailable("isolated command is not allowlisted")
         if self.command_revision is None:
             raise WorkspaceUnavailable("command execution profile is not qualified")
@@ -1092,7 +1102,10 @@ class RootlessPodmanProfile:
         )
 
     def verify_created_command(self, prepared: PreparedCommandContainer) -> None:
-        if prepared.command not in (CANONICAL_CHECK_COMMAND, GIT_OBSERVATION_COMMAND):
+        if prepared.command not in (
+            CANONICAL_CHECK_COMMAND,
+            GIT_OBSERVATION_COMMAND,
+        ) and not is_git_mutation_command(prepared.command):
             raise WorkspaceUnavailable("isolated command is not allowlisted")
         self._verify_created(
             prepared,

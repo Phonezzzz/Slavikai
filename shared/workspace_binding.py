@@ -36,6 +36,12 @@ class WorkspaceFileBudgetExceeded(WorkspaceUnavailable):
     reason_code: ClassVar[str] = "workspace_file_budget_exhausted"
 
 
+class WorkspacePublicationScopeExceeded(WorkspaceFileBudgetExceeded):
+    """The staged output exceeds the explicitly authorized publication scope."""
+
+    reason_code: ClassVar[str] = "workspace_publication_scope_exceeded"
+
+
 class WorkspaceAdmissionUnconfirmed(WorkspaceUnavailable):
     """Admission мог создать контейнер и не подтвердил его удаление.
 

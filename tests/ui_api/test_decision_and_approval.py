@@ -2521,3 +2521,107 @@ def test_computer_commit_add_failure_resolves_with_committed_false() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_ui_qualified_git_approval_is_exact_and_policy_is_rechecked(tmp_path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from core.managed_workspace import ManagedWorkspace, WorkspaceLimits
+    from core.workspace_python_execution import WorkspacePythonOutcome
+    from server.http.common.workspace_git import GitMutationService
+    from tests.test_git_observation import _repo
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            status = await (await client.get("/ui/api/status")).json()
+            session_id = status["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            hub: UIHub = client.server.app["ui_hub"]
+            principal = await hub.get_session_principal_id(session_id)
+            owner = ManagedWorkspace.create(parent, principal_id=principal)
+            _repo(owner.root)
+            await hub.set_workspace_root(session_id, str(owner.root))
+            service = GitMutationService(
+                pool=None,
+                profile=None,
+                limits=WorkspaceLimits(65536, 1048576, 250, 12),
+                staging_pool=None,
+                max_output_bytes=65536,
+            )
+            client.server.app["workspace_git_mutations"] = service
+            calls = []
+
+            def mutate(binding, **kwargs):
+                calls.append(kwargs)
+                return WorkspacePythonOutcome("finished", b"ok\n", b"", 0, True, None, "published")
+
+            executor = SimpleNamespace(
+                workspace=owner, environment_revision="env", mutate_git=mutate
+            )
+            with patch.object(service, "_executor", return_value=executor):
+                refused = await client.post(
+                    "/ui/api/workspace/git/stage", headers=headers, json={"paths": ["edit.txt"]}
+                )
+                assert refused.status == 409
+                await hub.set_session_policy(session_id, profile="yolo")
+                pending = await client.post(
+                    "/ui/api/workspace/git/stage", headers=headers, json={"paths": ["edit.txt"]}
+                )
+                assert pending.status == 202, await pending.text()
+                decision = (await pending.json())["decision"]
+                assert {option["id"] for option in decision["options"]} == {
+                    "approve_once",
+                    "reject",
+                }
+                await hub.set_session_policy(session_id, profile="sandbox")
+                denied = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session_id,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                assert denied.status == 200
+                assert not (await denied.json())["resume"]["ok"]
+                assert not calls
+                await hub.set_session_policy(session_id, profile="yolo")
+                pending = await client.post(
+                    "/ui/api/workspace/git/stage", headers=headers, json={"paths": ["edit.txt"]}
+                )
+                assert pending.status == 202
+                decision = (await pending.json())["decision"]
+                approved = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session_id,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                assert approved.status == 200
+                assert (await approved.json())["resume"]["ok"]
+                assert len(calls) == 1 and calls[0]["paths"] == ["edit.txt"]
+                repeated = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session_id,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                assert repeated.status == 409
+                assert len(calls) == 1
+
+        finally:
+            await client.close()
+
+    asyncio.run(run())

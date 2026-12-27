@@ -46,6 +46,7 @@ from server.http.common.runtime_contract import AgentProtocol, ApprovalStoreCapa
 from server.http.common.session_end import resolve_session_end
 from server.http.common.workflow_runtime import get_plan_loop_checkpoints
 from server.http.common.workspace_git import (
+    GitMutationService,
     git_commit,
     git_stage,
     git_unstage,
@@ -748,6 +749,17 @@ async def _complete_ui_decision(
                 error_type="invalid_request_error",
                 code="invalid_request_error",
             )
+    if (
+        tool_source_endpoint == "workspace.git"
+        and isinstance(request.app.get("workspace_git_mutations"), GitMutationService)
+        and choice not in {"approve_once", "reject"}
+    ):
+        return error_response(
+            status=400,
+            message="Git operation approval is one-time and cannot be edited or broadened.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
     if tool_source_endpoint == "chat.run_missing_file" and choice not in {"approve_once", "reject"}:
         return error_response(
             status=400,
@@ -1172,6 +1184,65 @@ async def _complete_ui_decision(
             operation = operation_raw.strip()
             session_root = await _workspace_root_for_session(hub, session_id)
             await _recheck()
+
+            service = request.app.get("workspace_git_mutations")
+            if isinstance(service, GitMutationService):
+                if _require_owner(request) is not None or not await hub.allows_manual_git_mutation(
+                    session_id, principal_id, incarnation, session_root
+                ):
+                    return {
+                        "ok": False,
+                        "source_endpoint": source_endpoint,
+                        "data": {
+                            "operation": operation,
+                            "message": "Manual Git policy or root changed.",
+                        },
+                    }
+                ticket = resume_payload.get("git_ticket")
+                if not isinstance(ticket, str):
+                    return {
+                        "ok": False,
+                        "source_endpoint": source_endpoint,
+                        "data": {"operation": operation, "message": "Git approval has expired."},
+                    }
+                try:
+                    paths, all_flag, message = None, False, None
+                    if operation in {"stage", "unstage"}:
+                        paths, all_flag = parse_git_operation_paths(
+                            resume_payload.get("paths"), resume_payload.get("all")
+                        )
+                    elif operation == "commit":
+                        message_raw = resume_payload.get("message")
+                        if not isinstance(message_raw, str):
+                            raise ValueError("commit message required")
+                        message = message_raw.strip()
+                    else:
+                        raise ValueError("unsupported Git operation")
+                except ValueError:
+                    return {
+                        "ok": False,
+                        "source_endpoint": source_endpoint,
+                        "data": {
+                            "operation": operation,
+                            "message": "Git approval payload invalid.",
+                        },
+                    }
+                ok, msg = service.execute(
+                    ticket,
+                    session_root,
+                    principal_id,
+                    session_id,
+                    incarnation,
+                    operation,
+                    paths=paths,
+                    all_files=all_flag,
+                    message=message,
+                )
+                return {
+                    "ok": ok,
+                    "source_endpoint": source_endpoint,
+                    "data": {"operation": operation, "message": msg},
+                }
 
             if operation == "stage":
                 try:

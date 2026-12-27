@@ -12,6 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal, TypedDict, TypeVar, cast
 
 from core.computer_activity_log import build_computer_activity_summary
@@ -1785,6 +1786,31 @@ class UIHub:
                 return False
             self._drop_sessions_locked([normalized])
             return True
+
+    async def allows_manual_git_mutation(
+        self, session_id: str, principal_id: str, incarnation: str, root: Path
+    ) -> bool:
+        """One atomic policy + selected-root check immediately before a manual effect."""
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if (
+                state is None
+                or state.principal_id != self._normalize_principal_id(principal_id)
+                or state.incarnation_id != incarnation
+                or state.policy_profile != "yolo"
+                or state.mode == "plan"
+            ):
+                return False
+            try:
+                policy = self._workspace_root_policy
+                selected = (
+                    policy(state.principal_id, state.workspace_root)
+                    if policy is not None
+                    else state.workspace_root
+                )
+                return selected is not None and Path(selected).resolve() == root
+            except (OSError, ValueError):
+                return False
 
     async def capture_owned_session_incarnation(
         self,

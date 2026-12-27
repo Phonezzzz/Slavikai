@@ -15,7 +15,7 @@ security qualification приложения.
 - manual PTY create/reuse, input и resize;
 - process verifier: explicit packet command и Git repo probe — кроме узкого исключения штатного verifier ниже;
 - manual workspace Git status/diff/stage/unstage/commit и GitHub clone/import
-  (исключение для изолированного status/diff описано ниже);
+  (исключения для изолированного Git описаны ниже);
 - command/check/tests/diff/process patch в `ContainerComputerBackend`, включая direct runner.
 
 Отказ происходит после действующих auth/mode/target/policy/safe-mode/path checks,
@@ -329,8 +329,33 @@ config keys, пропущенные границы ресурсов или не�
 отсутствии подходящего образа/профиля, невозможности capture, ошибки
 команды, неполном выводе или неподтверждённом settlement успех не заявляется.
 Файловый режим legacy roots остаётся доступным без process admission.
-Git stage/unstage/commit и clone/import не входят в это исключение,
-остаются fenced. Запуск на host не допускается.
+Git clone/import не входят в это исключение, остаются fenced.
+Запуск на host не допускается.
+
+Ручные stage/unstage/commit того же managed workspace допускаются
+отдельным фиксированным `GIT_MUTATION_SCRIPT`. Перед запросом approval
+создаётся одноразовая привязка текущих principal/session/incarnation,
+selected root, workspace/environment revision, SHA bounded snapshot и
+точного operation payload. Действует 600 секунд, не восстанавливается
+после restart, не допускает replay, изменение или расширение операции.
+Сохраняется действующий EXEC_ARBITRARY approval; новый запрос предлагает
+только approve_once/reject. Если действующее разрешение сессии уже есть,
+прямая ручная команда Owner не требует повторного подтверждения.
+
+Изолированный stage никогда не является живым workspace. После
+подтверждённого успешного выполнения и settlement перенос идёт через
+существующий atomic CAS `publish_bounded`: final trusted stage должен
+отличаться только разрешённым Git metadata — index, добавленные loose
+objects, для commit также active branch ref, commit message и append-only
+reflog. Сохраняются исходные обычные mode bits для byte-identical путей;
+любое другое изменение content/path/mode приводит к отказу до exchange.
+Команда не делает checkout, push, reset, историю не переписывает и не
+запускает hooks или внешние filters. Merge/rebase/cherry-pick, detached
+HEAD, linked repo, незавершённый lock и неизвестная конфигурация
+не допускаются. Unstage требует существующий HEAD. Неподтверждённый
+publication/cleanup сообщается явно, автоматический повтор запрещён.
+Отказ команды (nonzero/stderr) не публикуется. Не меняет модель
+авторизации агента: это только прямые ручные HTTP операции.
 
 Проверки parser и trusted command возможны на синтетическом repo; это не
 доказательство live qualification образа и rootless deployment.

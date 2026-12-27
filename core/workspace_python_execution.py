@@ -13,11 +13,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
+from core.git_observation_command import git_mutation_command
+from core.git_publication_guard import guard_git_publication, validate_git_snapshot
 from core.managed_workspace import (
     ManagedWorkspace,
     WorkspaceLimits,
     WorkspaceSnapshot,
     WorkspaceStage,
+    _snapshot_sha256,
 )
 from core.rootless_podman import (
     CANONICAL_CHECK_COMMAND,
@@ -343,6 +346,8 @@ class _IsolatedRunner:
         max_files_touched: int | None = None,
         already_touched: frozenset[str] = frozenset(),
         cancelled: Callable[[], bool] | None = None,
+        output_guard: Callable[[WorkspaceSnapshot, WorkspaceSnapshot], None] | None = None,
+        publish_on_success_only: bool = False,
     ) -> WorkspacePythonOutcome:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("process timeout must be finite and positive")
@@ -732,7 +737,7 @@ class _IsolatedRunner:
                 OwnerCommandCancelled.reason_code,
                 "none",
             )
-        if not publish:
+        if not publish or (publish_on_success_only and (child_exit != 0 or bool(attached.stderr))):
             # Verifier только наблюдает: staged snapshot освобождается без
             # записи чего-либо обратно в workspace.
             try:
@@ -813,6 +818,7 @@ class _IsolatedRunner:
                     stage,
                     limits=self.limits,
                     pre_exchange_guard=pre_exchange_guard,
+                    **({"output_guard": output_guard} if output_guard is not None else {}),
                 )
             else:
                 publication = self.workspace.publish_bounded(
@@ -822,6 +828,7 @@ class _IsolatedRunner:
                     max_files_touched=max_files_touched,
                     already_touched=already_touched,
                     publication_operation=capture.operation if capture is not None else None,
+                    **({"output_guard": output_guard} if output_guard is not None else {}),
                 )
         except OwnerCommandCancelled:
             # Final exchange did not commit, and the container was confirmed
@@ -1283,6 +1290,45 @@ class RootlessCommandExecutor:
             admit=admit,
             publish=False,
             validate=validate,
+        )
+
+    def mutate_git(
+        self,
+        binding: WorkspaceBinding,
+        *,
+        operation: str,
+        snapshot_sha256: str,
+        paths: list[str] | None = None,
+        all_files: bool = False,
+        message: str | None = None,
+        timeout: float = 15,
+    ) -> WorkspacePythonOutcome:
+        command = git_mutation_command(operation, paths=paths, all_files=all_files, message=message)
+        if not self.is_available():
+            return unavailable_python_execution()
+
+        def validate(snapshot: WorkspaceSnapshot) -> None:
+            validate_git_snapshot(snapshot)
+            if _snapshot_sha256(snapshot) != snapshot_sha256:
+                raise WorkspaceConflict("approved Git snapshot changed")
+
+        def admit(snapshot: WorkspaceSnapshot, bounded: BoundedStage) -> PreparedContainer:
+            return self.profile.create_git_mutation_container(bounded, command)
+
+        def guard(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> None:
+            guard_git_publication(
+                before, after, operation=operation, branch=validate_git_snapshot(before)
+            )
+
+        return self._runner()._execute_isolated(
+            binding,
+            timeout=timeout,
+            capture=None,
+            admit=admit,
+            publish=True,
+            validate=validate,
+            output_guard=guard,
+            publish_on_success_only=True,
         )
 
     def _runner(self) -> _IsolatedRunner:

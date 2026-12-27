@@ -15,6 +15,7 @@ from server import http_api as api
 from server.http.common.auth import (
     _key_access_for_request,
     _owner_principal_id,
+    _request_identity,
     _request_principal_id,
     _require_owner,
 )
@@ -41,6 +42,7 @@ from server.http.common.singleton_headers import (
 )
 from server.http.common.workflow_runtime import derive_safe_mode_from_policy_profile
 from server.http.common.workspace_git import (
+    GitMutationService,
     git_commit,
     git_stage,
     git_status,
@@ -543,6 +545,15 @@ async def handle_ui_workspace_git_status(request: web.Request) -> web.Response:
         if observer is not None
         else git_status(root_path)
     )
+    if result.get("write_available") is True:
+        identity = _request_identity(request)
+        result["write_available"] = (
+            identity is not None
+            and identity.role == "owner"
+            and await hub.allows_manual_git_mutation(
+                session_id, principal_id, incarnation, root_path
+            )
+        )
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
     response = json_response(
@@ -559,6 +570,56 @@ async def handle_ui_workspace_git_status(request: web.Request) -> web.Response:
 def _normalize_git_paths(paths_raw: object, all_raw: object) -> tuple[list[str] | None, bool]:
     """Shared strict contract for stage/unstage payloads (see workspace_git)."""
     return parse_git_operation_paths(paths_raw, all_raw)
+
+
+async def _prepare_git_mutation(
+    request: web.Request,
+    hub: UIHub,
+    session_id: str,
+    principal_id: str,
+    incarnation: str,
+    operation: str,
+    *,
+    paths: list[str] | None = None,
+    all_files: bool = False,
+    message: str | None = None,
+) -> str | None | web.Response:
+    service = request.app.get("workspace_git_mutations")
+    if not isinstance(service, GitMutationService):
+        return None
+    root = await _workspace_read_root(hub, session_id, principal_id, incarnation)
+    if isinstance(root, web.Response):
+        return root
+    owner_error = _require_owner(request)
+    if owner_error is not None:
+        return owner_error
+    if not await hub.allows_manual_git_mutation(session_id, principal_id, incarnation, root):
+        return error_response(
+            status=409,
+            message="Manual Git mutation requires owned YOLO workspace outside Plan.",
+            error_type="invalid_request_error",
+            code="git_write_policy_denied",
+        )
+    try:
+        # Capture before forming the approval packet. The ticket is issued
+        # only for this owned incarnation, root, revision and exact operation.
+        return service.prepare(
+            root,
+            principal_id,
+            session_id,
+            incarnation,
+            operation,
+            paths=paths,
+            all_files=all_files,
+            message=message,
+        )
+    except (OSError, WorkspaceUnavailable, ValueError):
+        return error_response(
+            status=409,
+            message="Qualified Git workspace or operation unavailable.",
+            error_type="invalid_request_error",
+            code="git_mutation_unavailable",
+        )
 
 
 async def _check_git_write_approval(
@@ -593,7 +654,10 @@ async def _check_git_write_approval(
             changes=["git index modification"],
         ),
         tool=f"workspace_git_{operation}",
-        details={"operation": operation},
+        details={
+            "operation": operation,
+            **{key: value for key, value in resume_payload.items() if key != "git_ticket"},
+        },
         session_id=session_id,
     )
     approval_payload = api._serialize_approval_request(approval_request)
@@ -604,6 +668,14 @@ async def _check_git_write_approval(
         source_endpoint="workspace.git",
         resume_payload=resume,
     )
+    if isinstance(resume_payload.get("git_ticket"), str):
+        options = decision.get("options")
+        if isinstance(options, list):
+            decision["options"] = [
+                option
+                for option in options
+                if isinstance(option, dict) and option.get("id") in {"approve_once", "reject"}
+            ]
     decision_error = await _set_model_bound_decision(
         request,
         session_id,
@@ -655,6 +727,18 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    ticket = await _prepare_git_mutation(
+        request,
+        hub,
+        session_id,
+        principal_id,
+        incarnation,
+        "stage",
+        paths=paths,
+        all_files=all_files,
+    )
+    if isinstance(ticket, web.Response):
+        return ticket
     approval_response = await _check_git_write_approval(
         request,
         hub,
@@ -663,6 +747,7 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
         {
             "paths": paths,
             "all": all_files,
+            "git_ticket": ticket,
         },
         principal_id=principal_id,
         incarnation=incarnation,
@@ -672,7 +757,31 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
     root_path = await _workspace_root_for_session(hub, session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
-    ok, msg = git_stage(root_path, paths, all_files=all_files)
+    service = request.app.get("workspace_git_mutations")
+    if isinstance(service, GitMutationService) and ticket is not None:
+        if not await hub.allows_manual_git_mutation(
+            session_id, principal_id, incarnation, root_path
+        ):
+            return error_response(
+                status=409,
+                message="Manual Git policy or selected workspace changed.",
+                error_type="invalid_request_error",
+                code="git_write_policy_denied",
+            )
+        # No await between ownership recheck and publication: session
+        # replacement cannot interleave with this bounded manual command.
+        ok, msg = service.execute(
+            ticket,
+            root_path,
+            principal_id,
+            session_id,
+            incarnation,
+            "stage",
+            paths=paths,
+            all_files=all_files,
+        )
+    else:
+        ok, msg = git_stage(root_path, paths, all_files=all_files)
     if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
         return refusal
     response = json_response(
@@ -716,6 +825,18 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    ticket = await _prepare_git_mutation(
+        request,
+        hub,
+        session_id,
+        principal_id,
+        incarnation,
+        "unstage",
+        paths=paths,
+        all_files=all_files,
+    )
+    if isinstance(ticket, web.Response):
+        return ticket
     approval_response = await _check_git_write_approval(
         request,
         hub,
@@ -724,6 +845,7 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
         {
             "paths": paths,
             "all": all_files,
+            "git_ticket": ticket,
         },
         principal_id=principal_id,
         incarnation=incarnation,
@@ -733,7 +855,31 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
     root_path = await _workspace_root_for_session(hub, session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
-    ok, msg = git_unstage(root_path, paths, all_files=all_files)
+    service = request.app.get("workspace_git_mutations")
+    if isinstance(service, GitMutationService) and ticket is not None:
+        if not await hub.allows_manual_git_mutation(
+            session_id, principal_id, incarnation, root_path
+        ):
+            return error_response(
+                status=409,
+                message="Manual Git policy or selected workspace changed.",
+                error_type="invalid_request_error",
+                code="git_write_policy_denied",
+            )
+        # No await between ownership recheck and publication: session
+        # replacement cannot interleave with this bounded manual command.
+        ok, msg = service.execute(
+            ticket,
+            root_path,
+            principal_id,
+            session_id,
+            incarnation,
+            "unstage",
+            paths=paths,
+            all_files=all_files,
+        )
+    else:
+        ok, msg = git_unstage(root_path, paths, all_files=all_files)
     if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
         return refusal
     response = json_response(
@@ -774,12 +920,17 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    ticket = await _prepare_git_mutation(
+        request, hub, session_id, principal_id, incarnation, "commit", message=message.strip()
+    )
+    if isinstance(ticket, web.Response):
+        return ticket
     approval_response = await _check_git_write_approval(
         request,
         hub,
         session_id,
         "commit",
-        {"message": message.strip()},
+        {"message": message.strip(), "git_ticket": ticket},
         principal_id=principal_id,
         incarnation=incarnation,
     )
@@ -788,7 +939,30 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
     root_path = await _workspace_root_for_session(hub, session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal
-    ok, msg = git_commit(root_path, message.strip())
+    service = request.app.get("workspace_git_mutations")
+    if isinstance(service, GitMutationService) and ticket is not None:
+        if not await hub.allows_manual_git_mutation(
+            session_id, principal_id, incarnation, root_path
+        ):
+            return error_response(
+                status=409,
+                message="Manual Git policy or selected workspace changed.",
+                error_type="invalid_request_error",
+                code="git_write_policy_denied",
+            )
+        # No await between ownership recheck and publication: session
+        # replacement cannot interleave with this bounded manual command.
+        ok, msg = service.execute(
+            ticket,
+            root_path,
+            principal_id,
+            session_id,
+            incarnation,
+            "commit",
+            message=message.strip(),
+        )
+    else:
+        ok, msg = git_commit(root_path, message.strip())
     if refusal := await _committed_refusal(hub, session_id, principal_id, incarnation):
         return refusal
     response = json_response(
