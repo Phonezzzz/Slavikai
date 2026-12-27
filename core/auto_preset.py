@@ -120,7 +120,7 @@ from shared.auto_models import (
     normalize_auto_state,
     utc_now_iso,
 )
-from shared.models import JSONValue, LLMMessage
+from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
 from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskRun
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
@@ -248,6 +248,34 @@ class _RunFrame:
     # Calls the run spent before this frame: zero for a fresh run, the recorded
     # count for one rebuilt from a pause, so the budget is never refilled.
     tool_calls_used: int = 0
+    # Effect classifications are facts about an executed operation, not
+    # mutable claims about today's registry. A pause, a second pause, or
+    # a registry change may only add uncertainty; none can erase it.
+    effect_state_changing: bool = False
+    effect_unknown: bool = False
+    effect_tool_failure: bool = False
+
+    def observe_effect(self, effect: CallEffect, result: ToolResult | None = None) -> None:
+        self.effect_state_changing |= effect != "read_only"
+        self.effect_unknown |= effect == "unknown"
+        self.effect_tool_failure |= result is not None and not result.ok
+
+    def observe_executed(
+        self,
+        executed: list[ExecutedToolCall],
+        registry: ToolRegistry,
+        *,
+        expected_prefix: list[ExecutedToolCall] | None = None,
+    ) -> None:
+        for item in executed:
+            self.observe_effect(_executed_call_effect(item, registry))
+        self.effect_tool_failure |= _has_failed_tool_call(executed)
+        # A live loop retains the exact executed prefix. If those
+        # payloads disappear or change, the remaining verifier channels
+        # cannot prove the omitted effects.
+        if expected_prefix is not None and executed[: len(expected_prefix)] != expected_prefix:
+            self.effect_state_changing = True
+            self.effect_unknown = True
 
 
 @dataclass
@@ -800,13 +828,10 @@ class AutoPresetRunner:
             # Facts of the run before the restart: an early stop must still carry
             # the earlier effect, and a clean read-only prefix stays clean.
             prior_effects = prior_effects or frame.restored.prior_effects
-        # What those earlier calls actually did, when the record can say: a
-        # read-only prefix must not turn a clean run into an unverified one.
-        prior_changed = (
-            _executed_state_changing(continuation.executed, self.parent.tool_registry)
-            if continuation is not None
-            else False
-        )
+        # Classify the saved live prefix again conservatively, without
+        # replacing the facts observed when it ran or when it paused.
+        if continuation is not None:
+            frame.observe_executed(continuation.executed, self.parent.tool_registry)
         # A durable prefix has facts but not the exact executed-call
         # payloads required by the typed-effect binder. The file ledger also
         # carries possible effects if its classification was incomplete.
@@ -815,7 +840,10 @@ class AutoPresetRunner:
             or not frame.restored.file_effects_complete
             or bool(frame.restored.touched_paths)
         )
-        prior_changed = prior_changed or restored_prefix_unverified
+        frame.effect_state_changing |= restored_prefix_unverified
+        if frame.restored is not None:
+            frame.effect_tool_failure |= frame.restored.prior_tool_failure
+        prior_changed = frame.effect_state_changing
 
         def _record_stop(
             terminal_reason: TerminalReason,
@@ -837,9 +865,6 @@ class AutoPresetRunner:
                 verification=verification,
                 state_changing=state_changing,
             )
-
-        def _loop_changed_state(loop: AgentToolLoopResult) -> bool:
-            return _loop_state_changing(loop, self.parent.tool_registry)
 
         bound_reader = frame.postcondition_reader
         try:
@@ -885,9 +910,35 @@ class AutoPresetRunner:
                 )
 
             run_budget = budgets.to_run_budget()
+            gateway = self.parent._build_tool_gateway(budget=run_budget)
+            original_pre_call = gateway.pre_call
+            original_post_call = gateway.post_call
+
+            def remember_before(request: ToolRequest) -> object | None:
+                # The dispatch passed the Gateway's approval checks.
+                # Record the operation class before its handler runs.
+                frame.observe_effect(
+                    _call_effect(request.name, request.args, self.parent.tool_registry)
+                )
+                return original_pre_call(request) if original_pre_call is not None else None
+
+            def remember_after(
+                request: ToolRequest, result: ToolResult, call_context: object | None
+            ) -> None:
+                # Capture a second observation before the next model turn
+                # or user-approval pause. Classification may only become
+                # more conservative; the handler cannot clear uncertainty.
+                frame.observe_effect(
+                    _call_effect(request.name, request.args, self.parent.tool_registry), result
+                )
+                if original_post_call is not None:
+                    original_post_call(request, result, call_context)
+
             gateway = replace(
-                self.parent._build_tool_gateway(budget=run_budget),
+                gateway,
                 auto_file_effects=frame.file_effects,
+                pre_call=remember_before,
+                post_call=remember_after,
             )
             stop_store = (
                 frame.capture_binding.store
@@ -995,11 +1046,14 @@ class AutoPresetRunner:
                 "files_touched": frame.file_effects.count,
             }
             _record_model_usage(state, loop_result.model_usage)
-            loop_changed_state = _loop_changed_state(loop_result) or prior_changed
-            if frame.restored is not None and frame.restored.prior_tool_failure:
-                # A call that failed before the pause is still unrecovered: a
-                # later success in this process does not prove it was performed.
-                loop_changed_state = True
+            frame.observe_executed(
+                loop_result.tool_calls,
+                self.parent.tool_registry,
+                expected_prefix=continuation.executed if continuation is not None else None,
+            )
+            loop_changed_state = frame.effect_state_changing or (
+                frame.restored is not None and frame.restored.prior_tool_failure
+            )
             self._set_state(state)
             if loop_result.cancelled or (
                 cancellation_token is not None and cancellation_token.is_set()
@@ -1098,9 +1152,7 @@ class AutoPresetRunner:
                     next_steps=next_steps,
                 )
 
-            if _has_failed_tool_call(loop_result.tool_calls) or (
-                frame.restored is not None and frame.restored.prior_tool_failure
-            ):
+            if frame.effect_tool_failure:
                 _record_stop(TerminalReason.FAILED, state_changing=loop_changed_state)
                 reason = (
                     "Auto-run остановлен: tool call завершился ошибкой, а verifier "
@@ -1155,15 +1207,14 @@ class AutoPresetRunner:
             # for the read-only exception. _verify_after_loop must still
             # enforce any verifier obligation pinned before this loop.
             read_only_complete = (
-                not prior_changed
+                not frame.effect_state_changing
                 and not expected_postconditions
                 and frame.file_effects.count == 0
                 and (
                     frame.restored is None
                     or (not frame.restored.prior_effects and frame.restored.tool_calls_used == 0)
                 )
-                and not _loop_changed_state(loop_result)
-                and all(item.result.ok for item in loop_result.tool_calls)
+                and not frame.effect_tool_failure
             )
             verification = self._verify_after_loop(
                 run_id=run_id_value,
@@ -1178,6 +1229,16 @@ class AutoPresetRunner:
                 read_only_complete=read_only_complete,
                 principal_id=frame.principal_id,
                 session_id=frame.session_id,
+            )
+            # A verifier may take time; observe the current classification
+            # again before projecting even an informational failure. This
+            # can only add uncertainty, never erase dispatch-time facts.
+            frame.observe_executed(loop_result.tool_calls, self.parent.tool_registry)
+            loop_changed_state = frame.effect_state_changing or (
+                frame.restored is not None and frame.restored.prior_tool_failure
+            )
+            read_only_complete = (
+                read_only_complete and not loop_changed_state and not frame.effect_tool_failure
             )
             state["verifier"] = (
                 _verification_state(verification) if verification is not None else None
@@ -1309,10 +1370,8 @@ class AutoPresetRunner:
                             unverified_effects_verification(binding.dropped),
                         ]
                     )
-            if any(
-                _executed_call_effect(item, self.parent.tool_registry) == "unknown"
-                for item in loop_result.tool_calls
-            ):
+            frame.observe_executed(loop_result.tool_calls, self.parent.tool_registry)
+            if frame.effect_unknown:
                 # A successful unrelated verifier cannot prove the effect of
                 # an unclassified operation. Retain the missing proof as its
                 # own channel, even while the exact loop transcript is live.
@@ -1355,8 +1414,7 @@ class AutoPresetRunner:
                 )
             canonical = outcome_from_loop_result(
                 loop_result,
-                state_changing=_loop_state_changing(loop_result, self.parent.tool_registry)
-                or prior_changed,
+                state_changing=frame.effect_state_changing,
                 verification=_canonical_verification(
                     verification, browser_verification, typed=typed_verification
                 ),
@@ -1446,6 +1504,13 @@ class AutoPresetRunner:
                 # waiting run: it ends here and the fact is kept.
                 _record_stop(TerminalReason.FAILED, state_changing=True)
                 raise AutoContinuationUnavailable("auto_continuation_unavailable") from exc
+            # Capture the actual saved prefix before suspension, even
+            # without a durable recorder and even on a second pause.
+            frame.observe_executed(
+                exc.continuation.executed,
+                self.parent.tool_registry,
+                expected_prefix=continuation.executed if continuation is not None else None,
+            )
             metrics = state.get("execution_metrics")
             if isinstance(metrics, dict):
                 metrics["files_touched"] = frame.file_effects.count
@@ -1456,7 +1521,7 @@ class AutoPresetRunner:
                 self._set_status(state, AutoRunStatus.CANCELLED)
                 _record_stop(
                     TerminalReason.CANCELLED,
-                    state_changing=bool(exc.continuation.executed),
+                    state_changing=bool(exc.continuation.executed) or frame.effect_state_changing,
                 )
                 return AutoRunOutcome(
                     text="Auto-run отменён.",
@@ -1484,12 +1549,8 @@ class AutoPresetRunner:
                     file_effects_complete=frame.file_effects.complete,
                     deadline_seconds=frame.budgets.max_runtime_seconds,
                     postconditions_declared=len(frame.bound_postconditions),
-                    prior_state_changing=prior_changed
-                    or _executed_state_changing(
-                        exc.continuation.executed, self.parent.tool_registry
-                    ),
-                    prior_tool_failure=_has_failed_tool_call(exc.continuation.executed)
-                    or bool(frame.restored and frame.restored.prior_tool_failure),
+                    prior_state_changing=frame.effect_state_changing,
+                    prior_tool_failure=frame.effect_tool_failure,
                     arguments_schema=_declared_schema(self.parent.tool_registry, exc.request.tool),
                 )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
@@ -1832,7 +1893,7 @@ class AutoPresetRunner:
         _write_stop_outcome(
             RunOperatingStateRecorder.from_binding(binding),
             terminal_reason=TerminalReason.CANCELLED,
-            state_changing=bool(paused.continuation.executed),
+            state_changing=bool(paused.continuation.executed) or paused.frame.effect_state_changing,
         )
         return self._set_status(state, AutoRunStatus.CANCELLED)
 
@@ -2115,11 +2176,15 @@ def _declared_schema(registry: ToolRegistry, tool: str) -> dict[str, JSONValue] 
     return descriptor.parameters_schema if descriptor is not None else None
 
 
-def _executed_call_effect(executed: ExecutedToolCall, registry: ToolRegistry) -> CallEffect:
+def _call_effect(name: str, args: dict[str, JSONValue], registry: ToolRegistry) -> CallEffect:
     """Only a live descriptor and authoritative operation spec can prove a read."""
-    if registry.get_descriptor(executed.call.name) is None:
+    if registry.get_descriptor(name) is None:
         return "unknown"
-    return registry.classify_call(executed.call.name, executed.call.arguments)
+    return registry.classify_call(name, args)
+
+
+def _executed_call_effect(executed: ExecutedToolCall, registry: ToolRegistry) -> CallEffect:
+    return _call_effect(executed.call.name, executed.call.arguments, registry)
 
 
 def _executed_state_changing(executed: list[ExecutedToolCall], registry: ToolRegistry) -> bool:

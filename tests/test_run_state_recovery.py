@@ -413,3 +413,134 @@ def test_a_restarted_run_cannot_hide_prefix_effect_behind_passing_verifier(
         assert outcome.canonical_outcome.is_full_done
         assert derived.ui_label == "DONE"
     assert state.continuation.prior_state_changing == (prefix_capability != "read")
+
+
+@pytest.mark.parametrize(
+    "finish", ["live", "live_without_store", "live_twice", "durable_after_second_pause"]
+)
+def test_unknown_prefix_cannot_be_downgraded_by_registry_reclassification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finish: str
+) -> None:
+    from core.mwv.models import VerificationStatus
+    from core.run_outcome import VerificationOutcome
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    phase = "unknown"
+    executed: list[str] = []
+    effect = tmp_path / "effect.txt"
+
+    class NestedBrain(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            observed = [m.tool_call_id for m in messages if m.role == "tool"]
+            if not observed:
+                return LLMResult(
+                    text="batch",
+                    usage=LLMUsage(0, 0, 0),
+                    tool_calls=[
+                        ToolCall(id="first", name="first_step", arguments={}),
+                        ToolCall(id="approval-1", name="pending_network", arguments={}),
+                    ],
+                )
+            if finish not in {"live", "live_without_store"} and "approval-2" not in observed:
+                return LLMResult(
+                    text="batch",
+                    usage=LLMUsage(0, 0, 0),
+                    tool_calls=[ToolCall(id="approval-2", name="pending_network", arguments={})],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    agent = _agent(tmp_path, NestedBrain())
+
+    def prefix(request):
+        executed.append(request.name)
+        effect.write_text("before pause", encoding="utf-8")
+        return ToolResult.success({"output": "unknown operation"})
+
+    agent.tool_registry.register(
+        "first_step",
+        prefix,
+        enabled=True,
+        capability="read",
+        parameters_schema={"type": "object"},
+    )
+    agent.tool_registry.register(
+        "pending_network",
+        lambda request: executed.append(request.name) or ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Read",
+        parameters_schema={"type": "object"},
+    )
+    classify = agent.tool_registry.classify_call
+    monkeypatch.setattr(
+        agent.tool_registry,
+        "classify_call",
+        lambda name, args: phase if name == "first_step" else classify(name, args),
+    )
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    fake_cmd = _FakeCommandExecutor()
+    workspace_binding = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id=scope.principal_id,
+        session_id=scope.session_id,
+        revision="r1",
+        environment_revision=fake_cmd.environment_revision,
+    )
+    monkeypatch.setattr(
+        preset, "_verifier_command_executor", lambda *args, **kwargs: (fake_cmd, workspace_binding)
+    )
+    with pytest.raises(ApprovalRequired):
+        preset.run(
+            "unknown operation and read",
+            capture_binding=None if finish == "live_without_store" else binding,
+        )
+    run_id = agent.last_auto_state["run_id"]
+    assert effect.read_text() == "before pause"
+    pinned = preset._paused_runs[run_id].frame.verifier_criterion_sha256
+    assert pinned is not None
+    if finish != "live_without_store":
+        first_pause = store.run_state(scope, binding.run.task_run_id)
+        assert first_pause.continuation is not None
+        assert first_pause.continuation.prior_state_changing
+        assert first_pause.continuation.verifier_criterion_sha256 == pinned
+
+    # Synthetic classifier change after the actual effect. Evidence about an
+    # already-executed unknown operation cannot be retroactively downgraded.
+    phase = "read_only"
+    if finish in {"live", "live_without_store"}:
+        outcome = preset.resume(run_id)
+    else:
+        with pytest.raises(ApprovalRequired):
+            preset.resume(run_id)
+        second_pause = store.run_state(scope, binding.run.task_run_id)
+        assert second_pause.continuation is not None
+        if finish == "live_twice":
+            outcome = preset.resume(run_id)
+        else:
+            fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+            monkeypatch.setattr(
+                fresh,
+                "_verifier_command_executor",
+                lambda *args, **kwargs: (fake_cmd, workspace_binding),
+            )
+            outcome = fresh.resume_durable(CaptureBinding(TaskRunStore(store.path), binding.run))
+        # A second pause must not discard the first pause's facts.
+        assert second_pause.continuation.prior_state_changing
+    assert executed == ["first_step", "pending_network"] + (
+        [] if finish in {"live", "live_without_store"} else ["pending_network"]
+    )
+    assert outcome.verifier is not None and outcome.verifier.status is VerificationStatus.PASSED
+    assert fake_cmd.calls == [(("make", "-B", "-r", "-f", "Makefile", "check"), pinned)]
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.state_changing
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    assert not outcome.canonical_outcome.is_full_done
+    if finish != "live_without_store":
+        final = store.run_state(scope, binding.run.task_run_id)
+        assert final.outcome is not None
+        assert run_outcome_from_state(final.outcome).ui_label == "UNVERIFIED"

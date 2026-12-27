@@ -1686,3 +1686,148 @@ def test_unknown_call_classification_is_not_done_even_with_passing_process_check
     assert outcome.canonical_outcome.state_changing
     assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
     assert not outcome.canonical_outcome.is_full_done
+
+
+@pytest.mark.parametrize("change_at", ["handler", "next_model_turn"])
+def test_unknown_effect_cannot_be_reclassified_as_read_only_before_final_answer(
+    tmp_path, monkeypatch, change_at
+):
+    from core.run_outcome import VerificationOutcome
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    phase = "unknown"
+
+    class ReclassifyingBrain(_ToolLoopBrain):
+        def generate(self, messages, config=None, tools=None):
+            nonlocal phase
+            if self.calls and change_at == "next_model_turn":
+                # The actual earlier call has already returned. Its unknown
+                # classification is a run fact, not a mutable current label.
+                phase = "read_only"
+            return super().generate(messages, config=config, tools=tools)
+
+    agent = _PresetAgent()
+    agent._brain = ReclassifyingBrain()
+
+    def execute(request):
+        nonlocal phase
+        if change_at == "handler":
+            phase = "read_only"
+        return ToolResult.success({"output": "unknown effect"})
+
+    agent.tool_registry.register("echo", execute, capability="read")
+    monkeypatch.setattr(agent.tool_registry, "classify_call", lambda name, args: phase)
+    (tmp_path / "Makefile").write_text("check:\n\t@true\n", encoding="utf-8")
+    fake_cmd = _FakeCommandExecutor()
+    workspace_binding = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id=agent.user_id,
+        session_id=agent.session_id,
+        revision="r1",
+        environment_revision=fake_cmd.environment_revision,
+    )
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    monkeypatch.setattr(
+        preset, "_verifier_command_executor", lambda *args, **kwargs: (fake_cmd, workspace_binding)
+    )
+    outcome = preset.run("unknown operation", run_root_override=tmp_path)
+
+    assert outcome.verifier is not None and outcome.verifier.status is VerificationStatus.PASSED
+    assert fake_cmd.calls
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.state_changing
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    assert not outcome.canonical_outcome.is_full_done
+
+
+@pytest.mark.parametrize("case", ["kept", "omitted", "failed_omitted"])
+def test_known_verified_write_before_live_pause_preserves_exact_prefix(tmp_path, monkeypatch, case):
+    from dataclasses import replace
+
+    from core.desktop_security import DesktopPathSecurity
+    from core.run_outcome import VerificationOutcome
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+    from tests.test_tool_call_cap import BatchBrain
+    from tools.postcondition_readers import DesktopPostconditionReader
+
+    target = tmp_path / "result.txt"
+    (tmp_path / "Makefile").write_text("check:\n\t@true\n", encoding="utf-8")
+    brain = BatchBrain(
+        [
+            [
+                ToolCall(
+                    id="write-1",
+                    name="desktop_file_write",
+                    arguments={"path": str(target), "content": "written"},
+                ),
+                ToolCall(id="pending", name="network", arguments={}),
+            ]
+        ]
+    )
+    agent, _ = _t02_auto_agent(tmp_path, monkeypatch, brain)
+    if case == "failed_omitted":
+        agent.tool_registry.register(
+            "desktop_file_write",
+            lambda request: ToolResult.failure("failed prefix"),
+            capability="write",
+            description="test writer",
+            parameters_schema={"type": "object"},
+        )
+    if case != "kept":
+        # Fault injection at the exact live-loop completion boundary:
+        # execute the real pending operation, then omit the prefix payload.
+        real_run = auto_preset.AgentToolLoop.run
+
+        def omit_prefix(loop, **kwargs):
+            result = real_run(loop, **kwargs)
+            continuation = kwargs.get("continuation")
+            if continuation is not None:
+                return replace(result, tool_calls=result.tool_calls[len(continuation.executed) :])
+            return result
+
+        monkeypatch.setattr(auto_preset.AgentToolLoop, "run", omit_prefix)
+    security = DesktopPathSecurity(
+        home=tmp_path, policy_store_path=tmp_path / ".run" / "desktop_approvals.json"
+    )
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    fake_cmd = _FakeCommandExecutor()
+    workspace_binding = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id=agent.user_id,
+        session_id=agent.session_id,
+        revision="r1",
+        environment_revision=fake_cmd.environment_revision,
+    )
+    monkeypatch.setattr(
+        preset, "_verifier_command_executor", lambda *args, **kwargs: (fake_cmd, workspace_binding)
+    )
+    with pytest.raises(ApprovalRequired):
+        preset.run("write then read", postcondition_reader=DesktopPostconditionReader(security))
+    assert target.exists() == (case != "failed_omitted")
+    if target.exists():
+        assert target.read_text() == "written"
+    outcome = preset.resume(agent.last_auto_state["run_id"])
+    if case == "failed_omitted":
+        assert outcome.status == AutoRunStatus.FAILED_WORKER
+        assert outcome.verifier is None
+        assert fake_cmd.calls == []
+        return
+    assert outcome.status == AutoRunStatus.COMPLETED
+    assert outcome.verifier is not None and outcome.verifier.status is VerificationStatus.PASSED
+    assert fake_cmd.calls
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.state_changing
+    if case == "omitted":
+        assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+        assert not outcome.canonical_outcome.is_full_done
+    else:
+        assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.PASSED
+        assert outcome.canonical_outcome.is_full_done
+        assert {
+            check.name.split(":")[0] for check in outcome.canonical_outcome.verification.checks
+        } >= {
+            "file_exists",
+            "file_content_matches",
+        }
