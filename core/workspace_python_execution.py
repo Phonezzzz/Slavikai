@@ -818,7 +818,17 @@ class _IsolatedRunner:
                     stage,
                     limits=self.limits,
                     pre_exchange_guard=pre_exchange_guard,
-                    **({"output_guard": output_guard} if output_guard is not None else {}),
+                    output_guard=output_guard,
+                )
+            elif output_guard is not None:
+                publication = self.workspace.publish_bounded(
+                    snapshot,
+                    stage,
+                    limits=self.limits,
+                    max_files_touched=max_files_touched,
+                    already_touched=already_touched,
+                    publication_operation=capture.operation if capture is not None else None,
+                    output_guard=output_guard,
                 )
             else:
                 publication = self.workspace.publish_bounded(
@@ -828,7 +838,6 @@ class _IsolatedRunner:
                     max_files_touched=max_files_touched,
                     already_touched=already_touched,
                     publication_operation=capture.operation if capture is not None else None,
-                    **({"output_guard": output_guard} if output_guard is not None else {}),
                 )
         except OwnerCommandCancelled:
             # Final exchange did not commit, and the container was confirmed
