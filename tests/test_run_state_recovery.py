@@ -166,9 +166,11 @@ class PrefixThenPauseBrain(Brain):
 
     supports_native_tools = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, prefix_tool="first_step", prefix_arguments=None) -> None:
         super().__init__()
         self.calls = 0
+        self.prefix_tool = prefix_tool
+        self.prefix_arguments = prefix_arguments or {}
 
     def generate(self, messages, config=None, tools=None):
         self.calls += 1
@@ -177,7 +179,7 @@ class PrefixThenPauseBrain(Brain):
                 usage=LLMUsage(0, 0, 0),
                 text="batch",
                 tool_calls=[
-                    ToolCall(id="first", name="first_step", arguments={}),
+                    ToolCall(id="first", name=self.prefix_tool, arguments=self.prefix_arguments),
                     ToolCall(id="net-1", name="pending_network", arguments={}),
                 ],
             )
@@ -332,7 +334,7 @@ def test_the_restarted_run_keeps_the_deadline_it_started_with() -> None:
     assert 95 <= elapsed <= 115
 
 
-@pytest.mark.parametrize("prefix_capability", ["read", "write"])
+@pytest.mark.parametrize("prefix_capability", ["read", "write", "unknown"])
 def test_a_restarted_run_cannot_hide_prefix_effect_behind_passing_verifier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix_capability: str
 ) -> None:
@@ -341,32 +343,42 @@ def test_a_restarted_run_cannot_hide_prefix_effect_behind_passing_verifier(
     from shared.workspace_binding import WorkspaceBinding
     from tests.test_postconditions import _FakeCommandExecutor
 
-    agent = _agent(tmp_path, PrefixThenPauseBrain())
+    unknown = prefix_capability == "unknown"
+    # Synthetic registration deliberately differs from the static browser
+    # contract. The registry's authoritative operation classifier, not
+    # the descriptor's coarse "read" label, must control the durable fact.
+    prefix_tool = "desktop_browser" if unknown else "first_step"
+    prefix_arguments = {"operation": "future_unknown"} if unknown else {}
+    agent = _agent(
+        tmp_path, PrefixThenPauseBrain(prefix_tool=prefix_tool, prefix_arguments=prefix_arguments)
+    )
     executed = _register_counter(agent)
     prefix_path = tmp_path / "effect.txt"
 
     def prefix(request):
         executed.append(request.name)
-        if prefix_capability == "write":
+        if prefix_capability != "read":
             prefix_path.write_text("written", encoding="utf-8")
         return ToolResult.success({"output": "ok"})
 
     agent.tool_registry.register(
-        "first_step",
+        prefix_tool,
         prefix,
         enabled=True,
-        capability=prefix_capability,
+        capability="read" if unknown else prefix_capability,
         parameters_schema={"type": "object"},
+    )
+    assert agent.tool_registry.classify_call(prefix_tool, prefix_arguments) == (
+        "unknown" if unknown else "read_only" if prefix_capability == "read" else "state_changing"
     )
     store, binding, scope = _durable_run(tmp_path)
     preset = AutoPresetRunner(agent, workspace_root=tmp_path)
     with pytest.raises(ApprovalRequired):
         preset.run("two steps", capture_binding=binding)
-    assert executed == ["first_step"]
-    assert prefix_path.exists() == (prefix_capability == "write")
+    assert executed == [prefix_tool]
+    assert prefix_path.exists() == (prefix_capability != "read")
     state = store.run_state(scope, binding.run.task_run_id)
     assert state.continuation is not None
-    assert state.continuation.prior_state_changing == (prefix_capability == "write")
     pinned = state.continuation.verifier_criterion_sha256
     assert pinned is not None
 
@@ -386,17 +398,18 @@ def test_a_restarted_run_cannot_hide_prefix_effect_behind_passing_verifier(
         fresh, "_verifier_command_executor", lambda *args, **kwargs: (fake_cmd, workspace_binding)
     )
     outcome = fresh.resume_durable(CaptureBinding(TaskRunStore(store.path), binding.run))
-    assert executed == ["first_step", "pending_network"]
+    assert executed == [prefix_tool, "pending_network"]
     assert outcome.verifier is not None and outcome.verifier.status is VerificationStatus.PASSED
     assert fake_cmd.calls == [(("make", "-B", "-r", "-f", "Makefile", "check"), pinned)]
     assert outcome.canonical_outcome is not None
     final = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
     assert final.outcome is not None
     derived = run_outcome_from_state(final.outcome)
-    if prefix_capability == "write":
+    if prefix_capability != "read":
         assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
         assert not outcome.canonical_outcome.is_full_done
         assert derived.ui_label == "UNVERIFIED"
     else:
         assert outcome.canonical_outcome.is_full_done
         assert derived.ui_label == "DONE"
+    assert state.continuation.prior_state_changing == (prefix_capability != "read")

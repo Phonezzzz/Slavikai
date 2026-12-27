@@ -1530,3 +1530,159 @@ def test_failed_pinned_verifier_preserves_only_clean_informational_answer(
     else:
         assert "auto v1 final" not in why
         assert not any("Ask" in step for step in outcome.next_steps)
+
+
+@pytest.mark.parametrize(
+    ("obligation", "expected_error"),
+    [
+        ("pinned", "sandbox_execution_unavailable"),
+        ("repository", "canonical_repo_verifier_unavailable"),
+        ("rejected", "verifier_criterion_rejected"),
+    ],
+)
+def test_response_only_auto_cannot_revoke_initial_verifier_obligation(
+    tmp_path, obligation, expected_error
+):
+    agent = _ResponseOnlyAgent()
+    if obligation == "pinned":
+        (tmp_path / "Makefile").write_text("check:\n\t@true\n", encoding="utf-8")
+    elif obligation == "repository":
+        (tmp_path / ".git").mkdir()
+    else:
+        (tmp_path / "Makefile").symlink_to(tmp_path / "untrusted-makefile")
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "answer only", run_root_override=tmp_path
+    )
+    assert outcome.status == AutoRunStatus.FAILED_VERIFIER
+    assert outcome.verifier is not None
+    assert outcome.verifier.error == expected_error
+    assert outcome.canonical_outcome is None
+    assert agent.last_auto_state["execution_metrics"]["tool_calls_used"] == 0
+    why = agent.last_stop_kwargs["why"]
+    assert "Информационный ответ" in why and "Привет! Чем помочь?" in why
+    assert any("Ask" in step for step in outcome.next_steps)
+
+
+@pytest.mark.parametrize("mismatch", [None, "principal", "session", "root", "environment"])
+def test_response_only_auto_runs_pinned_verifier_only_on_qualified_backend(
+    tmp_path, monkeypatch, mismatch
+):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from core.managed_workspace import WorkspaceAccess
+    from core.workspace_python_execution import RootlessCommandExecutor, RootlessPythonExecutor
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    agent = _ResponseOnlyAgent()
+    criterion = b"check:\n\ttrue\n"
+    (tmp_path / "Makefile").write_bytes(criterion)
+    fake_cmd = _FakeCommandExecutor()
+    monkeypatch.setattr(
+        RootlessCommandExecutor, "from_python_executor", classmethod(lambda cls, executor: fake_cmd)
+    )
+    access = MagicMock(spec=WorkspaceAccess)
+    access.workspace = SimpleNamespace(
+        root=tmp_path / "foreign" if mismatch == "root" else tmp_path
+    )
+    access.bind.return_value = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id="foreign" if mismatch == "principal" else agent.user_id,
+        session_id="foreign" if mismatch == "session" else agent.session_id,
+        revision="r1",
+        environment_revision="foreign"
+        if mismatch == "environment"
+        else fake_cmd.environment_revision,
+    )
+    agent._workspace_access = access
+    agent._workspace_executor = MagicMock(spec=RootlessPythonExecutor)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    outcome = preset.run("answer only", run_root_override=tmp_path)
+
+    assert outcome.verifier is not None
+    if mismatch is not None:
+        assert fake_cmd.calls == []
+        assert outcome.status == AutoRunStatus.FAILED_VERIFIER
+        assert outcome.verifier.error == "sandbox_execution_unavailable"
+        assert outcome.canonical_outcome is None
+    else:
+        assert fake_cmd.calls == [
+            (("make", "-B", "-r", "-f", "Makefile", "check"), sha256(criterion).hexdigest())
+        ]
+        assert outcome.status == AutoRunStatus.COMPLETED
+        assert outcome.verifier.status is VerificationStatus.PASSED
+        assert outcome.canonical_outcome is not None and outcome.canonical_outcome.is_full_done
+
+
+def test_response_only_auto_cancelled_before_pinned_verifier_does_not_execute(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    token = threading.Event()
+
+    class _CancellingBrain(_ResponseOnlyBrain):
+        def generate(self, messages, config=None, tools=None):
+            result = super().generate(messages, config=config, tools=tools)
+            token.set()
+            return result
+
+    agent = _ResponseOnlyAgent()
+    agent._brain = _CancellingBrain()
+    (tmp_path / "Makefile").write_text("check:\n\ttrue\n", encoding="utf-8")
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    monkeypatch.setattr(
+        preset,
+        "_verifier_command_executor",
+        lambda *args, **kwargs: pytest.fail("verifier ran after cancel"),
+    )
+    outcome = preset.run("answer only", run_root_override=tmp_path, cancellation_token=token)
+
+    assert outcome.status == AutoRunStatus.CANCELLED
+    assert outcome.verifier is None
+    assert outcome.canonical_outcome is None
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_unknown_call_classification_is_not_done_even_with_passing_process_check(
+    tmp_path, monkeypatch, pinned
+):
+    from core.run_outcome import VerificationOutcome
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    agent = _PresetAgent()
+    agent.tool_registry.register(
+        "echo", lambda request: ToolResult.success({"output": "unknown effect"}), capability="read"
+    )
+    # The descriptor claims read, but the authoritative classifier cannot
+    # prove the operation read-only. The effect cannot be presumed absent.
+    monkeypatch.setattr(agent.tool_registry, "classify_call", lambda name, args: "unknown")
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    if pinned:
+        (tmp_path / "Makefile").write_text("check:\n\ttrue\n", encoding="utf-8")
+        fake_cmd = _FakeCommandExecutor()
+        binding = WorkspaceBinding(
+            workspace_id="ws-1",
+            principal_id=agent.user_id,
+            session_id=agent.session_id,
+            revision="r1",
+            environment_revision=fake_cmd.environment_revision,
+        )
+        monkeypatch.setattr(
+            preset, "_verifier_command_executor", lambda *args, **kwargs: (fake_cmd, binding)
+        )
+    outcome = preset.run("unknown effect", run_root_override=tmp_path)
+
+    if pinned:
+        assert outcome.verifier is not None
+        assert outcome.verifier.status is VerificationStatus.PASSED
+        assert fake_cmd.calls
+    else:
+        assert outcome.verifier is None
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.state_changing
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    assert not outcome.canonical_outcome.is_full_done

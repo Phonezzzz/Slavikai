@@ -558,3 +558,72 @@ def test_http_repository_research_three_approvals_preserve_answer_and_never_exec
             agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["auto", "ask"])
+def test_http_response_only_on_pinned_workspace_preserves_trusted_mode(mode, tmp_path, monkeypatch):
+    from core.mwv.verifier_runtime import VerifierRuntime
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Makefile").write_text("check:\n\t@true\n", encoding="utf-8")
+    answer = "Ответ без tool calls."
+
+    class ResponseOnlyBrain(Brain):
+        supports_native_tools = True
+        supports_streaming_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            return LLMResult(usage=LLMUsage(0, 0, 0), text=answer)
+
+    agent = AutoNativeAgent(
+        brain=ResponseOnlyBrain(),
+        enable_tools={"safe_mode": True},
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("No qualified process verifier in fixture")
+
+    monkeypatch.setattr(VerifierRuntime, "run", unexpected_process)
+
+    async def run():
+        client = await _create_client(agent)
+        try:
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.server.app["ui_hub"].set_workspace_root(session, str(tmp_path))
+            if mode == "ask":
+                assert (
+                    await client.post("/ui/api/mode", headers=headers, json={"mode": "auto"})
+                ).status == 200
+            assert (
+                await client.post("/ui/api/mode", headers=headers, json={"mode": mode})
+            ).status == 200
+            response = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "Как дела?"}
+            )
+            payload = await response.json()
+            assert response.status == 200, payload
+            messages = await client.server.app["ui_hub"].get_messages(session, lane="chat")
+            matching = [msg["content"] for msg in messages if answer in msg.get("content", "")]
+            assert len(matching) == 1
+            if mode == "auto":
+                assert payload["auto_state"]["status"] == "failed_verifier"
+                assert payload["auto_state"]["verifier"]["error"] == "sandbox_execution_unavailable"
+                assert payload["mwv_report"]["stop_reason_code"] == "VERIFIER_FAILED"
+                assert payload["mwv_report"]["verifier"]["status"] == "fail"
+                assert "Информационный ответ" in matching[0]
+                assert "Auto-run не подтверждён" in matching[0]
+                assert payload["auto_state"]["execution_metrics"]["tool_calls_used"] == 0
+            else:
+                assert payload["mode"] == "ask"
+                assert agent.last_auto_state is None
+                assert matching[0] == answer
+        finally:
+            await client.close()
+            agent.close()
+
+    asyncio.run(run())

@@ -16,11 +16,12 @@ What changed relative to the old ``AutoOrchestrator``:
   budgets, verifier, approval, error and execution metrics. The UI
   normalizer still accepts the state shape (missing theatre keys
   normalize to empty values).
-- The fake ``PASSED`` verifier profiles are gone. A response-only run
-  (no tool calls) and a run in a non-repository workspace make no
-  verification claim at all (``verifier is None``); the canonical
-  outcome derivation says ``NOT_APPLICABLE`` for the former and
-  ``UNKNOWN`` for the latter. Only a repository workspace with a
+- The fake ``PASSED`` verifier profiles are gone. A run without a
+  pre-loop verifier obligation makes no process verification claim
+  (``verifier is None``); the canonical outcome derivation says
+  ``NOT_APPLICABLE`` for an informational result and ``UNKNOWN`` for
+  unproven effects. A response-only result cannot revoke an obligation
+  already pinned at Auto admission. Only a repository workspace with a
   canonical verifier runs a real verifier (``VerifierRuntime``), and
   a repository workspace without one still fails honestly with
   ``canonical_repo_verifier_unavailable``.
@@ -124,7 +125,7 @@ from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskR
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
-from tools.tool_registry import ToolRegistry
+from tools.tool_registry import CallEffect, ToolRegistry
 from tools.workspace_tools import WORKSPACE_ROOT, get_workspace_root
 
 if TYPE_CHECKING:
@@ -994,7 +995,7 @@ class AutoPresetRunner:
                 "files_touched": frame.file_effects.count,
             }
             _record_model_usage(state, loop_result.model_usage)
-            loop_changed_state = _loop_changed_state(loop_result) or prior_effects
+            loop_changed_state = _loop_changed_state(loop_result) or prior_changed
             if frame.restored is not None and frame.restored.prior_tool_failure:
                 # A call that failed before the pause is still unrecovered: a
                 # later success in this process does not prove it was performed.
@@ -1154,8 +1155,7 @@ class AutoPresetRunner:
             # for the read-only exception. _verify_after_loop must still
             # enforce any verifier obligation pinned before this loop.
             read_only_complete = (
-                bool(loop_result.tool_calls)
-                and not prior_changed
+                not prior_changed
                 and not expected_postconditions
                 and frame.file_effects.count == 0
                 and (
@@ -1163,12 +1163,7 @@ class AutoPresetRunner:
                     or (not frame.restored.prior_effects and frame.restored.tool_calls_used == 0)
                 )
                 and not _loop_changed_state(loop_result)
-                and all(
-                    item.result.ok
-                    and self.parent.tool_registry.classify_call(item.call.name, item.call.arguments)
-                    == "read_only"
-                    for item in loop_result.tool_calls
-                )
+                and all(item.result.ok for item in loop_result.tool_calls)
             )
             verification = self._verify_after_loop(
                 run_id=run_id_value,
@@ -1222,8 +1217,14 @@ class AutoPresetRunner:
                     # research without a process verifier can explicitly
                     # select the trusted read-only Ask lane instead.
                     reason += (
-                        "\n\nИнформационный ответ модели по наблюдениям без изменений "
-                        "(Auto-run не подтверждён):\n" + loop_result.text.strip()
+                        "\n\nИнформационный ответ модели "
+                        + (
+                            "по наблюдениям без изменений "
+                            if loop_result.tool_calls
+                            else "без выполнения действий "
+                        )
+                        + "(Auto-run не подтверждён):\n"
+                        + loop_result.text.strip()
                     )
                     next_steps = [
                         "Для исследования без запуска Makefile выбери режим Ask.",
@@ -1308,6 +1309,19 @@ class AutoPresetRunner:
                             unverified_effects_verification(binding.dropped),
                         ]
                     )
+            if any(
+                _executed_call_effect(item, self.parent.tool_registry) == "unknown"
+                for item in loop_result.tool_calls
+            ):
+                # A successful unrelated verifier cannot prove the effect of
+                # an unclassified operation. Retain the missing proof as its
+                # own channel, even while the exact loop transcript is live.
+                typed_verification = combine_verifications(
+                    [
+                        typed_verification,
+                        unverified_effects_verification(("tool_effect_unknown",)),
+                    ]
+                )
             if restored_prefix_unverified:
                 # Durable recovery deliberately does not replay or retain the
                 # executed-call payloads of its prefix. Its possible effects
@@ -1840,9 +1854,9 @@ class AutoPresetRunner:
     ) -> VerificationResult | None:
         """Honest verification after a clean loop.
 
-        Returns ``None`` when there is nothing real to verify — a
-        non-empty response-only run, or a run whose trusted criterion was
-        never fixed before the loop. No ``PASSED`` is ever claimed from the
+        Returns ``None`` when no verifier obligation was recorded.
+        A non-empty response-only result is not an exception to a pinned
+        obligation. No ``PASSED`` is ever claimed from the
         bare fact that tool calls succeeded or the model answered. An
         empty response-only run is rejected with
         ``auto_no_observable_result`` instead of completing: the user
@@ -1869,12 +1883,7 @@ class AutoPresetRunner:
         staged snapshot; the executor re-checks the criterion hash on
         those exact bytes before any process starts.
         """
-        if not loop_result.tool_calls or (
-            read_only_complete
-            and criterion_sha256 is None
-            and not criterion_rejected
-            and not repo_verification_required
-        ):
+        if not loop_result.tool_calls or read_only_complete:
             if not (loop_result.text or "").strip():
                 reason = "auto_no_observable_result"
                 return VerificationResult(
@@ -1889,7 +1898,12 @@ class AutoPresetRunner:
                     excerpt=reason,
                     verifier_profile="response_only",
                 )
-            return None
+            if (
+                criterion_sha256 is None
+                and not criterion_rejected
+                and not repo_verification_required
+            ):
+                return None
         if criterion_rejected:
             # Критерий на старте существовал, но безопасное чтение его
             # отклонило (symlink, FIFO, нерегулярный файл, переполнение
@@ -2101,28 +2115,21 @@ def _declared_schema(registry: ToolRegistry, tool: str) -> dict[str, JSONValue] 
     return descriptor.parameters_schema if descriptor is not None else None
 
 
+def _executed_call_effect(executed: ExecutedToolCall, registry: ToolRegistry) -> CallEffect:
+    """Only a live descriptor and authoritative operation spec can prove a read."""
+    if registry.get_descriptor(executed.call.name) is None:
+        return "unknown"
+    return registry.classify_call(executed.call.name, executed.call.arguments)
+
+
 def _executed_state_changing(executed: list[ExecutedToolCall], registry: ToolRegistry) -> bool:
-    """True when any call that already ran may have changed state."""
-    for call in executed:
-        descriptor = registry.get_descriptor(call.call.name)
-        if descriptor is None or descriptor.capability != "read":
-            return True
-    return False
+    """True for every actual or unknown effect, including a paused run's prefix."""
+    return any(_executed_call_effect(item, registry) != "read_only" for item in executed)
 
 
 def _loop_state_changing(loop_result: AgentToolLoopResult, registry: ToolRegistry) -> bool:
-    """True when any executed call may have changed state.
-
-    Read-only tools (descriptor capability "read", e.g. workspace_read /
-    workspace_list) do not change state: a successful read-only run keeps
-    its informational answer instead of becoming UNVERIFIED. An unknown
-    descriptor fails closed to state-changing (same rule as plan_execute).
-    """
-    for executed in loop_result.tool_calls:
-        descriptor = registry.get_descriptor(executed.call.name)
-        if descriptor is None or descriptor.capability != "read":
-            return True
-    return False
+    """The live and continuation paths use exactly the same effect classification."""
+    return _executed_state_changing(loop_result.tool_calls, registry)
 
 
 def _canonical_verification(
