@@ -1571,9 +1571,21 @@ def create_app(
             or selected is None
         ):
             return selected
-        root = Path(selected)
-        managed = workspace_pool.expected_root(principal_id)
-        if root != managed:
+        # Active, inactive and remembered managed namespaces all have the
+        # same protection at the host target boundary. Inactive roots may
+        # explicitly be selected for file inspection, not host execution.
+        protected_paths = tuple(
+            path for root in workspace_pool.protected_roots for path in (root, root.resolve())
+        )
+
+        def overlaps_protected(path: Path) -> bool:
+            return any(
+                path.is_relative_to(protected) or protected.is_relative_to(path)
+                for protected in protected_paths
+            )
+
+        selected_path = Path(selected)
+        if not (overlaps_protected(selected_path) or overlaps_protected(selected_path.resolve())):
             return selected
         desktop_root = principal_workspace_root(
             principal_id=principal_id,
@@ -1582,6 +1594,8 @@ def create_app(
         )
         if desktop_root.resolve() != desktop_root.absolute():
             raise WorkspaceUnavailable("desktop default root must be canonical")
+        if overlaps_protected(desktop_root):
+            raise WorkspaceUnavailable("desktop default root overlaps protected managed namespace")
         desktop_root.mkdir(parents=True, exist_ok=True)
         return str(desktop_root)
 

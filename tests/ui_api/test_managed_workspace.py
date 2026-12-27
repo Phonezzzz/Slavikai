@@ -234,6 +234,9 @@ def test_rootless_configuration_keeps_existing_file_workspace_without_migration(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
     monkeypatch.setattr("server.http.app.load_model_configs", lambda: None)
+    desktop_root = tmp_path / "sandbox" / "project"
+    desktop_root.mkdir(parents=True)
+    monkeypatch.setattr("server.http_api.WORKSPACE_ROOT", desktop_root)
     rootless_state = tmp_path / "engine"
     rootless_state.mkdir(mode=0o700)
     file_state = tmp_path / ".run" / "file-workspace-state"
@@ -276,12 +279,37 @@ def test_rootless_configuration_keeps_existing_file_workspace_without_migration(
                 assert app["workspace_execution_probe"]()["reason_code"] == expected
                 root = await client.get("/ui/api/workspace/root", headers=headers)
                 assert (await root.json())["readonly_root_path"] == str(other_root)
+                alias = tmp_path / "inactive-alias"
+                alias.symlink_to(other_root, target_is_directory=True)
                 selected = await client.post(
                     "/ui/api/workspace/root/select",
                     headers=headers,
-                    json={"root_path": str(other_root)},
+                    json={"root_path": str(alias)},
                 )
                 assert selected.status == 200, await selected.text()
+                assert (await selected.json())["root_path"] == str(other_root)
+                read = await client.get("/ui/api/workspace/file?path=old.txt", headers=headers)
+                assert (await read.json())["content"] == "configured files"
+                # An inactive workspace remains read-only even when the owner
+                # changes to the host Desktop target. Mode projection must
+                # not lend its path to Desktop; switching back restores it.
+                desktop = await client.post(
+                    "/ui/api/mode", headers=headers, json={"mode": "desktop"}
+                )
+                assert desktop.status == 200, await desktop.text()
+                assert (await desktop.json())["workspace_root"] == str(desktop_root)
+                root = await client.get("/ui/api/workspace/root", headers=headers)
+                assert (await root.json())["root_path"] == str(desktop_root)
+                for protected_root in (rootless_state, other_root, alias):
+                    deny = await client.post(
+                        "/ui/api/workspace/root/select",
+                        headers=headers,
+                        json={"root_path": str(protected_root)},
+                    )
+                    assert deny.status == 409, await deny.text()
+                back = await client.post("/ui/api/mode", headers=headers, json={"mode": "ask"})
+                assert back.status == 200, await back.text()
+                assert (await back.json())["workspace_root"] == str(other_root)
                 read = await client.get("/ui/api/workspace/file?path=old.txt", headers=headers)
                 assert (await read.json())["content"] == "configured files"
                 deny = await client.post(
@@ -444,6 +472,22 @@ def test_retired_rootless_namespace_stays_fenced_across_configuration_changes(
                     )
                     assert read.status == 200, await read.text()
                     assert (await read.json())["content"] == who
+                    if who == "owner":
+                        # The remembered state can be older than the active
+                        # configuration. It is still never a host target.
+                        desktop = await client.post(
+                            "/ui/api/mode", headers=headers, json={"mode": "desktop"}
+                        )
+                        assert desktop.status == 200, await desktop.text()
+                        assert (await desktop.json())["workspace_root"] == str(
+                            tmp_path / "sandbox" / "project"
+                        )
+                        assert (await select(client, headers, own)).status == 409
+                        back = await client.post(
+                            "/ui/api/mode", headers=headers, json={"mode": "ask"}
+                        )
+                        assert back.status == 200, await back.text()
+                        assert (await back.json())["workspace_root"] == str(own)
         assert (old_owner_root / "private.txt").read_text() == "owner"
         assert (old_member_root / "private.txt").read_text() == "member"
 
