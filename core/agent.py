@@ -230,7 +230,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             or workspace_access.workspace is not workspace_executor.workspace
             or workspace_access.environment_revision != workspace_executor.environment_revision
             or workspace_pool is None
-            or workspace_pool.protected_root != workspace_executor.profile.state_root
+            or workspace_pool.execution_state_root != workspace_executor.profile.state_root
             or not workspace_pool.owns(user_id, workspace_access.workspace)
         ):
             raise ValueError("workspace execution binding mismatch")
@@ -325,7 +325,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             home=desktop_home,
             policy_store_path=self.desktop_policy_store.path,
             protected_paths=(
-                *((workspace_pool.protected_root,) if workspace_pool is not None else ()),
+                *(workspace_pool.protected_roots if workspace_pool is not None else ()),
                 project_root / "config",
                 CHATGPT_PLAN_STORAGE,
                 project_root / "core" / "approval_policy.py",

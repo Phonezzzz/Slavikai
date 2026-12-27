@@ -102,11 +102,22 @@ Capture limits не подменяют execution quota; числовых default
 Точные поддержанные engine/image/config bindings определены в `core/rootless_podman.py`;
 иная версия или изменённая binding даёт unavailable, без автоматического ремонта.
 
-Server создаёт отдельный workspace principal под private rootless state. Существующие
-host roots не импортируются и остаются file-only. Доверенный pool разделяется между
+Server создаёт отдельный managed workspace principal. Хранилище файлов не зависит
+от process admission: по умолчанию оно под private persistent state
+`.run/file-workspace-state/workspaces` (допустим штатный deployment symlink `.run`).
+Существующие host roots не импортируются и доступны только для инспекции;
+native file writes требуют managed binding. Доверенный pool разделяется между
 sessions; один principal имеет общий workspace owner/revision и exclusive OS lease.
 Restart сохраняет bytes, но выдаёт новую identity/revision, без восстановления approvals.
-Весь control state защищён от выбора как workspace и от Desktop file capabilities.
+При включении rootless config уже существующий непустой file-only pool остаётся
+единственным canonical owner; execution state root привязывается отдельно доверенной
+композицией сервера. Если ранее существовал только configured pool, его root сохраняется.
+При наличии данных в обоих процессный backend отказывает с
+`workspace_migration_required`; другой private principal root доступен для инспекции
+без binding и без автоматического переноса данных. Оба control-state root защищены
+от произвольного выбора и от Desktop file capabilities. В explicit Desktop mode
+managed root не становится desktop target; для default selection отображается отдельный
+legacy root principal, а при возврате в Agent сохраняется managed selection.
 Шесть native writers проходят тот же owner guard после registry policy checks.
 
 Ingress — ограниченный nofollow capture с отказом для links/special files и race;

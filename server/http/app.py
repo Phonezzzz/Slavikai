@@ -1181,6 +1181,47 @@ def create_app(
     workspace_limits: WorkspaceLimits | None = None
     staging_pool: RootlessStagePool | None = None
     workspace_startup: dict[str, object]
+    file_state = (api.PROJECT_ROOT / ".run").resolve() / "file-workspace-state"
+
+    def _namespace_has_data(root: Path) -> bool:
+        # Bounded inspection of trusted state only. Unknown or suspicious
+        # contents count as data; never guess that a namespace can be ignored.
+        if not root.exists() and not root.is_symlink():
+            return False
+        if root.resolve() != root:
+            return True
+        try:
+            with os.scandir(root) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 4096:
+                        return True
+                    if entry.name.startswith(".lock-workspace-") and entry.is_file(
+                        follow_symlinks=False
+                    ):
+                        continue
+                    if not entry.name.startswith("workspace-") or not entry.is_dir(
+                        follow_symlinks=False
+                    ):
+                        return True
+                    with os.scandir(entry.path) as children:
+                        if next(children, None) is not None:
+                            return True
+        except OSError:
+            return True
+        return False
+
+    def _qualify_file_state() -> None:
+        file_state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        file_state.mkdir(mode=0o700, exist_ok=True)
+        info = file_state.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or file_state.resolve() != file_state
+        ):
+            raise WorkspaceUnavailable("file workspace state must be private and canonical")
+
     if resolved_effects_disabled:
         # No profile qualification (subprocess) and no staging pool
         # open in the verification boot: workspace execution readiness
@@ -1196,7 +1237,30 @@ def create_app(
         canonical_state = state_root.resolve()
         if canonical_state.is_relative_to(sandbox) or sandbox.is_relative_to(canonical_state):
             raise ValueError("Rootless state must not overlap ordinary sandbox resources")
-        workspace_pool = ManagedWorkspacePool(state_root / "workspaces", protected_root=state_root)
+        file_namespace = file_state / "workspaces"
+        existing_file_data = _namespace_has_data(file_namespace)
+        configured_namespace = state_root / "workspaces"
+        existing_configured_data = _namespace_has_data(configured_namespace)
+        same_namespace = file_namespace == configured_namespace
+        ambiguous_workspaces = (
+            not same_namespace and existing_file_data and existing_configured_data
+        )
+        if same_namespace:
+            workspace_pool = ManagedWorkspacePool(configured_namespace, protected_root=state_root)
+        elif existing_file_data:
+            _qualify_file_state()
+            workspace_pool = ManagedWorkspacePool(
+                file_namespace,
+                protected_root=file_state,
+                execution_state_root=state_root,
+                readonly_pool_root=configured_namespace,
+            )
+        else:
+            workspace_pool = ManagedWorkspacePool(
+                configured_namespace,
+                protected_root=state_root,
+                readonly_pool_root=file_namespace,
+            )
         file_bytes = computer_config.capture_file_bytes
         total_bytes = computer_config.capture_total_bytes
         entries = computer_config.capture_entries
@@ -1215,6 +1279,8 @@ def create_app(
         # missing instead of a silently absent capability.
         workspace_startup = {"state": "available"}
         try:
+            if ambiguous_workspaces:
+                raise WorkspaceUnavailable("workspace state migration requires Owner selection")
             if computer_config.container_image != QUALIFIED_PYTHON_IMAGE:
                 raise WorkspaceUnavailable("Container image must use the qualified immutable ID")
             workspace_profile = RootlessPodmanProfile.qualify(state_root)
@@ -1225,8 +1291,12 @@ def create_app(
             # exception text (DOT P2).
             workspace_startup = {
                 "state": "unavailable",
-                "step": "profile_qualification",
-                "reason_code": "sandbox_execution_unavailable",
+                "step": "workspace_migration" if ambiguous_workspaces else "profile_qualification",
+                "reason_code": (
+                    "workspace_migration_required"
+                    if ambiguous_workspaces
+                    else "sandbox_execution_unavailable"
+                ),
             }
             # Недоступен именно процессный backend; host fallback отсутствует.
             log_event(
@@ -1268,21 +1338,7 @@ def create_app(
         # available for UI inspection; we do not import/move their bytes.
         if agent is None:
             try:
-                # The deployment's .run is intentionally a symlink to
-                # persistent state (config/state_paths.py). Resolve that
-                # trusted installation location, never the child itself.
-                state_dir = (api.PROJECT_ROOT / ".run").resolve()
-                file_state = state_dir / "file-workspace-state"
-                state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                file_state.mkdir(mode=0o700, exist_ok=True)
-                info = file_state.lstat()
-                if (
-                    not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != os.geteuid()
-                    or info.st_mode & 0o077
-                    or file_state.resolve() != file_state
-                ):
-                    raise WorkspaceUnavailable("file workspace state must be private and canonical")
+                _qualify_file_state()
                 workspace_pool = ManagedWorkspacePool(
                     file_state / "workspaces", protected_root=file_state
                 )
@@ -1325,6 +1381,12 @@ def create_app(
             }
         if _probe_state_root is None:
             return {"state": "not_configured"}
+        if workspace_startup.get("reason_code") == "workspace_migration_required":
+            return {
+                "state": "unavailable",
+                "step": "workspace_migration",
+                "reason_code": "workspace_migration_required",
+            }
         with _probe_lock:
             if _probe_cache_result is not None and time.monotonic() - _probe_cache_at < 10.0:
                 return dict(_probe_cache_result)

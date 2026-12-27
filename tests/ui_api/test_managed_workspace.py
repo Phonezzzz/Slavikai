@@ -223,3 +223,82 @@ def test_file_only_default_roots_and_legacy_selection_without_process_admission(
             assert not (expected["owner"] / "historic.txt").exists()
 
     asyncio.run(run())
+
+
+def test_rootless_configuration_keeps_existing_file_workspace_without_migration(
+    tmp_path, monkeypatch
+):
+    from core.managed_workspace import ManagedWorkspacePool
+    from server.http.app import create_app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("server.http.app.load_model_configs", lambda: None)
+    rootless_state = tmp_path / "engine"
+    rootless_state.mkdir(mode=0o700)
+    file_state = tmp_path / ".run" / "file-workspace-state"
+    file_state.mkdir(mode=0o700, parents=True)
+    auth = HttpAuthConfig(
+        api_token=TEST_API_TOKEN, allow_unauth_local=False, browser_auth_mode="token"
+    )
+    principal = _owner_principal_id(auth)
+    previous = ManagedWorkspacePool(file_state / "workspaces", protected_root=file_state)
+    file_root = previous.for_principal(principal).root
+    (file_root / "saved.txt").write_text("existing files")
+    previous.close()
+    monkeypatch.setenv("SLAVIK_COMPUTER_BACKEND", "container")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CONTAINER_ENGINE", "podman")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CONTAINER_IMAGE", "unqualified-synthetic")
+    monkeypatch.setenv("SLAVIK_COMPUTER_ROOTLESS_STATE", str(rootless_state))
+    monkeypatch.setenv("SLAVIK_COMPUTER_STAGING_SLOT_BYTES", "2097152")
+    monkeypatch.setenv("SLAVIK_COMPUTER_STAGING_SLOT_INODES", "64")
+    monkeypatch.setenv("SLAVIK_COMPUTER_STAGING_SLOTS", "2")
+    for suffix in ("FILE_BYTES", "TOTAL_BYTES", "ENTRIES", "DEPTH", "OUTPUT_BYTES"):
+        monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_" + suffix, "1024")
+
+    async def verify(*, ambiguous):
+        app = create_app(auth_config=auth, ui_storage=InMemoryUISessionStorage())
+        pool = app["managed_workspace_pool"]
+        assert pool.root == file_state / "workspaces"
+        assert pool.execution_state_root == rootless_state
+        assert pool.for_principal(principal).root == file_root
+        expected = "workspace_migration_required" if ambiguous else "sandbox_execution_unavailable"
+        assert app["workspace_execution_startup"]["reason_code"] == expected
+        async with TestClient(TestServer(app), headers=TEST_AUTH_HEADERS) as client:
+            response = await client.post("/ui/api/sessions")
+            assert response.status == 200
+            session = (await response.json())["session"]
+            headers = {"X-Slavik-Session": session["session_id"]}
+            assert session["workspace_root"] == str(file_root)
+            read = await client.get("/ui/api/workspace/file?path=saved.txt", headers=headers)
+            assert (await read.json())["content"] == "existing files"
+            if ambiguous:
+                assert app["workspace_execution_probe"]()["reason_code"] == expected
+                root = await client.get("/ui/api/workspace/root", headers=headers)
+                assert (await root.json())["readonly_root_path"] == str(other_root)
+                selected = await client.post(
+                    "/ui/api/workspace/root/select",
+                    headers=headers,
+                    json={"root_path": str(other_root)},
+                )
+                assert selected.status == 200, await selected.text()
+                read = await client.get("/ui/api/workspace/file?path=old.txt", headers=headers)
+                assert (await read.json())["content"] == "configured files"
+                deny = await client.post(
+                    "/ui/api/workspace/root/select",
+                    headers=headers,
+                    json={"root_path": str(foreign_root)},
+                )
+                assert deny.status == 409
+        assert (file_root / "saved.txt").read_text() == "existing files"
+
+    asyncio.run(verify(ambiguous=False))
+    assert not (rootless_state / "workspaces").exists()
+
+    legacy = ManagedWorkspacePool(rootless_state / "workspaces", protected_root=rootless_state)
+    other_root = legacy.for_principal(principal).root
+    foreign_root = legacy.for_principal("foreign").root
+    (other_root / "old.txt").write_text("configured files")
+    legacy.close()
+    asyncio.run(verify(ambiguous=True))
+    assert (other_root / "old.txt").read_text() == "configured files"

@@ -658,13 +658,31 @@ class ManagedWorkspacePool:
     runtime identity/revision и не восстанавливает старые approvals/runs.
     """
 
-    def __init__(self, root: Path, *, protected_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        protected_root: Path | None = None,
+        execution_state_root: Path | None = None,
+        readonly_pool_root: Path | None = None,
+    ) -> None:
         if ".." in root.parts:
             raise WorkspaceUnavailable("managed workspace parent must be canonical")
         self.root = root.absolute()
         self.protected_root = (protected_root or root).absolute()
         if not self.root.is_relative_to(self.protected_root):
             raise WorkspaceUnavailable("workspace namespace must be inside protected state")
+        self.execution_state_root = (execution_state_root or self.protected_root).absolute()
+        self.readonly_pool_root = readonly_pool_root.absolute() if readonly_pool_root else None
+        # Both data and execution control state remain fenced. The only
+        # permitted additional root is an explicitly selected read-only
+        # same-principal directory from the retired/inactive namespace.
+        self.protected_roots = tuple(
+            dict.fromkeys(
+                (self.protected_root, self.execution_state_root)
+                + ((self.readonly_pool_root.parent,) if self.readonly_pool_root else ())
+            )
+        )
         self._owners: dict[str, ManagedWorkspace] = {}
         self._lock = threading.Lock()
         self._closed = False
@@ -776,6 +794,38 @@ class ManagedWorkspacePool:
         os.close(fd)
         return owner
 
+    def readonly_root(self, principal_id: str) -> Path | None:
+        if (
+            self.readonly_pool_root is None
+            or not principal_id
+            or principal_id != principal_id.strip()
+        ):
+            return None
+        # No lease/binding or creation in the inactive pool; only an existing
+        # private directory for the authenticated principal can be inspected.
+        root = self.readonly_pool_root
+        child = root / ("workspace-" + hashlib.sha256(principal_id.encode()).hexdigest())
+        try:
+            if root.resolve() != root or child.resolve() != child:
+                return None
+            fd = _directory(root)
+            try:
+                _private_directory(os.fstat(fd))
+                fd_child = os.open(
+                    child.name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=fd,
+                )
+                try:
+                    _private_directory(os.fstat(fd_child))
+                finally:
+                    os.close(fd_child)
+            finally:
+                os.close(fd)
+        except (OSError, WorkspaceUnavailable):
+            return None
+        return child
+
     def resolve_root(self, principal_id: str, selected: Path | None) -> Path:
         if self._closed:
             raise WorkspaceUnavailable("managed workspace pool is closed")
@@ -788,8 +838,12 @@ class ManagedWorkspacePool:
         expected = parent / ("workspace-" + hashlib.sha256(principal_id.encode()).hexdigest())
         if selected == expected:
             return self.for_principal(principal_id).root
-        protected = self.protected_root.resolve()
-        if selected.is_relative_to(protected) or protected.is_relative_to(selected):
-            raise WorkspaceUnavailable("workspace root overlaps protected managed namespace")
+        readonly = self.readonly_root(principal_id)
+        if selected == readonly:
+            return selected
+        for protected_root in self.protected_roots:
+            protected = protected_root.resolve()
+            if selected.is_relative_to(protected) or protected.is_relative_to(selected):
+                raise WorkspaceUnavailable("workspace root overlaps protected managed namespace")
         # File-only legacy inspection не становится process admission.
         return selected

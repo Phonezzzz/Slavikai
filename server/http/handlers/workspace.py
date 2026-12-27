@@ -109,7 +109,7 @@ def _resolve_owned_root_candidate(
     if isinstance(pool, ManagedWorkspacePool):
         principal = _agent_scope(request, session_id).principal_id
         candidate = pool.resolve_root(principal, Path(path_raw).expanduser())
-        if candidate.parent == pool.root.resolve():
+        if candidate.parent == pool.root.resolve() or candidate == pool.readonly_root(principal):
             return candidate
     # Sandbox candidates must stay inside the caller's own fallback
     # root (owner: legacy sandbox/project; member: its hashed
@@ -260,7 +260,7 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
     if (
         _normalize_mode_value(workflow.get("mode"), default="ask") == "desktop"
         and isinstance(pool, ManagedWorkspacePool)
-        and target_root.is_relative_to(pool.protected_root)
+        and any(target_root.is_relative_to(protected) for protected in pool.protected_roots)
     ):
         return error_response(
             status=409,
@@ -1965,10 +1965,12 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
     workflow = await hub.get_session_workflow(session_id)
     desktop_mode = _normalize_mode_value(workflow.get("mode"), default="ask") == "desktop"
     managed_root: Path | None = None
+    readonly_root: Path | None = None
     pool = request.app.get("managed_workspace_pool")
     if isinstance(pool, ManagedWorkspacePool) and not desktop_mode:
         try:
             managed_root = pool.for_principal(principal_id).root
+            readonly_root = pool.readonly_root(principal_id)
         except (WorkspaceUnavailable, OSError):
             pass
     _, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
@@ -1980,6 +1982,7 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
             "root_path": str(root_path),
             "policy": policy,
             "managed_root_path": str(managed_root) if managed_root is not None else None,
+            "readonly_root_path": str(readonly_root) if readonly_root is not None else None,
             "file_operations": (
                 "desktop"
                 if desktop_mode
