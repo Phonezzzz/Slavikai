@@ -6,6 +6,7 @@ import importlib
 import logging
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -1266,11 +1267,22 @@ def create_app(
         # revision, or qualification. Legacy selected roots remain
         # available for UI inspection; we do not import/move their bytes.
         if agent is None:
-            file_state = api.PROJECT_ROOT / ".run" / "file-workspace-state"
             try:
-                if file_state.resolve() != file_state.absolute():
-                    raise WorkspaceUnavailable("file workspace state must be canonical")
-                file_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # The deployment's .run is intentionally a symlink to
+                # persistent state (config/state_paths.py). Resolve that
+                # trusted installation location, never the child itself.
+                state_dir = (api.PROJECT_ROOT / ".run").resolve()
+                file_state = state_dir / "file-workspace-state"
+                state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                file_state.mkdir(mode=0o700, exist_ok=True)
+                info = file_state.lstat()
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077
+                    or file_state.resolve() != file_state
+                ):
+                    raise WorkspaceUnavailable("file workspace state must be private and canonical")
                 workspace_pool = ManagedWorkspacePool(
                     file_state / "workspaces", protected_root=file_state
                 )

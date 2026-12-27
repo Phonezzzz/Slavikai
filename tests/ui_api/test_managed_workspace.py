@@ -99,3 +99,104 @@ def test_private_engine_roots_and_foreign_workspace_refused_by_http(tmp_path, mo
 
     asyncio.run(run())
     assert opened
+
+
+def test_file_only_default_roots_and_legacy_selection_without_process_admission(
+    tmp_path, monkeypatch
+):
+    from server.http.app import create_app
+    from server.http.common.request_identity import VerifiedAccessClaims
+    from shared.identity import principal_id_for_email
+    from tests.test_cloudflare_access import StubAccessVerifier
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
+    persistent_state = tmp_path / "persistent"
+    persistent_state.mkdir(mode=0o700)
+    (tmp_path / ".run").symlink_to(persistent_state, target_is_directory=True)
+    legacy = tmp_path / "sandbox" / "project"
+    legacy.mkdir(parents=True)
+    (legacy / "historic.txt").write_text("historical bytes")
+    monkeypatch.setattr("server.http_api.WORKSPACE_ROOT", legacy)
+    monkeypatch.setattr("server.http.app.load_model_configs", lambda: None)
+    for name in (
+        "SLAVIK_COMPUTER_BACKEND",
+        "SLAVIK_COMPUTER_ROOTLESS_STATE",
+        "SLAVIK_COMPUTER_CONTAINER_ENGINE",
+        "SLAVIK_COMPUTER_CONTAINER_IMAGE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    async def run():
+        auth = HttpAuthConfig(
+            api_token=TEST_API_TOKEN,
+            browser_auth_mode="cloudflare",
+            cloudflare_access_issuer="https://example.cloudflareaccess.com",
+            cloudflare_access_aud="test",
+            owner_email="owner@example.com",
+        )
+        app = create_app(
+            auth_config=auth,
+            ui_storage=InMemoryUISessionStorage(),
+            cloudflare_access_verifier=StubAccessVerifier(
+                {
+                    who: VerifiedAccessClaims(email=who + "@example.com")
+                    for who in ("owner", "member")
+                }
+            ),
+        )
+        async with TestClient(TestServer(app)) as client:
+            assert app["workspace_execution_startup"]["state"] == "not_configured"
+            pool = app["managed_workspace_pool"]
+            assert pool is not None
+            assert pool.root == persistent_state / "file-workspace-state" / "workspaces"
+            expected = {
+                who: pool.for_principal(principal_id_for_email(who + "@example.com")).root
+                for who in ("owner", "member")
+            }
+            assert expected["owner"] != expected["member"]
+            sessions = {}
+            for who in ("owner", "member"):
+                headers = {"Cf-Access-Jwt-Assertion": who}
+                created = await client.post("/ui/api/sessions", headers=headers)
+                assert created.status == 200, await created.text()
+                session = (await created.json())["session"]
+                sid = session["session_id"]
+                sessions[who] = {**headers, "X-Slavik-Session": sid}
+                assert session["workspace_root"] == str(expected[who])
+                root = await client.get("/ui/api/workspace/root", headers=sessions[who])
+                assert root.status == 200
+                data = await root.json()
+                assert data["managed_root_path"] == str(expected[who])
+                assert data["file_operations"] == "managed"
+            # Foreign managed namespace and legacy owner root both refused.
+            for path in (expected["owner"], legacy):
+                denied = await client.post(
+                    "/ui/api/workspace/root/select",
+                    headers=sessions["member"],
+                    json={"root_path": str(path)},
+                )
+                assert denied.status in (400, 409)
+            # Selecting existing legacy data does not move it or grant mutation.
+            old = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=sessions["owner"],
+                json={"root_path": str(legacy)},
+            )
+            assert old.status == 200, await old.text()
+            status = await client.get("/ui/api/workspace/root", headers=sessions["owner"])
+            assert (await status.json())["file_operations"] == "legacy_read_only"
+            old_file = await client.get(
+                "/ui/api/workspace/file?path=historic.txt", headers=sessions["owner"]
+            )
+            assert (await old_file.json())["content"] == "historical bytes"
+            switch = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=sessions["owner"],
+                json={"root_path": str(expected["owner"])},
+            )
+            assert switch.status == 200, await switch.text()
+            assert (legacy / "historic.txt").read_text() == "historical bytes"
+            assert not (expected["owner"] / "historic.txt").exists()
+
+    asyncio.run(run())
