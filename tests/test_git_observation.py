@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,13 @@ from shared.workspace_binding import WorkspaceUnavailable
 
 
 def _git(root: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.DEVNULL)
+    # Fixture creation must not start detached maintenance, whose transient
+    # lock is correctly rejected by the production snapshot guard.
+    return subprocess.check_output(
+        ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", str(root), *args],
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def _repo(root: Path) -> None:
@@ -131,8 +138,6 @@ def test_observation_executor_validates_snapshot_and_never_publishes(tmp_path: P
 
 
 def test_real_qualified_git_observer_opt_in(tmp_path: Path) -> None:
-    import os
-
     from core.managed_workspace import ManagedWorkspace, WorkspaceAccess, WorkspaceLimits
     from core.workspace_python_execution import RootlessCommandExecutor
     from tests import qualified_e2e_state
