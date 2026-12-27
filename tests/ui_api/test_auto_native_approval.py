@@ -337,10 +337,11 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
                 "network-original-1",
                 "network-original-2",
             ]
-            # Three actual read-only calls don't authorize or require the
-            # unrelated repository Makefile process verifier.
-            assert agent.last_auto_state["status"] == "completed"
-            assert agent.last_auto_state["verifier"] is None
+            # This Auto run selected a workspace with a criterion pinned
+            # before its first tool call. All three approvals were consumed
+            # exactly once, but no unavailable verifier can be reported PASS.
+            assert agent.last_auto_state["status"] == "failed_verifier"
+            assert agent.last_auto_state["verifier"]["error"] == "sandbox_execution_unavailable"
             repeated = await client.post(
                 "/ui/api/decision/respond",
                 headers=headers,
@@ -360,12 +361,17 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("mode", "pinned"),
+    [("auto", False), ("auto", True), ("ask", True)],
+)
 def test_http_repository_research_three_approvals_preserve_answer_and_never_execute(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mode, pinned
 ):
-    """Real Auto HTTP dispatch/approval path; only the network and model are fixtures."""
+    """Real HTTP dispatch/approval path; only the network and model are fixtures."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "Makefile").write_text("check:\n\t@false\n", encoding="utf-8")
+    if pinned:
+        (tmp_path / "Makefile").write_text("check:\n\t@false\n", encoding="utf-8")
     goal = (
         "Privet https://github.com/pickle-com/credential-enclave.git "
         "kak dumaesh vnedrit li tebe takoe?"
@@ -381,6 +387,7 @@ def test_http_repository_research_three_approvals_preserve_answer_and_never_exec
 
     class ResearchBrain(Brain):
         supports_native_tools = True
+        supports_streaming_tools = True
 
         def __init__(self):
             self.generation_count = 0
@@ -431,6 +438,13 @@ def test_http_repository_research_three_approvals_preserve_answer_and_never_exec
         chat_exposed=True,
     )
 
+    from core.mwv.verifier_runtime import VerifierRuntime
+
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("A process verifier must not run in this read-only research fixture")
+
+    monkeypatch.setattr(VerifierRuntime, "run", unexpected_process)
+
     async def run():
         client = await _create_client(agent)
         try:
@@ -444,15 +458,24 @@ def test_http_repository_research_three_approvals_preserve_answer_and_never_exec
                 json={"tools": {"state": {"web": True}}},
             )
             assert enabled.status == 200
+            if mode == "ask":
+                # Exercise the actual trusted mode transition, not a heuristic
+                # on the natural-language goal (Ask is the initial mode).
+                assert (
+                    await client.post("/ui/api/mode", headers=headers, json={"mode": "auto"})
+                ).status == 200
             assert (
-                await client.post("/ui/api/mode", headers=headers, json={"mode": "auto"})
+                await client.post("/ui/api/mode", headers=headers, json={"mode": mode})
             ).status == 200
             response = await client.post(
                 "/ui/api/chat/send", headers=headers, json={"content": goal}
             )
             payload = await response.json()
             assert response.status == 200, payload
-            run_id = agent.last_auto_state["run_id"]
+            run_id = agent.last_auto_state["run_id"] if mode == "auto" else None
+            if run_id is not None:
+                frame = agent.auto_preset._paused_runs[run_id].frame
+                assert (frame.verifier_criterion_sha256 is not None) == pinned
             decision = payload["decision"]
 
             async def approve(decision_id):
@@ -484,17 +507,51 @@ def test_http_repository_research_three_approvals_preserve_answer_and_never_exec
                 replay = await approve(decided)
                 assert replay.status == 409, await replay.json()
                 assert executed == urls[: index + 1]
-                assert agent.last_auto_state["run_id"] == run_id
+                if mode == "auto":
+                    assert agent.last_auto_state["run_id"] == run_id
                 assert agent.approved_categories == set()
                 if index + 1 < len(urls):
                     decision = payload["decision"]
                     assert decision["id"] != decided
-            assert agent.last_auto_state["status"] == "completed"
-            assert agent.last_auto_state["verifier"] is None
-            assert agent.last_auto_state["execution_metrics"]["files_touched"] == 0
+            if mode == "auto":
+                assert agent.last_auto_state["execution_metrics"]["files_touched"] == 0
+                if pinned:
+                    assert agent.last_auto_state["status"] == "failed_verifier"
+                    assert (
+                        agent.last_auto_state["verifier"]["error"]
+                        == "sandbox_execution_unavailable"
+                    )
+                else:
+                    assert agent.last_auto_state["status"] == "completed"
+                    assert agent.last_auto_state["verifier"] is None
+            else:
+                # The trusted Ask lane does not start an Auto run or pin a
+                # local process verifier; the selected workspace is unchanged.
+                assert agent.last_auto_state is None
             assert brain.generation_count == 4
             messages = await client.server.app["ui_hub"].get_messages(session, lane="chat")
-            assert sum(final in msg.get("content", "") for msg in messages) == 1
+            matching = [msg["content"] for msg in messages if final in msg.get("content", "")]
+            assert len(matching) == 1
+            if mode == "auto" and pinned:
+                assert "Информационный ответ" in matching[0]
+                assert "verifier не прошёл" in matching[0]
+                assert "Ask" in matching[0]
+                assert payload["auto_state"]["status"] == "failed_verifier"
+                report = payload["resume"]["data"]["mwv_report"]
+                assert report["stop_reason_code"] == "VERIFIER_FAILED"
+                assert report["verifier"]["status"] == "fail"
+                from core.run_outcome import run_outcome_from_state
+                from shared.task_run import RunScope
+
+                durable_id = decision["context"]["resume_payload"]["durable_run_id"]
+                state = client.app["task_run_store"].run_state(
+                    RunScope(agent.user_id, session), durable_id
+                )
+                assert state.outcome is not None
+                assert state.outcome.verification_outcome == "unknown"
+                assert not run_outcome_from_state(state.outcome).is_full_done
+            if pinned:
+                assert (tmp_path / "Makefile").read_text(encoding="utf-8") == "check:\n\t@false\n"
             assert agent._pending_chat_approval is None
         finally:
             await client.close()

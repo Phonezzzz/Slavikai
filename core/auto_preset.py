@@ -1210,14 +1210,30 @@ class AutoPresetRunner:
                             verification=Verification.from_verification_result(verification),
                         )
                     )
+                reason = _verifier_reason(verification)
+                next_steps = [
+                    "Открой verifier stdout/stderr в отчёте.",
+                    "Исправь проблему и перезапусти auto.",
+                ]
+                if read_only_complete and (loop_result.text or "").strip():
+                    # Preserve the already obtained informational answer.
+                    # The pinned Auto check remains failed and this text is
+                    # NOT completion or effect evidence. A caller who wants
+                    # research without a process verifier can explicitly
+                    # select the trusted read-only Ask lane instead.
+                    reason += (
+                        "\n\nИнформационный ответ модели по наблюдениям без изменений "
+                        "(Auto-run не подтверждён):\n" + loop_result.text.strip()
+                    )
+                    next_steps = [
+                        "Для исследования без запуска Makefile выбери режим Ask.",
+                        "Открой verifier stdout/stderr в отчёте.",
+                    ]
                 return AutoRunOutcome(
                     text=self.parent._format_stop_response(
                         what="Auto-run остановлен: verifier не прошёл",
-                        why=_verifier_reason(verification),
-                        next_steps=[
-                            "Открой verifier stdout/stderr в отчёте.",
-                            "Исправь проблему и перезапусти auto.",
-                        ],
+                        why=reason,
+                        next_steps=next_steps,
                         stop_reason_code=StopReasonCode.VERIFIER_FAILED,
                         route="auto",
                         verifier=verification,
@@ -1229,10 +1245,7 @@ class AutoPresetRunner:
                     status=AutoRunStatus.FAILED_VERIFIER,
                     stop_reason_code=StopReasonCode.VERIFIER_FAILED,
                     verifier=verification,
-                    next_steps=[
-                        "Открой verifier stdout/stderr в отчёте.",
-                        "Исправь проблему и перезапусти auto.",
-                    ],
+                    next_steps=next_steps,
                 )
 
             # The canonical outcome derivation is the completion authority:

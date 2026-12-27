@@ -1495,3 +1495,38 @@ def test_read_only_tool_loop_cannot_revoke_initial_verifier_obligation(
         assert outcome.status == AutoRunStatus.FAILED_VERIFIER
         assert outcome.verifier is not None
         assert outcome.verifier.error == expected_error
+
+
+@pytest.mark.parametrize("effect", ["read_only", "unknown", "write"])
+def test_failed_pinned_verifier_preserves_only_clean_informational_answer(
+    tmp_path, monkeypatch, effect
+):
+    agent = _PresetAgent()
+    path = tmp_path / "effect.txt"
+    (tmp_path / "Makefile").write_text("check:\n\t@true\n", encoding="utf-8")
+
+    def execute(request):
+        if effect == "write":
+            path.write_text("changed", encoding="utf-8")
+        return ToolResult.success({"output": "observed"})
+
+    agent.tool_registry.register(
+        "echo", execute, capability="write" if effect == "write" else "read"
+    )
+    if effect == "unknown":
+        monkeypatch.setattr(agent.tool_registry, "classify_call", lambda name, args: "unknown")
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "tool result", run_root_override=tmp_path
+    )
+    assert outcome.status == AutoRunStatus.FAILED_VERIFIER
+    assert outcome.verifier is not None
+    assert outcome.verifier.error == "sandbox_execution_unavailable"
+    assert outcome.canonical_outcome is None
+    assert path.exists() == (effect == "write")
+    why = agent.last_stop_kwargs["why"]
+    if effect == "read_only":
+        assert "Информационный ответ" in why and "auto v1 final" in why
+        assert any("Ask" in step for step in outcome.next_steps)
+    else:
+        assert "auto v1 final" not in why
+        assert not any("Ask" in step for step in outcome.next_steps)
