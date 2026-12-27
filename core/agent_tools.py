@@ -86,6 +86,7 @@ from shared.memory_companion_models import (
 from shared.models import (
     JSONValue,
     LLMMessage,
+    OwnerTerminalIntent,
     PlanStepStatus,
     TaskPlan,
     ToolCallRecord,
@@ -1510,6 +1511,33 @@ class AgentToolsMixin:
             confirmed_decision=confirmed_decision,
             run_mode=run_mode,
         )
+
+    def call_owner_terminal(
+        self,
+        *,
+        args: dict[str, JSONValue],
+        cancelled: Callable[[], bool],
+    ) -> ToolResult:
+        """Authenticated manual Owner entrypoint; not model or category resume."""
+        context = self._approval_context()
+        command = args.get("command")
+        if (
+            context.execution_target != "sandbox"
+            or context.safe_mode
+            or getattr(self, "runtime_mode", "ask") not in {"act", "auto"}
+            or not isinstance(context.session_id, str)
+            or not isinstance(command, str)
+            or args.get("cwd_mode") != "session_root"
+        ):
+            return ToolResult.failure("General managed terminal requires Owner ACT/AUTO + YOLO.")
+        request = ToolRequest(
+            "workspace_terminal_run",
+            args=args,
+            owner_terminal_intent=OwnerTerminalIntent(
+                self.user_id, context.session_id, command, cancelled
+            ),
+        )
+        return self._call_tool_logged("ui:owner_terminal", request)
 
     def _call_tool_logged(
         self,

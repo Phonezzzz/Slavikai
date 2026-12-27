@@ -9,7 +9,7 @@ import sys
 import threading
 import uuid
 from _thread import LockType
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -382,6 +382,7 @@ class ManagedWorkspace:
         max_files_touched: int | None = None,
         already_touched: frozenset[str] = frozenset(),
         publication_operation: ToolOperation | None = None,
+        pre_exchange_guard: Callable[[], None] | None = None,
     ) -> BoundedPublication:
         """После settlement переносит только validated bytes в trusted host stage.
 
@@ -436,6 +437,7 @@ class ManagedWorkspace:
                     max_files_touched=max_files_touched,
                     already_touched=already_touched,
                     marker=marker,
+                    pre_exchange_guard=pre_exchange_guard,
                 )
             except BaseException:
                 self._discard_fresh(host_stage)
@@ -471,6 +473,7 @@ class ManagedWorkspace:
         max_files_touched: int | None = None,
         already_touched: frozenset[str] = frozenset(),
         marker: WorkspacePublicationMarker | None = None,
+        pre_exchange_guard: Callable[[], None] | None = None,
     ) -> tuple[WorkspaceBinding, frozenset[str], str | None]:
         with self._lock, stage.publication():
             self._validate(snapshot.binding)
@@ -507,6 +510,10 @@ class ManagedWorkspace:
                         )
                         # The worker tree never supplies host inode metadata.
                         os.setxattr(fd, _PUBLICATION_XATTR, marker.encode(), os.XATTR_CREATE)
+                    # Trusted caller can veto at the final publication
+                    # admission point, after all capture and CAS checks.
+                    if pre_exchange_guard is not None:
+                        pre_exchange_guard()
                     _exchange(parent_fd, self.root.name, stage.root.name)
                     self._identity = stage.identity
                     self._revision = uuid.uuid4().hex

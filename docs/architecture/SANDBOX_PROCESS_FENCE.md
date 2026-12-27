@@ -274,15 +274,37 @@ No shell interpreter or Host Bridge arbitrary-shell capability is added. A
 cancelled operation does not prove that independent descendants or an external
 effect stopped; these remain subject to the existing STOP verification contract.
 
-In Sandbox, a qualified managed workspace may execute only `pwd`, `ls`, and
-`ls -la` in the bounded staged snapshot through `RootlessProcessExecutor` and
-the exact `terminal-diagnostics-v1` profile, with a ten-second timeout. The
-Gateway supplies the trusted workspace binding; output is observational only and
-no file changes are published. All other terminal commands, unqualified roots,
-interactive PTY and arbitrary host commands remain unavailable. This is a
-narrow diagnostic path, not a general managed terminal or evidence of live
-Podman qualification. STOP via chat cancellation is currently implemented for
-the explicit Desktop manual command, not the synchronous Sandbox diagnostic.
+In Sandbox, the narrow diagnostic path supports `pwd`, `ls`, and `ls -la`
+in the bounded staged snapshot through `RootlessProcessExecutor` and the
+exact `terminal-diagnostics-v1` profile, ten-second timeout. The Gateway
+supplies the trusted workspace binding; output is observational only and no
+file changes are published. Unqualified roots and interactive PTY remain
+unavailable.
+
+For an authenticated Owner issuing an explicit manual command in Sandbox
+ACT/AUTO + YOLO, the terminal also supports one bounded argument vector in
+the same qualified managed workspace. This is a separate trusted
+`OwnerTerminalIntent` injected by the server's manual HTTP path, not a model
+argument, tool grant, or category-only approval continuation. No shell
+interpreter, command wrappers, chaining, or host fallback. Existing Sandbox
+mode, tool, hard-deny and binding checks still apply. The image is pinned;
+unavailable executable/operation fails normally instead of invoking a host
+binary. Network is isolated, rootfs read-only, writes go only to bounded
+staging. The existing generic process container is reverified before start
+and the Python executor's atomic publication is reused (including partial
+changes from a nonzero exit; the exit and publication are reported separately). Publication retains bounded file
+contents, directory structure and executable bits; canonical permissions remain
+private, not a byte-for-byte filesystem metadata copy.
+The manual command uses a 60-second run budget, bounded stdout/stderr and the
+same cancellation generation as Desktop. Cancellation, timeout or output
+overflow requests stop of the owned container and verifies stop and removal
+before discarding the unpublished stage; failure to prove these retains the
+stage and returns unknown. Cancellation after the final atomic publication admission point is already
+committed reports the actual published result. Safe-mode general command
+approval is not implemented through the old category-only resume; the narrow
+diagnostic lane remains separate. Live qualification and the real opt-in
+`test_owner_terminal_real_rootless_publication_and_stop` are required for host
+acceptance.
 
 ## Исключение: ручное чтение Git status и diff
 

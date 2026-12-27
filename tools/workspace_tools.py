@@ -2698,6 +2698,7 @@ class WorkspaceTerminalRunTool:
         python_executor: RootlessPythonExecutor | None = None,
     ) -> None:
         self._terminal_tool = terminal_tool or TerminalTool()
+        self._python_executor = python_executor
         self._executor = (
             RootlessProcessExecutor(
                 profile=python_executor.profile,
@@ -2714,6 +2715,9 @@ class WorkspaceTerminalRunTool:
     def handle(self, request: ToolRequest) -> ToolResult:
         command = str(request.args.get("command") or "").strip()
         cwd_mode = str(request.args.get("cwd_mode") or "session_root").strip().lower()
+        intent = request.owner_terminal_intent
+        if intent is not None:
+            return self._run_owner_terminal(request, command=command, cwd_mode=cwd_mode)
         executor = self._executor
         if executor is None or request.workspace_binding is None:
             # Legacy unqualified terminal remains fail-closed.
@@ -2767,4 +2771,99 @@ class WorkspaceTerminalRunTool:
             f"({outcome.reason_code or outcome.state}).",
             meta=meta,
             data=data,
+        )
+
+    def _run_owner_terminal(
+        self, request: ToolRequest, *, command: str, cwd_mode: str
+    ) -> ToolResult:
+        intent = request.owner_terminal_intent
+        binding = request.workspace_binding
+        backend = self._python_executor
+        if (
+            intent is None
+            or binding is None
+            or backend is None
+            or binding.principal_id != intent.principal_id
+            or binding.session_id != intent.session_id
+            or command != intent.command.strip()
+            or cwd_mode != "session_root"
+        ):
+            return sandbox_execution_failure()
+        if is_hard_unsafe_command(command):
+            return ToolResult.failure("Dangerous command denied by policy.")
+        try:
+            # Lexer recognizes unquoted command separators instead of
+            # executing shell expansions/redirections. Quoted values are
+            # literal argv; no shell is invoked by this lane.
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            argv = tuple(lexer)
+            if not argv or any(arg and all(c in ";&|<>" for c in arg) for arg in argv):
+                raise ValueError("Shell operators are not supported.")
+            if Path(argv[0]).name.lower() in {
+                "sh",
+                "bash",
+                "dash",
+                "zsh",
+                "ksh",
+                "fish",
+                "csh",
+                "tcsh",
+                "ash",
+                "busybox",
+                "env",
+                "xargs",
+                "command",
+                "nohup",
+                "timeout",
+                "setsid",
+                "stdbuf",
+            }:
+                raise ValueError("Shell interpreters and command wrappers are not supported.")
+            if argv[0].startswith("-") or is_hard_unsafe_command(
+                shlex.join([Path(argv[0]).name, *argv[1:]])
+            ):
+                raise ValueError("Dangerous command denied.")
+        except ValueError as exc:
+            return ToolResult.failure(f"Invalid managed command: {exc}")
+        outcome = backend.execute_owner_command(
+            binding, argv, timeout=60, cancelled=intent.cancelled
+        )
+        review_required = (
+            outcome.cleanup_warning
+            or outcome.publication == "retained"
+            or outcome.state == "unknown"
+        )
+        data: dict[str, JSONValue] = {
+            "output": outcome.stdout.decode("utf-8", errors="replace"),
+            "stderr": outcome.stderr.decode("utf-8", errors="replace"),
+            "cwd": "/workspace",
+            "cwd_mode": cwd_mode,
+            "publication": outcome.publication,
+            "reason_code": outcome.reason_code,
+            "execution_review_required": review_required,
+        }
+        if outcome.changed_paths is not None:
+            data["changed_paths"] = sorted(outcome.changed_paths)
+        if outcome.exit_code is not None:
+            data["exit_code"] = outcome.exit_code
+        meta: dict[str, JSONValue] = {
+            "reason_code": outcome.reason_code,
+            "execution_started": outcome.execution_started,
+            "execution_review_required": review_required,
+            "publication": outcome.publication,
+        }
+        if (
+            outcome.state == "finished"
+            and outcome.publication == "published"
+            and outcome.exit_code == 0
+            and not review_required
+        ):
+            return ToolResult.success(data, meta=meta)
+        return ToolResult.failure(
+            f"Managed command result: {outcome.reason_code or outcome.state}; "
+            f"publication={outcome.publication}",
+            data=data,
+            meta=meta,
         )

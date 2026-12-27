@@ -20,7 +20,10 @@ from server.http.common.auth import (
 )
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
-from server.http.common.manual_terminal import run_manual_desktop_terminal
+from server.http.common.manual_terminal import (
+    run_manual_desktop_terminal,
+    run_manual_owner_sandbox_terminal,
+)
 from server.http.common.query_params import (
     parse_bool_query_param,
     parse_int_query_param,
@@ -1021,6 +1024,21 @@ async def _call_workspace_tool(
                         args=args or {},
                         desktop_rules=rules,
                     )
+                elif (
+                    tool_name == "workspace_terminal_run"
+                    and mode in {"act", "auto"}
+                    and security_snapshot[1].get("profile") == "yolo"
+                    and _require_owner(request) is None
+                    and callable(getattr(agent, "call_owner_terminal", None))
+                ):
+                    result = await run_manual_owner_sandbox_terminal(
+                        request,
+                        agent,
+                        session_id=session_id,
+                        principal_id=principal_id,
+                        incarnation=incarnation,
+                        args=args or {},
+                    )
                 else:
                     result = agent.call_tool(
                         tool_name,
@@ -1919,7 +1937,11 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
     if isinstance(tool_result_or_error, web.Response):
         return tool_result_or_error
     tool_result = tool_result_or_error
-    if not tool_result.ok and type(tool_result.data.get("exit_code")) is not int:
+    if (
+        not tool_result.ok
+        and type(tool_result.data.get("exit_code")) is not int
+        and not isinstance(tool_result.data.get("publication"), str)
+    ):
         reason = (tool_result.meta or {}).get("reason_code")
         return error_response(
             status=503 if reason == "sandbox_execution_unavailable" else 400,
@@ -1946,6 +1968,10 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
             "exit_code": exit_code_raw if is_json_int(exit_code_raw) else None,
             "cwd": cwd_raw if isinstance(cwd_raw, str) else "",
             "cwd_mode": mode_raw if isinstance(mode_raw, str) else cwd_mode,
+            "publication": tool_result.data.get("publication"),
+            "reason_code": tool_result.data.get("reason_code"),
+            "execution_review_required": tool_result.data.get("execution_review_required", False),
+            "changed_paths": tool_result.data.get("changed_paths"),
             "root_path": root_path,
         }
     )

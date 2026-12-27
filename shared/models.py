@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, TypedDict
@@ -31,6 +31,16 @@ class ToolResultStatus(StrEnum):
 
 
 @dataclass(frozen=True)
+class OwnerTerminalIntent:
+    """Trusted server manual terminal authority; never parsed from tool arguments."""
+
+    principal_id: str
+    session_id: str
+    command: str
+    cancelled: Callable[[], bool] = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
 class ToolRequest:
     name: str
     args: dict[str, JSONValue] = field(default_factory=dict)
@@ -48,6 +58,9 @@ class ToolRequest:
     # allow-решения; browser tool перепроверяет фактический origin
     # перед исполнением и не выполняет действие при расхождении.
     expected_browser_origin: str | None = field(default=None, repr=False, compare=False)
+    owner_terminal_intent: OwnerTerminalIntent | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass

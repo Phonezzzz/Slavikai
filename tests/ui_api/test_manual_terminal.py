@@ -437,3 +437,62 @@ def test_terminal_refreshes_persistent_desktop_policy_at_dispatch(tmp_path: Path
             await client.close()
 
     asyncio.run(run())
+
+
+def test_owner_sandbox_terminal_general_route_requires_explicit_yolo_act(tmp_path: Path):
+    from shared.models import ToolResult
+
+    from .fakes import _set_session_policy_via_api
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+
+    class OwnerAgent(TerminalAgent):
+        def call_owner_terminal(self, *, args, cancelled):
+            assert not cancelled()
+            self.calls.append("owner_sandbox")
+            return ToolResult.success(
+                {
+                    "output": "created",
+                    "stderr": "",
+                    "cwd": "/workspace",
+                    "exit_code": 0,
+                    "publication": "published",
+                    "changed_paths": ["test.txt"],
+                }
+            )
+
+    async def run():
+        agent = OwnerAgent(root)
+        client = await _create_client(agent)
+        try:
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            hub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session, str(root))
+            await hub.set_session_workflow(session, mode="act")
+            headers = {"X-Slavik-Session": session}
+            response = await client.post(
+                "/ui/api/workspace/terminal/run",
+                headers=headers,
+                json={"command": "touch test.txt"},
+            )
+            assert response.status != 200
+            assert "owner_sandbox" not in agent.calls
+            status, body = await _set_session_policy_via_api(
+                client, session_id=session, policy_profile="yolo", confirm_yolo=True
+            )
+            assert status == 200, body
+            response = await client.post(
+                "/ui/api/workspace/terminal/run",
+                headers=headers,
+                json={"command": "touch test.txt"},
+            )
+            result = await response.json()
+            assert response.status == 200, result
+            assert result["publication"] == "published"
+            assert result["changed_paths"] == ["test.txt"]
+            assert agent.calls[-1] == "owner_sandbox"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

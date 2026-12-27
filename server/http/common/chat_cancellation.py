@@ -48,7 +48,7 @@ class ActiveChatGeneration:
     finished: asyncio.Event
     #: STOP target of this generation only (never the Agent's field).
     run_binding: GenerationRunBinding = field(default_factory=GenerationRunBinding)
-    manual_desktop: bool = False
+    manual_terminal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +105,7 @@ class ChatCancellationRegistry:
             return self.start_now(session_id=session_id, stream_id=stream_id)
 
     def start_now(
-        self, *, session_id: str, stream_id: str, manual_desktop: bool = False
+        self, *, session_id: str, stream_id: str, manual_terminal: bool = False
     ) -> ActiveChatGeneration:
         """Synchronous generation start; caller holds the lock.
 
@@ -122,7 +122,7 @@ class ChatCancellationRegistry:
             stream_id=stream_id,
             token=asyncio.Event(),
             finished=asyncio.Event(),
-            manual_desktop=manual_desktop,
+            manual_terminal=manual_terminal,
         )
         existing = self._active.get(session_id)
         if existing is not None and not existing.finished.is_set():
@@ -235,7 +235,7 @@ class ChatCancellationRegistry:
             self._cancelled.pop(next(iter(self._cancelled)))
         return generation
 
-    def cancel_manual_desktop_now(self, session_id: str) -> None:
+    def cancel_manual_terminal_now(self, session_id: str) -> None:
         """Invalidate a manual terminal worker when its incarnation is pruned.
 
         Caller holds the shared hub/registry lock. Keep the generation active
@@ -243,7 +243,7 @@ class ChatCancellationRegistry:
         retain a cancellation grant for the replacement incarnation.
         """
         generation = self._active.get(session_id)
-        if generation is not None and generation.manual_desktop:
+        if generation is not None and generation.manual_terminal:
             generation.token.set()
             self._cancelled.pop(session_id, None)
 

@@ -20,7 +20,7 @@ from server.ui_hub import SessionReplacedError
 from shared.models import JSONValue, ToolResult
 
 
-async def run_manual_desktop_terminal(
+async def _run_manual_terminal(
     request: web.Request,
     agent: Any,
     *,
@@ -28,16 +28,18 @@ async def run_manual_desktop_terminal(
     principal_id: str,
     incarnation: str,
     args: dict[str, JSONValue],
-    desktop_rules: list[DesktopApprovalRule],
+    desktop_rules: list[DesktopApprovalRule] | None = None,
 ) -> ToolResult:
-    coordinator = request.app["desktop_run_coordinator"]
-    control = getattr(agent, "desktop_execution_control", None)
-    if not isinstance(coordinator, DesktopRunCoordinator) or not isinstance(
-        control, DesktopExecutionControl
-    ):
-        return ToolResult.failure("Desktop execution control unavailable.")
-    if not coordinator.try_acquire():
-        return ToolResult.failure("Desktop is busy with another operation.")
+    desktop = desktop_rules is not None
+    coordinator = request.app["desktop_run_coordinator"] if desktop else None
+    control = getattr(agent, "desktop_execution_control", None) if desktop else None
+    if desktop:
+        if not isinstance(coordinator, DesktopRunCoordinator) or not isinstance(
+            control, DesktopExecutionControl
+        ):
+            return ToolResult.failure("Desktop execution control unavailable.")
+        if not coordinator.try_acquire():
+            return ToolResult.failure("Desktop is busy with another operation.")
     registry = request.app["chat_cancellation_registry"]
     hub = request.app["ui_hub"]
     generation = None
@@ -48,7 +50,7 @@ async def run_manual_desktop_terminal(
                 principal_id,
                 incarnation,
                 lambda: registry.start_now(
-                    session_id=session_id, stream_id=uuid.uuid4().hex, manual_desktop=True
+                    session_id=session_id, stream_id=uuid.uuid4().hex, manual_terminal=True
                 ),
             )
         except (SessionReplacedError, KeyError, ChatGenerationAlreadyActive):
@@ -65,11 +67,17 @@ async def run_manual_desktop_terminal(
         # the worker. The caller still owns its scoped Agent lock, excluding
         # same-incarnation mode, root and session-security changes.
         def admit_worker() -> asyncio.Task[ToolResult]:
-            control.bind(generation.token)
+            if control is not None:
+                control.bind(generation.token)
 
             def call() -> ToolResult:
                 if generation.token.is_set():
-                    return ToolResult.failure("Desktop command cancelled before execution.")
+                    return ToolResult.failure("Terminal command cancelled before execution.")
+                if not desktop:
+                    owner_result: ToolResult = agent.call_owner_terminal(
+                        args=args, cancelled=generation.token.is_set
+                    )
+                    return owner_result
                 # Refresh persistent Desktop policy in the worker itself,
                 # immediately before Gateway dispatch, so a revocation while
                 # the worker was queued is not bypassed by a stale snapshot.
@@ -108,7 +116,8 @@ async def run_manual_desktop_terminal(
                 worker.exception()
             raise
     finally:
-        control.clear()
+        if control is not None:
+            control.clear()
         try:
             if generation is not None:
                 await registry.finish(generation)
@@ -127,4 +136,46 @@ async def run_manual_desktop_terminal(
                 except (SessionReplacedError, KeyError):
                     pass
         finally:
-            coordinator.release()
+            if coordinator is not None:
+                coordinator.release()
+
+
+async def run_manual_desktop_terminal(
+    request: web.Request,
+    agent: Any,
+    *,
+    session_id: str,
+    principal_id: str,
+    incarnation: str,
+    args: dict[str, JSONValue],
+    desktop_rules: list[DesktopApprovalRule],
+) -> ToolResult:
+    return await _run_manual_terminal(
+        request,
+        agent,
+        session_id=session_id,
+        principal_id=principal_id,
+        incarnation=incarnation,
+        args=args,
+        desktop_rules=desktop_rules,
+    )
+
+
+async def run_manual_owner_sandbox_terminal(
+    request: web.Request,
+    agent: Any,
+    *,
+    session_id: str,
+    principal_id: str,
+    incarnation: str,
+    args: dict[str, JSONValue],
+) -> ToolResult:
+    """The authenticated Owner + YOLO gate is checked by the HTTP caller and Agent."""
+    return await _run_manual_terminal(
+        request,
+        agent,
+        session_id=session_id,
+        principal_id=principal_id,
+        incarnation=incarnation,
+        args=args,
+    )

@@ -7,6 +7,7 @@ import os
 import selectors
 import subprocess
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -22,7 +23,9 @@ from core.rootless_podman import (
     CANONICAL_CHECK_COMMAND,
     PreparedCommandContainer,
     PreparedContainer,
+    PreparedProcessContainer,
     PreparedPythonContainer,
+    QualifiedProcessProfile,
     RootlessPodmanProfile,
 )
 from core.rootless_staging import BoundedStage, RootlessStagePool
@@ -44,6 +47,19 @@ from shared.workspace_binding import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class OwnerCommandCancelled(WorkspaceUnavailable):
+    reason_code = "workspace_process_cancelled"
+
+
+_OWNER_ABORT_REASONS = frozenset(
+    {
+        "workspace_process_cancelled",
+        "workspace_process_timeout",
+        "workspace_output_limit",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -162,6 +178,7 @@ def _collect(
     timeout: float,
     limit: int,
     capture: RawProcessCapture | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> _AttachedCapture:
     output = bytearray()
     errors = bytearray()
@@ -180,6 +197,9 @@ def _collect(
                 os.set_blocking(fd, False)
                 selector.register(fd, selectors.EVENT_READ)
             while selector.get_map():
+                if cancelled is not None and cancelled():
+                    reason = "workspace_process_cancelled"
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     reason = "workspace_process_timeout"
@@ -203,10 +223,24 @@ def _collect(
                 if reason is not None:
                     break
         if reason is None:
-            try:
-                process.wait(timeout=max(0.001, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                reason = "workspace_process_timeout"
+            if cancelled is None:
+                try:
+                    process.wait(timeout=max(0.001, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    reason = "workspace_process_timeout"
+            else:
+                while process.poll() is None:
+                    if cancelled():
+                        reason = "workspace_process_cancelled"
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        reason = "workspace_process_timeout"
+                        break
+                    try:
+                        process.wait(timeout=min(0.05, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
     except OSError:
         reason = "workspace_transport_unknown"
     finally:
@@ -308,12 +342,15 @@ class _IsolatedRunner:
         validate: Callable[[WorkspaceSnapshot], None] | None = None,
         max_files_touched: int | None = None,
         already_touched: frozenset[str] = frozenset(),
+        cancelled: Callable[[], bool] | None = None,
     ) -> WorkspacePythonOutcome:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("process timeout must be finite and positive")
         stage: WorkspaceStage | None = None
         bounded: BoundedStage | None = None
         try:
+            if cancelled is not None and cancelled():
+                raise OwnerCommandCancelled("Owner terminal command cancelled")
             snapshot = self.workspace.capture(binding, limits=self.limits)
             pool = self.staging_pool
             if pool is None or pool.profile is not self.profile:
@@ -325,8 +362,12 @@ class _IsolatedRunner:
             # блокируются retained stage без механизма восстановления).
             if validate is not None:
                 validate(snapshot)
+            if cancelled is not None and cancelled():
+                raise OwnerCommandCancelled("Owner terminal command cancelled")
             bounded = pool.prepare(self.workspace, snapshot)
             stage = bounded.stage
+            if cancelled is not None and cancelled():
+                raise OwnerCommandCancelled("Owner terminal command cancelled")
             prepared = admit(snapshot, bounded)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             refusal_publication: Literal["none", "retained"] = "none"
@@ -401,6 +442,7 @@ class _IsolatedRunner:
         start_attempted = False
         spawn_failed = False
         removed = False
+        owner_stop_confirmed = False
         try:
             if self.workspace.capture(binding, limits=self.limits) != snapshot:
                 raise WorkspaceConflict("workspace changed before process admission")
@@ -408,6 +450,8 @@ class _IsolatedRunner:
                 self.profile.verify_created(prepared)
             elif isinstance(prepared, PreparedCommandContainer):
                 self.profile.verify_created_command(prepared)
+            elif isinstance(prepared, PreparedProcessContainer):
+                self.profile.verify_created_process(prepared)
             else:
                 raise WorkspaceUnavailable("unsupported prepared container")
             stage.begin_process()
@@ -415,6 +459,8 @@ class _IsolatedRunner:
             self.profile.check_current()
             if capture is not None:
                 capture.begin()
+            if cancelled is not None and cancelled():
+                raise OwnerCommandCancelled("Owner terminal command cancelled")
             start_attempted = True
             try:
                 process = subprocess.Popen(
@@ -432,12 +478,20 @@ class _IsolatedRunner:
                 # demand a review of an environment nothing ran in.
                 spawn_failed = True
                 raise WorkspaceUnavailable("isolated process spawn unavailable") from exc
-            attached = _collect(
-                process,
-                timeout=timeout,
-                limit=self.max_output_bytes,
-                capture=capture.streams if capture is not None else None,
-            )
+            if cancelled is not None:
+                attached = _collect(
+                    process,
+                    timeout=timeout,
+                    limit=self.max_output_bytes,
+                    cancelled=cancelled,
+                )
+            else:
+                attached = _collect(
+                    process,
+                    timeout=timeout,
+                    limit=self.max_output_bytes,
+                    capture=capture.streams if capture is not None else None,
+                )
             reason = attached.reason
             if reason is None and attached.returncode is not None:
                 child_exit = self.profile.finished_exit(
@@ -459,6 +513,16 @@ class _IsolatedRunner:
             logger.exception("Unexpected isolated workspace execution fault")
             reason = "workspace_transport_unknown"
         finally:
+            if (
+                cancelled is not None
+                and reason in _OWNER_ABORT_REASONS
+                and start_attempted
+                and not spawn_failed
+            ):
+                try:
+                    owner_stop_confirmed = self.profile.stop_owned(prepared)
+                except Exception:
+                    logger.exception("Owner terminal stop could not be confirmed")
             try:
                 removed = self.profile.remove_owned(prepared)
             except Exception:
@@ -477,6 +541,12 @@ class _IsolatedRunner:
                 fault is None
                 and not release_unstarted
                 and (not removed or reason is not None or child_exit is None)
+                and not (
+                    cancelled is not None
+                    and removed
+                    and owner_stop_confirmed
+                    and reason in _OWNER_ABORT_REASONS
+                )
             ):
                 self._record_retention(
                     stage,
@@ -549,6 +619,41 @@ class _IsolatedRunner:
                 container_id=None if removed else prepared.container_id,
                 retained_operation=None if removed else prepared.name,
             )
+        if (
+            cancelled is not None
+            and removed
+            and (
+                (owner_stop_confirmed and reason in _OWNER_ABORT_REASONS)
+                or (reason is None and child_exit is not None and cancelled())
+            )
+        ):
+            abort_reason = reason or OwnerCommandCancelled.reason_code
+            try:
+                stage.mark_settled()
+                pool.check_stage(bounded)
+                pool.release_unpublished(bounded)
+            except (OSError, WorkspaceUnavailable):
+                self._record_retention(stage, None, None)
+                return WorkspacePythonOutcome(
+                    "unknown",
+                    attached.stdout,
+                    attached.stderr,
+                    None,
+                    True,
+                    abort_reason,
+                    "retained",
+                    stage.root,
+                    cleanup_warning=True,
+                )
+            return WorkspacePythonOutcome(
+                "finished",
+                attached.stdout,
+                attached.stderr,
+                None,
+                True,
+                abort_reason,
+                "none",
+            )
         if not removed or reason is not None or child_exit is None:
             if not start_attempted:
                 return WorkspacePythonOutcome(
@@ -600,6 +705,32 @@ class _IsolatedRunner:
                 stage.root,
                 container_id=None if removed else prepared.container_id,
                 retained_operation=None if removed else prepared.name,
+            )
+        if cancelled is not None and cancelled():
+            try:
+                pool.check_stage(bounded)
+                pool.release_unpublished(bounded)
+            except (OSError, WorkspaceUnavailable):
+                self._record_retention(stage, None, None)
+                return WorkspacePythonOutcome(
+                    "unknown",
+                    attached.stdout,
+                    attached.stderr,
+                    None,
+                    True,
+                    OwnerCommandCancelled.reason_code,
+                    "retained",
+                    stage.root,
+                    cleanup_warning=True,
+                )
+            return WorkspacePythonOutcome(
+                "finished",
+                attached.stdout,
+                attached.stderr,
+                None,
+                True,
+                OwnerCommandCancelled.reason_code,
+                "none",
             )
         if not publish:
             # Verifier только наблюдает: staged snapshot освобождается без
@@ -671,13 +802,54 @@ class _IsolatedRunner:
             )
         try:
             pool.check_stage(bounded)
-            publication = self.workspace.publish_bounded(
-                snapshot,
-                stage,
-                limits=self.limits,
-                max_files_touched=max_files_touched,
-                already_touched=already_touched,
-                publication_operation=capture.operation if capture is not None else None,
+            if cancelled is not None:
+
+                def pre_exchange_guard() -> None:
+                    if cancelled():
+                        raise OwnerCommandCancelled("Owner terminal command cancelled")
+
+                publication = self.workspace.publish_bounded(
+                    snapshot,
+                    stage,
+                    limits=self.limits,
+                    pre_exchange_guard=pre_exchange_guard,
+                )
+            else:
+                publication = self.workspace.publish_bounded(
+                    snapshot,
+                    stage,
+                    limits=self.limits,
+                    max_files_touched=max_files_touched,
+                    already_touched=already_touched,
+                    publication_operation=capture.operation if capture is not None else None,
+                )
+        except OwnerCommandCancelled:
+            # Final exchange did not commit, and the container was confirmed
+            # removed above. The validated host stage is discarded by
+            # publish_bounded; only the bounded unpublished slot remains.
+            try:
+                pool.release_unpublished(bounded)
+            except (OSError, WorkspaceUnavailable):
+                self._record_retention(stage, None, None)
+                return WorkspacePythonOutcome(
+                    "unknown",
+                    attached.stdout,
+                    attached.stderr,
+                    None,
+                    True,
+                    OwnerCommandCancelled.reason_code,
+                    "retained",
+                    stage.root,
+                    cleanup_warning=True,
+                )
+            return WorkspacePythonOutcome(
+                "finished",
+                attached.stdout,
+                attached.stderr,
+                None,
+                True,
+                OwnerCommandCancelled.reason_code,
+                "none",
             )
         except WorkspaceFileBudgetExceeded as exc:
             try:
@@ -899,6 +1071,55 @@ class RootlessPythonExecutor:
             validate=validate,
             max_files_touched=max_files_touched,
             already_touched=already_touched,
+        )
+
+    def execute_owner_command(
+        self,
+        binding: WorkspaceBinding,
+        argv: tuple[str, ...],
+        *,
+        timeout: float,
+        cancelled: Callable[[], bool],
+    ) -> WorkspacePythonOutcome:
+        """Owner-only call below ToolGateway; no model-supplied profile.
+
+        The trusted manual lane bounds the exact single argv, then the
+        existing isolated runner validates the snapshot, re-verifies the
+        stopped container and publishes via the existing atomic exchange.
+        No host command fallback or interactive shell is introduced.
+        """
+        if not self.is_available() or self.staging_pool is None:
+            return unavailable_python_execution()
+        try:
+            command_profile = QualifiedProcessProfile("owner-terminal-v1", (argv,))
+        except ValueError:
+            return WorkspacePythonOutcome(
+                "unavailable",
+                b"",
+                b"",
+                None,
+                False,
+                "process_command_not_allowlisted",
+                "none",
+            )
+
+        def admit(snapshot: WorkspaceSnapshot, bounded: BoundedStage) -> PreparedContainer:
+            del snapshot
+            return self.profile.create_process_container(
+                bounded,
+                argv,
+                cwd=".",
+                process_profile=command_profile,
+                process_id=uuid.uuid4().hex,
+            )
+
+        return self._runner()._execute_isolated(
+            binding,
+            timeout=timeout,
+            capture=None,
+            admit=admit,
+            publish=True,
+            cancelled=cancelled,
         )
 
     def _runner(self) -> _IsolatedRunner:

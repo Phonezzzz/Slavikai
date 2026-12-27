@@ -1822,7 +1822,7 @@ def create_app(
         # This callback holds the shared hub/registry lock, so the successor
         # cannot inherit an uncancelled worker. In particular a queued manual
         # Desktop command checks this token before dispatch.
-        chat_cancellation_registry.cancel_manual_desktop_now(session_id)
+        chat_cancellation_registry.cancel_manual_terminal_now(session_id)
         scope = AgentScope(principal_id=principal_id, session_id=session_id)
         provider.schedule_release(scope)
         # Паузы canonical plan loop хранятся отдельно от Agent: без
