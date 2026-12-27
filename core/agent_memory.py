@@ -15,6 +15,7 @@ from core.response_preferences import ResponsePreferences, compose_response_pref
 from llm.context_checkpoint import MemoryProvenanceRef
 from memory.claim_extractor import ClaimExtractor
 from memory.memory_retrieval import build_memory_capsule as build_memory_capsule_payload
+from memory.memory_retrieval import display_atom_key
 from shared.batch_review_models import (
     BatchReviewRun,
     CandidateStatus,
@@ -760,13 +761,18 @@ class AgentMemoryMixin:
 
         pinned_atoms = self._canonical_store.list_pinned(limit=20)
         if pinned_atoms:
+            edited_pinned = self._canonical_store.edited_atom_keys(
+                [atom.stable_key for atom in pinned_atoms]
+            )
             _memory_refs.extend(
                 _append_slot_entries(
                     "pinned_atoms",
                     "Закрепленная память:",
                     [
                         (
-                            f"- [{atom.claim_type.value}] {atom.stable_key}: {atom.summary_text}",
+                            f"- [{atom.claim_type.value}] "
+                            f"{display_atom_key(atom.stable_key, edited_pinned)}: "
+                            f"{atom.summary_text}",
                             MemoryProvenanceRef(atom.stable_key, atom.revision or None),
                         )
                         for atom in pinned_atoms
@@ -782,6 +788,9 @@ class AgentMemoryMixin:
             limit=3,
         )
         if session_atoms:
+            edited_sessions = self._canonical_store.edited_atom_keys(
+                [atom.stable_key for atom in session_atoms]
+            )
             session_entries: list[tuple[str, MemoryProvenanceRef | None]] = []
             for atom in session_atoms:
                 summary_text = atom.summary_text
@@ -792,7 +801,8 @@ class AgentMemoryMixin:
                         summary_text = raw_text.strip()
                 session_entries.append(
                     (
-                        f"- {atom.stable_key}: {summary_text[:500]}",
+                        f"- {display_atom_key(atom.stable_key, edited_sessions)}: "
+                        f"{summary_text[:500]}",
                         MemoryProvenanceRef(atom.stable_key, atom.revision or None),
                     )
                 )

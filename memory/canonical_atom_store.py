@@ -825,6 +825,17 @@ class CanonicalAtomStore:
             )
             return True
 
+    def edited_atom_keys(self, stable_keys: list[str]) -> set[str]:
+        if not stable_keys:
+            return set()
+        placeholders = ",".join("?" for _ in stable_keys)
+        rows = self.conn.execute(
+            "SELECT DISTINCT stable_key FROM atom_claim_source "
+            f"WHERE source_kind = 'memory.edit' AND stable_key IN ({placeholders})",
+            stable_keys,
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
     def edit_confirmed(
         self, atom_id: str, expected_revision: str, value_json: JSONValue, summary_text: str
     ) -> CanonicalAtom:

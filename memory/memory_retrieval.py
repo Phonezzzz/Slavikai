@@ -438,12 +438,17 @@ def _provenance_for(
     )
 
 
+def display_atom_key(stable_key: str, edited_keys: set[str]) -> str:
+    return "edited memory" if stable_key in edited_keys else stable_key
+
+
 def pack_context(
     atoms: list[CanonicalAtom],
     *,
     max_chars: int,
     sources_by_key: Mapping[str, Sequence[AtomClaimSource]] | None = None,
     source_counts_by_key: Mapping[str, tuple[int, int]] | None = None,
+    edited_keys: set[str] | None = None,
 ) -> tuple[str, list[dict[str, JSONValue]], list[dict[str, JSONValue]]]:
     lines: list[str] = []
     items: list[dict[str, JSONValue]] = []
@@ -451,8 +456,12 @@ def pack_context(
     used = 0
     for atom in atoms:
         compact_value = json.dumps(atom.value_json, ensure_ascii=False, sort_keys=True)
+        # Fact keys may contain the original (now corrected) value.
+        # Preserve internal identity/provenance, do not feed a retired key
+        # as factual content after an explicit edit.
+        display_key = display_atom_key(atom.stable_key, edited_keys or set())
         line = (
-            f"- [{atom.claim_type.value}] {atom.stable_key}: {compact_value} "
+            f"- [{atom.claim_type.value}] {display_key}: {compact_value} "
             f"(confidence={atom.confidence:.2f}, support={atom.support_count}, "
             f"contradict={atom.contradict_count}, status={atom.status.value})"
         )
@@ -530,6 +539,7 @@ def build_memory_capsule(
         max_chars=config.max_context_chars,
         sources_by_key=sources_by_key,
         source_counts_by_key=store.source_counts_for_atoms(ranked_keys),
+        edited_keys=store.edited_atom_keys(ranked_keys),
     )
     packed_keys = [str(item["stable_key"]) for item in packed_items]
     return {

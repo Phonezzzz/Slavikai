@@ -531,7 +531,19 @@ def test_confirmed_memory_recalled_on_cold_agent_without_chat_history(tmp_path, 
         principal_id="local",
     )
     try:
-        preview = manager.preview(saved.atom_id, saved.revision)
+        revised = manager.edit(
+            atom_id=saved.atom_id,
+            revision=saved.revision,
+            value_json={"text": "my project codename is nova43"},
+            summary_text="project codename nova43",
+        )
+        assert revised.ok
+        edited_context = reopened._build_context_messages(messages, messages[0].content)
+        assert "nova43" in edited_context[0].content
+        assert "quasar42" not in edited_context[0].content
+        revised_atom = reopened._canonical_store.get_by_id(saved.atom_id)
+        assert revised_atom is not None
+        preview = manager.preview(revised_atom.atom_id, revised_atom.revision)
         removed = manager.confirm(str(preview["operation_id"]))
         assert removed.ok
     finally:
@@ -542,6 +554,7 @@ def test_confirmed_memory_recalled_on_cold_agent_without_chat_history(tmp_path, 
     context = after_delete._build_context_messages(messages, messages[0].content)
     assert "quasar42" not in context[0].content
     assert "phantom99" not in context[0].content
+    assert "nova43" not in context[0].content
     assert all("quasar42" not in row.path for row in after_delete.vectors.list_namespace("atoms"))
     after_delete.close()
 
