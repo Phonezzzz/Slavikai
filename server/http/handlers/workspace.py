@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import shlex
 from pathlib import Path
 
 from aiohttp import web
@@ -18,6 +19,7 @@ from server.http.common.auth import (
 )
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
+from server.http.common.manual_terminal import run_manual_desktop_terminal
 from server.http.common.query_params import (
     parse_bool_query_param,
     parse_int_query_param,
@@ -73,6 +75,7 @@ from server.ui_hub import (
     UIHub,
     WorkspaceRootTooLongError,
 )
+from shared.command_safety import is_hard_unsafe_command
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.workspace_binding import WorkspaceUnavailable
 from tools.workspace_tools import (
@@ -897,21 +900,71 @@ async def _call_workspace_tool(
     agent_lock = api._agent_lock_for_request(request, session_id)
     if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
         return refusal, ""
-    session_root = await _workspace_root_for_session(hub, session_id)
-    if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
-        return refusal, ""
     async with agent_lock:
+        if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
+            return refusal, ""
+        session_root = await _workspace_root_for_session(hub, session_id)
         if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
             return refusal, ""
         set_runtime_workspace_root(session_root)
         try:
             try:
-                await api._apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
+                security_snapshot = await api._load_effective_session_security(
+                    hub=hub, session_id=session_id
+                )
+                mode, _, _, _ = await api._apply_agent_runtime_state(
+                    agent=agent,
+                    hub=hub,
+                    session_id=session_id,
+                    security_snapshot=security_snapshot,
+                    workspace_root_snapshot=session_root,
+                )
                 agent.set_session_context(session_id, approved_categories)
+                if tool_name == "workspace_terminal_run" and mode == "desktop":
+                    # A manual terminal command in an explicitly selected
+                    # Desktop run is a typed Desktop shell action. Never
+                    # switch a Sandbox run to the host on an execution error.
+                    if not security_snapshot[0].get("workspace_run", True):
+                        return ToolResult.failure("Workspace execution is disabled."), str(
+                            session_root
+                        )
+                    owner_error = _require_owner(request)
+                    if owner_error is not None:
+                        return owner_error, ""
+                    command = str((args or {}).get("command") or "")
+                    if is_hard_unsafe_command(command):
+                        return ToolResult.failure("Dangerous command denied by policy."), str(
+                            session_root
+                        )
+                    if (args or {}).get("cwd_mode") != "session_root":
+                        return ToolResult.failure(
+                            "Desktop terminal requires the selected workspace root."
+                        ), str(session_root)
+                    try:
+                        argv = shlex.split(command)
+                    except ValueError:
+                        return ToolResult.failure("Invalid command syntax."), str(session_root)
+                    if argv and is_hard_unsafe_command(shlex.join([Path(argv[0]).name, *argv[1:]])):
+                        return ToolResult.failure("Dangerous command denied by policy."), str(
+                            session_root
+                        )
+                    if not argv:
+                        return ToolResult.failure("Command is empty."), str(session_root)
+                    tool_name = "desktop_shell"
+                    args = {"argv": argv, "cwd": str(session_root)}
+                    # Preserve the typed command (and cwd) when approval is
+                    # required; never recalculate from an editable raw string.
+                    raw_input = "ui:desktop_shell"
+                    set_policy = getattr(agent, "set_desktop_policy_context", None)
+                    if not callable(set_policy):
+                        raise RuntimeError("Desktop policy context unavailable")
+                    scope = _agent_scope(request, session_id)
+                    rules = await request.app["session_store"].get_desktop_rules(scope)
+                    set_policy(rules, principal_id)
             except Exception:  # noqa: BLE001
                 log_event(
                     api.logger,
-                    logging.DEBUG,
+                    logging.WARNING,
                     "session.context_failed",
                     "Failed to set session context for workspace tool call",
                     component="workspace_tool",
@@ -920,17 +973,33 @@ async def _call_workspace_tool(
                     exc_info=True,
                     **correlation_fields(session_id=session_id),
                 )
+                return error_response(
+                    status=503,
+                    message="Workspace execution context unavailable.",
+                    error_type="configuration_error",
+                    code="workspace_execution_context_unavailable",
+                ), ""
             # Runtime state was read by id: a successor landing
             # during that read must not lend its mode/plan/root
             # to this dispatch.
             if refusal := await _incarnation_refusal(hub, session_id, principal_id, incarnation):
                 return refusal, ""
             try:
-                result = agent.call_tool(
-                    tool_name,
-                    args=args or {},
-                    raw_input=raw_input,
-                )
+                if tool_name == "desktop_shell":
+                    result = await run_manual_desktop_terminal(
+                        request,
+                        agent,
+                        session_id=session_id,
+                        principal_id=principal_id,
+                        incarnation=incarnation,
+                        args=args or {},
+                    )
+                else:
+                    result = agent.call_tool(
+                        tool_name,
+                        args=args or {},
+                        raw_input=raw_input,
+                    )
             except ApprovalRequired as exc:
                 # The tool did not execute; publishing the
                 # approval decision is the mutation, and it binds
@@ -1000,6 +1069,19 @@ async def _call_workspace_tool(
                 return refusal, ""
             return result, str(session_root)
         finally:
+            if tool_name == "desktop_shell":
+                drain = getattr(agent, "drain_consumed_desktop_rule_ids", None)
+                clear = getattr(agent, "clear_desktop_policy_context", None)
+                try:
+                    if callable(drain):
+                        consumed = set(drain())
+                        if consumed:
+                            await request.app["session_store"].remove_desktop_rules(
+                                _agent_scope(request, session_id), consumed
+                            )
+                finally:
+                    if callable(clear):
+                        clear()
             set_runtime_workspace_root(None)
 
 
@@ -1811,11 +1893,16 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
         return tool_result_or_error
     tool_result = tool_result_or_error
     if not tool_result.ok and type(tool_result.data.get("exit_code")) is not int:
+        reason = (tool_result.meta or {}).get("reason_code")
         return error_response(
-            status=400,
+            status=503 if reason == "sandbox_execution_unavailable" else 400,
             message=tool_result.error or "Не удалось выполнить команду command runner.",
             error_type="invalid_request_error",
-            code="workspace_terminal_run_failed",
+            code=(
+                "sandbox_execution_unavailable"
+                if reason == "sandbox_execution_unavailable"
+                else "workspace_terminal_run_failed"
+            ),
         )
     stdout_raw = tool_result.data.get("output")
     stderr_raw = tool_result.data.get("stderr")
@@ -1829,7 +1916,7 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
             "error": tool_result.error,
             "stdout": stdout_raw if isinstance(stdout_raw, str) else "",
             "stderr": stderr_raw if isinstance(stderr_raw, str) else "",
-            "exit_code": exit_code_raw if is_json_int(exit_code_raw) else 0,
+            "exit_code": exit_code_raw if is_json_int(exit_code_raw) else None,
             "cwd": cwd_raw if isinstance(cwd_raw, str) else "",
             "cwd_mode": mode_raw if isinstance(mode_raw, str) else cwd_mode,
             "root_path": root_path,

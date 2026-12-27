@@ -4,6 +4,7 @@ import ctypes
 import errno
 import logging
 import os
+import shlex
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,8 +12,11 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Final
 
+from core.rootless_podman import QualifiedProcessProfile
+from core.workspace_process_execution import RootlessProcessExecutor
 from core.workspace_process_registry import ProcessRegistryError
 from core.workspace_process_service import WorkspaceProcessService
+from shared.command_safety import is_hard_unsafe_command
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.patch import apply_unified_patch, validate_patch_contract
 from shared.sandbox import (
@@ -34,6 +38,7 @@ from tools.workspace_process_tools import (
 
 if TYPE_CHECKING:
     from core.computer_backend import ComputerBackend
+    from core.workspace_python_execution import RootlessPythonExecutor
 
 SANDBOX_ROOT = Path("sandbox").resolve()
 WORKSPACE_ROOT = (SANDBOX_ROOT / "project").resolve()
@@ -2677,16 +2682,89 @@ class RunCodeTool:
             return ToolResult.failure(f"Ошибка запуска: {exc}")
 
 
+# The managed image already has a qualified generic *read-only snapshot*
+# process primitive. Do not silently interpret unsupported commands as host
+# shell or publish writes from this diagnostic lane.
+TERMINAL_DIAGNOSTIC_PROFILE = QualifiedProcessProfile(
+    "terminal-diagnostics-v1", (("pwd",), ("ls",), ("ls", "-la"))
+)
+
+
 class WorkspaceTerminalRunTool:
-    def __init__(self, terminal_tool: TerminalTool | None = None) -> None:
+    def __init__(
+        self,
+        terminal_tool: TerminalTool | None = None,
+        *,
+        python_executor: RootlessPythonExecutor | None = None,
+    ) -> None:
         self._terminal_tool = terminal_tool or TerminalTool()
+        self._executor = (
+            RootlessProcessExecutor(
+                profile=python_executor.profile,
+                workspace=python_executor.workspace,
+                limits=python_executor.limits,
+                max_output_bytes=python_executor.max_output_bytes,
+                staging_pool=python_executor.staging_pool,
+                profiles=(TERMINAL_DIAGNOSTIC_PROFILE,),
+            )
+            if python_executor is not None
+            else None
+        )
 
     def handle(self, request: ToolRequest) -> ToolResult:
         command = str(request.args.get("command") or "").strip()
         cwd_mode = str(request.args.get("cwd_mode") or "session_root").strip().lower()
-        return self._terminal_tool.run_oneshot(
-            command=command,
-            cwd_mode=cwd_mode,
-            workspace_root=get_workspace_root(),
-            sandbox_root=SANDBOX_ROOT,
+        executor = self._executor
+        if executor is None or request.workspace_binding is None:
+            # Legacy unqualified terminal remains fail-closed.
+            return self._terminal_tool.run_oneshot(
+                command=command,
+                cwd_mode=cwd_mode,
+                workspace_root=get_workspace_root(),
+                sandbox_root=SANDBOX_ROOT,
+            )
+        if is_hard_unsafe_command(command):
+            return ToolResult.failure("Dangerous command denied by policy.")
+        try:
+            argv = tuple(shlex.split(command))
+        except ValueError:
+            return ToolResult.failure("Invalid command syntax.")
+        if cwd_mode != "session_root" or not TERMINAL_DIAGNOSTIC_PROFILE.permits(argv):
+            return ToolResult.failure(
+                "Managed Sandbox terminal currently supports only pwd, ls and ls -la "
+                "in the selected workspace snapshot; no host fallback.",
+                meta={"reason_code": "process_command_not_allowlisted", "execution_started": False},
+            )
+        outcome = executor.execute_process(
+            request.workspace_binding,
+            argv,
+            process_profile=TERMINAL_DIAGNOSTIC_PROFILE,
+            cwd=".",
+            timeout=10,
+        )
+        data: dict[str, JSONValue] = {
+            "output": outcome.stdout.decode("utf-8", errors="replace"),
+            "stderr": outcome.stderr.decode("utf-8", errors="replace"),
+            "cwd": "/workspace",
+            "cwd_mode": cwd_mode,
+        }
+        review_required = (
+            outcome.cleanup_warning
+            or outcome.publication == "retained"
+            or outcome.state == "unknown"
+        )
+        meta: dict[str, JSONValue] = {
+            "reason_code": outcome.reason_code,
+            "execution_started": outcome.execution_started,
+            "execution_review_required": review_required,
+        }
+        if outcome.exit_code is not None:
+            data["exit_code"] = outcome.exit_code
+        if outcome.state == "exited" and not review_required and outcome.exit_code == 0:
+            return ToolResult.success(data, meta=meta)
+        return ToolResult.failure(
+            "Managed Sandbox command did not complete successfully "
+            f"({outcome.reason_code or outcome.state}).",
+            meta=meta,
+            data=data,
         )

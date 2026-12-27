@@ -861,14 +861,12 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
         register_tool(
             "workspace_terminal_run",
-            WorkspaceTerminalRunTool(),
+            WorkspaceTerminalRunTool(python_executor=self._workspace_executor),
             enabled=self.tools_enabled.get("workspace_run", True),
             capability="exec",
             risk_classes=["execute"],
-            # The one-shot host command path is not qualified: it refuses
-            # every call (tools/terminal_tool.py:138). It stays callable for
-            # the internal LocalComputerBackend lane, but the model must not
-            # see a tool that can only answer "unavailable" (E04-T04).
+            # A bounded, read-only diagnostic lane for qualified managed
+            # workspaces; never advertised as a general model shell.
             model_exposed=False,
         )
         register_tool(

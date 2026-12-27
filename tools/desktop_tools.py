@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import selectors
 import shutil
 import signal
 import subprocess
@@ -424,13 +425,14 @@ class DesktopShellTool:
                 self.security,
                 mutation=command_class in {"filesystem_mutation", "network"},
             )
+            if self.cancelled():
+                return ToolResult.failure("Desktop command cancelled before execution.")
             started = time.monotonic()
             process = subprocess.Popen(
                 argv,
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
                 env=_desktop_subprocess_env(),
                 start_new_session=True,
             )
@@ -441,7 +443,10 @@ class DesktopShellTool:
             )
             duration = time.monotonic() - started
         except DesktopProcessStopped as exc:
-            return ToolResult.failure(str(exc), meta={"cwd": str(cwd_raw)})
+            return ToolResult.failure(
+                str(exc),
+                meta={"cwd": str(cwd_raw), "execution_review_required": True},
+            )
         except (OSError, ValueError, PermissionError) as exc:
             return ToolResult.failure(f"Desktop command failed: {exc}")
         stdout = _truncate_output(completed.stdout or "")
@@ -458,6 +463,7 @@ class DesktopShellTool:
             return ToolResult.failure(
                 f"Desktop command exited with code {completed.returncode}.",
                 meta=data,
+                data=data,
             )
         return ToolResult.success(data)
 
@@ -747,30 +753,60 @@ class DesktopProcessStopped(RuntimeError):
 
 
 def _communicate_bounded(
-    process: subprocess.Popen[str],
+    process: subprocess.Popen[bytes],
     *,
     timeout_seconds: int,
     cancelled: Callable[[], bool],
 ) -> subprocess.CompletedProcess[str]:
+    """Drain bytes incrementally; never allocate all child output in memory."""
     deadline = time.monotonic() + timeout_seconds
-    while True:
-        if cancelled():
-            _terminate_process_group(process)
-            raise DesktopProcessStopped("Desktop command cancelled during execution.")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _terminate_process_group(process)
-            raise DesktopProcessStopped(f"Desktop command timed out after {timeout_seconds}s.")
-        try:
-            stdout, stderr = process.communicate(timeout=min(0.25, remaining))
-        except subprocess.TimeoutExpired:
-            continue
+    output = bytearray()
+    errors = bytearray()
+    try:
+        if process.stdout is None or process.stderr is None:
+            raise OSError("Desktop command output pipes unavailable.")
+        buffers = {process.stdout.fileno(): output, process.stderr.fileno(): errors}
+        # Four UTF-8 bytes per display character, separately for both streams.
+        max_bytes = MAX_PROCESS_OUTPUT_CHARS * 4
+        with selectors.DefaultSelector() as selector:
+            for fd in buffers:
+                os.set_blocking(fd, False)
+                selector.register(fd, selectors.EVENT_READ)
+            while selector.get_map() or process.poll() is None:
+                if cancelled():
+                    raise DesktopProcessStopped("Desktop command cancelled during execution.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DesktopProcessStopped(
+                        f"Desktop command timed out after {timeout_seconds}s."
+                    )
+                for key, _ in selector.select(min(0.1, remaining)):
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        continue
+                    buffer = buffers[key.fd]
+                    remaining_bytes = max(0, max_bytes - len(buffer))
+                    buffer.extend(chunk[:remaining_bytes])
+                    if len(chunk) > remaining_bytes:
+                        raise DesktopProcessStopped("Desktop command exceeded its output limit.")
         return subprocess.CompletedProcess(
             args=process.args,
-            returncode=process.returncode,
-            stdout=stdout,
-            stderr=stderr,
+            returncode=process.wait(),
+            stdout=output.decode("utf-8", errors="replace"),
+            stderr=errors.decode("utf-8", errors="replace"),
         )
+    except (OSError, DesktopProcessStopped):
+        _terminate_process_group(process)
+        raise
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
 
 
 def _terminate_process_group(

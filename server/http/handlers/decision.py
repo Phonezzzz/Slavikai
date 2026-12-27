@@ -32,6 +32,7 @@ from server.http.common.idempotency import fingerprint_json_payload
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
+from server.http.common.manual_terminal import run_manual_desktop_terminal
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.plan_quota import (
     PLAN_QUOTA_LOCKED_CODE,
@@ -792,6 +793,20 @@ async def _complete_ui_decision(
                     "error": "invalid_desktop_approval_scope",
                     "source_endpoint": source_endpoint,
                 }
+        manual_terminal = (
+            source_endpoint == "workspace.tool"
+            and resume_payload.get("tool_name") == "desktop_shell"
+        )
+        if manual_terminal and (
+            _require_owner(request) is not None
+            or choice not in {"approve_once", "approve_session"}
+            or desktop_scope is None
+        ):
+            return {
+                "ok": False,
+                "error": "desktop_terminal_approval_context_changed",
+                "source_endpoint": source_endpoint,
+            }
         if choice == "always_allow" and desktop_scope is None:
             return {
                 "ok": False,
@@ -905,7 +920,11 @@ async def _complete_ui_decision(
             }
 
         try:
-            if desktop_scope is not None and choice in {
+            if manual_terminal:
+                # The exact manual command grant is installed only after
+                # revalidation under the session lock, below.
+                pass
+            elif desktop_scope is not None and choice in {
                 "approve_once",
                 "approve_session",
                 "always_allow",
@@ -1259,21 +1278,84 @@ async def _complete_ui_decision(
                 "error": "model_not_selected",
                 "source_endpoint": source_endpoint,
             }
-        session_root = await _workspace_root_for_session(hub, session_id)
         async with agent_lock:
+            await _recheck()
+            session_root = await _workspace_root_for_session(hub, session_id)
             await _recheck()
             set_runtime_workspace_root(session_root)
             try:
-                await _apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
+                security_snapshot = await _load_effective_session_security(
+                    hub=hub, session_id=session_id
+                )
+                mode, _, _, _ = await _apply_agent_runtime_state(
+                    agent=agent,
+                    hub=hub,
+                    session_id=session_id,
+                    security_snapshot=security_snapshot,
+                    workspace_root_snapshot=session_root,
+                )
                 agent.set_session_context(session_id, one_call_categories)
-                try:
-                    result = agent.call_tool(
-                        tool_name,
-                        args={
-                            str(key): _normalize_json_value(value) for key, value in args.items()
-                        },
-                        raw_input=raw_input,
+                if tool_name == "desktop_shell":
+                    if (
+                        mode != "desktop"
+                        or not security_snapshot[0].get("workspace_run", True)
+                        or desktop_scope is None
+                        or args.get("cwd") != str(session_root)
+                        or choice == "edit_and_approve"
+                    ):
+                        return {
+                            "ok": False,
+                            "error": "desktop_terminal_approval_context_changed",
+                            "source_endpoint": source_endpoint,
+                        }
+                    set_policy = getattr(agent, "set_desktop_policy_context", None)
+                    if not callable(set_policy):
+                        return {
+                            "ok": False,
+                            "error": "desktop_policy_context_unavailable",
+                            "source_endpoint": source_endpoint,
+                        }
+                    scope = _agent_scope(request, session_id)
+                    desktop_rules = await session_store.get_desktop_rules(scope)
+                    await _recheck()
+                    manual_rule = DesktopApprovalRule.create(
+                        effect="allow",
+                        scope=desktop_scope,
+                        source="session" if choice == "approve_session" else "once",
+                        description="Approved Desktop terminal command",
                     )
+                    if choice == "approve_session":
+                        try:
+                            await session_store.add_desktop_rule(scope, manual_rule)
+                        except (ApprovalStoreCapacityError, DesktopApprovalCapacityError):
+                            return {
+                                "ok": False,
+                                "error": "approval_capacity_exceeded",
+                                "source_endpoint": source_endpoint,
+                            }
+                    # Once grants never enter persistent/session storage. The
+                    # runtime receives them for exactly this call then clears.
+                    set_policy([*desktop_rules, manual_rule], principal_id)
+                    await _recheck()
+                try:
+                    normalized_args = {
+                        str(key): _normalize_json_value(value) for key, value in args.items()
+                    }
+                    if tool_name == "desktop_shell":
+                        result = await run_manual_desktop_terminal(
+                            request,
+                            agent,
+                            session_id=session_id,
+                            principal_id=principal_id,
+                            incarnation=incarnation,
+                            args=normalized_args,
+                        )
+                    else:
+                        result = agent.call_tool(
+                            tool_name,
+                            args=normalized_args,
+                            raw_input=raw_input,
+                        )
                 except ApprovalRequired as exc:
                     approval_payload = _serialize_approval_request(exc.request)
                     return {
@@ -1284,6 +1366,19 @@ async def _complete_ui_decision(
                         "tool_name": tool_name,
                     }
             finally:
+                if tool_name == "desktop_shell":
+                    drain = getattr(agent, "drain_consumed_desktop_rule_ids", None)
+                    clear = getattr(agent, "clear_desktop_policy_context", None)
+                    try:
+                        if callable(drain):
+                            consumed = set(drain())
+                            if consumed:
+                                await session_store.remove_desktop_rules(
+                                    _agent_scope(request, session_id), consumed
+                                )
+                    finally:
+                        if callable(clear):
+                            clear()
                 set_runtime_workspace_root(None)
         if not result.ok:
             return {
@@ -1291,6 +1386,7 @@ async def _complete_ui_decision(
                 "error": result.error or "tool failed",
                 "source_endpoint": source_endpoint,
                 "tool_name": tool_name,
+                "data": _normalize_json_value(result.data),
             }
         return {
             "ok": True,

@@ -9,7 +9,7 @@ security qualification приложения.
 ## Текущий обязательный контракт
 
 По умолчанию sandbox process execution недоступен во всех следующих контурах.
-Единственное явное исключение для managed `workspace_run` описано ниже:
+Узкие исключения для managed workspace описаны ниже:
 
 - native `shell`, `workspace_run`, `workspace_terminal_run`;
 - manual PTY create/reuse, input и resize;
@@ -248,3 +248,26 @@ terminal acceptance остаются target. Required process verifier оста�
   нельзя заснять в managed workspace: symlink/размеры; в образе нет
   node/venv). Зелёный fixture E2E нельзя читать как «verifier теперь
   работает для настоящих репозиториев».
+
+## Terminal: explicit Desktop and managed snapshot diagnostics
+
+The one-shot terminal HTTP endpoint uses the selected execution target, not a
+fallback after a denial. In explicit Desktop mode it is Owner-only and routes a
+parsed argument vector and the selected workspace directory through the existing
+`desktop_shell` ToolGateway policy and physical Desktop lease. The manual
+command has a bounded output/time budget and an active cancellation generation.
+Its scoped approval is for the exact typed Desktop command and cwd. YOLO is not
+a waiver of Desktop policy; the typed Desktop tool's existing enabled state and policy remain authoritative.
+No shell interpreter or Host Bridge arbitrary-shell capability is added. A
+cancelled operation does not prove that independent descendants or an external
+effect stopped; these remain subject to the existing STOP verification contract.
+
+In Sandbox, a qualified managed workspace may execute only `pwd`, `ls`, and
+`ls -la` in the bounded staged snapshot through `RootlessProcessExecutor` and
+the exact `terminal-diagnostics-v1` profile, with a ten-second timeout. The
+Gateway supplies the trusted workspace binding; output is observational only and
+no file changes are published. All other terminal commands, unqualified roots,
+interactive PTY and arbitrary host commands remain unavailable. This is a
+narrow diagnostic path, not a general managed terminal or evidence of live
+Podman qualification. STOP via chat cancellation is currently implemented for
+the explicit Desktop manual command, not the synchronous Sandbox diagnostic.

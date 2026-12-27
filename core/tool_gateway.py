@@ -49,7 +49,9 @@ _WORKSPACE_WRITERS = frozenset(
     }
 )
 _WORKSPACE_READERS = frozenset({"workspace_read", "workspace_list", "workspace_search"})
-_WORKSPACE_OPERATIONS = _WORKSPACE_WRITERS | _WORKSPACE_READERS | {"workspace_run"}
+_WORKSPACE_OPERATIONS = (
+    _WORKSPACE_WRITERS | _WORKSPACE_READERS | {"workspace_run", "workspace_terminal_run"}
+)
 
 
 def _workspace_failure(exc: OSError | WorkspaceUnavailable) -> ToolResult:
