@@ -108,7 +108,7 @@ export function WorkspaceIde({
   sessionSafeMode,
   messages,
   computerEvents = [],
-  generationActive,
+  generationActive = false,
   canCancelRun,
   onCancelRun,
   statusMessage,
