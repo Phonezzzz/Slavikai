@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 
 import pytest
 
@@ -91,6 +92,46 @@ def test_success_replaces_only_the_named_assistant_and_replay_does_not_dispatch(
             assert retry.status == 409
             assert await hub.get_messages(session) == replaced
             assert len(agent.calls) == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_uncertain_run_acceptance_logs_without_exception_payload(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    secret = "SYNTHETIC-PRIVATE-ACCEPTANCE-ERROR-9f27"
+
+    async def run():
+        _, client, hub, session, user, answer, payload, headers = await _fixture()
+        store = client.app["task_run_store"]
+
+        def fail_acceptance(*args, **kwargs):
+            raise RuntimeError(secret)
+
+        monkeypatch.setattr(type(store), "accept_ordinary_ask", fail_acceptance)
+        try:
+            with caplog.at_level(logging.WARNING, logger="SlavikAI.HttpAPI"):
+                response = await client.post("/ui/api/chat/send", headers=headers, json=payload)
+                result = await response.json()
+            assert response.status == 200, result
+            assert result["regeneration"]["status"] == "replaced"
+            assert result["regeneration"]["run_completion_confirmed"] is False
+            messages = await hub.get_messages(session)
+            assert len(messages) == 2 and messages[0] == user
+            assert messages[1]["message_id"] != answer["message_id"]
+            assert messages[1]["content"] == "replacement"
+            records = [
+                record
+                for record in caplog.records
+                if record.name == "SlavikAI.HttpAPI"
+                and "Run acceptance unconfirmed" in record.getMessage()
+            ]
+            assert len(records) == 1
+            assert records[0].exc_info is None
+            assert secret not in repr(vars(records[0]))
+            assert records[0].event == "chat.regeneration_acceptance_unconfirmed"
+            assert records[0].state == "unconfirmed"
         finally:
             await client.close()
 

@@ -2485,7 +2485,19 @@ async def _handle_ui_send_impl(
                 except Exception:  # noqa: BLE001
                     # The history commit is already authoritative independent
                     # of the other database's lifecycle settlement.
-                    logger.exception("Regenerated answer persisted; Run acceptance unconfirmed")
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "chat.regeneration_acceptance_unconfirmed",
+                        "Regenerated answer persisted; Run acceptance unconfirmed",
+                        component="ui_chat",
+                        state="unconfirmed",
+                        reason_code="run_acceptance_unconfirmed",
+                        exc_info=True,
+                        **correlation_fields(
+                            session_id=session_id, run_id=admitted_run.task_run_id
+                        ),
+                    )
                 response_regeneration: dict[str, JSONValue] = {
                     "status": "replaced",
                     "old_assistant_message_id": regeneration["assistant_message_id"],
