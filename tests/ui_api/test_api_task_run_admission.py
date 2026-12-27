@@ -456,16 +456,38 @@ def test_old_api_retry_does_not_change_later_execution_mode(tmp_path, monkeypatc
 @pytest.mark.parametrize("explicit", [False, True])
 def test_api_implicit_scope_does_not_read_foreign_ui_context(tmp_path, monkeypatch, explicit):  # noqa: ANN001, ANN201
     from server import http_api as api
+    from server.http.common.auth import _owner_principal_id
+    from server.principal_storage import principal_workspace_root
+    from shared.workspace_binding import WorkspaceUnavailable
 
     monkeypatch.chdir(tmp_path)
+    owner_root = tmp_path / "sandbox" / "project"
+    owner_root.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(api, "WORKSPACE_ROOT", owner_root)
     agent = _RealStreamingAgent(brain=CountingBrain())
 
     async def run():
         client = await _create_client(agent)  # type: ignore[arg-type]
         try:
             hub = client.app["ui_hub"]
+            foreign_root = principal_workspace_root(
+                principal_id="foreign-browser",
+                owner_principal_id=_owner_principal_id(client.app["auth_config"]),
+                legacy_workspace_root=owner_root,
+            )
+            foreign_root.parent.mkdir(parents=True, mode=0o700)
+            foreign_root.mkdir(mode=0o700)
+            assert not foreign_root.is_relative_to(owner_root.parent)
             await hub.get_or_create_session("__principal__", principal_id="foreign-browser")
-            await hub.set_workspace_root("__principal__", str(tmp_path))
+            # The prior fixture selected the whole tmp_path, which is not a
+            # member-owned workspace. Refuse that selection; use a real,
+            # distinct principal root to exercise the API admission check.
+            with pytest.raises(
+                WorkspaceUnavailable, match="Member workspace must be principal-owned"
+            ):
+                await hub.set_workspace_root("__principal__", str(tmp_path))
+            await hub.set_workspace_root("__principal__", str(foreign_root))
+            assert await hub.get_workspace_root("__principal__") == str(foreign_root)
             await hub.set_session_policy("__principal__", profile="yolo")
             await hub.set_session_tools_state("__principal__", tools_state={"web": True})
             headers = {"Authorization": f"Bearer {TEST_API_TOKEN}"}
@@ -481,13 +503,17 @@ def test_api_implicit_scope_does_not_read_foreign_ui_context(tmp_path, monkeypat
                 assert agent.brain.calls == 0
             else:
                 assert response.status == 200
-                assert agent.runtime_workspace_root == str(api.WORKSPACE_ROOT)
+                assert agent.runtime_workspace_root == str(owner_root)
+                assert agent.runtime_workspace_root != str(foreign_root)
                 assert agent.tools_enabled["safe_mode"] is True
                 assert (
                     agent.tools_enabled["web"]
                     == api._build_effective_tools_state(session_override=None)["web"]
                 )
-                assert await hub.get_session_principal_id("__principal__") == "foreign-browser"
+            assert await hub.get_session_principal_id("__principal__") == "foreign-browser"
+            assert await hub.get_workspace_root("__principal__") == str(foreign_root)
+            assert await hub.get_session_policy("__principal__") == {"profile": "yolo"}
+            assert await hub.get_session_tools_state("__principal__") == {"web": True}
         finally:
             await client.close()
 
