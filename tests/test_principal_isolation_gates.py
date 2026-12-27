@@ -395,7 +395,13 @@ def test_member_cannot_raise_session_to_yolo(monkeypatch, tmp_path) -> None:
         try:
             hub = client.app["ui_hub"]
             member_session = await hub.create_session(principal_id_for_email("member@example.com"))
-            await hub.set_workspace_root(member_session, str(tmp_path))
+            member_root = principal_workspace_root(
+                principal_id=principal_id_for_email("member@example.com"),
+                owner_principal_id=principal_id_for_email("owner@example.com"),
+                legacy_workspace_root=legacy_root,
+            )
+            member_root.mkdir(parents=True, exist_ok=True)
+            await hub.set_workspace_root(member_session, str(member_root))
             forbidden = await _security_post(client, MEMBER, member_session, "yolo")
             assert forbidden.status == 403
             assert (await forbidden.json())["error"]["code"] == "owner_required"
@@ -418,7 +424,9 @@ def test_member_cannot_raise_session_to_yolo(monkeypatch, tmp_path) -> None:
             assert await hub.get_session_policy(member_session) == {"profile": "sandbox"}
 
             owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
-            await hub.set_workspace_root(owner_session, str(tmp_path))
+            owner_external_root = tmp_path / "owner-external"
+            owner_external_root.mkdir()
+            await hub.set_workspace_root(owner_session, str(owner_external_root))
             owner_yolo = await _security_post(client, OWNER, owner_session, "yolo")
             assert owner_yolo.status == 200
             assert await hub.get_session_policy(owner_session) == {"profile": "yolo"}
@@ -842,7 +850,7 @@ def test_member_sandbox_workspace_is_isolated_from_owner(monkeypatch, tmp_path) 
                 headers=member_headers,
                 json={"root_path": str(legacy_root)},
             )
-            assert select_owner.status == 400
+            assert select_owner.status == 409
             select_own = await client.post(
                 "/ui/api/workspace/root/select",
                 headers=member_headers,
@@ -884,7 +892,7 @@ def test_member_sandbox_workspace_is_isolated_from_owner(monkeypatch, tmp_path) 
                 headers=owner_headers,
                 json={"root_path": str(member_root)},
             )
-            assert select_member.status == 400
+            assert select_member.status == 409
             await hub.set_workspace_root(owner_session, str(member_root))
             assert await hub.get_workspace_root(owner_session) == str(legacy_root)
             owner_root_response = await client.get("/ui/api/workspace/root", headers=owner_headers)
@@ -902,7 +910,7 @@ def test_member_sandbox_workspace_is_isolated_from_owner(monkeypatch, tmp_path) 
                 headers=member_headers,
                 json={"root_path": str(other_root)},
             )
-            assert select_other.status == 400
+            assert select_other.status == 409
             await hub.set_workspace_root(member_session, str(other_root))
             assert await hub.get_workspace_root(member_session) == str(member_root)
         finally:
