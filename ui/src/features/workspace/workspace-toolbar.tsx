@@ -35,11 +35,11 @@ export function WorkspaceToolbar({
   const policyBadge = `Session policy: ${sessionPolicyLabel}`;
   const policyClass = sessionPolicyLabel === 'YOLO' ? 'text-red-300' : 'text-zinc-400';
   const toolbarButtonClass =
-    'inline-flex items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40';
+    'inline-flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40';
   return (
     <>
       <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-2 border-b border-zinc-800/80 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 max-w-full items-center gap-2">
           <button
             onClick={onBackToChat}
             className={toolbarButtonClass}
@@ -54,10 +54,10 @@ export function WorkspaceToolbar({
             <SlidersHorizontal className="h-3.5 w-3.5" />
             Session
           </button>
-          <span className="truncate text-xs text-zinc-500">{modelLabel}</span>
+          <span className="min-w-0 truncate text-xs text-zinc-500">{modelLabel}</span>
         </div>
 
-        <div className="flex min-w-0 flex-1 flex-wrap items-center justify-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-[1_1_260px] flex-wrap items-center justify-start gap-2">
           <div className="flex shrink-0 items-center gap-1.5 text-xs">
             <Monitor className="h-3.5 w-3.5 text-zinc-400" />
             <span className="font-medium text-zinc-300">Slavik Computer</span>
@@ -87,7 +87,7 @@ export function WorkspaceToolbar({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="flex max-w-full flex-wrap items-center justify-start gap-2">
           <span className={`whitespace-nowrap text-xs ${policyClass}`}>
             {policyBadge}
           </span>

@@ -211,3 +211,21 @@ describe('WorkspaceIde root-scope invalidation', () => {
     await waitFor(() => expect(container.textContent).toContain('current-B.txt'));
   });
 });
+
+describe('WorkspaceIde terminal approval delivery', () => {
+  it('renders exact result once and clears it on a root or session switch', async () => {
+    const outcome = {
+      sessionId: 's1', workspaceRoot: '/root-A', decisionId: 'terminal-1',
+      lines: ['TOKEN_APPROVED_RESULT', 'exit=0 cwd=/root-A'],
+    };
+    const { rerender, queryByText, getAllByText } = renderIde({ terminalDecisionOutcome: outcome });
+    fireEvent.click(document.querySelector('[data-computer-tab="terminal"]') as Element);
+    await waitFor(() => expect(getAllByText('TOKEN_APPROVED_RESULT')).toHaveLength(1));
+    rerender(<WorkspaceIde {...baseProps} terminalDecisionOutcome={{ ...outcome }} />);
+    expect(getAllByText('TOKEN_APPROVED_RESULT')).toHaveLength(1);
+    rerender(<WorkspaceIde {...baseProps} workspaceRoot="/root-B" terminalDecisionOutcome={outcome} />);
+    await waitFor(() => expect(queryByText('TOKEN_APPROVED_RESULT')).toBeNull());
+    rerender(<WorkspaceIde {...baseProps} sessionId="s2" terminalDecisionOutcome={outcome} />);
+    expect(queryByText('TOKEN_APPROVED_RESULT')).toBeNull();
+  });
+});

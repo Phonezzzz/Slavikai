@@ -9,7 +9,7 @@ import type {
   TaskExecutionState,
   UiDecision,
 } from '../types';
-import type { GitDecisionOutcome } from '../use-repository-actions';
+import type { GitDecisionOutcome, TerminalDecisionOutcome } from '../use-repository-actions';
 
 type WorkspaceSessionScreenProps = {
   sessionId: string | null;
@@ -34,6 +34,7 @@ type WorkspaceSessionScreenProps = {
   decisionError: string | null;
   refreshToken: number;
   gitDecisionOutcome: GitDecisionOutcome | null;
+  terminalDecisionOutcome?: TerminalDecisionOutcome | null;
   explorerVisible: boolean;
   onBackToChat: () => void;
   onOpenSessionDrawer: () => void;
@@ -68,6 +69,7 @@ export function WorkspaceSessionScreen({
   decisionError,
   refreshToken,
   gitDecisionOutcome,
+  terminalDecisionOutcome,
   explorerVisible,
   onBackToChat,
   onOpenSessionDrawer,
@@ -104,6 +106,7 @@ export function WorkspaceSessionScreen({
       onDecisionRespond={onDecisionRespond}
       refreshToken={refreshToken}
       gitDecisionOutcome={gitDecisionOutcome}
+      terminalDecisionOutcome={terminalDecisionOutcome}
       explorerVisible={explorerVisible}
     />
   );

@@ -249,6 +249,7 @@ export default function App() {
   const repositoryActions = useRepositoryActions({
     sessionId: runtime.selectedConversation,
     sessionHeader: SESSION_HEADER,
+    workspaceRoot: runtime.workspaceRoot,
     pendingDecision: runtime.pendingDecision,
     transportRef,
     applyRuntimePayload: runtime.applyRuntimePayload,
@@ -878,6 +879,7 @@ export default function App() {
               }}
               refreshToken={repositoryActions.workspaceRefreshToken}
               gitDecisionOutcome={repositoryActions.gitDecisionOutcome}
+              terminalDecisionOutcome={repositoryActions.terminalDecisionOutcome}
               explorerVisible={workspaceExplorerVisible}
             />
           </div>

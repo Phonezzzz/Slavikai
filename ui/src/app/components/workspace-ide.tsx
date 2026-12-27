@@ -12,6 +12,7 @@ import type {
   UiDecision,
 } from '../types';
 import { getDecisionDisplayState } from '../decision-display';
+import type { TerminalDecisionOutcome } from '../use-repository-actions';
 import type { CanvasMessage } from './canvas';
 import {
   terminalTimestamp,
@@ -92,6 +93,7 @@ type WorkspaceIdeProps = {
     kind: 'success' | 'rejected' | 'failed';
     message: string;
   } | null;
+  terminalDecisionOutcome?: TerminalDecisionOutcome | null;
   explorerVisible: boolean;
 };
 
@@ -127,6 +129,7 @@ export function WorkspaceIde({
   onDecisionRespond,
   refreshToken = 0,
   gitDecisionOutcome = null,
+  terminalDecisionOutcome = null,
   explorerVisible,
 }: WorkspaceIdeProps) {
   const [tree, setTree] = useState<WorkspaceNode[]>([]);
@@ -173,6 +176,7 @@ export function WorkspaceIde({
   const assistantSeenRef = useRef<Set<string>>(new Set());
   const assistantInitRef = useRef(false);
   const decisionSeenRef = useRef<Set<string>>(new Set());
+  const terminalOutcomeSeenRef = useRef<Set<string>>(new Set());
   const statusSeenRef = useRef<string | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const previousDecisionStatusRef = useRef<string | null>(null);
@@ -213,7 +217,7 @@ export function WorkspaceIde({
   );
 
   useEffect(() => {
-    terminalEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    terminalEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
   }, [terminalLines]);
 
   const resetRootScopedState = () => {
@@ -227,6 +231,10 @@ export function WorkspaceIde({
     });
     treeAbortControllersRef.current.clear();
     treeInFlightPathsRef.current.clear();
+    setTerminalLines([`[${terminalTimestamp()}] Command runner ready.`]);
+    setTerminalInput('');
+    setTerminalBusy(false);
+    terminalOutcomeSeenRef.current.clear();
     setTree([]);
     setTreeError(null);
     setTreeLoading(false);
@@ -268,6 +276,14 @@ export function WorkspaceIde({
       requestTreeLoad(undefined, 'root_change');
     }
   }, [sessionId, workspaceRoot]);
+
+  useEffect(() => {
+    if (!terminalDecisionOutcome || terminalDecisionOutcome.sessionId !== sessionId
+        || terminalDecisionOutcome.workspaceRoot !== workspaceRoot
+        || terminalOutcomeSeenRef.current.has(terminalDecisionOutcome.decisionId)) return;
+    terminalOutcomeSeenRef.current.add(terminalDecisionOutcome.decisionId);
+    setTerminalLines((prev) => [...prev, ...terminalDecisionOutcome.lines]);
+  }, [terminalDecisionOutcome, sessionId, workspaceRoot]);
 
   useEffect(() => {
     const assistantMessages = messages.filter((item) => item.role === 'assistant');
@@ -807,10 +823,12 @@ export function WorkspaceIde({
     if (!activeTab || terminalBusy || isDecisionBlocking) {
       return;
     }
+    const scope = rootScopeGenerationRef.current;
     setTerminalBusy(true);
     setTerminalLines((prev) => [...prev, `[${terminalTimestamp()}] run: ${activeTab.path}`]);
     try {
       const result = await postWorkspaceRun(activeTab.path, requestHeaders);
+      if (scope !== rootScopeGenerationRef.current) return;
       if (result.pendingApproval) {
         setTerminalLines((prev) => [
           ...prev,
@@ -830,10 +848,11 @@ export function WorkspaceIde({
         return next;
       });
     } catch (error) {
+      if (scope !== rootScopeGenerationRef.current) return;
       const message = error instanceof Error ? error.message : 'Failed to run file.';
       setTerminalLines((prev) => [...prev, `[${terminalTimestamp()}] error: ${message}`]);
     } finally {
-      setTerminalBusy(false);
+      if (scope === rootScopeGenerationRef.current) setTerminalBusy(false);
     }
   };
 
@@ -843,10 +862,12 @@ export function WorkspaceIde({
       return;
     }
     setTerminalInput('');
+    const scope = rootScopeGenerationRef.current;
     setTerminalBusy(true);
     setTerminalLines((prev) => [...prev, `$ ${command}`]);
     try {
       const result = await postWorkspaceCommandRunnerRun(command, 'session_root', requestHeaders);
+      if (scope !== rootScopeGenerationRef.current) return;
       if (result.pendingApproval) {
         setTerminalLines((prev) => [
           ...prev,
@@ -871,11 +892,12 @@ export function WorkspaceIde({
         return next;
       });
     } catch (error) {
+      if (scope !== rootScopeGenerationRef.current) return;
       const message =
         error instanceof Error ? error.message : 'Failed to run command runner command.';
       setTerminalLines((prev) => [...prev, `[${terminalTimestamp()}] error: ${message}`]);
     } finally {
-      setTerminalBusy(false);
+      if (scope === rootScopeGenerationRef.current) setTerminalBusy(false);
     }
   };
 
@@ -1166,7 +1188,9 @@ export function WorkspaceIde({
             <div className="px-3 py-2 text-xs text-zinc-400 border-b border-zinc-800">
               {mode === 'desktop'
                 ? 'Desktop target · only commands allowed by Desktop Policy'
-                : 'Managed workspace · read-only commands: pwd, ls, ls -la'}
+                : (mode === 'act' || mode === 'auto') && sessionYoloActive && sessionSafeMode === false
+                  ? 'Managed workspace · argv-only commands require a qualified isolated backend'
+                  : 'Managed workspace · read-only commands: pwd, ls, ls -la'}
             </div>
             <div className="flex-1 overflow-auto px-3 py-2 font-mono text-xs text-zinc-400">
               {terminalLines.map((line, idx) => (
@@ -1196,7 +1220,7 @@ export function WorkspaceIde({
               {terminalBusy ? (
                 <span className="text-zinc-500 text-xs shrink-0">running…</span>
               ) : null}
-              {mode === 'desktop' && terminalBusy && canCancelRun && onCancelRun ? (
+              {(terminalBusy || decisionBusy) && canCancelRun && onCancelRun ? (
                 <button type="button" className="rounded border border-rose-700 px-2 py-1 text-xs text-rose-300"
                   onClick={() => { void onCancelRun(); }}>
                   STOP active Run

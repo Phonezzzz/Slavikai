@@ -29,9 +29,17 @@ export type GitDecisionOutcome = {
   message: string;
 };
 
+export type TerminalDecisionOutcome = {
+  decisionId: string;
+  sessionId: string;
+  workspaceRoot: string;
+  lines: string[];
+};
+
 export type RepositoryActionsResult = {
   workspaceRefreshToken: number;
   gitDecisionOutcome: GitDecisionOutcome | null;
+  terminalDecisionOutcome: TerminalDecisionOutcome | null;
   handleWorkspaceGithubImport: (
     repoUrl: string,
     branch?: string,
@@ -43,6 +51,7 @@ export type RepositoryActionsResult = {
 type UseRepositoryActionsOptions = {
   sessionId: string | null;
   sessionHeader: string;
+  workspaceRoot?: string;
   pendingDecision: UiDecision | null;
   transportRef: React.MutableRefObject<SessionTransportBridge | null>;
   applyRuntimePayload: (payload: unknown) => void;
@@ -54,6 +63,7 @@ type UseRepositoryActionsOptions = {
 export function useRepositoryActions({
   sessionId,
   sessionHeader,
+  workspaceRoot = "",
   pendingDecision,
   transportRef,
   applyRuntimePayload,
@@ -65,9 +75,12 @@ export function useRepositoryActions({
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [gitDecisionOutcome, setGitDecisionOutcome] = useState<GitDecisionOutcome | null>(null);
 
+  const [terminalDecisionOutcome, setTerminalDecisionOutcome] = useState<TerminalDecisionOutcome | null>(null);
+
   useEffect(() => {
     setGitDecisionOutcome(null);
-  }, [sessionId]);
+    setTerminalDecisionOutcome(null);
+  }, [sessionId, workspaceRoot]);
 
   useEffect(() => {
     if (pendingDecision?.status !== 'pending' || !pendingDecision.context) {
@@ -156,6 +169,25 @@ export function useRepositoryActions({
       tool_name?: unknown;
       error?: unknown;
     };
+    if (payload.source_endpoint === 'workspace.tool'
+        && (payload.tool_name === 'desktop_shell' || payload.tool_name === 'workspace_terminal_run')) {
+      const data = payload.data && typeof payload.data === 'object'
+        ? payload.data as Record<string, unknown> : {};
+      const lines: string[] = [];
+      if (typeof data.output === 'string' && data.output) lines.push(data.output);
+      if (typeof data.stderr === 'string' && data.stderr) lines.push(`stderr: ${data.stderr}`);
+      if (typeof payload.error === 'string' && payload.error) lines.push(`error: ${payload.error}`);
+      const exit = typeof data.exit_code === 'number' && Number.isInteger(data.exit_code)
+        ? data.exit_code : 'unknown';
+      const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : 'unknown';
+      lines.push(`exit=${exit} cwd=${cwd}`);
+      if (sessionId && pendingDecision?.id) {
+        setTerminalDecisionOutcome({ decisionId: pendingDecision.id, sessionId, workspaceRoot, lines });
+      }
+      if (payload.ok === true) setWorkspaceRefreshToken((value) => value + 1);
+      onStatusMessage(null);
+      return;
+    }
     if (payload.source_endpoint === 'workspace.git') {
       const data = payload.data && typeof payload.data === 'object'
         ? (payload.data as { message?: unknown; operation?: unknown })
@@ -255,6 +287,7 @@ export function useRepositoryActions({
   return {
     workspaceRefreshToken,
     gitDecisionOutcome,
+    terminalDecisionOutcome,
     handleWorkspaceGithubImport,
     handleDecisionResume,
     handleDecisionRejected,

@@ -1490,9 +1490,16 @@ export function useSessionRuntimeController({
         (payload as { resume?: unknown }).resume,
       );
       if (resumedWorkspaceRoot) setWorkspaceRoot(resumedWorkspaceRoot);
-      if (sameDecision) {
-        if (choice === 'reject') onRejected?.();
-        onResume?.((payload as { resume?: unknown }).resume);
+      const resume = (payload as { resume?: unknown }).resume;
+      const terminalResult = resume && typeof resume === 'object'
+        && (resume as Record<string, unknown>).source_endpoint === 'workspace.tool'
+        && ['desktop_shell', 'workspace_terminal_run'].includes(String((resume as Record<string, unknown>).tool_name));
+      // SSE may settle the same decision before the HTTP response arrives.
+      // The request is still in the captured conversation generation; deliver
+      // its actual terminal result without applying stale workflow state.
+      if (sameDecision || terminalResult) {
+        if (choice === 'reject' && sameDecision) onRejected?.();
+        onResume?.(resume);
       }
       await loadSessions();
     } catch (error) {

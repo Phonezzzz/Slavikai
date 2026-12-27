@@ -230,3 +230,23 @@ describe('GitPanel status and diff', () => {
     await vi.waitFor(() => expect(getByLabelText('Git diff').textContent).toBe('-old\n+new'));
   });
 });
+
+describe('terminal approval outcomes', () => {
+  it('retains actual approved terminal output, nonzero exit and cwd instead of dropping it', () => {
+    const hook = renderRepositoryActions();
+    act(() => hook.result.current.handleDecisionResume({
+      source_endpoint: 'workspace.tool', tool_name: 'desktop_shell', ok: false,
+      data: { output: 'preview', stderr: 'error output', exit_code: 3, cwd: '/root' },
+      error: 'Desktop command exited with code 3.',
+    }));
+    expect(hook.result.current.terminalDecisionOutcome).toEqual({
+      decisionId: 'git-decision-1', sessionId: 's1', workspaceRoot: '',
+      lines: ['preview', 'stderr: error output', 'error: Desktop command exited with code 3.', 'exit=3 cwd=/root'],
+    });
+    act(() => hook.result.current.handleDecisionResume({
+      source_endpoint: 'workspace.tool', tool_name: 'workspace_terminal_run', ok: false,
+      error: 'Unconfirmed execution.', data: {},
+    }));
+    expect(hook.result.current.terminalDecisionOutcome?.lines).toContain('exit=unknown cwd=unknown');
+  });
+});

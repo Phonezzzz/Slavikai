@@ -799,6 +799,20 @@ describe('plan card request ownership', () => {
     expect(h.result.current.decisionBusy).toBe(false);
   });
 
+  it('delivers an actual terminal approval result even if a newer workflow event arrived', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload({ decision: decisionPayload() }));
+    const pending = deferred<Response>(); h.workflowRequests.set('C:/ui/api/decision/respond', pending);
+    const resume = vi.fn(); let request: Promise<void>;
+    act(() => { request = h.result.current.handleDecisionRespond('approve_once', null, resume); });
+    act(() => h.result.current.applyRuntimePayload({ decision: decisionPayload('new') }));
+    const result = { source_endpoint: 'workspace.tool', tool_name: 'desktop_shell', ok: true, data: { output: 'real output', exit_code: 0 } };
+    await act(async () => { pending.resolve(jsonResponse({ decision: null, resume: result })); await request!; });
+    expect(resume).toHaveBeenCalledExactlyOnceWith(result);
+    expect(h.result.current.pendingDecision?.id).toBe('new');
+  });
+
   it('publishes completed action results without overwriting the next decision', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
