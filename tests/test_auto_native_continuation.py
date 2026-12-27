@@ -46,7 +46,7 @@ class ApprovalBatchBrain(Brain):
         "main_config",
         "expired",
         "skill_cancel",
-        "verifier_unavailable",
+        "read_only_verifier_unavailable",
     ],
 )
 def test_auto_resume_does_not_repeat_completed_tool(
@@ -128,13 +128,15 @@ def test_auto_resume_does_not_repeat_completed_tool(
             assert cancelled_state["plan"] == original_plan
             assert executions == ["before_approval"]
             return
-        if changed_scope == "verifier_unavailable":
+        if changed_scope == "read_only_verifier_unavailable":
             (tmp_path / "Makefile").write_text("check:\n\t@true\n")
             agent.set_session_context("auto-session", {"NETWORK_RISK"})
             outcome = preset.resume(run_id)
-            assert outcome.status.value == "failed_verifier"
-            assert outcome.verifier.error == "sandbox_execution_unavailable"
-            assert outcome.verifier.exit_code is None
+            # Both calls are declared read-only and have completed without
+            # workspace effects. The unrelated repository Makefile does
+            # not turn this informational continuation into a process task.
+            assert outcome.status.value == "completed"
+            assert outcome.verifier is None
             assert executions == ["before_approval", "pending_network"]
             assert brain.initial_requests == 1
             return
