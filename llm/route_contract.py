@@ -64,8 +64,8 @@ from llm.retry import (
 )
 from llm.types import LLMUsage, ModelConfig, is_chatgpt_plan_provider, is_custom_provider_id
 
-ReasoningEffort = Literal["instant", "low", "medium", "high"]
-REASONING_EFFORTS: tuple[ReasoningEffort, ...] = ("instant", "low", "medium", "high")
+ReasoningEffort = Literal["instant", "low", "medium", "high", "max"]
+REASONING_EFFORTS: tuple[ReasoningEffort, ...] = ("instant", "low", "medium", "high", "max")
 
 ROUTE_CONTRACT_VERSION = 1
 
@@ -136,6 +136,7 @@ class RouteOptionCapabilities:
     # (Inception: "instant"); None — brain поле не отправляет.
     effort_default: ReasoningEffort | None = None
     summary_default: bool | None = None
+    effort_levels: tuple[ReasoningEffort, ...] = ()
 
 
 # Таблица по фактическому коду llm/*_brain.py на 2026-12-24:
@@ -143,7 +144,7 @@ class RouteOptionCapabilities:
 #   в payload всегда (effort default "instant", summary default True);
 #   thinking_enabled — только system-prompt инъекция.
 # - deepseek: thinking {type: enabled|disabled} в payload всегда;
-#   effort/summary не отправляются.
+#   documented Flash/Pro effort is conditional on thinking; summary is not sent.
 # - local/custom-*, openrouter, xai: thinking_enabled — system-prompt
 #   инъекция; effort/summary не отправляются.
 # - chatgpt-plan-*: payload Responses без полей effort/thinking/summary
@@ -156,6 +157,7 @@ _OPTION_CAPABILITIES: dict[str, RouteOptionCapabilities] = {
         summary="sent",
         effort_default="instant",
         summary_default=True,
+        effort_levels=("instant", "low", "medium", "high"),
     ),
     "deepseek": RouteOptionCapabilities(
         provider="deepseek", effort="not_sent", thinking="sent", summary="not_sent"
@@ -178,8 +180,40 @@ _OPTION_CAPABILITIES: dict[str, RouteOptionCapabilities] = {
 }
 
 
-def route_option_capabilities(provider: str) -> RouteOptionCapabilities:
+# Official Chat Completions and pricing docs (checked 2026-12-27):
+# https://api-docs.deepseek.com/api/create-chat-completion/
+# https://api-docs.deepseek.com/quick_start/pricing/
+_DEEPSEEK_EFFORT_MODELS = frozenset(
+    {
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp",
+    }
+)
+
+
+def deepseek_wire_effort(config: ModelConfig) -> Literal["low", "high", "max"] | None:
+    """Single source of truth for provider payload + UI projection."""
+    if config.model not in _DEEPSEEK_EFFORT_MODELS or not config.thinking_enabled:
+        return None
+    if config.reasoning_effort in (None, "high", "medium"):
+        return "high"
+    if config.reasoning_effort in ("low", "max"):
+        return config.reasoning_effort
+    # Inception's instant is not a DeepSeek effort value.
+    return None
+
+
+def route_option_capabilities(provider: str, model: str | None = None) -> RouteOptionCapabilities:
     """Capabilities опций по id провайдера; неизвестный — честный unknown."""
+    if provider == "deepseek" and model in _DEEPSEEK_EFFORT_MODELS:
+        return replace(
+            _OPTION_CAPABILITIES["deepseek"],
+            effort="sent",
+            effort_default="high",
+            effort_levels=("low", "medium", "high", "max"),
+        )
     if provider in _OPTION_CAPABILITIES and provider != "chatgpt-plan":
         return _OPTION_CAPABILITIES[provider]
     if is_custom_provider_id(provider):
@@ -234,12 +268,20 @@ def effective_route_options(
 ) -> EffectiveRouteOptions:
     """Сопоставить опции сессии+конфига с фактической сериализацией brain."""
     effective_config = apply_session_options(config, options)
-    capabilities = route_option_capabilities(config.provider)
+    capabilities = route_option_capabilities(config.provider, config.model)
     discrepancies: list[OptionDiscrepancy] = []
 
     requested_effort = effective_config.reasoning_effort
-    if capabilities.effort == "sent":
-        effective_effort: ReasoningEffort | None = requested_effort or capabilities.effort_default
+    effective_effort: ReasoningEffort | None
+    if config.provider == "deepseek" and capabilities.effort == "sent":
+        effective_effort = deepseek_wire_effort(effective_config)
+        if requested_effort is not None and effective_effort is None:
+            discrepancies.append("effort_requested_but_not_sent")
+    elif capabilities.effort == "sent":
+        effective_effort = requested_effort or capabilities.effort_default
+        if requested_effort is not None and requested_effort not in capabilities.effort_levels:
+            effective_effort = capabilities.effort_default
+            discrepancies.append("effort_requested_but_not_sent")
     elif capabilities.effort == "unknown":
         effective_effort = None
         if requested_effort is not None:

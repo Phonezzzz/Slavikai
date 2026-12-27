@@ -93,7 +93,11 @@ class InceptionBrain(Brain):
         return headers
 
     def _build_reasoning_payload(self, config: ModelConfig) -> dict[str, JSONValue]:
-        effort = config.reasoning_effort or "instant"
+        effort = (
+            config.reasoning_effort
+            if config.reasoning_effort in ("low", "medium", "high")
+            else "instant"
+        )
         summary = True if config.reasoning_summary is None else bool(config.reasoning_summary)
         summary_wait = (
             False if config.reasoning_summary_wait is None else bool(config.reasoning_summary_wait)

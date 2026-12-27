@@ -49,6 +49,29 @@ it('effort select and toggle pills emit explicit options', () => {
   });
 });
 
+it('DeepSeek Flash enables documented effort and reports real thinking state', () => {
+  const onChange = vi.fn();
+  const deepseek = state({
+    provider: 'deepseek', model: 'deepseek-flash',
+    effective: { reasoning_effort: null, thinking: 'sent', thinking_enabled: false, reasoning_summary: null },
+    capabilities: {
+      effort: 'sent', thinking: 'sent', summary: 'not_sent',
+      effort_default: 'high', effort_levels: ['low', 'medium', 'high', 'max'], summary_default: null,
+    },
+  });
+  render(<RouteOptionsControl state={deepseek} busy={false} hasModel onChange={onChange} />);
+  const select = screen.getByRole('combobox', { name: 'Reasoning effort' }) as HTMLSelectElement;
+  expect(select.disabled).toBe(false);
+  expect(Array.from(select.options).map(option => option.value)).toEqual(['', 'low', 'medium', 'high', 'max']);
+  expect(screen.getByText('Medium (= High)')).toBeTruthy();
+  expect(screen.getByText(/Thinking Off \(sent\)/)).toBeTruthy();
+  expect((screen.getByRole('button', { name: /Summary/ }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(select, { target: { value: 'max' } });
+  expect(onChange).toHaveBeenCalledWith({
+    reasoning_effort: 'max', thinking_enabled: true, reasoning_summary: null,
+  });
+});
+
 it('not_sent disables enabling but shows discrepancy and allows clearing', () => {
   const onChange = vi.fn();
   const deepseek = state({

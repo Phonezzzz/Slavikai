@@ -31,6 +31,49 @@ async def _session_id(client) -> str:
     return payload["session"]["session_id"]
 
 
+def test_deepseek_flash_options_persist_and_apply_to_runtime(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_models",
+        lambda provider, **kwargs: (["deepseek-flash"], None),
+    )
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id = await _session_id(client)
+            headers = {"X-Slavik-Session": session_id}
+            options = {
+                "reasoning_effort": "max",
+                "thinking_enabled": True,
+                "reasoning_summary": None,
+            }
+            response = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "deepseek", "model": "deepseek-flash", "options": options},
+            )
+            assert response.status == 200, await response.text()
+            payload = await response.json()
+            assert payload["route_options"] == options
+            assert payload["route"]["effective"]["reasoning_effort"] == "max"
+            assert payload["route"]["effective"]["thinking_enabled"] is True
+            assert payload["route"]["capabilities"]["effort_levels"] == [
+                "low",
+                "medium",
+                "high",
+                "max",
+            ]
+            resolved = await client.server.app["runtime_model_resolver"].resolve_main(session_id)
+            assert resolved.reasoning_effort == "max"
+            assert resolved.thinking_enabled is True
+            got = await client.get(f"/ui/api/sessions/{session_id}/route-options")
+            assert (await got.json())["requested"] == options
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_route_options_persist_and_apply_to_runtime(monkeypatch) -> None:
     _catalog(monkeypatch)
 

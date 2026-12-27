@@ -30,7 +30,7 @@ def build_model_config_snapshot(config: ModelConfig | None) -> dict[str, JSONVal
             unavailable.append(key)
     for key, allowed in [
         ("mode", {"default", "planner"}),
-        ("reasoning_effort", {"instant", "low", "medium", "high"}),
+        ("reasoning_effort", {"instant", "low", "medium", "high", "max"}),
     ]:
         raw = getattr(config, key)
         valid = isinstance(raw, str) and raw in allowed

@@ -112,7 +112,7 @@ _V4_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "ui_sessions": (*_V3_TABLE_COLUMNS["ui_sessions"], "route_options_json"),
 }
 
-ROUTE_OPTION_EFFORTS = frozenset({"instant", "low", "medium", "high"})
+ROUTE_OPTION_EFFORTS = frozenset({"instant", "low", "medium", "high", "max"})
 
 
 def bounded_route_options(value: object) -> dict[str, JSONValue] | None:

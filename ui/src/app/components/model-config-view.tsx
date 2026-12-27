@@ -14,7 +14,7 @@ const display = (value: unknown, kind: string): string => {
   if (kind === 'number' && typeof value === 'number' && Number.isFinite(value)) return String(value);
   if (kind === 'bool' && typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (kind === 'mode' && (value === 'default' || value === 'planner')) return value;
-  if (kind === 'effort' && ['instant', 'low', 'medium', 'high'].includes(value as string)) return value as string;
+  if (kind === 'effort' && ['instant', 'low', 'medium', 'high', 'max'].includes(value as string)) return value as string;
   return 'Unavailable';
 };
 export function ModelConfigView({ snapshot }: { snapshot: unknown }) {

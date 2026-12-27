@@ -286,7 +286,7 @@ export type SelectedModel = {
   model: string;
 };
 
-export type ReasoningEffort = 'instant' | 'low' | 'medium' | 'high';
+export type ReasoningEffort = 'instant' | 'low' | 'medium' | 'high' | 'max';
 
 export type RouteOptions = {
   reasoning_effort: ReasoningEffort | null;
@@ -303,6 +303,7 @@ export type RouteOptionsState = {
   effective: {
     reasoning_effort: ReasoningEffort | null;
     thinking: RouteOptionState;
+    thinking_enabled?: boolean | null;
     reasoning_summary: boolean | null;
   };
   capabilities: {
@@ -310,6 +311,7 @@ export type RouteOptionsState = {
     thinking: RouteOptionState;
     summary: RouteOptionState;
     effort_default: ReasoningEffort | null;
+    effort_levels?: ReasoningEffort[];
     summary_default: boolean | null;
   };
   discrepancies: string[];

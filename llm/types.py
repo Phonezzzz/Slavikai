@@ -71,7 +71,7 @@ class ModelConfig:
     system_prompt: str | None = None
     mode: Literal["default", "planner"] = "default"
     thinking_enabled: bool = False
-    reasoning_effort: Literal["instant", "low", "medium", "high"] | None = None
+    reasoning_effort: Literal["instant", "low", "medium", "high", "max"] | None = None
     reasoning_summary: bool | None = None
     reasoning_summary_wait: bool | None = None
     diffusing: bool | None = None
@@ -134,7 +134,7 @@ class ModelConfig:
         object.__setattr__(self, "extra_headers", FrozenHeaders(self.extra_headers))
         if self.mode not in ("default", "planner"):
             raise ValueError("mode must be default or planner")
-        if self.reasoning_effort not in (None, "instant", "low", "medium", "high"):
+        if self.reasoning_effort not in (None, "instant", "low", "medium", "high", "max"):
             raise ValueError("reasoning_effort is invalid")
         for name in ("provider", "model", "base_url", "api_key", "system_prompt"):
             value = getattr(self, name)

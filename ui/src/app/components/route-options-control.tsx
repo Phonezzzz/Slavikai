@@ -20,6 +20,7 @@ const EFFORTS: Array<{ value: ReasoningEffort | ''; label: string }> = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
+  { value: 'max', label: 'Max' },
 ];
 
 const EMPTY: RouteOptions = {
@@ -68,11 +69,13 @@ export function RouteOptionsControl({
   // not_sent blocks enabling an option the provider never receives;
   // clearing an already-requested one stays possible so a model
   // switch cannot trap the session with an unsent request.
-  const effortBlocked = capabilities.effort === 'not_sent';
-  const thinkingBlocked = capabilities.thinking === 'not_sent'
-    && requested.thinking_enabled !== true;
-  const summaryBlocked = capabilities.summary === 'not_sent'
-    && requested.reasoning_summary !== true;
+  const effortBlocked = capabilities.effort !== 'sent';
+  const allowedEfforts = capabilities.effort_levels ?? ['instant', 'low', 'medium', 'high'];
+  const deepseek = state?.provider === 'deepseek';
+  const thinkingBlocked = ['not_sent', 'unknown'].includes(capabilities.thinking)
+    && requested.thinking_enabled === null;
+  const summaryBlocked = ['not_sent', 'unknown'].includes(capabilities.summary)
+    && requested.reasoning_summary === null;
 
   const emit = (patch: Partial<RouteOptions>) => {
     const next = { ...requested, ...patch };
@@ -98,7 +101,7 @@ export function RouteOptionsControl({
       aria-label={`${t(label)}: ${toggleLabel(value, t)}`}
       title={stateNote(capability, t) || undefined}
       disabled={disabled || blocked}
-      onClick={() => apply(nextToggle(value))}
+      onClick={() => apply(['not_sent', 'unknown'].includes(capability) ? null : nextToggle(value))}
       className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
         value === true
           ? 'bg-zinc-100 text-zinc-950'
@@ -112,6 +115,7 @@ export function RouteOptionsControl({
       {capability === 'prompt_injected' ? (
         <span className="text-[11px] opacity-70">{t('via prompt')}</span>
       ) : null}
+      {capability === 'not_sent' ? <span className="text-[11px] opacity-70">{t('not sent')}</span> : null}
       {capability === 'unknown' ? (
         <span className="text-[11px] opacity-70">{t('unknown')}</span>
       ) : null}
@@ -125,12 +129,12 @@ export function RouteOptionsControl({
       `${t('Thinking')} ${effective.thinking === 'prompt_injected'
         ? t('via prompt')
         : effective.thinking === 'sent'
-          ? t('sent')
+          ? effective.thinking_enabled == null ? t('sent') : (effective.thinking_enabled ? t('On') : t('Off')) + ' (' + t('sent') + ')'
           : effective.thinking === 'not_sent'
             ? t('not sent')
             : t('unknown')}`,
       `${t('Summary')} ${effective.reasoning_summary === null
-        ? t('unknown')
+        ? capabilities.summary === 'not_sent' ? t('not sent') : t('unknown')
         : effective.reasoning_summary ? t('On') : t('Off')}`,
     ].join(' · ')
     : null;
@@ -144,25 +148,27 @@ export function RouteOptionsControl({
           title={stateNote(capabilities.effort, t) || undefined}
           value={requested.reasoning_effort ?? ''}
           disabled={disabled || (effortBlocked && requested.reasoning_effort === null)}
-          onChange={(event) => emit({
-            reasoning_effort: (event.target.value || null) as ReasoningEffort | null,
-          })}
+          onChange={(event) => {
+            const effort = (event.target.value || null) as ReasoningEffort | null;
+            if (effort !== null && (effortBlocked || !allowedEfforts.includes(effort))) return;
+            emit({ reasoning_effort: effort, ...(deepseek && effort !== null ? { thinking_enabled: true } : {}) });
+          }}
           className="rounded-full border-0 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 transition-colors [field-sizing:content] hover:text-zinc-50 disabled:opacity-50"
         >
-          {EFFORTS.map((option) => (
+          {EFFORTS.filter(option => option.value === '' || allowedEfforts.includes(option.value) || option.value === requested.reasoning_effort).map((option) => (
             <option
               key={option.label}
               value={option.value}
-              disabled={effortBlocked && option.value !== ''}
+              disabled={option.value !== '' && (effortBlocked || !allowedEfforts.includes(option.value))}
             >
-              {t(option.label)}
+              {t(option.label)}{deepseek && option.value === 'medium' ? ' (= ' + t('High') + ')' : ''}
             </option>
           ))}
         </select>
         {capabilities.effort === 'unknown' ? (
           <span className="text-[11px] text-zinc-500">{t('unknown')}</span>
         ) : null}
-        {effortBlocked ? (
+        {capabilities.effort === 'not_sent' ? (
           <span className="text-[11px] text-zinc-500">{t('not sent')}</span>
         ) : null}
       </label>
@@ -180,7 +186,7 @@ export function RouteOptionsControl({
             .join(' ')}
           {effectiveText ? ` ${effectiveText}.` : ''}
         </span>
-      ) : effectiveText && state?.requested ? (
+      ) : effectiveText ? (
         <span className="w-full text-[11px] leading-4 text-zinc-500">{effectiveText}.</span>
       ) : null}
       {state?.provider?.startsWith('chatgpt-plan-') && effortBlocked ? (

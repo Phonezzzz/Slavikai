@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import requests
 
 from core.tool_gateway import ToolGateway
@@ -34,7 +35,17 @@ def test_deepseek_requires_api_key(monkeypatch) -> None:
     raise AssertionError("Expected RuntimeError was not raised.")
 
 
-def test_deepseek_generate_payload(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("enabled", "requested", "expected"),
+    [
+        (False, None, None),
+        (True, "low", "low"),
+        (True, "medium", "high"),
+        (True, "max", "max"),
+        (False, "high", None),
+    ],
+)
+def test_deepseek_generate_payload(monkeypatch, enabled, requested, expected) -> None:
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
 
     capture: list[dict] = []
@@ -70,7 +81,14 @@ def test_deepseek_generate_payload(monkeypatch) -> None:
 
     monkeypatch.setattr(requests, "post", fake_post)
     brain = DeepSeekBrain()
-    result = brain.generate([LLMMessage(role="user", content="hi")], config=DEEPSEEK_CONFIG)
+    cfg = ModelConfig(
+        provider="deepseek",
+        model=DEEPSEEK_CONFIG.model,
+        thinking_enabled=enabled,
+        reasoning_effort=requested,
+        reasoning_summary=True,
+    )
+    result = brain.generate([LLMMessage(role="user", content="hi")], config=cfg)
 
     assert result.text == "OK"
     assert result.usage is not None
@@ -80,7 +98,9 @@ def test_deepseek_generate_payload(monkeypatch) -> None:
     assert capture[0]["headers"]["Authorization"] == "Bearer sk-test"
     assert capture[0]["json"]["model"] == "deepseek-v4-flash"
     assert capture[0]["json"]["temperature"] == 0.7
-    assert capture[0]["json"]["thinking"] == {"type": "disabled"}
+    assert capture[0]["json"]["thinking"] == {"type": "enabled" if enabled else "disabled"}
+    assert capture[0]["json"].get("reasoning_effort") == expected
+    assert "reasoning_summary" not in capture[0]["json"]
 
 
 def test_deepseek_parses_text_reasoning_usage(monkeypatch) -> None:

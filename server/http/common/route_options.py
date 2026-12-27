@@ -51,7 +51,7 @@ def parse_route_options_payload(value: object) -> SessionRouteOptions | None:
     effort = value.get("reasoning_effort")
     if effort is not None and effort not in REASONING_EFFORTS:
         raise InvalidRouteOptionsError(
-            "reasoning_effort должен быть instant, low, medium, high или null."
+            "reasoning_effort должен быть instant, low, medium, high, max или null."
         )
     for name in ("thinking_enabled", "reasoning_summary"):
         item = value.get(name)
@@ -134,6 +134,7 @@ def route_options_payload(
             "effective": {
                 "reasoning_effort": None,
                 "thinking": "unknown",
+                "thinking_enabled": None,
                 "reasoning_summary": None,
             },
             "capabilities": {
@@ -141,6 +142,7 @@ def route_options_payload(
                 "thinking": "unknown",
                 "summary": "unknown",
                 "effort_default": None,
+                "effort_levels": [],
                 "summary_default": None,
             },
             "discrepancies": discrepancies,
@@ -164,6 +166,7 @@ def route_options_payload(
         "effective": {
             "reasoning_effort": effective.effective_effort,
             "thinking": effective.effective_thinking,
+            "thinking_enabled": effective.effective_thinking_enabled,
             "reasoning_summary": effective.effective_summary,
         },
         "capabilities": {
@@ -171,6 +174,7 @@ def route_options_payload(
             "thinking": caps.thinking,
             "summary": caps.summary,
             "effort_default": caps.effort_default,
+            "effort_levels": list(caps.effort_levels),
             "summary_default": caps.summary_default,
         },
         "discrepancies": list(effective.discrepancies),

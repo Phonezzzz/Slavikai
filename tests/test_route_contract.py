@@ -65,6 +65,55 @@ def test_effort_requested_but_not_sent_is_discrepancy() -> None:
     assert not effective.matches_request
 
 
+@pytest.mark.parametrize(
+    ("model", "requested", "enabled", "expected"),
+    [
+        ("deepseek-flash", None, True, "high"),
+        ("deepseek-flash", "low", True, "low"),
+        ("deepseek-flash", "medium", True, "high"),
+        ("deepseek-v4-pro", "max", True, "max"),
+        ("deepseek-v4-flash", "high", True, "high"),
+        ("deepseek-v4-flash-vision-exp", "low", True, "low"),
+        ("deepseek-flash", "max", False, None),
+        ("deepseek-flash", "instant", True, None),
+        ("unknown", "max", True, None),
+    ],
+)
+def test_deepseek_effort_projection_matches_wire(model, requested, enabled, expected) -> None:
+    from llm.deepseek_brain import DeepSeekBrain
+    from llm.types import LLMMessage
+
+    cfg = _config(model=model)
+    options = SessionRouteOptions(reasoning_effort=requested, thinking_enabled=enabled)
+    applied = apply_session_options(cfg, options)
+    effective = effective_route_options(cfg, options)
+    brain = DeepSeekBrain()
+    for stream in (False, True):
+        payload = brain.prepare_provider_payload(
+            [LLMMessage(role="user", content="synthetic")], applied, stream=stream
+        )
+        assert payload is not None
+        assert payload.get("reasoning_effort") == expected == effective.effective_effort
+        assert payload["thinking"] == {"type": "enabled" if enabled else "disabled"}
+        assert "reasoning_summary" not in payload
+        assert effective.effective_thinking_enabled == enabled
+        assert effective.effective_summary is None
+        assert effective.matches_request == (requested is None or expected is not None)
+
+
+def test_inception_does_not_send_deepseek_max_after_switch() -> None:
+    from llm.inception_brain import InceptionBrain
+
+    cfg = _config("inception", reasoning_effort="max")
+    effective = effective_route_options(cfg)
+    assert effective.effective_effort == "instant"
+    assert not effective.matches_request
+    assert (
+        InceptionBrain("synthetic-key", cfg)._build_reasoning_payload(cfg)["reasoning_effort"]
+        == "instant"
+    )
+
+
 def test_thinking_states_per_brain_serialization() -> None:
     assert route_option_capabilities("deepseek").thinking == "sent"
     assert route_option_capabilities("openrouter").thinking == "prompt_injected"

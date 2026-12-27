@@ -73,6 +73,7 @@ const russian: Readonly<Record<string, string>> = {
   "Low": "Низкое",
   "Medium": "Среднее",
   "High": "Высокое",
+  "Max": "Максимальное",
   "Thinking": "Мышление",
   "Summary": "Сводка",
   "On": "Вкл",

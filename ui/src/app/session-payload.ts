@@ -530,7 +530,7 @@ export const parseSelectedModel = (value: unknown): SelectedModel | null => {
   return { provider: candidate.provider, model: candidate.model };
 };
 
-const REASONING_EFFORTS: readonly string[] = ['instant', 'low', 'medium', 'high'];
+const REASONING_EFFORTS: readonly string[] = ['instant', 'low', 'medium', 'high', 'max'];
 const ROUTE_OPTION_STATES: readonly string[] = ['sent', 'prompt_injected', 'not_sent', 'unknown'];
 
 const parseEffort = (value: unknown): ReasoningEffort | null =>
@@ -579,6 +579,7 @@ export const parseRouteOptionsState = (value: unknown): RouteOptionsState | null
     effective: {
       reasoning_effort: parseEffort(effective.reasoning_effort),
       thinking: parseOptionState(effective.thinking),
+      thinking_enabled: parseNullableBool(effective.thinking_enabled),
       reasoning_summary: parseNullableBool(effective.reasoning_summary),
     },
     capabilities: {
@@ -586,6 +587,9 @@ export const parseRouteOptionsState = (value: unknown): RouteOptionsState | null
       thinking: parseOptionState(capabilities.thinking),
       summary: parseOptionState(capabilities.summary),
       effort_default: parseEffort(capabilities.effort_default),
+      effort_levels: Array.isArray(capabilities.effort_levels)
+        ? capabilities.effort_levels.map(parseEffort).filter((value): value is ReasoningEffort => value !== null)
+        : undefined,
       summary_default: parseNullableBool(capabilities.summary_default),
     },
     discrepancies: Array.isArray(body.discrepancies)

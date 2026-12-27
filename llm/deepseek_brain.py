@@ -21,6 +21,7 @@ from llm.retry import (
     response_json_or_unknown,
     stream_events_or_unknown,
 )
+from llm.route_contract import deepseek_wire_effort
 from llm.stream_model import (
     MAX_PENDING_TOOL_CALLS,
     StreamEvent,
@@ -183,6 +184,9 @@ class DeepSeekBrain(Brain):
         thinking = self._build_thinking(cfg)
         if thinking is not None:
             payload["thinking"] = thinking
+        effort = deepseek_wire_effort(cfg)
+        if effort is not None:
+            payload["reasoning_effort"] = effort
         if tools:
             payload["tools"] = [_tool_spec_to_provider_dict(tool) for tool in tools]
             payload["tool_choice"] = "auto"
