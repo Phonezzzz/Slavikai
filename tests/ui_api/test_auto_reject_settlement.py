@@ -16,7 +16,8 @@ from .test_auto_native_approval import AutoBatchBrain, AutoNativeAgent
 
 
 @pytest.mark.parametrize(
-    "scenario", ["live", "concurrent", "interrupted", "restart", "stop", "unknown_process"]
+    "scenario",
+    ["live", "concurrent", "interrupted", "restart", "stop", "unknown_process", "changed_workflow"],
 )
 def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, scenario):
     monkeypatch.chdir(tmp_path)
@@ -61,6 +62,9 @@ def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, sc
             lookup = f"/ui/api/sessions/{session}/runs/by-request"
             projection = f"/ui/api/sessions/{session}/runs/{run_id}/projection"
             corr = await (await client.get(lookup, headers=key_headers)).json()
+            workflow_before = await (await client.get("/ui/api/state", headers=headers)).json()
+            legacy_run = workflow_before["auto_state"]["run_id"]
+            assert workflow_before["auto_state"]["status"] == "waiting_approval"
             before = await (await client.get(projection, headers=headers)).json()
             assert corr["task_run_id"] == run_id and before["waiting_for"] == "approval"
             body = {"session_id": session, "decision_id": decision["id"], "choice": "reject"}
@@ -112,7 +116,10 @@ def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, sc
                 assert rejected.status == 409, await rejected.json()
                 after = await (await client.get(projection, headers=headers)).json()
                 assert after["run"]["state"] == "running"
+                assert after["outcome"] is None
                 assert after["last_approval"]["decision"] == "rejected"
+                state = await (await client.get("/ui/api/state", headers=headers)).json()
+                assert state["auto_state"]["status"] == "waiting_approval"
                 assert executed == [{"index": 0}]
                 return
             if scenario == "interrupted":
@@ -126,8 +133,42 @@ def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, sc
                 assert rejected.status == 409, await rejected.json()
                 after = await (await client.get(projection, headers=headers)).json()
                 assert after["run"]["state"] == "running"
+                assert after["outcome"] is None
                 assert after["last_approval"]["decision"] == "rejected"
+                state = await (await client.get("/ui/api/state", headers=headers)).json()
+                assert state["auto_state"]["status"] == "waiting_approval"
                 monkeypatch.setattr(store, "settle_rejected_auto_pause", original_settlement)
+            if scenario == "changed_workflow":
+                hub = client.app["ui_hub"]
+                original_publish = hub.settle_rejected_auto_workflow
+
+                async def replace_workflow(*args, **kwargs):
+                    # A different Auto run appeared between durable settlement
+                    # and the workflow CAS. Old rejection cannot clear it.
+                    await hub.set_session_workflow(
+                        session,
+                        auto_state={
+                            **workflow_before["auto_state"],
+                            "run_id": "successor-auto",
+                            "status": "running",
+                            "updated_at": "2099-01-01T00:00:00Z",
+                        },
+                    )
+                    return await original_publish(*args, **kwargs)
+
+                monkeypatch.setattr(hub, "settle_rejected_auto_workflow", replace_workflow)
+                rejected = await client.post("/ui/api/decision/respond", headers=headers, json=body)
+                assert rejected.status == 409, await rejected.json()
+                monkeypatch.setattr(hub, "settle_rejected_auto_workflow", original_publish)
+                retry = await client.post("/ui/api/decision/respond", headers=headers, json=body)
+                assert retry.status == 409, await retry.json()
+                after = await (await client.get(projection, headers=headers)).json()
+                assert after["run"]["state"] == "aborted"
+                state = await (await client.get("/ui/api/state", headers=headers)).json()
+                assert state["auto_state"]["run_id"] == "successor-auto"
+                assert state["auto_state"]["status"] == "running"
+                assert executed == [{"index": 0}]
+                return
             if scenario == "concurrent":
                 results = await asyncio.gather(
                     *(
@@ -143,6 +184,9 @@ def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, sc
             settled = await (await client.get(projection, headers=headers)).json()
             assert settled["run"]["state"] == "aborted"
             assert settled["waiting_for"] is None
+            state = await (await client.get("/ui/api/state", headers=headers)).json()
+            assert state["auto_state"]["run_id"] == legacy_run
+            assert state["auto_state"]["status"] == "cancelled"
             assert settled["outcome"] == {
                 "phase": "terminal",
                 "terminal_reason": "cancelled",
@@ -167,6 +211,14 @@ def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, sc
             assert (await (await client.get(projection, headers=headers)).json()) == settled
             assert approval_record_count() == before_approval_count + 1
             assert executed == [{"index": 0}]
+            switched = await client.post("/ui/api/mode", headers=headers, json={"mode": "ask"})
+            assert switched.status == 200, await switched.json()
+            replay_after_switch = await client.post(
+                "/ui/api/decision/respond", headers=headers, json=body
+            )
+            assert replay_after_switch.status == 409, await replay_after_switch.json()
+            latest = await (await client.get("/ui/api/state", headers=headers)).json()
+            assert latest["mode"] == "ask"
         finally:
             await client.close()
 

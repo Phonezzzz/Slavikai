@@ -193,6 +193,12 @@ verification `unknown`, disposition `none`, предшествующие/неп�
 Никакого `COMPLETED`, принятия результата или повторного действия. Повтор того же
 уже отвергнутого decision сверяет и дописывает только недостающую settlement;
 claimed pause, ошибка storage или незавершённый STOP не превращаются в успешный Reject.
+Только после durable `ABORTED` + `TERMINAL/CANCELLED` hub сверяет текущий rejected
+packet, principal/session/incarnation, mode, canonical `durable_run_id`, continuation ID и
+legacy `auto_state.run_id` (из сохранённой continuation). CAS меняет только этот
+`waiting_approval` на `cancelled`, сохраняя наблюдения и разрешая выход из Auto даже
+после restart без Agent. Повтор идемпотентен; новый Run/decision/workflow не меняется.
+При отказе STOP/storage локальная отмена и terminal workflow не публикуются.
 `revoke_pause_grant_if_pending` использует тот же строгий путь. Проверка:
 `tests/test_approval_grants.py` (cancel без факта, cancel при claimed, гонка
 claim/cancel без terminal outcome, отказы revoke и record_approvals, прямой reject,

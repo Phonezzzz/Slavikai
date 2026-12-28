@@ -4038,6 +4038,26 @@ class UIHub:
         )
         return payload
 
+    async def settle_rejected_auto_workflow(
+        self,
+        session_id: str,
+        *,
+        decision_id: str,
+        durable_run_id: str,
+        legacy_run_id: str,
+        continuation_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+    ) -> bool:
+        """Publish a proven Auto rejection only on its exact workflow cut."""
+        _, _, _, applied = await self._set_session_workflow(
+            session_id,
+            expected_auto_rejection=(decision_id, durable_run_id, legacy_run_id, continuation_id),
+            principal_id=principal_id,
+            expected_incarnation=expected_incarnation,
+        )
+        return applied
+
     async def set_session_workflow_if_current(
         self,
         session_id: str,
@@ -4101,6 +4121,7 @@ class UIHub:
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
         plan_cancel_guard: tuple[str | None, str | None] | None = None,
         expected_workflow: Mapping[str, JSONValue] | None = None,
+        expected_auto_rejection: tuple[str, str, str, str] | None = None,
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
         on_commit: Callable[[], None] | None = None,
@@ -4118,8 +4139,47 @@ class UIHub:
                 self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
-            if expected_workflow is not None and not workflow_identity_matches(
-                expected_workflow, state.mode, state.active_plan, state.active_task
+            auto_rejection_matches = True
+            if expected_auto_rejection is not None:
+                decision_id, durable_id, legacy_id, continuation_id = expected_auto_rejection
+                packet = state.decision_packet
+                context = packet.get("context") if packet is not None else None
+                resume = context.get("resume_payload") if isinstance(context, dict) else None
+                current_auto = state.auto_state
+                auto_rejection_matches = (
+                    state.mode == "auto"
+                    and packet is not None
+                    and packet.get("id") == decision_id
+                    and packet.get("status") == "rejected"
+                    and isinstance(context, dict)
+                    and context.get("session_id") == session_id
+                    and context.get("source_endpoint") == "chat.tool_continue"
+                    and isinstance(resume, dict)
+                    and resume.get("execution_mode") == "auto"
+                    and resume.get("durable_run_id") == durable_id
+                    and resume.get("continuation_id") == continuation_id
+                    and current_auto is not None
+                    and current_auto.get("run_id") == legacy_id
+                    and current_auto.get("status") in {"waiting_approval", "cancelled"}
+                )
+                if auto_rejection_matches and current_auto is not None:
+                    if current_auto.get("status") == "waiting_approval":
+                        now = _utc_iso_now()
+                        previous_time = current_auto.get("updated_at")
+                        if isinstance(previous_time, str) and previous_time > now:
+                            now = previous_time
+                        auto_state = {
+                            **current_auto,
+                            "status": "cancelled",
+                            "approval": {"status": "rejected"},
+                            "error": "cancelled_by_user",
+                            "updated_at": now,
+                        }
+            if not auto_rejection_matches or (
+                expected_workflow is not None
+                and not workflow_identity_matches(
+                    expected_workflow, state.mode, state.active_plan, state.active_task
+                )
             ):
                 # CAS refusal: the workflow identity the transition
                 # was decided against is gone; write and publish

@@ -1849,6 +1849,7 @@ class AutoPresetRunner:
         if paused is None:
             return None
         binding = paused.frame.capture_binding
+        outcome_already_terminal = False
         if binding is not None and revoke_grant:
             # A cancel is a terminal decision: revoke the one-time grant and
             # record the rejection before clearing the pause. A store refusal
@@ -1865,6 +1866,14 @@ class AutoPresetRunner:
             if outcome == "claimed":
                 self._paused_runs.pop(run_id, None)
                 return self._claimed_cancel_result(paused.frame.run_id)
+            # Browser Reject may have atomically settled the durable outcome
+            # before dropping the local pause. Never replace that evidence.
+            operating = cast("TaskRunStore", binding.store).run_state(
+                binding.run.scope, binding.run.task_run_id
+            )
+            outcome_already_terminal = (
+                operating.outcome is not None and operating.outcome.phase == "terminal"
+            )
         elif binding is not None:
             # Agent.close clears local state without revoking the grant. It is
             # not a terminal decision: no outcome is written for an unclaimed
@@ -1890,11 +1899,13 @@ class AutoPresetRunner:
         state["status"] = AutoRunStatus.CANCELLED.value
         state["error"] = reason
         state["approval"] = {"status": "rejected"}
-        _write_stop_outcome(
-            RunOperatingStateRecorder.from_binding(binding),
-            terminal_reason=TerminalReason.CANCELLED,
-            state_changing=bool(paused.continuation.executed) or paused.frame.effect_state_changing,
-        )
+        if not outcome_already_terminal:
+            _write_stop_outcome(
+                RunOperatingStateRecorder.from_binding(binding),
+                terminal_reason=TerminalReason.CANCELLED,
+                state_changing=bool(paused.continuation.executed)
+                or paused.frame.effect_state_changing,
+            )
         return self._set_status(state, AutoRunStatus.CANCELLED)
 
     def _verify_after_loop(

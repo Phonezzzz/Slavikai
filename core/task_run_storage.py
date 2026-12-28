@@ -2041,7 +2041,21 @@ class TaskRunStore:
                 ):
                     raise RunConflictError("Auto pause is not fenced")
             if run.state == RunState.ABORTED:
-                return run  # Preserve an existing STOP/rejection settlement.
+                # Only this exact authority is an idempotent rejection. A
+                # different terminal owner (for example STOP) stays untouched
+                # and must not be projected as a successful approval reject.
+                transition = conn.execute(
+                    "SELECT authority, reason_code FROM run_transitions "
+                    "WHERE task_run_id=? AND version=?",
+                    (task_run_id, run.version),
+                ).fetchone()
+                if (
+                    transition is not None
+                    and transition["authority"] == TransitionAuthority.USER
+                    and transition["reason_code"] == "auto_approval_rejected"
+                ):
+                    return run
+                raise RunConflictError("Another terminal owner settled this Run")
             if run.state not in {RunState.RUNNING, RunState.RECOVERY_REQUIRED}:
                 raise RunConflictError("Auto pause lifecycle is not rejectable")
             # Rejection is not STOP. Do not claim settled processes on the basis
