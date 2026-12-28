@@ -12,11 +12,11 @@ related_docs: ["docs/agent/capabilities/desktop-browser.md", "docs/agent/capabil
 
 Manage scoped Desktop approval rules through Owner Settings; hard-deny, approval, effect verification and access are independent.
 
-**Access:** No standalone model approval-management tool; approval requests arise through runtime. Owner authenticated Settings and approval flow.
+**Access:** No standalone model approval-management tool; approval requests arise through runtime. Settings and approval flow are gated by owner role, not verified-owner identity: loopback local bypass carries owner role and passes this gate; the stricter verified-owner gate applies only to diagnostics/metrics/target-state.
 
 ## Practical use
 
-Use Owner Settings Desktop approvals for list, create, update and delete. The API routes are GET/POST /ui/api/desktop/approvals, update/delete by rule_id, and POST /ui/api/desktop/approvals/reset-invalid. The owner settings projection is private/sanitized at refresh, not a permission promise.
+Use Owner Settings Desktop approvals for list, create, update and delete. The API routes are GET/POST /ui/api/desktop/approvals, PATCH/DELETE /ui/api/desktop/approvals/{rule_id}, and POST /ui/api/desktop/approvals/reset-invalid. The owner settings projection is private/sanitized at refresh, not a permission promise.
 
 Respond to an actual approval request with an exact grant appropriate to the action; once/session/persistent scope is policy-limited. Never retry by changing targets or broadening a rule just to evade denial. For editing scope, actual origin is derived from the browser, not the model's URL. If grant expires or origin changes, obtain a new authorized scope. A malformed store requires explicit recovery rather than permissive fallback.
 
