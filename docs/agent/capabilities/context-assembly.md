@@ -19,13 +19,13 @@ Production context измеряет фактические сообщения/с
 Пример: расследование с ранним фактом из read tool и длинным последующим логом. В mock run проверь сохранение роли, факта, пары call/result, digest checkpoint и отсутствие повторного эффекта; Owner проверяет результат сценария #8 отдельно.
 
 ## Ограничения
--  (only THINKING_PROMPT is live; DEFAULT_ASSISTANT_PROMPT/PLANNER_PROMPT are unused)Char budget и token budget измеряются раздельно, unknown/partial не гарантирует допуск.
+- Char budget и token budget измеряются раздельно, unknown/partial не гарантирует допуск.
 - Не каждый элемент истории переживает compaction; обязательные preserved units и ограниченные early observations имеют отдельные правила.
 - Ни размер context, ни prompt metadata не доказывают, что модель воспользовалась конкретным фактом.
 
 ## Проверка и источники
 Код:
-- `config/system_prompts.py`
+- `config/system_prompts.py` (only THINKING_PROMPT is live; DEFAULT_ASSISTANT_PROMPT/PLANNER_PROMPT are unused)
 - `core/agent_memory.py:_build_context_messages`
 - `core/agent_routing.py:_production_context`
 - `core/agent_routing.py:_apply_direct_context`
