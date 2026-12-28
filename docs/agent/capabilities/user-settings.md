@@ -14,7 +14,7 @@ related_docs: ["docs/agent/capabilities/tool-gateway.md", "docs/agent/capabiliti
 
 GET /ui/api/settings includes scoped personal preferences with preferences_etag and preferences_subject. Owner receives installation config, model/route and tool-default information as allowed; Member does not get installation management or provider secrets. POST only personal fields with exact If-Match from the current subject. Missing precondition returns 428; stale etag 409 preferences_conflict; obtain current settings and ask before overwriting conflicting values. Mixed personal and installation payload is refused; do not combine them.
 
-Installation changes require Owner and can have broad effects; read the actual supported fields and separately confirm the intended global change. User-plane mutable fields do not grant arbitrary security policy modification. /slavik/admin/settings/security requires admin Bearer; missing token can return 503, wrong token 401. Never expose or obtain an admin token just to get past a refusal. Configured safe mode, execution authority, session security and verified-owner checks remain separate.
+Installation changes require owner role (not verified-owner identity; loopback local bypass carries owner role and passes) and can have broad effects; read the actual supported fields and separately confirm the intended global change. User-plane mutable fields do not grant arbitrary security policy modification. /slavik/admin/settings/security requires admin Bearer; missing token can return 503, wrong token 401. Never expose or obtain an admin token just to get past a refusal. Configured safe mode, execution authority, session security and verified-owner checks remain separate.
 
 ## Example
 

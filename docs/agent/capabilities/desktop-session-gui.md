@@ -23,7 +23,7 @@ Use desktop_open with target existing host file or HTTP(S) URL to open, not to r
 Lock via typed desktop_session lock and check LockedHint; notify title/body uses freedesktop notifications. Do not equate opening an app or submitting a notification with completion of the user's underlying task.
 
 ## Limits and failure handling
-- Clipboard read is sensitive; read/write/clear ask and are not persistent allow. GUI observations (windows, active window, observe, screenshot) are sensitive; input and capabilities mapped to UI-interaction risk ask. Opening and session changes ask.
+- Clipboard read is sensitive; read/write/clear ask and are not persistent allow. GUI observations (windows, active window, observe, screenshot) are sensitive; GUI input and desktop_gui capabilities mapped to UI-interaction risk ask; desktop_session capabilities is read-risk. Opening and session changes ask.
 - Backend availability depends on current real desktop session; headless/unavailable errors are legitimate.
 - Only fixed session notification and lock operations, not arbitrary DBus. Notification submission does not prove a human saw it.
 - GUI expected_text is observation evidence, not proof of arbitrary external outcome. Visual fallback screenshots/OCR and coordinate interactions may be incomplete.
