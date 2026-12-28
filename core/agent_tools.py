@@ -172,6 +172,8 @@ class PendingChatApproval:
     mode: str
     auto_run_id: str | None = None
     task_run: TaskRun | None = None
+    # Browser Ask pause belongs to one UI session incarnation, not just its id.
+    session_incarnation: str | None = None
     # E02-T09: identity desktop-run, в котором выдаётся editing-грант.
     # Пауза и resume того же run сохраняют её; новый run минтит новую.
     desktop_run_id: str | None = None
@@ -505,11 +507,18 @@ class AgentToolsMixin:
         *,
         security_fingerprint: str,
         approved_categories: set[ApprovalCategory],
+        session_incarnation: str | None = None,
     ) -> None:
         self.validate_chat_approval(identity)
         pending = self._pending_chat_approval
         assert pending is not None
         if pending.mode not in {"ask", "auto"} or run.scope.session_id != pending.session_id:
+            raise ChatApprovalUnavailable("approval_continuation_unavailable")
+        if session_incarnation is not None and (
+            pending.mode != "ask"
+            or run.scope.principal_id != self.user_id
+            or pending.session_incarnation not in {None, session_incarnation}
+        ):
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
         if pending.task_run is not None and pending.task_run != run:
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
@@ -518,6 +527,7 @@ class AgentToolsMixin:
         self._pending_chat_approval = replace(
             pending,
             task_run=run,
+            session_incarnation=session_incarnation or pending.session_incarnation,
             security_fingerprint=security_fingerprint,
             accepted_categories=frozenset(approved_categories),
         )
@@ -569,10 +579,16 @@ class AgentToolsMixin:
             return None
         return pending.continuation.config
 
-    def chat_approval_run(self, identity: str) -> TaskRun | None:
+    def chat_approval_run(
+        self, identity: str, *, expected_incarnation: str | None = None
+    ) -> TaskRun | None:
         self.validate_chat_approval(identity)
         pending = self._pending_chat_approval
         assert pending is not None
+        if expected_incarnation is not None and (
+            pending.mode != "ask" or pending.session_incarnation != expected_incarnation
+        ):
+            raise ChatApprovalUnavailable("approval_continuation_unavailable")
         return pending.task_run
 
     @staticmethod
@@ -966,6 +982,7 @@ class AgentToolsMixin:
                 self._pending_chat_approval = replace(
                     next_pending,
                     task_run=pending.task_run,
+                    session_incarnation=pending.session_incarnation,
                     security_fingerprint=pending.security_fingerprint,
                     accepted_categories=frozenset(self.approved_categories),
                     policy_application=pending.policy_application,

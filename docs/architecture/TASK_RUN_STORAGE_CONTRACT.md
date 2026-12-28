@@ -853,3 +853,43 @@ Reopen/recovery сохраняет исходную запись и ID, поря
 dispatch и существующий STOP target по stream_id не меняются.
 Не добавляются discovery чужих клиентских ключей или новый lifecycle для
 путей, ранее не использовавших TaskRunStore.
+
+### Точная корреляция ожидающего Ask approval
+
+У browser Ask с реальным `chat.tool_continue` в уже принятом Run сервер
+публикует в `decision.context.resume_payload.canonical_run_id` исходный
+UUID после проверки фактической process-local continuation, scope,
+incarnation, RUNNING state и версии записи. Повторный approval этого
+же запуска получает тот же UUID, но новый decision/continuation ID.
+Поле из текста модели не сохраняется. `durable_run_id` по-прежнему
+относится к отдельному контракту restart Auto, не означает restart Ask.
+
+Если тот же scoped Run и версия находятся в реальном живом ожидании
+в текущей owning session incarnation, `GET .../runs/{run_id}/projection`
+дополняет результат:
+`waiting_for: "approval"`, `waiting_for_source: "live_ask"`,
+`waiting_decision_id: <текущий decision ID>`. Поля существуют только
+при наблюдаемой live Ask паузе, не из сохранённой копии UI packet;
+после restart, утраты Agent, смены incarnation, при активном resume,
+STOP fence или несовпадении привязки они не выводятся. Это read-only
+снимок, не grant и не recovery authority. Durable outcome и durable
+last_approval не синтезируются; клиент снова сверяет точный decision и
+Run version перед явным ответом пользователя.
+
+Reject (или legacy pause cancel) сначала сверяет существующую live
+привязку и CAS decision. Затем в одной транзакции Run получает
+`aborted` и outcome `terminal / cancelled / none / unknown`. Это не
+утверждение о STOP host targets или об отсутствии прежних эффектов;
+при отдельном STOP fence/неразрешённых targets/durable grant
+завершение отклоняется. После фиксации durable fence очищается локальная
+пауза. Ошибка до commit не даёт terminal outcome; повтор сверяет точный
+receipt, привязанный к тому же decision/continuation/incarnation, без
+повторной записи или переноса эффекта на иной Run. После утраты
+live привязки без такого receipt исход остаётся неизвестным.
+
+Успешное продолжение Ask с инструментом сохраняет исходный
+`result_submitted` с событием `approval_result_submitted` и
+immutable submission_id. Не объявлять `completed` или принятие
+результата: ordinary Ask acceptance относится к отдельному пути без
+инструментов. Полученная точная HTTP-квитанция и сохранённая история
+позволяют сверить доставку, но не подменяют verifier/acceptance.

@@ -24,6 +24,7 @@ from core.desktop_policy import (
 from core.managed_workspace import ManagedWorkspacePool
 from core.task_run_storage import TaskRunStore
 from server.agent_provider import ScopedAgentProvider
+from server.http.common.ask_approval_binding import ask_binding_payload, reject_bound_ask
 from server.http.common.auth import (
     _owner_principal_id,
     _request_principal_id,
@@ -627,6 +628,20 @@ async def _complete_ui_decision(
                 retry_source = retry_source_raw if isinstance(retry_source_raw, str) else ""
                 retry_payload_raw = retry_context.get("resume_payload")
                 retry_payload = retry_payload_raw if isinstance(retry_payload_raw, dict) else {}
+                if ask_binding_payload(current_decision) is not None:
+                    async with agent_lock:
+                        rejected_ask = await reject_bound_ask(
+                            request,
+                            hub=hub,
+                            scope=RunScope(principal_id, session_id),
+                            incarnation=incarnation,
+                            decision=current_decision,
+                        )
+                    if isinstance(rejected_ask, web.Response):
+                        return rejected_ask
+                    return json_response(
+                        _decision_state_body(await _safe_workflow(), rejected_ask, "rejected", None)
+                    )
                 retry_run_raw = retry_payload.get("durable_run_id")
                 retry_run_id = (
                     retry_run_raw.strip()
@@ -2383,6 +2398,20 @@ async def _complete_ui_decision(
         source_endpoint = source_endpoint_raw if isinstance(source_endpoint_raw, str) else ""
         resume_payload_raw = context.get("resume_payload")
         resume_payload = resume_payload_raw if isinstance(resume_payload_raw, dict) else {}
+        if ask_binding_payload(current_decision) is not None:
+            async with agent_lock:
+                rejected_ask = await reject_bound_ask(
+                    request,
+                    hub=hub,
+                    scope=RunScope(principal_id, session_id),
+                    incarnation=incarnation,
+                    decision=current_decision,
+                )
+            if isinstance(rejected_ask, web.Response):
+                return rejected_ask
+            return json_response(
+                _decision_state_body(await _safe_workflow(), rejected_ask, "rejected", None)
+            )
         proposed_raw = current_decision.get("proposed_action")
         proposed = proposed_raw if isinstance(proposed_raw, dict) else {}
         scope_raw = proposed.get("scope")

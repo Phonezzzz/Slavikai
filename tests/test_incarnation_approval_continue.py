@@ -67,7 +67,7 @@ def _arm_agent(agent: Any) -> None:
     agent.validate_chat_approval = lambda identity: None
     agent.validate_chat_approval_model = lambda *args, **kwargs: None
     agent.validate_chat_approval_security = lambda *args, **kwargs: None
-    agent.chat_approval_run = lambda identity: None
+    agent.chat_approval_run = lambda identity, **kwargs: None
     agent.chat_user_auth_request = lambda identity: None
 
     def resume(identity: str, *, cancellation_token: Any = None) -> Any:
@@ -360,7 +360,7 @@ def test_ask_session_grant_refuses_successors() -> None:
                     authority=TransitionAuthority.RUNTIME,
                     reason_code="started",
                 )
-                agent.chat_approval_run = lambda identity, run_row=run_row: run_row
+                agent.chat_approval_run = lambda identity, run_row=run_row, **kwargs: run_row
                 agent.last_approval_request = SimpleNamespace(
                     required_categories=["EXEC_ARBITRARY"]
                 )
@@ -439,7 +439,7 @@ def test_current_incarnation_continue_still_applies() -> None:
                 authority=TransitionAuthority.RUNTIME,
                 reason_code="started",
             )
-            agent.chat_approval_run = lambda identity, run_row=run_row: run_row
+            agent.chat_approval_run = lambda identity, run_row=run_row, **kwargs: run_row
             agent.last_approval_request = SimpleNamespace(required_categories=["EXEC_ARBITRARY"])
             status, payload = await _respond(client, choice="approve_session")
             assert status == 200, payload

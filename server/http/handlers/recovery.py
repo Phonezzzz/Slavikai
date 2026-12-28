@@ -11,6 +11,7 @@ from core.managed_workspace import ManagedWorkspacePool
 from core.run_outcome import Disposition, RunPhase, TerminalReason, VerificationOutcome
 from core.run_state_projection import MAX_TRANSITIONS, InteractionProjection
 from core.task_run_storage import TaskRunStore
+from server.http.common.ask_approval_binding import live_ask_waiting_decision
 from server.http.common.auth import (
     _ensure_session_owned,
     _request_principal_id,
@@ -354,11 +355,15 @@ async def handle_run_projection(request: web.Request) -> web.Response:
     the response is ``no-store`` and the goal is never logged here.
     """
     session_id = request.match_info["session_id"]
-    denied = await _ensure_session_owned(request, cast(UIHub, request.app["ui_hub"]), session_id)
+    hub = cast(UIHub, request.app["ui_hub"])
+    denied = await _ensure_session_owned(request, hub, session_id)
     if denied is not None:
         return denied
     principal = _request_principal_id(request)
     assert principal is not None  # The session ownership check requires a verified principal.
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal)
+    if incarnation is None:
+        return _session_not_found_response()
 
     run_id = request.match_info["run_id"]
     try:
@@ -395,6 +400,16 @@ async def handle_run_projection(request: web.Request) -> web.Response:
         payload = _projection_payload(projection)
     except ValueError:
         return _run_projection_corrupt_response()
+    if projection.waiting_for is None:
+        waiting_decision = await live_ask_waiting_decision(
+            request, hub, projection.run, incarnation
+        )
+        if waiting_decision is not None:
+            payload["waiting_for"] = "approval"
+            payload["waiting_for_source"] = "live_ask"
+            payload["waiting_decision_id"] = waiting_decision
+    if await hub.capture_owned_session_incarnation(session_id, principal) != incarnation:
+        return _session_not_found_response()
     response = json_response(payload)
     response.headers["Cache-Control"] = "no-store"
     return response

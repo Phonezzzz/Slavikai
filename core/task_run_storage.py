@@ -2645,6 +2645,99 @@ class TaskRunStore:
             self._owned_row(conn, scope, task_run_id)
             return self._run_targets_reconciled(conn, scope, task_run_id)
 
+    def settle_live_ask_approval_rejection(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int | None,
+        rejection_ref: str,
+    ) -> TaskRun:
+        """Abort a proved live Ask pause and record its typed cancellation.
+
+        The live runtime owns proof of the exact pending decision and passes
+        its version. A read-only retry (expected_version=None) may recognize
+        only this same previously settled opaque decision/incarnation ref.
+        No durable Ask continuation or authorization is created here.
+        """
+        from core.run_outcome import run_outcome_from_state
+
+        if len(rejection_ref) != 64 or any(c not in "0123456789abcdef" for c in rejection_ref):
+            raise ValueError("Invalid live Ask rejection ref")
+        reason = "ask_approval_rejected_" + rejection_ref
+        outcome = RunOutcomeState(
+            "terminal", "cancelled", "none", "unknown", "user_rejected_live_ask", False, None
+        )
+        run_outcome_from_state(outcome)
+        text = canonical_json(outcome.to_payload())
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row, history = self._owned_history(conn, scope, task_run_id)
+            current = self._record(scope, row)
+            mode = conn.execute(
+                "SELECT mode FROM task_revisions WHERE task_id=? AND revision=?",
+                (current.task_id, current.task_revision),
+            ).fetchone()[0]
+            if mode != "ask":
+                raise RunConflictError("Rejection does not belong to an Ask run")
+            operating = self._operating_state(self._latest_records(conn, task_run_id))
+            last = history[-1]
+            if (
+                current.state == RunState.ABORTED
+                and last["reason_code"] == reason
+                and last["authority"] == TransitionAuthority.USER
+                and last["prior_state"] == RunState.RUNNING
+                and operating.outcome == outcome
+                and (expected_version is None or current.version == expected_version + 1)
+            ):
+                return current
+            if (
+                expected_version is None
+                or current.state != RunState.RUNNING
+                or current.version != expected_version
+                or operating.outcome is not None
+                or operating.continuation is not None
+                or operating.approvals
+                or operating.processes
+            ):
+                raise RunConflictError("Live Ask rejection is not proved on this version")
+            # This is rejection of a live read-only continuation, not
+            # STOP settlement. Never override an existing durable STOP,
+            # process reconciliation, or another durable pause/grant.
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                    (scope.principal_id, task_run_id),
+                ).fetchone()
+                is not None
+                or conn.execute(
+                    "SELECT 1 FROM run_approval_grants WHERE principal_id=? AND session_id=? "
+                    "AND task_run_id=?",
+                    (scope.principal_id, scope.session_id, task_run_id),
+                ).fetchone()
+                is not None
+                or not self._run_targets_reconciled(conn, scope, task_run_id)
+            ):
+                raise RunConflictError("Run requires separate STOP or pause reconciliation")
+            settled = self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=expected_version,
+                state=RunState.ABORTED,
+                authority=TransitionAuthority.USER,
+                reason_code=reason,
+                now=now,
+            )
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, 'outcome', 1, ?, ?, ?, ?)",
+                (task_run_id, RUN_STATE_SCHEMA_VERSION, text, sha256_hex(text), now),
+            )
+            return settled
+
     def record_outcome(self, scope: RunScope, task_run_id: str, outcome: RunOutcomeState) -> int:
         # ADR-0002 combinations are validated by the canonical structure, not by a
         # second copy of the rules: a record that RunOutcome cannot represent is

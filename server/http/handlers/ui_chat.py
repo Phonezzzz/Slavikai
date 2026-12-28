@@ -29,6 +29,7 @@ from llm.chatgpt_plan import ChatGPTPlanError
 from llm.stream_model import Done, Error, StreamEvent, TextDelta
 from llm.types import ModelConfig
 from server.agent_provider import ScopedAgentProvider
+from server.http.common.ask_approval_binding import ask_binding_payload, reject_bound_ask
 from server.http.common.auth import (
     _extract_ui_session_id,
     _key_access_for_request,
@@ -521,6 +522,17 @@ def _normalize_agent_decision(
     selected_model: dict[str, str],
 ) -> dict[str, JSONValue]:
     normalized = dict(decision)
+    # A model's formatted text is not the authority for a canonical
+    # run binding, even when it resembles a trusted tool approval.
+    raw_context = normalized.get("context")
+    if isinstance(raw_context, dict):
+        context = dict(raw_context)
+        raw_resume = context.get("resume_payload")
+        if isinstance(raw_resume, dict):
+            clean_resume = dict(raw_resume)
+            clean_resume.pop("canonical_run_id", None)
+            context["resume_payload"] = clean_resume
+        normalized["context"] = context
     decision_type_raw = normalized.get("decision_type")
     decision_type = decision_type_raw.strip() if isinstance(decision_type_raw, str) else ""
     if decision_type in {"tool_approval", "plan_execute", "memory_save"}:
@@ -551,6 +563,31 @@ def _normalize_agent_decision(
     context["resume_payload"] = resume_payload
     normalized["context"] = context
     return normalized
+
+
+def _publish_ask_run_binding(
+    payload: dict[str, JSONValue],
+    agent: AgentProtocol,
+    store: TaskRunStore,
+    admitted_run: TaskRun,
+    incarnation: str,
+) -> None:
+    """Publish only a genuine current live Ask pause, never restart authority."""
+    identity = payload.get("continuation_id")
+    if not isinstance(identity, str) or payload.get("execution_mode") != "ask":
+        return
+    try:
+        if (
+            admitted_run.state == RunState.RUNNING
+            and agent.last_approval_request is not None
+            and agent.chat_approval_run(identity, expected_incarnation=incarnation) == admitted_run
+            and store.get(admitted_run.scope, admitted_run.task_run_id) == admitted_run
+        ):
+            payload["canonical_run_id"] = admitted_run.task_run_id
+            # This field is a correlation ref only, not a durable resume key.
+            payload.pop("durable_run_id", None)
+    except (ChatApprovalUnavailable, LookupError):
+        return
 
 
 async def _handle_ui_send_impl(
@@ -2341,6 +2378,7 @@ async def _handle_ui_send_impl(
                             identity,
                             admitted_run,
                             approved_categories=approved_categories,
+                            session_incarnation=incarnation if mode == "ask" else None,
                             security_fingerprint=fingerprint_json_payload(
                                 {"tools": execution_security[0], "policy": execution_security[1]}
                             ),
@@ -2608,6 +2646,16 @@ async def _handle_ui_send_impl(
                         "user_message_id": user_message_id,
                         "selected_model_snapshot": dict(selected_model),
                     }
+                approval_resume_payload.pop("canonical_run_id", None)
+                if (
+                    mode == "ask"
+                    and admitted_run is not None
+                    and approval_source_endpoint == "chat.tool_continue"
+                    and incarnation is not None
+                ):
+                    _publish_ask_run_binding(
+                        approval_resume_payload, agent, run_store, admitted_run, incarnation
+                    )
                 approval_resume_payload["workspace_root_snapshot"] = str(session_root)
                 approval_resume_payload["user_message_id"] = user_message_id
                 approval_resume_payload["selected_model_snapshot"] = dict(selected_model)
@@ -3637,7 +3685,11 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         tool_decision = _tool_continue_decision(decision)
         if tool_decision is not None and decision is not None:
             decision_id = tool_decision[0]
-            if decision.get("status") == "rejected" and _decision_cancel_cleanup_done(decision):
+            if (
+                decision.get("status") == "rejected"
+                and ask_binding_payload(decision) is None
+                and _decision_cancel_cleanup_done(decision)
+            ):
                 return _decision_cancel_response(resolved_session_id)
             if decision.get("status") in {"pending", "rejected"}:
                 provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
@@ -3656,6 +3708,17 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                         and current_tool is not None
                         and current_tool[0] == decision_id
                     ):
+                        if ask_binding_payload(current) is not None:
+                            settled = await reject_bound_ask(
+                                request,
+                                hub=hub,
+                                scope=RunScope(principal_id, resolved_session_id),
+                                incarnation=incarnation,
+                                decision=current,
+                            )
+                            if isinstance(settled, web.Response):
+                                return settled
+                            return _decision_cancel_response(resolved_session_id)
                         if current.get("status") == "pending":
                             rejected = _decision_with_status(
                                 current, status="rejected", resolved=True
@@ -3980,7 +4043,7 @@ async def _handle_ui_approval_continue_impl(
         # names a durable run, which is what it continues, so the scoped Agent is
         # created for it rather than the resume being refused outright.
         durable_run_id = resume_payload.get("durable_run_id")
-        if not isinstance(durable_run_id, str):
+        if mode != "auto" or not isinstance(durable_run_id, str):
             return not_started("approval_continuation_unavailable")
         restart_config = await _sandwich(
             cast(RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]).resolve_main(
@@ -4169,12 +4232,37 @@ async def _handle_ui_approval_continue_impl(
             elif mode in {"ask", "auto"}:
                 try:
                     agent.validate_chat_approval(identity)
-                    accepted_run = agent.chat_approval_run(identity)
+                    accepted_run = agent.chat_approval_run(
+                        identity,
+                        expected_incarnation=expected_incarnation if mode == "ask" else None,
+                    )
                     if (
                         accepted_run is None
+                        or (
+                            mode == "ask"
+                            and (
+                                "durable_run_id" in resume_payload
+                                or (
+                                    "canonical_run_id" in resume_payload
+                                    and resume_payload["canonical_run_id"]
+                                    != accepted_run.task_run_id
+                                )
+                            )
+                        )
                         or accepted_run.scope != run_scope
                         or accepted_run.state != RunState.RUNNING
                         or run_store.get(run_scope, accepted_run.task_run_id) != accepted_run
+                        or (
+                            mode == "ask"
+                            and (
+                                run_store.run_stop_requested(
+                                    run_scope.principal_id, accepted_run.task_run_id
+                                )
+                                or not run_store.run_targets_reconciled(
+                                    run_scope, accepted_run.task_run_id
+                                )
+                            )
+                        )
                     ):
                         return not_started("approval_continuation_unavailable")
                 except (ChatApprovalUnavailable, LookupError):
@@ -4316,6 +4404,18 @@ async def _handle_ui_approval_continue_impl(
                 # hub mutation or publication from the result
                 # (bound final writes below).
                 await _recheck()
+                if (
+                    mode == "ask"
+                    and accepted_run is not None
+                    and (
+                        run_store.run_stop_requested(
+                            run_scope.principal_id, accepted_run.task_run_id
+                        )
+                        or run_store.get(run_scope, accepted_run.task_run_id) != accepted_run
+                        or not run_store.run_targets_reconciled(run_scope, accepted_run.task_run_id)
+                    )
+                ):
+                    return not_started("approval_continuation_unavailable")
                 with workspace_root_context(session_root):
                     worker = asyncio.create_task(asyncio.to_thread(resume_call))
                 resume_finished = asyncio.Event()
@@ -4417,8 +4517,10 @@ async def _handle_ui_approval_continue_impl(
                 text, report = _project_agent_response(response)
                 approval = _serialize_approval_request(agent.last_approval_request)
                 next_decision: dict[str, JSONValue] | None = None
+                next_payload: dict[str, JSONValue] | None = None
                 if approval is not None:
                     next_payload = dict(agent.last_approval_resume_payload or {})
+                    next_payload.pop("canonical_run_id", None)
                     next_payload["workspace_root_snapshot"] = str(session_root)
                     next_payload["user_message_id"] = parent
                     next_payload["selected_model_snapshot"] = selected
@@ -4460,6 +4562,7 @@ async def _handle_ui_approval_continue_impl(
                                 # The pause is created after this resume applied
                                 # its categories, including a session grant.
                                 approved_categories=set(categories),
+                                session_incarnation=expected_incarnation if mode == "ask" else None,
                                 security_fingerprint=fingerprint_json_payload(
                                     {
                                         "tools": resume_security[0],
@@ -4467,6 +4570,10 @@ async def _handle_ui_approval_continue_impl(
                                     }
                                 ),
                             )
+                            if mode == "ask" and next_payload is not None and expected_incarnation:
+                                _publish_ask_run_binding(
+                                    next_payload, agent, run_store, bind_run, expected_incarnation
+                                )
                         except ChatApprovalUnavailable as exc:
                             # The pause stays usable for this answer; a later
                             # approval of it will be refused, as before.
