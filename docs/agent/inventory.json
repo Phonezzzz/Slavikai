@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "inspected_main": "7c509d2f8bbb9562d67e65b8ffaa9cd0a2cc9a70",
-  "status": "reference_only_not_runtime_connected",
+  "status": "runtime_connected_selective",
   "denominator_definition": "Static explicit Agent plus request-scoped MemoryManagement registrations; explicit HTTP method/path pairs (implicit HEAD not counted), static mounts, Host Bridge/broker wire catalogs and active skill manifest. No assertion of live availability. Capability groups are human-selected task routes; not inferred permissions.",
   "source_snapshot": {
     "agent_tools": [
@@ -2795,11 +2795,11 @@
     "config/tts_config.py": "80655e6eddb5d3016eabf54bf613153363058200e0ea6950928fd105846ba52b",
     "config/web_search_config.py": "3d7850de80e96f8a9864c2975f010b08ef1ff20f2bf5032c3e6ec36a52eeb10a",
     "core/agent.py": "a15b68aab94e5502a5485371a48119f1f74c688516b770345a20b1795249914b",
-    "core/agent_memory.py": "4efdb8d10e5033e989651e8f0589cd5c8b58203efe3f0dac3d89930f65a4e792",
+    "core/agent_memory.py": "04987dd75919b0ad12a92d2ab127168754195c2d3e72a97767032c3111402797",
     "core/agent_routing.py": "4516ae884b862004b6b75d9020f7b2554ee5b13ba16d0081f132c8b9cbd21025",
     "core/agent_tools.py": "6905dce2d6d7f0603d672d137cbec713ed06511d2a1a6a96d9c9814cde2c3834",
     "core/approval_policy.py": "e3d1f14c7b5541dac2775da8c5ca7588e2fce63234f1ff30716e7a284d8d52ab",
-    "core/auto_preset.py": "4fced5264e34dd8d5885aa8ecbe96a5e0fa62f16c4ae62e4ba0f8ad9d663f6f8",
+    "core/auto_preset.py": "ba6a5e42c7a67d0f37505ffdd49ef45ba4f2e45ce56daa8e188240e44279d633",
     "core/bridge_effect_recorder.py": "04f2afba7478e847c6ed14533a4279e7e722ef1d6ce0c7d587f75787a273d4af",
     "core/bridge_effect_store.py": "d1fe56a5fd19be6c0b441af9249106ee3b16df444b28baed3b6a16bec856d1eb",
     "core/browser_effects.py": "feab9d35c9f25ec4d42723df19106844556840fafa1f138839b01fb85571d624",

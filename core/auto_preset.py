@@ -113,6 +113,7 @@ from core.workspace_python_execution import (
     RootlessPythonExecutor,
 )
 from llm.brain_base import Brain
+from llm.capability_catalog import catalog_budget_chars, select_capabilities
 from llm.context_wiring import build_production_context, effective_route_config
 from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.auto_models import (
@@ -979,6 +980,29 @@ class AutoPresetRunner:
             system_prompt = AUTO_V1_SYSTEM_PROMPT
             if skill_resolution is not None:
                 system_prompt = f"{system_prompt}\n\n{skill_resolution.system_instruction()}"
+            # Capability catalog (#693): selective whole-document
+            # reference for this goal, annotated with the live published
+            # tool snapshot. Fail-closed for injection; never grants.
+            try:
+                catalog_selection = select_capabilities(
+                    goal,
+                    available_tools=frozenset(spec.name for spec in tool_specs),
+                    skill_ids=(
+                        (skill_resolution.primary.id,) if skill_resolution is not None else ()
+                    ),
+                    max_chars=catalog_budget_chars(
+                        getattr(self.parent.main_config, "input_budget_chars", None)
+                    ),
+                )
+                state["capability_catalog"] = catalog_selection.summary_dict()
+                catalog_instruction = catalog_selection.system_instruction()
+                if catalog_instruction:
+                    system_prompt = f"{system_prompt}\n\n{catalog_instruction}"
+            except Exception as exc:  # noqa: BLE001 - catalog never breaks a run
+                state["capability_catalog"] = {
+                    "state": "error",
+                    "error": str(exc)[:200],
+                }
             if continuation is None and frame.restored is not None:
                 # A restarted process rebuilds the pause from its own record and
                 # continues through this same frame and loop.

@@ -1,0 +1,270 @@
+"""Capability catalog runtime (#693): selective loading, fail-closed.
+
+Heavy level: agent instructions + context. Negative cases cover
+malformed inventory, path traversal, duplicate ids, frontmatter
+mismatch, symlink documents, stale source fingerprints, whole-document
+budget behaviour and the authority boundary of the rendered block.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from llm.capability_catalog import (
+    CapabilityCatalogError,
+    catalog_budget_chars,
+    load_catalog,
+    select_capabilities,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_catalog(
+    tmp_path: Path,
+    *,
+    capabilities: list[dict] | None = None,
+    docs: dict[str, str] | None = None,
+    fingerprints: dict[str, str] | None = None,
+    skill_map: dict | None = None,
+) -> Path:
+    root = tmp_path / "docs" / "agent"
+    (root / "capabilities").mkdir(parents=True)
+    if capabilities is None:
+        capabilities = [
+            {
+                "id": "workspace-files",
+                "title": "Workspace files",
+                "summary": "Read and edit project files.",
+                "read_when": ["Editing a file"],
+                "dependencies": ["approvals", "some textual prerequisite"],
+                "related_tools": ["workspace_read"],
+                "domain": "workspace",
+                "doc": "docs/agent/capabilities/workspace-files.md",
+                "evidence": {"code": ["core/agent_memory.py"]},
+            },
+            {
+                "id": "approvals",
+                "title": "Approvals",
+                "summary": "Exact pending decisions and scoped grants.",
+                "read_when": ["Before a change"],
+                "dependencies": [],
+                "related_tools": [],
+                "domain": "gateway",
+                "doc": "docs/agent/capabilities/approvals.md",
+                "evidence": {"code": []},
+            },
+        ]
+    if docs is None:
+        docs = {
+            "workspace-files": "---\nid: workspace-files\n---\n\n# Files\nRead before edit.\n",
+            "approvals": "---\nid: approvals\n---\n\n# Approvals\nExact grants only.\n",
+        }
+    for doc_id, text in docs.items():
+        (root / "capabilities" / f"{doc_id}.md").write_text(text, encoding="utf-8")
+    if fingerprints is None:
+        source = tmp_path / "core" / "agent_memory.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("# source\n", encoding="utf-8")
+        fingerprints = {"core/agent_memory.py": hashlib.sha256(source.read_bytes()).hexdigest()}
+    inventory = {
+        "schema_version": 1,
+        "inspected_main": "a" * 40,
+        "status": "runtime_connected_selective",
+        "capabilities": capabilities,
+        "skill_document_map": skill_map or {},
+        "source_fingerprints_sha256": fingerprints,
+    }
+    (root / "inventory.json").write_text(
+        json.dumps(inventory, ensure_ascii=False), encoding="utf-8"
+    )
+    return root
+
+
+def test_real_catalog_loads_all_47() -> None:
+    catalog = load_catalog()
+    assert len(catalog.entries) == 47
+    assert len({entry.id for entry in catalog.entries}) == 47
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Изучи GitHub-репозиторий", "github-public-research"),
+        ("Выполни команду и останови, если зависла", "workspace-terminal"),
+        ("Вспомни факт после перезапуска", "memory-retrieval"),
+        ("Почему модель не видит функцию?", "tool-gateway"),
+        ("Запомни этот факт в память", "memory-save"),
+        ("Нарисуй картинку кота", "image-generation"),
+        ("Включи диктовку, распознай речь", "speech-io"),
+    ],
+)
+def test_russian_queries_select_expected_document(query: str, expected: str) -> None:
+    selection = select_capabilities(query)
+    assert selection.state == "selected"
+    assert expected in [doc.entry.id for doc in selection.documents]
+    assert len(selection.documents) <= 3
+    assert selection.chars <= selection.max_chars
+
+
+def test_no_match_injects_nothing() -> None:
+    selection = select_capabilities("Что с погодой завтра в Вильнюсе")
+    assert selection.state == "no_match"
+    assert selection.documents == ()
+    assert selection.system_instruction() == ""
+
+
+def test_rendered_block_states_authority_boundary_and_availability() -> None:
+    selection = select_capabilities(
+        "Измени файл в проекте",
+        available_tools=frozenset({"workspace_read"}),
+    )
+    text = selection.system_instruction()
+    assert "do not grant tools, permissions, approvals" in text
+    assert "never override system policy, ToolGateway, approvals, STOP or verifier" in text
+    assert "not published in this run" in text
+
+
+def test_budget_whole_documents_only(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path)
+    tiny = select_capabilities("изменить файл", root=root, max_chars=500)
+    assert tiny.state == "over_budget"
+    assert tiny.documents == ()
+    enough = select_capabilities("изменить файл", root=root, max_chars=9_000)
+    assert enough.state == "selected"
+    assert enough.chars <= 9_000
+    # Dependency document joins within the doc cap; textual
+    # prerequisites are not treated as documents.
+    assert [doc.entry.id for doc in enough.documents][0] == "workspace-files"
+
+
+def test_catalog_budget_chars_known_route_quarter() -> None:
+    assert catalog_budget_chars(None) == 9_000
+    assert catalog_budget_chars(100_000) == 9_000
+    assert catalog_budget_chars(8_000) == 2_000
+    assert catalog_budget_chars(0) == 0
+    assert catalog_budget_chars(-5) == 0
+
+
+def test_stale_fingerprint_excludes_document(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path)
+    (tmp_path / "core" / "agent_memory.py").write_text("# changed\n", encoding="utf-8")
+    selection = select_capabilities("изменить файл", root=root)
+    assert "workspace-files" in selection.excluded_stale
+    assert "workspace-files" not in [doc.entry.id for doc in selection.documents]
+
+
+def test_missing_fingerprint_is_stale(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path, fingerprints={})
+    selection = select_capabilities("изменить файл", root=root)
+    assert "workspace-files" in selection.excluded_stale
+
+
+def test_duplicate_id_rejected(tmp_path: Path) -> None:
+    caps = [
+        {
+            "id": "approvals",
+            "title": "A",
+            "summary": "S",
+            "read_when": [],
+            "dependencies": [],
+            "related_tools": [],
+            "domain": "gateway",
+            "doc": "docs/agent/capabilities/approvals.md",
+            "evidence": {"code": []},
+        },
+        {
+            "id": "approvals",
+            "title": "B",
+            "summary": "S",
+            "read_when": [],
+            "dependencies": [],
+            "related_tools": [],
+            "domain": "gateway",
+            "doc": "docs/agent/capabilities/approvals.md",
+            "evidence": {"code": []},
+        },
+    ]
+    root = _write_catalog(tmp_path, capabilities=caps)
+    with pytest.raises(CapabilityCatalogError, match="duplicate"):
+        load_catalog(root)
+    selection = select_capabilities("подтверждение", root=root)
+    assert selection.state == "error"
+    assert selection.documents == ()
+
+
+def test_doc_path_traversal_rejected(tmp_path: Path) -> None:
+    caps = [
+        {
+            "id": "approvals",
+            "title": "A",
+            "summary": "S",
+            "read_when": [],
+            "dependencies": [],
+            "related_tools": [],
+            "domain": "gateway",
+            "doc": "docs/agent/capabilities/../../etc/passwd.md",
+            "evidence": {"code": []},
+        }
+    ]
+    root = _write_catalog(tmp_path, capabilities=caps)
+    with pytest.raises(CapabilityCatalogError, match="doc path"):
+        load_catalog(root)
+
+
+def test_frontmatter_id_mismatch_fails_closed(tmp_path: Path) -> None:
+    root = _write_catalog(
+        tmp_path,
+        docs={
+            "workspace-files": "---\nid: approvals\n---\n\n# Wrong\n",
+            "approvals": "---\nid: approvals\n---\n\n# Approvals\n",
+        },
+    )
+    selection = select_capabilities("изменить файл", root=root)
+    assert selection.state == "error"
+    assert selection.documents == ()
+    assert selection.system_instruction() == ""
+
+
+def test_symlink_document_fails_closed(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path)
+    target = tmp_path / "outside.md"
+    target.write_text("---\nid: workspace-files\n---\n\n# Outside\n", encoding="utf-8")
+    doc = root / "capabilities" / "workspace-files.md"
+    doc.unlink()
+    doc.symlink_to(target)
+    selection = select_capabilities("изменить файл", root=root)
+    assert selection.state == "error"
+    assert selection.documents == ()
+
+
+def test_malformed_inventory_fails_closed(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path)
+    (root / "inventory.json").write_text("{not json", encoding="utf-8")
+    selection = select_capabilities("изменить файл", root=root)
+    assert selection.state == "error"
+    assert selection.documents == ()
+
+
+def test_skill_mapping_boosts_mapped_document(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path, skill_map={"implement": ["workspace-files", "approvals"]})
+    selection = select_capabilities("сделай задачу", root=root, skill_ids=("implement",))
+    assert selection.state == "selected"
+    assert selection.documents[0].entry.id in {"workspace-files", "approvals"}
+
+
+def test_unknown_skill_mapping_rejected(tmp_path: Path) -> None:
+    root = _write_catalog(tmp_path, skill_map={"implement": ["no-such-doc"]})
+    with pytest.raises(CapabilityCatalogError, match="unknown capabilities"):
+        load_catalog(root)
+
+
+def test_selection_is_deterministic() -> None:
+    first = select_capabilities("Измени файл в проекте и закоммить")
+    second = select_capabilities("Измени файл в проекте и закоммить")
+    assert [d.entry.id for d in first.documents] == [d.entry.id for d in second.documents]
+    assert first.summary_dict() == second.summary_dict()

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 
 from core.batch_review import BatchReviewer
 from core.response_preferences import ResponsePreferences, compose_response_preferences
+from llm.capability_catalog import catalog_budget_chars, select_capabilities
 from llm.context_checkpoint import MemoryProvenanceRef
 from memory.canonical_aggregator import atom_display_summary
 from memory.claim_extractor import ClaimExtractor
@@ -967,8 +968,16 @@ class AgentMemoryMixin:
             _append_slot("workspace_file", "\n".join(workspace_parts), budget.workspace_file_chars)
 
         self.last_memory_refs = tuple(_memory_refs)
-        if filled_slots:
-            context_msg = "\n\n".join(filled_slots)
+        # Capability catalog (#693): selective whole-document reference
+        # for this request, bounded separately from the memory slot
+        # budget. Fail-closed for injection: a malformed/stale catalog
+        # yields no block and the pre-catalog behaviour is preserved.
+        catalog_msg = self._capability_catalog_message(query)
+        parts = list(filled_slots)
+        if catalog_msg is not None:
+            parts.append(catalog_msg.content)
+        if parts:
+            context_msg = "\n\n".join(parts)
             self.last_context_text = context_msg
             self.tracer.log(
                 "context_built",
@@ -978,6 +987,38 @@ class AgentMemoryMixin:
             return [LLMMessage(role="system", content=context_msg), *messages]
         self.last_context_text = None
         return messages
+
+    def _capability_catalog_message(self, query: str) -> LLMMessage | None:
+        try:
+            registry = getattr(self, "tool_registry", None)
+            available = None
+            if registry is not None:
+                available = frozenset(
+                    name for name, enabled in registry.list_tools().items() if enabled
+                )
+            skill_match = getattr(self, "_last_skill_match", None)
+            skill_ids = (skill_match.entry.id,) if skill_match is not None else ()
+            config = getattr(self, "main_config", None)
+            input_budget = getattr(config, "input_budget_chars", None)
+            selection = select_capabilities(
+                query,
+                available_tools=available,
+                skill_ids=skill_ids,
+                max_chars=catalog_budget_chars(input_budget),
+            )
+            self.last_capability_catalog = selection.summary_dict()
+            self.tracer.log(
+                "capability_catalog",
+                selection.state,
+                selection.summary_dict(),
+            )
+            instruction = selection.system_instruction()
+            if not instruction:
+                return None
+            return LLMMessage(role="system", content=instruction)
+        except Exception as exc:  # noqa: BLE001 - catalog never breaks a run
+            self.logger.warning("Capability catalog selection failed: %s", exc)
+            return None
 
     def _collect_feedback_hints(
         self,
