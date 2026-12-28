@@ -1,11 +1,13 @@
 # Roadmap двигателей
 
 Финиш — 8 сценариев [`../USABLE.md`](../USABLE.md). Здесь только
-остаток до них, одна страница на двигатель:
+остаток до них, одна страница на компонент. Это снимки на указанных базах.
+Перед оценкой сверяйте фактическое состояние с main. Список не назначает
+исполнителей и не является очередью задач:
 
-- [interaction.md](interaction.md) — Interaction (Muse 1).
-- [execution.md](execution.md) — Execution (Buffy).
-- [intelligence.md](intelligence.md) — Intelligence (Muse 2).
+- [interaction.md](interaction.md) — Interaction.
+- [execution.md](execution.md) — Execution.
+- [intelligence.md](intelligence.md) — Intelligence.
 - [ROADMAP-template.md](ROADMAP-template.md) — шаблон страницы.
 
 Не попало на страницу — backlog по факту проблем при использовании.

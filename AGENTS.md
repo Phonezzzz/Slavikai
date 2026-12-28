@@ -1,12 +1,12 @@
 # AGENTS — точка входа
 
 Процесс разработки — `docs/WORKFLOW.md`. Финиш — 8 сценариев
-`docs/USABLE.md`. Остаток по двигателям — страницы в `docs/roadmaps/`
-(`interaction.md`, `execution.md`, `intelligence.md`, шаблон
-`ROADMAP-template.md`). Распоряжения Owner — `docs/team/orders.md` и
+`docs/USABLE.md`. Работаем по конкретному заданию Owner. Нет задания — не начинай
+новую работу. Страницы в `docs/roadmaps/` помогают проверить пробелы,
+но не назначают задачи. Распоряжения Owner — `docs/team/orders.md` и
 `docs/team/orders.jsonl`, проверить при старте и смене базы (`make
-orders`). Назначения двигателей — `docs/team/TRANSITION.md` §1,
-владение путями и контракты K-1…K-13 — `docs/team/ENGINES.md`.
+orders`). Состав команды и роли — `docs/team/TRANSITION.md` §1,
+карта компонентов и контракты K-1…K-13 — `docs/team/ENGINES.md`.
 
 Перед работой: установи SHA актуального `origin/main`, читай документы
 из одного проверенного Git-объекта (`git show <sha>:<path>`), если
@@ -20,7 +20,7 @@ read-only; работай в своём именованном worktree, чуж�
 Действующие правила и инварианты:
 
 - `docs/WORKFLOW.md` — процесс, гейты по риску, батчи, merge.
-- `docs/USABLE.md` — сценарии финиша и их владельцы.
+- `docs/USABLE.md` — сценарии финиша и затронутые компоненты.
 - `docs/SOURCE_OF_TRUTH.md` — иерархия источников и binding runtime
   decisions.
 - `docs/architecture/ARCH_CANON.md` — обязательные runtime-инварианты.
@@ -28,8 +28,8 @@ read-only; работай в своём именованном worktree, чуж�
 - `docs/agent/COMMAND_LANE_POLICY.md` — границы командного режима.
 - `docs/agent/ROUTING_POLICY.md` — действующая маршрутизация запросов.
 - `docs/agent/STOP_RESPONSES.md` — единый формат остановки.
-- `docs/team/ENGINES.md` — двигатели, владение путями, K-1…K-13.
-- `docs/team/TRANSITION.md` — модель и назначения.
+- `docs/team/ENGINES.md` — двигатели, границы компонентов, K-1…K-13.
+- `docs/team/TRANSITION.md` — роли и область полномочий.
 
 Архив, не действует (пути сохранены для ссылок и валидатора; правила
 оттуда не применять): `docs/workflow/dev_workflow.md`,
