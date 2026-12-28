@@ -307,7 +307,11 @@ def test_every_catalog_document_fits_default_budget() -> None:
         selection = select_capabilities(entry.id.replace("-", " "), catalog=catalog)
         assert selection.state == "selected", entry.id
         assert selection.chars <= selection.max_chars
-    for doc_id, query in (("android-client", "android client"), ("run-stop-recovery", "run stop recovery"), ("client-surfaces", "интерфейс поверхности")):
+    for doc_id, query in (
+        ("android-client", "android client"),
+        ("run-stop-recovery", "run stop recovery"),
+        ("client-surfaces", "интерфейс поверхности"),
+    ):
         selection = select_capabilities(query, catalog=catalog)
         assert doc_id in [doc.entry.id for doc in selection.documents]
 

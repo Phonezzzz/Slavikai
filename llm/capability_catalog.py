@@ -724,13 +724,7 @@ def select_capabilities(
         )
         used_chars += cost
 
-    state = (
-        "selected"
-        if documents
-        else "stale_only"
-        if excluded_stale
-        else "over_budget"
-    )
+    state = "selected" if documents else "stale_only" if excluded_stale else "over_budget"
     return CapabilitySelection(
         documents=tuple(documents),
         excluded_stale=tuple(excluded_stale),
