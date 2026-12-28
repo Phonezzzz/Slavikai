@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "inspected_main": "7c509d2f8bbb9562d67e65b8ffaa9cd0a2cc9a70",
+  "inspected_main": "0cdd2553f6dbb8126fa8c12b57a0be0b643b8fad",
   "status": "runtime_connected_selective",
   "denominator_definition": "Static explicit Agent plus request-scoped MemoryManagement registrations; explicit HTTP method/path pairs (implicit HEAD not counted), static mounts, Host Bridge/broker wire catalogs and active skill manifest. No assertion of live availability. Capability groups are human-selected task routes; not inferred permissions.",
   "source_snapshot": {
@@ -2784,7 +2784,7 @@
     }
   ],
   "source_fingerprints_sha256": {
-    "AGENTS.md": "06a51029135cecb571eb941c7f308c23f0ec36c3fb0cbcce14d1d97a87bc6eb2",
+    "AGENTS.md": "7b1eb23d18d78a61165fda47319a971c0cbaa082a99f8e81c69b065e867d7e62",
     "Makefile": "f492f361c26af0265a3487cce2611e695d432708ababf97971b8c30cc1d6a17f",
     "config/http_server_config.py": "e49c90e76be02e26bb06844060c237540ddcd271cfa6d6f8f407f76bb617267c",
     "config/model_store.py": "0c13bd382e1d01bb742ac85abf9712efaa6f20385612accabe60ca8370649a21",
@@ -2835,8 +2835,8 @@
     "deploy/slavikai-host-bridge.service.example": "f7d2d2774d262c38e1a4f77cabba1a2c1fc8208bbbae2bbedd96aa3ef2b5534c",
     "deploy/slavikai.service.example": "7c2e174d6369005a11596dc3fb54ae713aec0de46f0cb3ac18bde9dc2b71c2f3",
     "docs/SOURCE_OF_TRUTH.md": "13cf29234fc5bef55877e373c5bf73ef2bd6c5d11ff956bcdfa5b146ec00a45d",
-    "docs/USABLE.md": "668d802a632f6fae63364cdf6ac871dd76a0e2ad8d84598a09d43694d0df210f",
-    "docs/WORKFLOW.md": "fea6fd60beae162403475b8987b648353ba359e903ef484f2b7954fc9d848429",
+    "docs/USABLE.md": "af6b68b8db74f2b96ed57011e266eab52f7936485a4e00b9fd65d7cc5f015dd9",
+    "docs/WORKFLOW.md": "b6edf6165629c737611e49f6d3344a412a28cd5abd9a94c8a43feb9046992657",
     "docs/architecture/ATOMIC_CHAT_REGENERATION.md": "090ab352153140e76d8a59464598dadd876e2d2b07b02d541271eca539f9f1cf",
     "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md": "da46eced813465b8fa390b80e7885cfea678f8e227f620a23b22acfba12febdd",
     "docs/architecture/decisions/ADR-0013-owner-host-bridge-trust-model.md": "dbf273a48e4e29527fd67232df1c9aac9a6684973471e30ac1591d89b0b22afe",
