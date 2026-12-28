@@ -47,7 +47,7 @@ MAX_INVENTORY_BYTES = 1_048_576
 MAX_DOC_BYTES = 65_536
 MAX_CAPABILITIES = 256
 DEFAULT_MAX_DOCS = 3
-DEFAULT_MAX_CHARS = 7_000
+DEFAULT_MAX_CHARS = 8_000
 #: A known route char budget caps the catalog at a quarter of the input
 #: budget so reference context cannot make the preserved set infeasible.
 KNOWN_BUDGET_FRACTION_DIVISOR = 4
@@ -709,18 +709,10 @@ def select_capabilities(
                 excluded_stale=tuple(excluded_stale),
             )
         cost = len(text) + 80
-        if documents and used_chars + cost + header_allowance > max_chars:
+        if used_chars + cost + header_allowance > max_chars:
+            # Skip a document that cannot fit whole; a smaller later
+            # candidate may still fit. Never truncate an instruction.
             continue
-        if not documents and cost + header_allowance > max_chars:
-            # Even the best document does not fit whole: inject nothing
-            # rather than a truncated instruction.
-            return CapabilitySelection(
-                inspected_main=loaded.inspected_main,
-                max_chars=max_chars,
-                state="over_budget",
-                excluded_stale=tuple(excluded_stale),
-                _available_tools=available_tools,
-            )
         documents.append(
             SelectedDocument(
                 entry=entry,
@@ -732,7 +724,13 @@ def select_capabilities(
         )
         used_chars += cost
 
-    state = "selected" if documents else "stale_only" if excluded_stale else "no_match"
+    state = (
+        "selected"
+        if documents
+        else "stale_only"
+        if excluded_stale
+        else "over_budget"
+    )
     return CapabilitySelection(
         documents=tuple(documents),
         excluded_stale=tuple(excluded_stale),

@@ -143,8 +143,8 @@ def test_budget_whole_documents_only(tmp_path: Path) -> None:
 
 
 def test_catalog_budget_chars_known_route_quarter() -> None:
-    assert catalog_budget_chars(None) == 7_000
-    assert catalog_budget_chars(100_000) == 7_000
+    assert catalog_budget_chars(None) == 8_000
+    assert catalog_budget_chars(100_000) == 8_000
     assert catalog_budget_chars(8_000) == 2_000
     assert catalog_budget_chars(0) == 0
     assert catalog_budget_chars(-5) == 0
@@ -298,3 +298,50 @@ def test_available_tools_boost_alone_never_selects() -> None:
     )
     assert selection.state == "no_match"
     assert selection.documents == ()
+
+
+def test_every_catalog_document_fits_default_budget() -> None:
+    catalog = load_catalog()
+    assert len(catalog.entries) == 47
+    for entry in catalog.entries:
+        selection = select_capabilities(entry.id.replace("-", " "), catalog=catalog)
+        assert selection.state == "selected", entry.id
+        assert selection.chars <= selection.max_chars
+    for doc_id, query in (("android-client", "android client"), ("run-stop-recovery", "run stop recovery"), ("client-surfaces", "интерфейс поверхности")):
+        selection = select_capabilities(query, catalog=catalog)
+        assert doc_id in [doc.entry.id for doc in selection.documents]
+
+
+def test_over_budget_candidate_does_not_block_smaller_document(tmp_path: Path) -> None:
+    caps = [
+        {
+            "id": "workspace-files",
+            "title": "Workspace files",
+            "summary": "Read and edit project files.",
+            "read_when": ["Editing a file"],
+            "dependencies": [],
+            "related_tools": [],
+            "domain": "workspace",
+            "doc": "docs/agent/capabilities/workspace-files.md",
+            "evidence": {"code": []},
+        },
+        {
+            "id": "approvals",
+            "title": "Approvals workspace",
+            "summary": "Exact pending decisions and scoped grants.",
+            "read_when": ["Before a change"],
+            "dependencies": [],
+            "related_tools": [],
+            "domain": "gateway",
+            "doc": "docs/agent/capabilities/approvals.md",
+            "evidence": {"code": []},
+        },
+    ]
+    docs = {
+        "workspace-files": "---\nid: workspace-files\n---\n\n# Files\n" + "x" * 8000,
+        "approvals": "---\nid: approvals\n---\n\n# Approvals\nExact grants only.\n",
+    }
+    root = _write_catalog(tmp_path, capabilities=caps, docs=docs)
+    selection = select_capabilities("workspace files approvals", root=root, max_chars=2_000)
+    assert selection.state == "selected"
+    assert [doc.entry.id for doc in selection.documents] == ["approvals"]
