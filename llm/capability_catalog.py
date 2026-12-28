@@ -47,7 +47,7 @@ MAX_INVENTORY_BYTES = 1_048_576
 MAX_DOC_BYTES = 65_536
 MAX_CAPABILITIES = 256
 DEFAULT_MAX_DOCS = 3
-DEFAULT_MAX_CHARS = 9_000
+DEFAULT_MAX_CHARS = 7_000
 #: A known route char budget caps the catalog at a quarter of the input
 #: budget so reference context cannot make the preserved set infeasible.
 KNOWN_BUDGET_FRACTION_DIVISOR = 4
@@ -589,10 +589,21 @@ def score_entry(
     score += _field_score(query_tokens, " ".join(entry.read_when), 4)
     score += _field_score(query_tokens, entry.summary, 3)
     score += _field_score(query_tokens, entry.domain.replace("_", " "), 2)
+    lowered_query = query.lower()
     for alias in _KEYWORD_ALIASES.get(entry.id, ()):
-        if alias.lower() in query.lower():
-            # Exact intent phrase outweighs a single generic word alias.
-            score += 10 + 4 * (len(alias.split()) - 1)
+        alias_lower = alias.lower()
+        if alias_lower in lowered_query:
+            # Negative trigger: "не/без/no <alias>" is evidence against
+            # this document, not for it.
+            negated = any(
+                f"{negation} {alias_lower}" in lowered_query
+                for negation in ("не", "без", "no", "not", "without")
+            )
+            if negated:
+                score -= 20
+            else:
+                # Exact intent phrase outweighs a single generic word.
+                score += 10 + 4 * (len(alias.split()) - 1)
         else:
             score += _field_score(query_tokens, alias, 6)
     lowered = query.lower()
@@ -676,7 +687,7 @@ def select_capabilities(
     excluded_stale: list[str] = []
     used_chars = 0
     # Header allowance so the rendered block stays within max_chars.
-    header_allowance = 900
+    header_allowance = 700
     for score, entry, via in candidates:
         if len(documents) >= max_docs:
             break
@@ -693,7 +704,7 @@ def select_capabilities(
                 error=str(exc),
                 excluded_stale=tuple(excluded_stale),
             )
-        cost = len(text) + 160
+        cost = len(text) + 80
         if documents and used_chars + cost + header_allowance > max_chars:
             continue
         if not documents and cost + header_allowance > max_chars:

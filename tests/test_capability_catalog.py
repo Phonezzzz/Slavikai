@@ -134,17 +134,17 @@ def test_budget_whole_documents_only(tmp_path: Path) -> None:
     tiny = select_capabilities("изменить файл", root=root, max_chars=500)
     assert tiny.state == "over_budget"
     assert tiny.documents == ()
-    enough = select_capabilities("изменить файл", root=root, max_chars=9_000)
+    enough = select_capabilities("изменить файл", root=root, max_chars=7_000)
     assert enough.state == "selected"
-    assert enough.chars <= 9_000
+    assert enough.chars <= 7_000
     # Dependency document joins within the doc cap; textual
     # prerequisites are not treated as documents.
     assert [doc.entry.id for doc in enough.documents][0] == "workspace-files"
 
 
 def test_catalog_budget_chars_known_route_quarter() -> None:
-    assert catalog_budget_chars(None) == 9_000
-    assert catalog_budget_chars(100_000) == 9_000
+    assert catalog_budget_chars(None) == 7_000
+    assert catalog_budget_chars(100_000) == 7_000
     assert catalog_budget_chars(8_000) == 2_000
     assert catalog_budget_chars(0) == 0
     assert catalog_budget_chars(-5) == 0
@@ -268,3 +268,24 @@ def test_selection_is_deterministic() -> None:
     second = select_capabilities("Измени файл в проекте и закоммить")
     assert [d.entry.id for d in first.documents] == [d.entry.id for d in second.documents]
     assert first.summary_dict() == second.summary_dict()
+
+
+def test_negative_trigger_suppresses_document() -> None:
+    selection = select_capabilities("Найди в интернете без браузера")
+    assert "desktop-browser" not in [doc.entry.id for doc in selection.documents]
+
+
+def test_offline_verifier_passes_on_current_tree() -> None:
+    """Drift check runs inside the test suite, hence inside CI make check."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "docs/agent-audit/verify_inventory.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

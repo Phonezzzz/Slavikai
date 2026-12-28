@@ -993,9 +993,27 @@ class AgentMemoryMixin:
             registry = getattr(self, "tool_registry", None)
             available = None
             if registry is not None:
-                available = frozenset(
-                    name for name, enabled in registry.list_tools().items() if enabled
-                )
+                # Annotate against what this mode actually publishes to
+                # the model, not mere registration: Ask publishes only
+                # enabled chat-exposed read tools (same filter as
+                # _chat_read_tool_specs); other chat modes use the
+                # enabled model-exposed set. Auto passes its live
+                # policy snapshot separately.
+                mode = getattr(self, "runtime_mode", "ask")
+                names = []
+                for name, enabled in registry.list_tools().items():
+                    if not enabled:
+                        continue
+                    descriptor = registry.get_descriptor(name)
+                    if descriptor is None:
+                        continue
+                    if mode == "ask":
+                        if descriptor.capability != "read" or not descriptor.chat_exposed:
+                            continue
+                    elif not descriptor.model_exposed:
+                        continue
+                    names.append(name)
+                available = frozenset(names)
             skill_match = getattr(self, "_last_skill_match", None)
             skill_ids = (skill_match.entry.id,) if skill_match is not None else ()
             config = getattr(self, "main_config", None)
