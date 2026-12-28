@@ -1987,6 +1987,130 @@ class TaskRunStore:
             )
             return cursor.rowcount == 1
 
+    def settle_rejected_auto_pause(self, scope: RunScope, task_run_id: str) -> TaskRun:
+        """Close only a fenced, rejected Auto pause; never accept its effects.
+
+        The HTTP decision CAS and existing revoke-first rejection writer are
+        already complete. Recheck their durable evidence and close the Run
+        with the cancellation outcome in one transaction. A claimed pause,
+        unresolved STOP, or another lifecycle owner must not be overwritten.
+        A repeated settlement is read-only.
+        """
+        from core.run_outcome import run_outcome_from_state
+
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            mode = conn.execute(
+                "SELECT mode FROM task_revisions WHERE task_id=? AND revision=?",
+                (run.task_id, run.task_revision),
+            ).fetchone()[0]
+            state = self._operating_state(self._latest_records(conn, task_run_id))
+            pause = state.continuation
+            if (
+                mode != "auto"
+                or pause is None
+                or pause.history_only
+                or pause.claimed
+                or pause.pending_subject is None
+                or pause.pending_subject.kind != "approval"
+                or not state.approvals
+                or state.approvals[-1].subject != pause.pending_subject
+                or state.approvals[-1].decision != "rejected"
+            ):
+                raise RunConflictError("Exact rejected Auto pause required")
+            rows = conn.execute(
+                "SELECT * FROM run_approval_grants WHERE principal_id=? AND session_id=? "
+                "AND task_run_id=?",
+                (scope.principal_id, scope.session_id, task_run_id),
+            ).fetchall()
+            for row in rows:
+                grant = _approval_grant_from_row(row)
+                if (
+                    grant.attempt_id != run.attempt_id
+                    or (grant.revoked_at is None and grant.consumed_at is None)
+                    or (
+                        grant.continuation_version == state.continuation_version
+                        and (
+                            grant.consumed_at is not None
+                            or grant.subject_digest != pause.pending_subject.digest
+                            or grant.tool != pause.pending_subject.subject_id
+                        )
+                    )
+                ):
+                    raise RunConflictError("Auto pause is not fenced")
+            if run.state == RunState.ABORTED:
+                return run  # Preserve an existing STOP/rejection settlement.
+            if run.state not in {RunState.RUNNING, RunState.RECOVERY_REQUIRED}:
+                raise RunConflictError("Auto pause lifecycle is not rejectable")
+            # Rejection is not STOP. Do not claim settled processes on the basis
+            # of a revoked approval, or race a durably requested STOP.
+            if conn.execute(
+                "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                (scope.principal_id, task_run_id),
+            ).fetchone() is not None or not self._run_targets_reconciled(conn, scope, task_run_id):
+                raise RunConflictError("Run requires separate STOP/target reconciliation")
+            # A restored target is fit to resume, not proof it stopped. A
+            # paused approval may coexist with a previously launched process.
+            for ref in state.processes:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM run_target_settlements WHERE handle_id=? AND generation=? "
+                        "AND principal_id=? AND session_id=? AND task_run_id=? AND process_id=? "
+                        "AND action='terminate' AND resolution='terminated_confirmed'",
+                        (
+                            ref.handle_id,
+                            ref.generation,
+                            scope.principal_id,
+                            scope.session_id,
+                            task_run_id,
+                            ref.process_id,
+                        ),
+                    ).fetchone()
+                    is None
+                ):
+                    raise RunConflictError("Run process termination is not confirmed")
+            if state.outcome is not None and state.outcome.phase == "terminal":
+                if state.outcome.terminal_reason != "cancelled":
+                    raise RunConflictError("Another terminal outcome owns this Run")
+            else:
+                # Restart or interruption may leave no Agent-local cancellation
+                # outcome. Prior calls and incomplete effect evidence are kept
+                # conservative; rejection is never successful verification.
+                outcome = RunOutcomeState(
+                    phase="terminal",
+                    terminal_reason="cancelled",
+                    disposition="none",
+                    verification_outcome="unknown",
+                    verification_source="auto_approval_rejected",
+                    state_changing=bool(
+                        pause.prior_effects
+                        or pause.prior_state_changing
+                        or pause.tool_calls_used
+                        or pause.operation_ids
+                        or pause.observation_ids
+                        or state.processes
+                        or not pause.file_effects_complete
+                        or (state.outcome is not None and state.outcome.state_changing)
+                    ),
+                    accepted_by=None,
+                )
+                run_outcome_from_state(outcome)
+                self._append_run_state_in_transaction(
+                    conn, task_run_id, "outcome", outcome.to_payload(), now=now
+                )
+            return self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=run.version,
+                state=RunState.ABORTED,
+                authority=TransitionAuthority.USER,
+                reason_code="auto_approval_rejected",
+                now=now,
+            )
+
     def _consume_approval_grant(
         self,
         conn: sqlite3.Connection,
@@ -2523,32 +2647,37 @@ class TaskRunStore:
         kind: str,
         payload: dict[str, object],
     ) -> int:
-        text = canonical_json(payload)
-        if len(text.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
-            raise RunStateCorruptError(f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт")
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             self._owned_row(conn, scope, task_run_id)
-            version = conn.execute(
-                "SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records "
-                "WHERE task_run_id = ? AND kind = ?",
-                (task_run_id, kind),
-            ).fetchone()[0]
-            conn.execute(
-                "INSERT INTO run_state_records "
-                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    task_run_id,
-                    kind,
-                    version,
-                    RUN_STATE_SCHEMA_VERSION,
-                    text,
-                    sha256_hex(text),
-                    datetime.now(UTC).isoformat(),
-                ),
+            return self._append_run_state_in_transaction(
+                conn, task_run_id, kind, payload, now=datetime.now(UTC).isoformat()
             )
-            return int(version)
+
+    @staticmethod
+    def _append_run_state_in_transaction(
+        conn: sqlite3.Connection,
+        task_run_id: str,
+        kind: str,
+        payload: dict[str, object],
+        *,
+        now: str,
+    ) -> int:
+        text = canonical_json(payload)
+        if len(text.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
+            raise RunStateCorruptError(f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт")
+        version = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records "
+            "WHERE task_run_id = ? AND kind = ?",
+            (task_run_id, kind),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO run_state_records "
+            "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task_run_id, kind, version, RUN_STATE_SCHEMA_VERSION, text, sha256_hex(text), now),
+        )
+        return int(version)
 
     @staticmethod
     def _bounded_list(items: list[dict[str, object]], where: str) -> list[dict[str, object]]:

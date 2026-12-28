@@ -564,12 +564,16 @@ async def _complete_ui_decision(
                     retry_scope = _agent_scope(request, session_id)
                     await _recheck()
                     try:
-                        retry_result = await asyncio.to_thread(
-                            reject_stored_pause,
-                            retry_store,
-                            RunScope(retry_scope.principal_id, session_id),
-                            retry_run_id,
-                        )
+                        async with agent_lock:
+                            await _recheck()
+                            retry_result = await asyncio.to_thread(
+                                reject_stored_pause,
+                                retry_store,
+                                RunScope(retry_scope.principal_id, session_id),
+                                retry_run_id,
+                            )
+                    except _IncarnationRefusal:
+                        raise
                     except Exception:  # noqa: BLE001 - no success with an active grant
                         log_event(
                             _log,
@@ -590,6 +594,43 @@ async def _complete_ui_decision(
                         )
                     if retry_result == "claimed":
                         return _claimed_approval_rejection_response(retry_run_id)
+                    if (
+                        retry_source == "chat.tool_continue"
+                        and retry_payload.get("execution_mode") == "auto"
+                        and _decision_type_value(current_decision) == "tool_approval"
+                    ):
+                        # A prior request may have stopped after the durable
+                        # revoke but before its lifecycle settlement. Reconcile
+                        # exactly that pause, not a new decision or Run.
+                        async with agent_lock:
+                            await _recheck()
+                            provider = cast(
+                                ScopedAgentProvider[AgentProtocol], request.app["agent_provider"]
+                            )
+                            agent = await provider.get_existing_for_current_task(retry_scope)
+                            identity = retry_payload.get("continuation_id")
+                            if agent is not None and isinstance(identity, str):
+                                cancelled = await asyncio.to_thread(
+                                    agent.cancel_chat_approval, identity
+                                )
+                                if isinstance(cancelled, dict) and (
+                                    cancelled.get("status") == "already_claimed"
+                                    or cancelled.get("error_code") == "resume_already_claimed"
+                                ):
+                                    return _claimed_approval_rejection_response(retry_run_id)
+                            try:
+                                await asyncio.to_thread(
+                                    retry_store.settle_rejected_auto_pause,
+                                    RunScope(retry_scope.principal_id, session_id),
+                                    retry_run_id,
+                                )
+                            except Exception:  # noqa: BLE001 - no false terminal lifecycle
+                                return error_response(
+                                    status=409,
+                                    message="Не удалось подтвердить остановку запуска.",
+                                    error_type="server_error",
+                                    code="approval_rejection_failed",
+                                )
                     normalized_retry = _normalize_ui_decision(
                         current_decision, session_id=session_id
                     )
@@ -2386,12 +2427,16 @@ async def _complete_ui_decision(
             rejection_scope = _agent_scope(request, session_id)
             await _recheck()
             try:
-                rejection_result = await asyncio.to_thread(
-                    reject_stored_pause,
-                    run_store,
-                    RunScope(rejection_scope.principal_id, session_id),
-                    durable_run_id,
-                )
+                async with agent_lock:
+                    await _recheck()
+                    rejection_result = await asyncio.to_thread(
+                        reject_stored_pause,
+                        run_store,
+                        RunScope(rejection_scope.principal_id, session_id),
+                        durable_run_id,
+                    )
+            except _IncarnationRefusal:
+                raise
             except Exception:  # noqa: BLE001 - no success with an active grant
                 log_event(
                     _log,
@@ -2454,6 +2499,31 @@ async def _complete_ui_decision(
                                 principal_id=principal_id,
                                 expected_incarnation=incarnation,
                             )
+        if (
+            durable_run_id
+            and source_endpoint == "chat.tool_continue"
+            and resume_payload.get("execution_mode") == "auto"
+            and decision_type == "tool_approval"
+        ):
+            # The exact UI rejection and grant revocation have won. A
+            # cancellation outcome alone is not the durable Run lifecycle.
+            # Settle the same pause with a user-authorized ABORTED transition;
+            # no provider result acceptance or effect verification is implied.
+            run_store = request.app["task_run_store"]
+            await _recheck()
+            try:
+                await asyncio.to_thread(
+                    run_store.settle_rejected_auto_pause,
+                    RunScope(principal_id, session_id),
+                    durable_run_id,
+                )
+            except Exception:  # noqa: BLE001 - no false terminal lifecycle
+                return error_response(
+                    status=409,
+                    message="Не удалось подтвердить остановку запуска.",
+                    error_type="server_error",
+                    code="approval_rejection_failed",
+                )
         normalized = (
             normalized_latest
             if normalized_latest is not None

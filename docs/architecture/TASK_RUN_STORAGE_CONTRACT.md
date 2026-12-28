@@ -182,6 +182,17 @@ grant атомарно погашен, поэтому `cancel` не бросае
 `revoke_grant=False`: закрытие не является отказом и не пишет durable outcome,
 pending approval и активный grant сохраняются для restart-resume (и погашаются один
 раз при восстановлении), а явный cancel/reject их отзывает.
+Для browser Auto `chat.tool_continue` явный Reject актуального `tool_approval`
+после revoke-first дополнительно фиксирует lifecycle `ABORTED` (authority `USER`,
+reason `auto_approval_rejected`). В одной транзакции storage проверяет scope и Auto,
+текущую unclaimed continuation, rejected approval того же subject, отсутствие
+активного/погашенного grant для этой паузы и отдельного незавершённого STOP/неподтверждённых
+process targets. При наличии подтверждённого `TERMINAL/CANCELLED` outcome он сохраняется;
+при restart/interruption без Agent cancellation outcome записывается вместе с lifecycle,
+verification `unknown`, disposition `none`, предшествующие/неполные effects консервативны.
+Никакого `COMPLETED`, принятия результата или повторного действия. Повтор того же
+уже отвергнутого decision сверяет и дописывает только недостающую settlement;
+claimed pause, ошибка storage или незавершённый STOP не превращаются в успешный Reject.
 `revoke_pause_grant_if_pending` использует тот же строгий путь. Проверка:
 `tests/test_approval_grants.py` (cancel без факта, cancel при claimed, гонка
 claim/cancel без terminal outcome, отказы revoke и record_approvals, прямой reject,
