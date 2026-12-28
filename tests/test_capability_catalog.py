@@ -289,3 +289,12 @@ def test_offline_verifier_passes_on_current_tree() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_available_tools_boost_alone_never_selects() -> None:
+    selection = select_capabilities(
+        "привет",
+        available_tools=frozenset({"web", "desktop_browser", "workspace_list", "workspace_read"}),
+    )
+    assert selection.state == "no_match"
+    assert selection.documents == ()

@@ -642,23 +642,27 @@ def select_capabilities(
     except CapabilityCatalogError as exc:
         return CapabilitySelection(max_chars=max_chars, state="error", error=str(exc))
 
-    scored = [
-        (
-            score_entry(
-                entry,
-                query,
-                available_tools=available_tools,
-                skill_ids=skill_ids,
-                catalog=loaded,
-            ),
+    scored = []
+    for entry in loaded.entries:
+        lexical = score_entry(
             entry,
+            query,
+            available_tools=None,
+            skill_ids=skill_ids,
+            catalog=loaded,
         )
-        for entry in loaded.entries
-    ]
+        total = score_entry(
+            entry,
+            query,
+            available_tools=available_tools,
+            skill_ids=skill_ids,
+            catalog=loaded,
+        )
+        scored.append((total, lexical, entry))
     # Deterministic: score desc, id asc. A document needs real lexical
-    # evidence; the available-tools boost alone never selects.
+    # evidence; the available-tools boost only ranks, never selects.
     ranked = sorted(
-        ((score, entry) for score, entry in scored if score >= 6),
+        ((total, entry) for total, lexical, entry in scored if lexical >= 6),
         key=lambda item: (-item[0], item[1].id),
     )
     if not ranked:
