@@ -15,6 +15,7 @@ from aiohttp import web
 from core.agent_response import AgentResponse, ResponseFailure, ResponseProduced
 from core.agent_tools import ChatApprovalUnavailable
 from core.approval_policy import ApprovalCategory
+from core.auto_preset import reject_stored_pause
 from core.desktop_policy import (
     DesktopApprovalCapacityError,
     DesktopApprovalRule,
@@ -34,6 +35,10 @@ from server.http.common.auth import (
     _extract_ui_session_id,
     _key_access_for_request,
     _request_principal_id,
+)
+from server.http.common.auto_rejection_settlement import (
+    claimed_approval_rejection_response,
+    finish_auto_rejection,
 )
 from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
@@ -3417,6 +3422,25 @@ def _tool_continue_decision(
     return None
 
 
+def _durable_auto_payload(
+    decision: dict[str, JSONValue] | None,
+) -> tuple[dict[str, JSONValue], str] | None:
+    """(resume_payload, durable_run_id) for a durable Auto pause.
+
+    Presence of the reserved field is enough to forbid the legacy
+    local-only cleanup: a malformed id yields an empty run id and the
+    caller refuses typed instead of claiming a cancellation.
+    """
+    tool_decision = _tool_continue_decision(decision)
+    if tool_decision is None:
+        return None
+    payload = tool_decision[2]
+    if payload.get("execution_mode") != "auto" or "durable_run_id" not in payload:
+        return None
+    raw = payload.get("durable_run_id")
+    return payload, raw.strip() if isinstance(raw, str) else ""
+
+
 def _decision_cancel_response(session_id: str) -> web.Response:
     """The decision-branch cancel answer, first cancel and repeats alike.
 
@@ -3688,6 +3712,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
             if (
                 decision.get("status") == "rejected"
                 and ask_binding_payload(decision) is None
+                and _durable_auto_payload(decision) is None
                 and _decision_cancel_cleanup_done(decision)
             ):
                 return _decision_cancel_response(resolved_session_id)
@@ -3749,6 +3774,52 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                             and current_tool is not None
                             and current_tool[0] == decision_id
                         ):
+                            durable_auto = _durable_auto_payload(current)
+                            if durable_auto is not None:
+                                # Durable Auto: local cleanup alone is a
+                                # false terminal. Revoke/record the
+                                # rejection and settle the exact Run
+                                # (claimed/STOP/unsettled stay typed
+                                # 409) before any cancelled answer;
+                                # no Agent is required after restart.
+                                payload, durable_run_id = durable_auto
+                                store = request.app.get("task_run_store")
+                                if not durable_run_id or store is None:
+                                    return error_response(
+                                        status=409,
+                                        message="Не удалось подтвердить остановку запуска.",
+                                        error_type="server_error",
+                                        code="approval_rejection_failed",
+                                    )
+                                try:
+                                    rejection = await asyncio.to_thread(
+                                        reject_stored_pause,
+                                        store,
+                                        RunScope(principal_id, resolved_session_id),
+                                        durable_run_id,
+                                    )
+                                except Exception:  # noqa: BLE001 - never claim cancelled
+                                    return error_response(
+                                        status=409,
+                                        message="Не удалось подтвердить остановку запуска.",
+                                        error_type="server_error",
+                                        code="approval_rejection_failed",
+                                    )
+                                if rejection == "claimed":
+                                    return claimed_approval_rejection_response(durable_run_id)
+                                refusal = await finish_auto_rejection(
+                                    request,
+                                    hub=hub,
+                                    session_id=resolved_session_id,
+                                    principal_id=principal_id,
+                                    incarnation=incarnation,
+                                    decision_id=decision_id,
+                                    store=store,
+                                    run_id=durable_run_id,
+                                    payload=payload,
+                                )
+                                if refusal is not None:
+                                    return refusal
                             cleanup = await _complete_decision_cancel_cleanup(
                                 request,
                                 hub=hub,

@@ -223,3 +223,118 @@ def test_http_auto_rejection_settles_original_run_once(tmp_path, monkeypatch, sc
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario", ["live", "stop", "restart", "claimed"])
+def test_chat_cancel_durable_auto_settles_or_refuses_typed(tmp_path, monkeypatch, scenario):
+    """Legacy chat-cancel must not bypass durable Auto settlement (#691 P1)."""
+    from dataclasses import replace
+
+    from tests.test_run_state_resume_findings import _grant_expectation
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Makefile").write_text("check:\n\t@true\n")
+    brain = AutoBatchBrain()
+    agent = AutoNativeAgent(
+        brain=brain,
+        enable_tools={"safe_mode": True},
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+    executed = []
+    for name, risks in [("auto_read", []), (brain.network_tool, ["network"])]:
+        agent.tool_registry.register(
+            name,
+            lambda request: executed.append(dict(request.args))
+            or ToolResult.success({"output": str(request.args)}),
+            enabled=True,
+            capability="read",
+            risk_classes=risks,
+            description="Read",
+            parameters_schema={"type": "object"},
+        )
+
+    async def run():
+        client = await _create_client(agent)
+        try:
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.server.app["ui_hub"].set_workspace_root(session, str(tmp_path))
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "auto"})
+            response = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "read three"}
+            )
+            payload = await response.json()
+            assert response.status == 200, payload
+            decision = payload["decision"]
+            run_id = decision["context"]["resume_payload"]["durable_run_id"]
+            projection = f"/ui/api/sessions/{session}/runs/{run_id}/projection"
+            store = client.app["task_run_store"]
+            scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            if scenario == "restart":
+                from server.agent_provider import ScopedAgentProvider
+
+                client.app["agent_provider"] = ScopedAgentProvider(
+                    factory=lambda _scope, _config: agent
+                )
+                original = store.get(scope, run_id)
+                store.transition(
+                    scope,
+                    run_id,
+                    expected_version=original.version,
+                    state=RunState.RECOVERY_REQUIRED,
+                    authority=TransitionAuthority.RECOVERY,
+                    reason_code="synthetic_restart",
+                )
+            elif scenario == "stop":
+                store.request_run_stop(scope.principal_id, run_id, ("process:unconfirmed",))
+            elif scenario == "claimed":
+                state = store.run_state(scope, run_id)
+                assert state.continuation is not None
+                original_revoke = store.revoke_approval_grant
+
+                def claim_then_revoke(*args, **kwargs):
+                    assert store.claim_pause(
+                        scope,
+                        run_id,
+                        expected_version=state.continuation_version,
+                        continuation=replace(state.continuation, claimed=True, paused_call=None),
+                        approval=_grant_expectation(state, store.get(scope, run_id).attempt_id),
+                    )
+                    return original_revoke(*args, **kwargs)
+
+                monkeypatch.setattr(store, "revoke_approval_grant", claim_then_revoke)
+            cancelled = await client.post(
+                "/ui/api/chat/cancel", headers=headers, json={"session_id": session}
+            )
+            body = await cancelled.json()
+            after = await (await client.get(projection, headers=headers)).json()
+            workflow = await client.server.app["ui_hub"].get_session_workflow(session)
+            assert executed == [{"index": 0}]
+            if scenario in {"live", "restart"}:
+                assert cancelled.status == 200, body
+                assert body["cancelled"] is True
+                assert after["run"]["state"] == "aborted"
+                assert after["outcome"]["terminal_reason"] == "cancelled"
+                assert after["outcome"]["state_changing"] is True
+                assert workflow["auto_state"]["status"] == "cancelled"
+                repeat = await client.post(
+                    "/ui/api/chat/cancel", headers=headers, json={"session_id": session}
+                )
+                assert repeat.status == 200, await repeat.json()
+                assert (await (await client.get(projection, headers=headers)).json()) == after
+            else:
+                assert cancelled.status == 409, body
+                assert body.get("cancelled") is not True
+                assert after["run"]["state"] == "running"
+                assert after["outcome"] is None
+                assert workflow["auto_state"]["status"] == "waiting_approval"
+                if scenario == "claimed":
+                    assert body["error"]["details"]["reason_code"] == "resume_already_claimed"
+                    assert after["last_approval"]["decision"] == "pending"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

@@ -2665,9 +2665,16 @@ class TaskRunStore:
         if len(rejection_ref) != 64 or any(c not in "0123456789abcdef" for c in rejection_ref):
             raise ValueError("Invalid live Ask rejection ref")
         reason = "ask_approval_rejected_" + rejection_ref
+        # Prior approved tools in this Run may already have changed
+        # state; this settlement receives no prior-effect evidence, so
+        # the durable fact stays conservative instead of claiming
+        # state_changing=False after real effects.
         outcome = RunOutcomeState(
-            "terminal", "cancelled", "none", "unknown", "user_rejected_live_ask", False, None
+            "terminal", "cancelled", "none", "unknown", "user_rejected_live_ask", True, None
         )
+        # Settlements written before this fix recorded False; an exact
+        # retry of that same rejection still recognizes its receipt.
+        legacy_outcome = replace(outcome, state_changing=False)
         run_outcome_from_state(outcome)
         text = canonical_json(outcome.to_payload())
         now = datetime.now(UTC).isoformat()
@@ -2688,7 +2695,7 @@ class TaskRunStore:
                 and last["reason_code"] == reason
                 and last["authority"] == TransitionAuthority.USER
                 and last["prior_state"] == RunState.RUNNING
-                and operating.outcome == outcome
+                and operating.outcome in {outcome, legacy_outcome}
                 and (expected_version is None or current.version == expected_version + 1)
             ):
                 return current

@@ -31,6 +31,10 @@ from server.http.common.auth import (
     _require_owner,
     _session_not_found_response,
 )
+from server.http.common.auto_rejection_settlement import (
+    claimed_approval_rejection_response as _claimed_approval_rejection_response,
+)
+from server.http.common.auto_rejection_settlement import finish_auto_rejection
 from server.http.common.idempotency import fingerprint_json_payload
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
@@ -109,7 +113,7 @@ from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import SessionReplacedError, workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
-from shared.task_run import RunScope, RunState
+from shared.task_run import RunScope
 from shared.workspace_binding import WorkspaceUnavailable
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
 
@@ -243,19 +247,6 @@ async def _trace_desktop_approval_choice(
             "session_id": session_id,
             "choice": choice,
             "scope": scope.to_dict(),
-        },
-    )
-
-
-def _claimed_approval_rejection_response(run_id: str) -> web.Response:
-    return error_response(
-        status=409,
-        message="Не удалось отозвать согласование: пауза уже продолжена активным Run.",
-        error_type="server_error",
-        code="approval_rejection_failed",
-        details={
-            "reason_code": "resume_already_claimed",
-            "run_id": run_id,
         },
     )
 
@@ -461,81 +452,19 @@ async def _complete_ui_decision(
         store: TaskRunStore, run_id: str, payload: dict[str, JSONValue]
     ) -> web.Response | None:
         """Settle durable ownership before local or legacy cancellation is visible."""
-        scope = RunScope(principal_id, session_id)
-        identity = payload.get("continuation_id")
-        if not isinstance(identity, str) or not identity:
-            return error_response(
-                status=409,
-                message="Auto pause identity is missing.",
-                error_type="conflict_error",
-                code="approval_rejection_failed",
-            )
         async with agent_lock:
             await _recheck()
-            try:
-                settled = await asyncio.to_thread(store.settle_rejected_auto_pause, scope, run_id)
-                operating = await asyncio.to_thread(store.run_state, scope, run_id)
-                pause = operating.continuation
-                if (
-                    settled.state != RunState.ABORTED
-                    or operating.outcome is None
-                    or operating.outcome.phase != "terminal"
-                    or operating.outcome.terminal_reason != "cancelled"
-                    or pause is None
-                    or not pause.run_id
-                ):
-                    raise ValueError("Cancellation settlement is not confirmed")
-            except Exception:  # noqa: BLE001 - unsettled STOP/claimed/storage is never cancellation
-                return error_response(
-                    status=409,
-                    message="Не удалось подтвердить остановку запуска.",
-                    error_type="server_error",
-                    code="approval_rejection_failed",
-                )
-            await _recheck()
-            try:
-                applied = await _bound(
-                    hub.settle_rejected_auto_workflow(
-                        session_id,
-                        decision_id=decision_id,
-                        durable_run_id=run_id,
-                        legacy_run_id=pause.run_id,
-                        continuation_id=identity,
-                        principal_id=principal_id,
-                        expected_incarnation=incarnation,
-                    )
-                )
-            except _IncarnationRefusal:
-                raise
-            except Exception:  # noqa: BLE001 - durable result remains; exact retry may reconcile
-                applied = False
-            if not applied:
-                return error_response(
-                    status=409,
-                    message="Auto workflow changed before settlement.",
-                    error_type="conflict_error",
-                    code="approval_rejection_failed",
-                )
-            # Agent cleanup drops only the matching continuation. It is not
-            # the projection authority, including after a cold restart.
-            await _recheck()
-            provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
-            agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
-            await _recheck()
-            if agent is not None:
-                cancelled = await asyncio.to_thread(agent.cancel_chat_approval, identity)
-                if isinstance(cancelled, dict) and (
-                    cancelled.get("status") == "already_claimed"
-                    or cancelled.get("error_code") == "resume_already_claimed"
-                ):
-                    return _claimed_approval_rejection_response(run_id)
-                # Local progress is already represented by the durable result.
-                # Do not publish a late snapshot onto a different Auto run.
-                if isinstance(cancelled, dict) and cancelled.get("run_id") == pause.run_id:
-                    drain = getattr(agent, "drain_auto_progress_events", None)
-                    if callable(drain):
-                        drain()
-        return None
+            return await finish_auto_rejection(
+                request,
+                hub=hub,
+                session_id=session_id,
+                principal_id=principal_id,
+                incarnation=incarnation,
+                decision_id=decision_id,
+                store=store,
+                run_id=run_id,
+                payload=payload,
+            )
 
     async def _read_decision_checked() -> dict[str, JSONValue] | None:
         """Decision snapshot sandwich-checked against replacement.

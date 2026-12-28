@@ -405,7 +405,7 @@ def test_ask_reject_transition_and_outcome_atomic_retry_exact(monkeypatch, isola
                 "terminal_reason": "cancelled",
                 "disposition": "none",
                 "verification": "unknown",
-                "state_changing": False,
+                "state_changing": True,
             }
             repeated = await _answer(client, session, decision, "reject")
             assert repeated.status == 200, await repeated.text()
