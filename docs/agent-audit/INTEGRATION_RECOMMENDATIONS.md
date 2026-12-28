@@ -1,0 +1,26 @@
+# Рекомендации к отдельному архитектурному решению (не внедрено)
+
+Решение на этом этапе — **read-only capability knowledge**, один проверяемый index + inventory + bounded thematic pages, вне текущих prompts/skills/runtime. Не копировать код, schemas и policy в несколько конкурирующих authorities. Следующее решение согласуется отдельно с Owner.
+
+## Минимальная схема слоёв
+
+- **L0 system/binding policy**: текущие trusted system instructions, canonical contracts, route and request authority. Always enforced through existing runtime; KB never overrides. Keep user/canonical memory separate from capability documentation.
+- **L1 static capability index**: bounded IDs/title/summary/read_when/dependencies and source revision; 47 topics grouped by practical user intent. Use deterministic retrieval by ID/lexical match first; unknown/ambiguous route asks for context, no implicit arbitrary file scan. Frontmatter links are references to knowledge, not permissions.
+- **L2 session availability snapshot**: derive on demand from existing `ToolRegistry.list_tool_specs_snapshot(RunPolicy)`, verified route/options/qualification and actual selected target/principal/readiness. Separate `registered`, `published`, `denied/disabled`, hidden reasons, probe unknown, user-only surfaces and effects. Do not inject secrets, live private paths or raw credentials; don't re-probe only to fabricate an answer. Respect snapshot lifetime/incarnation and STOP.
+- **L3 selected documents**: select only relevant pages and explicit dependencies with a bounded token/character budget and stable source fingerprints. Recommend compact summary then instruction on demand rather than copying all 47 every turn. Existing `core/skills/index.py`, generated manifest v2, dependency resolver and per-run Auto injection are useful patterns; existing skills remain named workflow instructions with own validation and no new grants. New catalog is not active skill content. Keep retrieved external files as untrusted data, lower authority than system. Verify ambiguity, stale versions, missing document and invalid ID fail closed.
+- **L4 observations/context/memory**: persist only appropriate scoped canonical data with explicit memory confirmation. Context compaction may preserve selected capability version/ID and observed facts, not raw credentials or stale grants. Reconcile effect/Run facts from current canonical evidence; never infer outcome from natural-language summary. This is a proposal, not existing multi-layer runtime implementation.
+
+## Watch drift without a second source of truth
+
+- Keep `Agent._register_tools`, registry descriptor metadata and actual handler constraints the authority. The catalog links names (including model-hidden internal records) and methods, not copied machine schema. `docs/agent-audit/verify_inventory.py` compares snapshot and source fingerprints; new tools/routes/wire methods/manifest metadata or changed cited code trigger targeted review. A passing static comparison does not fix a stale/new execution path or prove live qualification. Review new constructors/entrypoints and source call graphs when changed. Re-run changed capability/scenario tests and independent documents-only fresh routing. Preserve source/test SHA per evidence; no blanket claim from old archive/green CI. No automated doc-writing/promoting skills or new mandatory workflow.
+- `skills/tools/build_manifest.py --check` already compares actual skills and generated content; reuse pattern if the Owner later authorizes a separate catalog loader. Do not modify the runtime manifest in this PR. Keep `runtime_contract_claims.json` archived.
+- If integration proceeds, start read-only virtual capability lookup in synthetic Ask fake-provider tests; bounded IDs via registry snapshot; no hidden tool, file writes, egress, grants or active prompt alteration. Cases: unknown/mode denied, owner/member split, malformed/stale fingerprint, missing source, ambiguous query, unknown budget, compaction, composite routes, wrong target + STOP. Then decide separately on Auto workflow selection and UI evidence, never bypass existing approval/verifier.
+
+## Open architecture questions for Owner/TD (not blockers to this docs PR)
+
+1. How to expose selected reference in a fresh context without altering source-of-truth hierarchy: static index sent once vs bounded read-only lookup capability? Explicit route-specific budget and invalidation on source/target changes.
+2. Whether to unify remaining direct Desktop / Host Bridge consumers behind the same effect boundary, and how to evidence real qualification.
+3. Whether Web should adopt atomic regeneration, native/mobile auth scope and direct action correlation; separately address reindex scope, media toggle mapping/real file ingestion and missing connectors only if Owner prioritizes them.
+4. How to measure useful actual model behaviour (routing success, fewer unsupported tools, truthful readback, sparse context) versus merely increasing documentation size. First run the three required fresh-context scenarios and compound failures; later test in-product with a bounded fake provider before live acceptance.
+
+No new runtime, prompt, skills, settings, governance, CI, or deployment action in this PR.
