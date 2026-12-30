@@ -100,6 +100,7 @@ _LONG_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/decision/respond"),
         # Remote receipt lookup can hold the request until the device deadline.
         ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile"),
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/clarify"),
         ("POST", "/ui/api/tts/speak"),
         ("POST", "/ui/api/stt/transcribe"),
         ("POST", "/ui/api/provider-instances/probe"),
@@ -135,6 +136,7 @@ _OTHER_GET_PATHS: frozenset[str] = frozenset(
         "/ui/api/bridge/effects",
         "/ui/api/chat/events/{session_id}",
         "/ui/api/connected/projects",
+        "/ui/api/connected/sessions/{session_id}/runs/{run_id}/clarify",
         "/ui/api/desktop/approvals",
         "/ui/api/diagnostics",
         "/ui/api/embeddings/status",
