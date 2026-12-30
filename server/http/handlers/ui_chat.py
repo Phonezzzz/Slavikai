@@ -1827,7 +1827,9 @@ async def _handle_ui_send_impl(
         generation_error: dict[str, JSONValue] | None = None
         live_stream_sent = False
         generation_cancelled = False
-        set_runtime_workspace_root(session_root)
+        set_runtime_workspace_root(
+            None if request.app.get("connected_only") is True else session_root
+        )
         async with agent_lock:
             await _recheck()
             if admitted_run is not None and (
