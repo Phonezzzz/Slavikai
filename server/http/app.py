@@ -69,6 +69,8 @@ from server.agent_provider import (
     StaticAgentPrincipalError,
 )
 from server.bridge_client import BridgeClient
+from server.connected_executor import ConnectedExecutorRouter
+from server.connected_session_dispatch import ConnectedSessionDispatch
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.accept_gate import accept_middleware, accept_vary_header
 from server.http.body_gate import unexpected_body_middleware
@@ -109,6 +111,7 @@ from server.http.conditional_gate import conditional_request_middleware
 from server.http.content_encoding_gate import content_encoding_middleware
 from server.http.effects_gate import effects_disabled_middleware
 from server.http.handler_admission import HandlerAdmission, handler_admission_middleware
+from server.http.handlers.connected import connected_only_gate
 from server.http.query_gate import unknown_query_parameter_middleware
 from server.http.router_errors import classification_path, router_error_middleware
 from server.metrics import increment_metric
@@ -121,6 +124,7 @@ from server.principal_storage import (
 )
 from server.ui_hub import UIHub
 from server.ui_session_storage import SQLiteUISessionStorage, UISessionStorage
+from shared.project_pin import ProjectPin
 from shared.sandbox import CHATGPT_PLAN_STORAGE
 from shared.workspace_binding import WorkspaceUnavailable
 from tools.terminal_tool import TerminalTool
@@ -1088,6 +1092,7 @@ def create_app(
     desktop_policy_store: DesktopPolicyStore | None = None,
     provider_key_delegations: tuple[ProviderKeyDelegation, ...] = (),
     effects_disabled: bool | None = None,
+    connected_executor: ConnectedExecutorRouter | None = None,
 ) -> web.Application:
     _load_project_dotenv()
     # E08 effects-disabled verification boot: strict env opt-in,
@@ -1105,6 +1110,7 @@ def create_app(
             router_error_middleware,
             api.auth_gate_middleware,
             effects_disabled_middleware,
+            connected_only_gate,
             unknown_query_parameter_middleware,
             unexpected_body_middleware,
             accept_middleware,
@@ -1116,6 +1122,10 @@ def create_app(
         ],
     )
     app["effects_disabled"] = resolved_effects_disabled
+    if connected_executor is not None and agent is not None:
+        raise ValueError("Connected executor requires scoped Agent composition")
+    app["connected_executor"] = None if resolved_effects_disabled else connected_executor
+    app["connected_only"] = connected_executor is not None
     # E08 slice 46: long-handler admission budgets (per-principal
     # and instance-wide), one instance per serving application.
     app["handler_admission"] = HandlerAdmission()
@@ -1683,15 +1693,33 @@ def create_app(
                 "fallback_workspace_root": fallback_root,
                 "fallback_sandbox_root": fallback_root.parent,
             }
+            if app.get("connected_only") is True:
+                hub = cast(UIHub, app["ui_hub"])
+
+                def current_pin() -> ProjectPin | None:
+                    return hub.connected_project_pin_now(scope.principal_id, scope.session_id)
+
+                workspace_kwargs = {
+                    "connected_dispatch": ConnectedSessionDispatch(
+                        principal_id=scope.principal_id,
+                        session_id=scope.session_id,
+                        pin=current_pin(),
+                        router=app.get("connected_executor"),
+                        loop=asyncio.get_running_loop(),
+                        current_pin=current_pin,
+                    )
+                }
             if chatgpt_plan is not None and scope.principal_id == owner_principal_id:
                 workspace_kwargs["chatgpt_plan"] = chatgpt_plan
             scoped_process_registry = app.get("workspace_process_registry")
-            if isinstance(scoped_process_registry, WorkspaceProcessRegistry):
+            if app.get("connected_only") is not True and isinstance(
+                scoped_process_registry, WorkspaceProcessRegistry
+            ):
                 workspace_kwargs["process_registry"] = scoped_process_registry
             scoped_stop_store = app.get("task_run_store")
             if scoped_stop_store is not None:
                 workspace_kwargs["run_stop_store"] = scoped_stop_store
-            if workspace_pool is not None:
+            if app.get("connected_only") is not True and workspace_pool is not None:
                 workspace_kwargs["workspace_pool"] = workspace_pool
                 owner: ManagedWorkspace | None = None
                 try:
@@ -1920,6 +1948,11 @@ def create_app(
         active_generation_provider=chat_cancellation_registry.snapshot_now,
     )
 
+    if cast(UIHub, app["ui_hub"]).has_connected_projects_now():
+        if agent is not None:
+            raise ValueError("Persisted connected sessions require scoped Agent composition")
+        app["connected_only"] = True
+
     async def _load_session_model(session_id: str) -> ModelConfig | None:
         hub = cast(UIHub, app["ui_hub"])
         state = await hub.get_session_model_and_options(session_id)
@@ -1973,6 +2006,8 @@ def create_app(
     from server.http.routes import register_routes
 
     register_routes(app)
+    if connected_executor is not None and not resolved_effects_disabled:
+        connected_executor.register_routes(app)
     assets_path = dist_path / "assets"
     if assets_path.exists():
         app.router.add_static("/ui/assets/", assets_path)

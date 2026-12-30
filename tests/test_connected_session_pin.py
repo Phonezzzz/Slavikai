@@ -101,3 +101,23 @@ def test_import_never_replaces_connected_session():
             assert hub.connected_project_pin_now("owner", sid) == pin
 
     asyncio.run(run())
+
+
+def test_connected_pin_survives_automatic_prune():
+    from server.ui_hub import SessionCapacityError
+
+    async def run():
+        hub = UIHub(
+            storage=InMemoryUISessionStorage(),
+            legacy_principal_id="owner",
+            max_sessions=1,
+            session_ttl_seconds=1,
+        )
+        pin = ProjectPin("project-a", "a" * 64)
+        session = await hub.create_session("owner", connected_pin=pin)
+        with pytest.raises(SessionCapacityError):
+            await hub.create_session("owner")
+        assert hub.connected_project_pin_now("owner", session) == pin
+        assert hub.connected_project_pin_now("", session) is None
+
+    asyncio.run(run())

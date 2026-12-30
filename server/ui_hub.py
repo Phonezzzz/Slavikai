@@ -1673,6 +1673,15 @@ class UIHub:
             raise SessionIdTooLongError(f"session id exceeds {MAX_SESSION_ID_LENGTH} characters")
 
     def _check_session_admission_locked(self, principal_id: str) -> None:
+        pinned = sum(
+            1
+            for state in self._sessions.values()
+            if state.principal_id == principal_id and state.connected_pin is not None
+        )
+        if self._max_sessions > 0 and pinned >= self._max_sessions:
+            raise SessionCapacityError(
+                "Connected session capacity exceeded; archive a reconciled project explicitly"
+            )
         if self._max_total_sessions <= 0 or len(self._sessions) < self._max_total_sessions:
             return
         # Rotating within the caller's own quota keeps the total flat:
@@ -1738,9 +1747,12 @@ class UIHub:
     def connected_project_pin_now(self, principal_id: str, session_id: str) -> ProjectPin | None:
         """Event-loop-only snapshot used by the trusted Agent composition root."""
         state = self._sessions.get(session_id)
-        if state is None or state.principal_id != self._normalize_principal_id(principal_id):
+        if not principal_id or state is None or state.principal_id != principal_id:
             return None
         return state.connected_pin
+
+    def has_connected_projects_now(self) -> bool:
+        return any(state.connected_pin is not None for state in self._sessions.values())
 
     async def get_session_access(self, session_id: str, principal_id: str) -> SessionAccess:
         normalized_session = session_id.strip()
@@ -6325,7 +6337,7 @@ class UIHub:
         if self._session_ttl_seconds > 0:
             cutoff = now - timedelta(seconds=self._session_ttl_seconds)
             for session_id, state in self._sessions.items():
-                if session_id == keep_session_id:
+                if session_id == keep_session_id or state.connected_pin is not None:
                     continue
                 updated_at = self._parse_session_timestamp(state.updated_at)
                 if updated_at < cutoff:
@@ -6340,14 +6352,17 @@ class UIHub:
             for owned in by_principal.values():
                 owned_sorted = sorted(
                     owned,
-                    key=lambda item: self._parse_session_timestamp(item[1].updated_at),
+                    key=lambda item: (
+                        item[1].connected_pin is not None,
+                        self._parse_session_timestamp(item[1].updated_at),
+                    ),
                     reverse=True,
                 )
                 keep_ids.update(session_id for session_id, _ in owned_sorted[: self._max_sessions])
             if keep_session_id is not None:
                 keep_ids.add(keep_session_id)
-            for session_id in self._sessions:
-                if session_id not in keep_ids:
+            for session_id, state in self._sessions.items():
+                if session_id not in keep_ids and state.connected_pin is None:
                     to_remove.add(session_id)
         self._drop_sessions_locked(to_remove)
 
