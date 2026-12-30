@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import logging
 import os
 import shlex
@@ -1680,6 +1681,110 @@ class ListFilesTool:
         return entries, children_truncated
 
 
+class _FilePageChanged(ValueError):
+    """A read continuation no longer identifies the same observed file."""
+
+
+def _read_fd_page(
+    fd: int, *, args: dict[str, JSONValue], max_bytes: int | None
+) -> dict[str, JSONValue]:
+    """Bounded, versioned UTF-8 page from a pinned regular file.
+
+    Keep the existing 2 MB per-file admission. The SHA256 is over the
+    exact observed bytes, not a path or a guessed revision. The bounded
+    full read verifies a stable version even when returning a short range.
+    """
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode):
+        raise FileNotFoundError("Файл не найден.")
+    if before.st_size > MAX_FILE_BYTES:
+        raise ValueError("Файл слишком большой для чтения.")
+    if max_bytes is not None and not 1 <= max_bytes <= MAX_FILE_BYTES:
+        raise ValueError(f"max_bytes должен быть в диапазоне 1..{MAX_FILE_BYTES}.")
+    offset_raw = args.get("offset")
+    start_line_raw = args.get("start_line")
+    max_lines_raw = args.get("max_lines")
+    expected = args.get("expected_version")
+    if type(offset_raw) is not int and offset_raw is not None:
+        raise ValueError("offset должен быть целым числом.")
+    if type(start_line_raw) is not int and start_line_raw is not None:
+        raise ValueError("start_line должен быть целым числом.")
+    if type(max_lines_raw) is not int and max_lines_raw is not None:
+        raise ValueError("max_lines должен быть целым числом.")
+    if offset_raw is not None and start_line_raw is not None:
+        raise ValueError("Укажите offset или start_line, но не оба.")
+    if expected is not None and (
+        not isinstance(expected, str)
+        or len(expected) != 64
+        or any(c not in "0123456789abcdef" for c in expected)
+    ):
+        raise ValueError("expected_version должен быть SHA256.")
+    with os.fdopen(fd, "rb", closefd=False) as handle:
+        raw = handle.read(MAX_FILE_BYTES + 1)
+    after = os.fstat(fd)
+    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ) or len(raw) != before.st_size:
+        raise _FilePageChanged("Файл изменился во время чтения. Повторите с нового начала.")
+    if len(raw) > MAX_FILE_BYTES:
+        raise ValueError("Файл слишком большой для чтения.")
+    version = hashlib.sha256(raw).hexdigest()
+    if expected is not None and expected != version:
+        raise _FilePageChanged("Версия файла изменилась. Выберите новый диапазон.")
+    offset = offset_raw if type(offset_raw) is int else 0
+    if type(start_line_raw) is int:
+        if start_line_raw < 1:
+            raise ValueError("start_line должен быть >= 1.")
+        for _ in range(start_line_raw - 1):
+            end = raw.find(b"\n", offset)
+            if end < 0:
+                raise ValueError("start_line превышает конец файла.")
+            offset = end + 1
+    if not 0 <= offset <= len(raw):
+        raise ValueError("offset вне файла.")
+    if offset < len(raw) and raw[offset] & 0xC0 == 0x80:
+        raise ValueError("offset не на границе UTF-8.")
+    if type(max_lines_raw) is int and max_lines_raw < 1:
+        raise ValueError("max_lines должен быть >= 1.")
+    end = min(offset + (max_bytes or MAX_FILE_BYTES), len(raw))
+    if type(max_lines_raw) is int:
+        line_end = offset
+        # Search only inside the candidate page. Work is bounded by bytes.
+        for _ in range(max_lines_raw):
+            at = raw.find(b"\n", line_end, end)
+            if at < 0:
+                break
+            line_end = at + 1
+        else:
+            end = line_end
+    candidate = raw[offset:end]
+    try:
+        content = candidate.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if end == len(raw) or exc.reason != "unexpected end of data" or exc.end != len(candidate):
+            raise ValueError("Файл не является корректным UTF-8 текстом.") from exc
+        candidate = candidate[: exc.start]
+        try:
+            content = candidate.decode("utf-8")
+        except UnicodeDecodeError as nested:
+            raise ValueError("Файл не является корректным UTF-8 текстом.") from nested
+    next_at = offset + len(candidate)
+    if next_at == offset and offset < len(raw):
+        raise ValueError("max_bytes слишком мал для следующего UTF-8 символа.")
+    return {
+        "output": content,
+        "bytes_read": len(candidate),
+        "truncated": next_at < len(raw),
+        "offset": offset,
+        "next_offset": next_at if next_at < len(raw) else None,
+        "start_line": raw.count(b"\n", 0, offset) + 1,
+        "file_size_bytes": len(raw),
+        "version": version,
+    }
+
+
 class ReadFileTool:
     def handle(self, request: ToolRequest) -> ToolResult:
         raw_path = str(request.args.get("path") or "").strip()
@@ -1700,17 +1805,12 @@ class ReadFileTool:
                         raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
                     if not _is_allowed_workspace_file(resolved):
                         return ToolResult.failure("Расширение файла запрещено для чтения.")
-                    content, bytes_read, truncated = _read_fd_content(fd, max_bytes=max_bytes)
+                    page = _read_fd_page(fd, args=request.args, max_bytes=max_bytes)
                 finally:
                     os.close(fd)
-            return ToolResult.success(
-                {
-                    "output": content,
-                    "path": str(root / resolved_rel),
-                    "bytes_read": bytes_read,
-                    "truncated": truncated,
-                }
-            )
+            return ToolResult.success({**page, "path": str(root / resolved_rel)})
+        except _FilePageChanged as exc:
+            return ToolResult.failure(str(exc), meta={"reason_code": "workspace_file_changed"})
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -2274,9 +2374,12 @@ class SearchFilesTool:
                                     try:
                                         content, nbytes, _ = _read_fd_content(fd)
                                     except Exception:  # noqa: BLE001
+                                        files_skipped += 1
+                                        truncated_reasons.add("unreadable_file")
                                         continue
                                     bytes_read += nbytes
-                                    for lineno, line in enumerate(content.splitlines(), start=1):
+                                    # Same LF line numbering as workspace_read.
+                                    for lineno, line in enumerate(content.split("\n"), start=1):
                                         if len(matches) >= max_matches:
                                             truncated = True
                                             truncated_reasons.add("max_matches")

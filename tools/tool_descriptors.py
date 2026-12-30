@@ -43,6 +43,36 @@ def _schema(
 
 
 TOOL_METADATA: dict[str, ToolMetadata] = {
+    "capability_lookup": ToolMetadata(
+        capability="read",
+        description=(
+            "Find instructions in the maintained capability catalog for a new task need "
+            "or a tool you do not understand. Use natural language or exact capability id. "
+            "References never grant permissions or imply availability."
+        ),
+        parameters_schema=_schema(
+            {
+                "query": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "Need or capability id.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Returned next_offset (characters).",
+                },
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": 5000},
+                "expected_sha256": {
+                    "type": "string",
+                    "description": (
+                        "Required with nonzero offset; use returned sha256 and capability id."
+                    ),
+                },
+            },
+            required=["query"],
+        ),
+    ),
     "fs": ToolMetadata(
         description="List, read, or write files inside the general sandbox directory.",
         parameters_schema=_schema(
@@ -198,7 +228,11 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "workspace_read": ToolMetadata(
-        description="Read a text file from the selected workspace.",
+        description=(
+            "Read a bounded UTF-8 page from the selected workspace. Search first; "
+            "use start_line or continue with next_offset and expected_version. "
+            "Model reads return at most 4096 bytes."
+        ),
         parameters_schema=_schema(
             {
                 "path": {
@@ -208,8 +242,27 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
                 "max_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 2_000_000,
-                    "description": "Optional maximum UTF-8 prefix bytes to return.",
+                    "maximum": 4096,
+                    "description": "Page byte cap (model maximum/default 4096).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Zero-based UTF-8 byte offset (use returned next_offset).",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "One-based LF line number, mutually exclusive with offset.",
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional maximum number of lines in this page.",
+                },
+                "expected_version": {
+                    "type": "string",
+                    "description": "Exact version returned by previous read; reject if changed.",
                 },
             },
             required=["path"],
@@ -304,8 +357,10 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
                 "max_matches": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 200,
-                    "description": "Maximum matches to return (default 50).",
+                    "maximum": 20,
+                    "description": (
+                        "Maximum matches (model default/maximum 20; narrow path/query to refine)."
+                    ),
                 },
             },
             required=["query"],

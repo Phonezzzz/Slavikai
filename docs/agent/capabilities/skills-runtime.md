@@ -2,8 +2,8 @@
 id: skills-runtime
 title: "Skills: discovery, зависимости и кандидаты"
 summary: "Детерминированное сопоставление активного manifest и per-run injection в Auto; черновики не активны."
-read_when: ["Выбрать workflow skill", "Понять почему skill не применился или ambiguous/deprecated", "Оценить будущую integration capability catalog"]
-related_tools: ["workspace_list", "workspace_read", "web", "workspace_create"]
+read_when: ["Выбрать workflow skill", "Понять почему skill не применился или ambiguous/deprecated", "Найти инструкцию по новой потребности внутри задачи"]
+related_tools: ["workspace_list", "workspace_read", "web", "workspace_create", "capability_lookup"]
 dependencies: ["context-assembly"]
 related_docs: ["docs/agent/capabilities/context-assembly.md", "docs/agent/capabilities/model-routes.md", "skills/README.md", "docs/agent/capabilities/tool-gateway.md", "docs/agent/capabilities/run-workflow.md"]
 ---
@@ -21,11 +21,13 @@ CandidateWriter создаёт draft для unknown tool/code request/repeated e
 ## Ограничения
 - Активный manifest v2, а не произвольное сканирование docs.
 - Подстроковый match не semantic discovery; supporting skill не match напрямую.
-- Нет универсального динамического чтения docs/agent/capabilities из модели; этот каталог docs-only.
+- Каталог #693 подбирается для начальной задачи; capability_lookup разрешает модели запросить ограниченную, проверяемую версию инструкции и позднее. Это справка, не автоматическая активация skill и не каталог сторонних расширений.
 - Инъекция не добавляет tools или полномочия; skill metadata не proof эффекта.
 
 ## Проверка и источники
 Код:
+- `tools/capability_lookup_tool.py:CapabilityLookupTool`
+- `llm/capability_catalog.py:select_capabilities`
 - `core/skills/manifest.py:load_manifest`
 - `core/skills/index.py:SkillIndex.match_decision`
 - `core/skills/index.py:SkillIndex.resolve`

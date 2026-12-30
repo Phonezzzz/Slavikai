@@ -26,6 +26,7 @@ from llm.stream_model import (
     TextDelta,
     ToolCallCompleted,
 )
+from llm.tool_result_projection import project_result_for_generation
 from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
 from shared.tool_capture import CaptureBinding, ToolCaptureContext, ToolCaptureFault
@@ -692,7 +693,14 @@ class AgentToolLoop:
                 history.append(
                     LLMMessage(
                         role="tool",
-                        content=_serialize_tool_result(tool_result),
+                        content=project_result_for_generation(
+                            tool_result,
+                            history=history,
+                            tools=tools,
+                            config=config,
+                            budget_chars=prompt_budget_chars,
+                            tool_name=tool_call.name,
+                        ),
                         tool_call_id=tool_call.id,
                     )
                 )
@@ -1103,7 +1111,14 @@ class AgentToolLoop:
                 history.append(
                     LLMMessage(
                         role="tool",
-                        content=_serialize_tool_result(tool_result),
+                        content=project_result_for_generation(
+                            tool_result,
+                            history=history,
+                            tools=tools,
+                            config=config,
+                            budget_chars=prompt_budget_chars,
+                            tool_name=tool_call.name,
+                        ),
                         tool_call_id=tool_call.id,
                     )
                 )
@@ -1296,17 +1311,6 @@ def _assistant_message(
         reasoning_content=reasoning,
         responses_items=responses_items,
     )
-
-
-def _serialize_tool_result(result: ToolResult) -> str:
-    payload: dict[str, JSONValue] = {
-        "trust": "untrusted_observation",
-        "ok": result.ok,
-        "data": result.data,
-        "error": result.error,
-        "meta": result.meta,
-    }
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
 def _probe_provider_prompt_budget(
