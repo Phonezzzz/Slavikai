@@ -43,3 +43,7 @@ Targeted synthetic tests: Combined synthetic workspace suite at exact 735bc579 i
 Command: `python -m pytest -o addopts='' -p no:cacheprovider -q tests/test_github_import_target.py tests/test_shell_tool_edges.py tests/test_owner_terminal_execution.py tests/test_project_tool_index.py tests/test_managed_workspace.py tests/test_git_observation.py tests/test_workspace_process_tools.py -k 'not real_rootless and not real_qualified'`
 
 No live deployment or backend qualification is asserted.
+
+## Connected executor (conditional S1)
+
+In an explicitly pinned connected project, and only while a qualified device advertises it, `workspace_terminal_run` can be model-visible in Auto. It accepts fixed allowlisted commands on an isolated no-publication stage, never arbitrary shell or a basement subprocess. See [connected executor](connected-executor.md). Legacy manual workspace/terminal endpoints refuse in connected-only mode.

@@ -194,6 +194,20 @@ def source_snapshot() -> dict[str, Any]:
                 "source": f"server/http/routes.py:{node.lineno}",
             }
         )
+    # Explicit device WSS lane is conditional on the configured executor, not a browser route.
+    executor_path = "server/connected_executor.py"
+    for node in ast.walk(named_function(parse(executor_path), "register_routes")):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "app.router.add_get":
+            routes.append(
+                {
+                    "method": "GET",
+                    "path": text(node.args[0]),
+                    "handler": ast.unparse(node.args[1]),
+                    "source": f"{executor_path}:{node.lineno}",
+                    "condition": "explicit connected executor config; effects enabled; device PoP",
+                }
+            )
+
     # The only extra literal registration in app.py is conditional built assets.
     static_routes = []
     for node in ast.walk(parse("server/http/app.py")):

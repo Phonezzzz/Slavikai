@@ -33,6 +33,8 @@
 
 ### Workspace, файлы, Git и выполнение
 
+- [connected-executor](capabilities/connected-executor.md) — Pinned connected computer, live capabilities, approved calls, exact receipt recovery; no backend fallback.
+
 - [github-import](capabilities/github-import.md) — Recognize GitHub import requests and the current disabled clone path; choose permitted read-only research instead.
 - [sandbox-files](capabilities/sandbox-files.md) — List/read/write UTF-8 data within the caller’s general sandbox, distinct from selected project files.
 - [sandbox-shell](capabilities/sandbox-shell.md) — Recognize the registered legacy shell as validation-only, not a working subprocess executor.
