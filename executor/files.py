@@ -22,10 +22,14 @@ from host_bridge.fs import (
     RootsRegistry,
 )
 from host_bridge.protocol import PROTOCOL_VERSION, BridgeRequest
-from shared.executor_protocol import Operation, refused, unknown
+from shared.executor_protocol import Operation, canonical, refused, unknown
 from shared.models import JSONValue, ToolResult
 
 MAX_READ = 2_000_000
+MAX_LIST_PAGE = 20
+MAX_LIST_ENTRIES = 40
+MAX_LIST_DEPTH = 12
+MAX_LIST_BYTES = 16_384
 ALLOWED_SUFFIXES = frozenset(
     {
         ".py",
@@ -109,7 +113,7 @@ class PinnedFiles(HostFsService):
             lexical, mutation=mutation, includes_descendants=includes_descendants
         )
 
-    def _read_version(self, path: str) -> bytes:
+    def _read_version(self, path: str, *, max_bytes: int = MAX_READ) -> bytes:
         target = self._resolve("project", path, mutation=False, allow_root=False)
         if target.lexical.suffix.lower() not in ALLOWED_SUFFIXES:
             raise FsError("protected_path", "unsupported file extension")
@@ -129,7 +133,7 @@ class PinnedFiles(HostFsService):
                 or before.st_nlink != 1
                 or before.st_uid != os.geteuid()
                 or before.st_dev != self.identity[0]
-                or before.st_size > MAX_READ
+                or before.st_size > min(MAX_READ, max_bytes)
             ):
                 raise FsError("file_unavailable", "file is not a bounded, single-link regular file")
             data = bytearray()
@@ -274,19 +278,7 @@ class PinnedFiles(HostFsService):
             if op.name == "workspace_read":
                 return self._range(args, path)
             if op.name == "workspace_list":
-                if set(args) - {"path", "recursive", "max_depth", "cursor"}:
-                    return refused("invalid_executor_arguments")
-                if args.get("recursive"):
-                    return refused("executor_list_requires_pages")
-                params: dict[str, object] = {"path": path, "limit": 100}
-                if "cursor" in args:
-                    params["cursor"] = args["cursor"]
-                result = self._invoke(op, "host.fs.list", params, token)
-                return ToolResult.success(
-                    cast(
-                        dict[str, JSONValue], {**result, "output": "ok", "tree": result["entries"]}
-                    )
-                )
+                return self._list_tree(op, path, token)
             if op.name == "workspace_write":
                 if set(args) != {"path", "content"} or not isinstance(args["content"], str):
                     return refused("invalid_executor_arguments")
@@ -305,11 +297,26 @@ class PinnedFiles(HostFsService):
                     token,
                 )
             elif op.name == "workspace_patch":
-                if set(args) != {"path", "patch"} or not isinstance(args["patch"], str):
+                dry_run = args.get("dry_run", False)
+                if (
+                    set(args) - {"path", "patch", "dry_run"}
+                    or not isinstance(args.get("patch"), str)
+                    or type(dry_run) is not bool
+                ):
                     return refused("invalid_executor_arguments")
                 result = self._invoke(
-                    op, "host.fs.patch", {"path": path, "patch": args["patch"]}, token
+                    op,
+                    "host.fs.patch",
+                    {"path": path, "patch": args["patch"], "dry_run": dry_run},
+                    token,
                 )
+                if dry_run:
+                    # Keep the existing write approval/ledger path budget.
+                    # The confined HostFs dry-run never publishes a file.
+                    return ToolResult.success(
+                        cast(dict[str, JSONValue], {**result, "output": "Patch validated"}),
+                        meta={"workspace_changed_paths": []},
+                    )
             elif op.name == "workspace_search":
                 return self._search_content(op, path, token)
             else:
@@ -324,6 +331,7 @@ class PinnedFiles(HostFsService):
             return (
                 unknown()
                 if op.name in {"workspace_write", "workspace_patch"}
+                and not (op.name == "workspace_patch" and args.get("dry_run") is True)
                 else refused("executor_file_unavailable")
             )
         except (OSError, ValueError):
@@ -331,8 +339,142 @@ class PinnedFiles(HostFsService):
             return (
                 unknown()
                 if op.name in {"workspace_write", "workspace_patch"}
+                and not (op.name == "workspace_patch" and args.get("dry_run") is True)
                 else refused("executor_file_unavailable")
             )
+
+    def _list_tree(self, op: Operation, path: str, token: CancelToken) -> ToolResult:
+        args = op.args
+        recursive = args.get("recursive", False)
+        depth = args.get("max_depth", MAX_LIST_DEPTH)
+        cursor = args.get("cursor")
+        limit = args.get("limit", MAX_LIST_PAGE)
+        if (
+            set(args) - {"path", "recursive", "max_depth", "cursor", "limit"}
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_LIST_PAGE
+            or type(recursive) is not bool
+            or type(depth) is not int
+            or depth < 0
+            or (
+                cursor is not None
+                and (
+                    not isinstance(cursor, str)
+                    or not cursor
+                    or len(cursor) > 255
+                    or "/" in cursor
+                    or "\x00" in cursor
+                )
+            )
+        ):
+            return refused("invalid_executor_arguments")
+        applied_depth = min(depth, MAX_LIST_DEPTH) if recursive else 0
+        reasons: set[str] = set()
+        if recursive and depth > applied_depth:
+            reasons.add("max_depth")
+        remaining = MAX_LIST_ENTRIES
+        remaining_bytes = MAX_LIST_BYTES
+        files = dirs = 0
+
+        def walk(
+            directory: str, level: int, after: str | None
+        ) -> tuple[list[dict[str, JSONValue]], str | None, bool]:
+            nonlocal remaining, remaining_bytes, files, dirs
+            if remaining <= 0 or remaining_bytes < 512:
+                reasons.add("max_entries" if remaining <= 0 else "max_bytes")
+                return [], after, True
+            token.check()
+            params: dict[str, object] = {
+                "path": directory,
+                "limit": min(limit, remaining),
+            }
+            if after is not None:
+                params["cursor"] = after
+            page = self._invoke(op, "host.fs.list", params, token)
+            nodes: list[dict[str, JSONValue]] = []
+            progressed = after
+            for entry in cast(list[dict[str, object]], page["entries"]):
+                token.check()
+                if remaining <= 0 or remaining_bytes < 512:
+                    reasons.add("max_entries" if remaining <= 0 else "max_bytes")
+                    return nodes, progressed, True
+                name = cast(str, entry["name"])
+                relative = str(Path(directory) / name)
+                kind = entry["type"]
+                if len(relative) > 1024:
+                    # Do not traverse or advertise an unaddressable path.
+                    reasons.add("path_limit")
+                    remaining -= 1
+                    progressed = name
+                    continue
+                if kind not in {"file", "directory"} or protected_project_path(Path(relative)):
+                    # Do not advertise symlinks or protected entries as traversable.
+                    remaining -= 1
+                    progressed = name
+                    continue
+                node: dict[str, JSONValue] = {
+                    "name": name,
+                    "path": relative,
+                    "type": "dir" if kind == "directory" else "file",
+                }
+                # Reserve enough for per-node continuation metadata. The
+                # shared frame budget counts escaped names and paths.
+                cost = len(canonical(node)) + (2048 if kind == "directory" else 32)
+                if cost > remaining_bytes:
+                    reasons.add("max_bytes")
+                    return nodes, progressed, True
+                remaining -= 1
+                remaining_bytes -= cost
+                progressed = name
+                if kind == "directory":
+                    dirs += 1
+                    if level < applied_depth:
+                        try:
+                            children, child_cursor, child_truncated = walk(
+                                relative, level + 1, None
+                            )
+                        except FsError:
+                            # A folder may disappear/become unsafe after listing.
+                            reasons.add("child_unavailable")
+                            children, child_cursor, child_truncated = [], None, True
+                        node["children"] = children
+                        node["has_children"] = bool(children) or child_truncated
+                        if child_truncated:
+                            node["children_truncated"] = True
+                            node["next_cursor"] = child_cursor
+                else:
+                    files += 1
+                nodes.append(node)
+            if page["truncated"]:
+                reasons.add("page_limit")
+                next_cursor = page["next_cursor"]
+                return nodes, next_cursor if isinstance(next_cursor, str) else progressed, True
+            return nodes, None, False
+
+        tree, next_cursor, truncated = walk(path, 0, cursor)
+        if truncated and next_cursor == cursor:
+            return refused("executor_list_no_progress")
+        return ToolResult.success(
+            {
+                "output": "ok",
+                "path": "" if path == "." else path,
+                "tree": cast(list[JSONValue], tree),
+                "next_cursor": next_cursor,
+                "truncated": truncated or bool(reasons),
+                "tree_meta": {
+                    "returned_entries": files + dirs,
+                    "returned_dirs": dirs,
+                    "returned_files": files,
+                    "truncated": truncated or bool(reasons),
+                    "truncated_reasons": sorted(reasons),
+                    "max_depth_applied": applied_depth,
+                    "max_entries": MAX_LIST_ENTRIES,
+                    "max_dirs": MAX_LIST_ENTRIES,
+                    "max_files": MAX_LIST_ENTRIES,
+                    "max_children_per_dir": limit,
+                },
+            }
+        )
 
     def _search_content(self, op: Operation, path: str, token: CancelToken) -> ToolResult:
         query = op.args.get("query")
@@ -362,6 +504,9 @@ class PinnedFiles(HostFsService):
                     params["cursor"] = cursor
                 page = self._invoke(op, "host.fs.list", params, token)
                 for entry in cast(list[dict[str, object]], page["entries"]):
+                    if visited >= 300 or bytes_read >= 4_000_000 or len(matches) >= min(limit, 20):
+                        truncated = True
+                        break
                     visited += 1
                     name = cast(str, entry["name"])
                     relative = str(Path(directory) / name)
@@ -377,21 +522,33 @@ class PinnedFiles(HostFsService):
                         truncated = True
                         break
                     try:
-                        raw = self._read_version(relative)
+                        raw = self._read_version(relative, max_bytes=4_000_000 - bytes_read)
                         bytes_read += len(raw)
                         text = raw.decode("utf-8")
                     except (FsError, OSError, ValueError):
                         truncated = True
                         continue
                     if needle in name.casefold():
-                        matches.append({"path": relative, "line": None, "snippet": name[:200]})
-                    for number, line in enumerate(text.splitlines(), 1):
+                        matches.append(
+                            {
+                                "path": relative,
+                                "line": None,
+                                "text": name[:200],
+                                "snippet": name[:200],
+                            }
+                        )
+                    for number, line in enumerate(text.split("\n"), 1):
                         if len(matches) >= min(limit, 20):
                             truncated = True
                             break
                         if needle in line.casefold():
                             matches.append(
-                                {"path": relative, "line": number, "snippet": line[:200]}
+                                {
+                                    "path": relative,
+                                    "line": number,
+                                    "text": line[:200],
+                                    "snippet": line[:200],
+                                }
                             )
                 cursor = page["next_cursor"]
                 if (
