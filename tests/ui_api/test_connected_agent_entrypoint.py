@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -20,7 +22,8 @@ from server.ui_session_storage import InMemoryUISessionStorage
 from shared.executor_protocol import ExecutorBinding
 
 
-def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch):
+@pytest.mark.parametrize("write", [False, True])
+def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch, write):
     async def run():
         wires = []
 
@@ -35,8 +38,12 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch):
                             "id": "call-1",
                             "type": "function",
                             "function": {
-                                "name": "workspace_read",
-                                "arguments": json.dumps({"path": "source.txt"}),
+                                "name": "workspace_write" if write else "workspace_read",
+                                "arguments": json.dumps(
+                                    {"path": "source.txt", "content": "updated"}
+                                    if write
+                                    else {"path": "source.txt"}
+                                ),
                             },
                         }
                     ],
@@ -118,8 +125,26 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch):
                         json={"content": "Read source.txt and summarize it without changes."},
                     )
                     assert response.status == 200, await response.text()
+                    if write:
+                        status = await (
+                            await client.get("/ui/api/status", headers={"X-Slavik-Session": sid})
+                        ).json()
+                        decision = status.get("decision")
+                        assert decision is not None, (status, await response.text())
+                        assert (root / "source.txt").read_text() == "UNIQUE_REMOTE_SOURCE_CONTENT"
+                        approved = await client.post(
+                            "/ui/api/decision/respond",
+                            headers={"X-Slavik-Session": sid},
+                            json={
+                                "session_id": sid,
+                                "decision_id": decision["id"],
+                                "choice": "approve_once",
+                            },
+                        )
+                        assert approved.status == 200, await approved.text()
+                        assert (root / "source.txt").read_text() == "updated", await approved.text()
                     assert len(wires) >= 2, await response.text()
-                    assert any(
+                    assert write or any(
                         "UNIQUE_REMOTE_SOURCE_CONTENT" in str(m)
                         for m in wires[1]["messages"]
                         if m.get("role") == "tool"
@@ -131,7 +156,9 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch):
                         and "shell" not in names
                     )
                     assert wires[0]["max_tokens"] == 512
-                    assert (root / "source.txt").read_text() == "UNIQUE_REMOTE_SOURCE_CONTENT"
+                    assert (root / "source.txt").read_text() == (
+                        "updated" if write else "UNIQUE_REMOTE_SOURCE_CONTENT"
+                    )
                 finally:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
