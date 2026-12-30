@@ -22,6 +22,7 @@ from server.http.common.auth import (
 from server.http.common.chat_payload import (
     _project_agent_response,
 )
+from server.http.common.connected_run_context import connected_task_anchor
 from server.http.common.idempotency import (
     duplicate_idempotency_key_refusal,
     fingerprint_json_payload,
@@ -519,6 +520,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                         request_fingerprint=fingerprint_json_payload(binding),
                         require_new=True,
                         context_messages=parsed.messages,
+                        connected_anchor=connected_task_anchor(request, run_scope),
                     )
                 except RunAlreadyAdmittedError:
                     return error_response(

@@ -53,6 +53,7 @@ from server.http.common.chat_payload import (
     _project_agent_response,
     _ui_messages_to_llm,
 )
+from server.http.common.connected_run_context import connected_task_anchor
 from server.http.common.durable_chat_tasks import DURABLE_CHAT_TASKS_KEY, DurableChatTasks
 from server.http.common.idempotency import (
     IdempotencyStore,
@@ -1691,6 +1692,7 @@ async def _handle_ui_send_impl(
                             if regeneration is not None
                             else [*accepted_history, user_message]
                         ),
+                        connected_anchor=connected_task_anchor(request, run_scope),
                     )
                 except RunAlreadyAdmittedError:
                     await _abort_idempotency()

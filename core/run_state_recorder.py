@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from core.run_contract import RunPolicy
     from core.tool_loop import ToolLoopContinuation
     from shared.tool_capture import CaptureBinding
+    from shared.workspace_binding import WorkspaceBinding
 
 _log = logging.getLogger(__name__)
 
@@ -241,7 +242,11 @@ def _project_arguments(arguments: object, schema: object) -> dict[str, object] |
 
 
 def _paused_call_facts(
-    request: ApprovalRequest, call: object | None, *, schema: object = None
+    request: ApprovalRequest,
+    call: object | None,
+    *,
+    schema: object = None,
+    connected_binding: WorkspaceBinding | None = None,
 ) -> PausedCallFacts | None:
     """The pending operation as durable facts, or the facts of its refusal.
 
@@ -278,7 +283,10 @@ def _paused_call_facts(
     )
     replayable = (
         bool(call_id)
-        and request.workspace_binding is None
+        and (
+            request.workspace_binding is None
+            or (connected_binding is not None and request.workspace_binding == connected_binding)
+        )
         and projected is not None
         and projected == (arguments or {})
         and stored_subject == subject
@@ -408,6 +416,7 @@ class RunOperatingStateRecorder:
         prior_state_changing: bool = False,
         prior_tool_failure: bool = False,
         arguments_schema: object = None,
+        connected_binding: WorkspaceBinding | None = None,
     ) -> None:
         """Record a pause: the continuation facts and the pending approval.
 
@@ -427,7 +436,12 @@ class RunOperatingStateRecorder:
             # Only an approval pause is replayable: a manual user-auth pause
             # continues through its own attempt, not through a tool dispatch.
             paused_call = (
-                _paused_call_facts(request, pending_call, schema=arguments_schema)
+                _paused_call_facts(
+                    request,
+                    pending_call,
+                    schema=arguments_schema,
+                    connected_binding=connected_binding,
+                )
                 if isinstance(request, _ApprovalRequest)
                 else None
             )

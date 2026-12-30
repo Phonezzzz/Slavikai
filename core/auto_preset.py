@@ -250,6 +250,7 @@ class _RunFrame:
     # restart continues through one runtime, not a second one.
     restored: RestoredPause | None = None
     task_context: TaskContextCapsule | None = None
+    connected_binding: WorkspaceBinding | None = None
     # Calls the run spent before this frame: zero for a fresh run, the recorded
     # count for one rebuilt from a pause, so the budget is never refilled.
     tool_calls_used: int = 0
@@ -578,6 +579,68 @@ def _prove_task_context(store: object, run: TaskRun, goal: str) -> TaskContextCa
     if not capsule.complete:
         raise DurablePauseRefused("task_context_incomplete")
     return capsule
+
+
+def _prove_connected_anchor(
+    parent: object,
+    run: TaskRun,
+    capsule: TaskContextCapsule,
+    criterion_sha256: str | None,
+    receipts: Sequence[dict[str, JSONValue]] = (),
+) -> WorkspaceBinding:
+    anchor = capsule.connected_anchor
+    adapter = getattr(parent, "_connected_dispatch", None)
+    proof = getattr(adapter, "prove_resume_anchor", None)
+    if anchor is None or criterion_sha256 != anchor.criterion_sha256 or not callable(proof):
+        raise DurablePauseRefused("connected_resume_unavailable")
+    try:
+        workspace = proof(anchor, run.task_run_id, receipts)
+        if (
+            not isinstance(workspace, WorkspaceBinding)
+            or workspace.principal_id != run.scope.principal_id
+            or workspace.session_id != run.scope.session_id
+            or workspace.workspace_id != anchor.pin.binding_id
+            or workspace.revision != anchor.pin.binding_id
+        ):
+            raise ValueError
+        return workspace
+    except Exception as exc:
+        raise DurablePauseRefused("connected_resume_unavailable") from exc
+
+
+def _read_all_connected_resume_receipts(
+    store: object,
+    run: TaskRun,
+    restored: RestoredPause,
+) -> tuple[dict[str, JSONValue], ...]:
+    """Connected restart requires a complete settled ledger, not the latest 12 hint."""
+    reader = getattr(store, "run_dispatch_evidence", None)
+    usage_reader = getattr(store, "run_provider_budget_status", None)
+    if not callable(reader) or not callable(usage_reader):
+        raise DurablePauseRefused("resume_targets_unreconciled")
+    try:
+        receipts = reader(run.scope, run.task_run_id, limit=256)
+        usage = usage_reader(run.scope, run.task_run_id)
+        # Equality to the bounded limit cannot prove no omitted entries.
+        # Prior approval model call must have reported known usage, and the
+        # authoritative per-wire ledger must contain no unconfirmed attempt.
+        if (
+            not isinstance(receipts, tuple)
+            or len(receipts) >= 256
+            or any(
+                not isinstance(item, dict) or item.get("status") != "observed" for item in receipts
+            )
+            or not isinstance(usage, dict)
+            or usage.get("status") != "observed"
+            or usage.get("pending_attempts") != 0
+            or restored.model_usage is None
+            or restored.model_usage[2] != 0
+            or not restored.file_effects_complete
+        ):
+            raise ValueError
+        return receipts
+    except Exception as exc:
+        raise DurablePauseRefused("resume_targets_unreconciled") from exc
 
 
 _RESUME_DISPATCH_RECEIPT_LIMIT = 12
@@ -962,6 +1025,19 @@ class AutoPresetRunner:
                     if frame.task_context is not None and context_capsule != frame.task_context:
                         raise DurablePauseRefused("task_context_unavailable")
                     frame.task_context = context_capsule
+                    if context_capsule.connected_anchor is not None:
+                        proved = _prove_connected_anchor(
+                            self.parent,
+                            frame.capture_binding.run,
+                            context_capsule,
+                            frame.verifier_criterion_sha256,
+                        )
+                        if (
+                            frame.connected_binding is not None
+                            and frame.connected_binding != proved
+                        ):
+                            raise DurablePauseRefused("connected_resume_unavailable")
+                        frame.connected_binding = proved
                     state["task_context"] = context_capsule.summary()
                 except DurablePauseRefused as refusal:
                     state["error"] = refusal.code
@@ -1746,6 +1822,7 @@ class AutoPresetRunner:
                     prior_state_changing=frame.effect_state_changing,
                     prior_tool_failure=frame.effect_tool_failure,
                     arguments_schema=_declared_schema(self.parent.tool_registry, exc.request.tool),
+                    connected_binding=frame.connected_binding,
                 )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
@@ -1884,15 +1961,20 @@ class AutoPresetRunner:
             bound_postconditions=restored.postconditions,
             # The bar was fixed at start: a reader rebuilt now must not capture a
             # criterion that appeared while the run was paused.
-            postcondition_reader=make_user_postcondition_reader(
-                self.parent,
-                criterion_sha256=restored.verifier_criterion_sha256,
-                criterion_rejected=restored.verifier_criterion_rejected,
-                capture_criterion=False,
+            postcondition_reader=(
+                None
+                if restored.connected_binding is not None
+                else make_user_postcondition_reader(
+                    self.parent,
+                    criterion_sha256=restored.verifier_criterion_sha256,
+                    criterion_rejected=restored.verifier_criterion_rejected,
+                    capture_criterion=False,
+                )
             ),
             policy_sha256=state.policy.sha256 if state.policy is not None else None,
             restored=restored,
             task_context=restored.task_context,
+            connected_binding=restored.connected_binding,
             tool_calls_used=restored.tool_calls_used,
         )
         self._set_state(state_dict)
@@ -1912,8 +1994,7 @@ class AutoPresetRunner:
             or run.scope.session_id != self.parent.session_id
         ):
             raise AutoContinuationUnavailable("auto_continuation_unavailable")
-        if getattr(self.parent, "_connected_dispatch", None) is not None:
-            raise AutoContinuationUnavailable("connected_resume_unavailable")
+        connected = getattr(self.parent, "_connected_dispatch", None) is not None
         source = _PauseSource(store=store, run=run)
         try:
             state = read_durable_pause(
@@ -1925,16 +2006,37 @@ class AutoPresetRunner:
                 raise DurablePauseRefused("auto_continuation_unavailable")
             restored = restore_pause(state)
             receipts, recorded = _read_resume_dispatch_receipts(store, run)
+            capsule = _prove_task_context(store, run, restored.goal)
             restored = replace(
                 restored,
-                task_context=_prove_task_context(store, run, restored.goal),
+                task_context=capsule,
                 prior_dispatch_receipts=receipts,
                 dispatch_receipts_recorded=recorded,
             )
             reconciled = getattr(store, "run_targets_reconciled", None)
             if callable(reconciled) and not reconciled(run.scope, run.task_run_id):
                 raise DurablePauseRefused("resume_targets_unreconciled")
-            run_root = self._restored_run_root(restored)
+            if connected or capsule.connected_anchor is not None:
+                # No backend path reconstruction for the connected route.
+                all_receipts = _read_all_connected_resume_receipts(store, run, restored)
+                workspace = _prove_connected_anchor(
+                    self.parent,
+                    run,
+                    capsule,
+                    restored.verifier_criterion_sha256,
+                    all_receipts,
+                )
+                adapter = getattr(self.parent, "_connected_dispatch", None)
+                if adapter is None or not adapter.supports(restored.tool):
+                    raise DurablePauseRefused("connected_resume_unavailable")
+                restored = replace(
+                    restored,
+                    connected_binding=workspace,
+                    approval=replace(restored.approval, workspace_binding=workspace),
+                )
+                run_root = Path("/__slavik_connected_executor__")
+            else:
+                run_root = self._restored_run_root(restored)
         except DurablePauseRefused as exc:
             raise AutoContinuationUnavailable(exc.code) from exc
         return restored, state, run_root
@@ -1990,6 +2092,15 @@ class AutoPresetRunner:
                 capsule = _prove_task_context(binding.store, binding.run, frame.goal)
                 if capsule != frame.task_context:
                     raise DurablePauseRefused("task_context_unavailable")
+                if capsule.connected_anchor is not None:
+                    proved = _prove_connected_anchor(
+                        self.parent,
+                        binding.run,
+                        capsule,
+                        frame.verifier_criterion_sha256,
+                    )
+                    if proved != frame.connected_binding:
+                        raise DurablePauseRefused("connected_resume_unavailable")
                 reconciled = getattr(binding.store, "run_targets_reconciled", None)
                 if callable(reconciled) and not reconciled(
                     binding.run.scope, binding.run.task_run_id

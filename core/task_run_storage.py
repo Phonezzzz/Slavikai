@@ -50,6 +50,7 @@ from core.run_state_targets import (
 from shared.models import JSONValue, LLMMessage
 from shared.task_context import (
     MAX_TASK_CHECKPOINTS,
+    ConnectedTaskAnchor,
     TaskContextCapsule,
     adapter_input_checkpoint,
     validate_adapter_input_checkpoint,
@@ -1412,6 +1413,7 @@ class TaskRunStore:
         request_fingerprint: str,
         require_new: bool = False,
         context_messages: Sequence[LLMMessage] | None = None,
+        connected_anchor: ConnectedTaskAnchor | None = None,
     ) -> TaskRun:
         if len(request_fingerprint) != 64 or any(
             char not in "0123456789abcdef" for char in request_fingerprint
@@ -1423,7 +1425,9 @@ class TaskRunStore:
             raise ValueError("Invalid accepted goal")
         if mode not in {"ask", "plan", "act", "auto", "desktop"}:
             raise ValueError("Invalid execution mode")
-        context = TaskContextCapsule.capture(goal, context_messages)
+        context = TaskContextCapsule.capture(
+            goal, context_messages, connected_anchor=connected_anchor
+        )
         capsule_payload = context.payload()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1456,9 +1460,8 @@ class TaskRunStore:
                         "Admission already exists; context recovery required"
                     )
                 if (
-                    context_messages is not None
-                    and self._read_task_context(conn, record) != context
-                ):
+                    context_messages is not None or connected_anchor is not None
+                ) and self._read_task_context(conn, record) != context:
                     raise RunConflictError("Admission key already belongs to different dialogue")
                 return record
             task_id, run_id, attempt_id = (str(uuid4()) for _ in range(3))

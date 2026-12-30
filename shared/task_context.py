@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Literal, cast
 
 from shared.models import JSONValue, LLMMessage
+from shared.project_pin import ProjectPin
 from shared.task_run import RunStateCorruptError, canonical_json, sha256_hex
 
 TASK_CONTEXT_VERSION = 1
@@ -33,6 +34,41 @@ _GAPS = frozenset({"history_limit", "non_dialogue", "withheld_content", "invalid
 
 
 @dataclass(frozen=True, slots=True)
+class ConnectedTaskAnchor:
+    """Immutable project/machine binding + trusted verifier criterion at admission.
+
+    ProjectPin.binding_id covers the machine, generation, epoch and opaque root
+    handle; this record never contains an OS path or a credential.
+    """
+
+    pin: ProjectPin
+    criterion_sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pin, ProjectPin) or not isinstance(self.criterion_sha256, str):
+            raise ValueError("Invalid connected task anchor")
+        if re.fullmatch(r"[0-9a-f]{64}", self.criterion_sha256) is None:
+            raise ValueError("Invalid connected task criterion")
+
+    def summary(self) -> dict[str, JSONValue]:
+        return {
+            "project_id": self.pin.project_id,
+            "binding_id": self.pin.binding_id,
+            "criterion_sha256": self.criterion_sha256,
+        }
+
+    @classmethod
+    def parse(cls, raw: object) -> ConnectedTaskAnchor:
+        if not isinstance(raw, dict) or set(raw) != {
+            "project_id",
+            "binding_id",
+            "criterion_sha256",
+        }:
+            raise ValueError("Invalid connected task anchor")
+        return cls(ProjectPin(raw["project_id"], raw["binding_id"]), raw["criterion_sha256"])
+
+
+@dataclass(frozen=True, slots=True)
 class TaskContextCapsule:
     source: Literal["goal_only", "admitted_dialogue"]
     prior_count: int
@@ -40,12 +76,25 @@ class TaskContextCapsule:
     current_input_digest: str
     dialogue: tuple[LLMMessage, ...]
     gaps: tuple[str, ...]
+    connected_anchor: ConnectedTaskAnchor | None = None
 
     @classmethod
-    def capture(cls, goal: str, messages: Sequence[LLMMessage] | None) -> TaskContextCapsule:
+    def capture(
+        cls,
+        goal: str,
+        messages: Sequence[LLMMessage] | None,
+        *,
+        connected_anchor: ConnectedTaskAnchor | None = None,
+    ) -> TaskContextCapsule:
         if messages is None:
             return cls(
-                "goal_only", 0, hashlib.sha256().hexdigest(), sha256_hex(goal.strip()), (), ()
+                "goal_only",
+                0,
+                hashlib.sha256().hexdigest(),
+                sha256_hex(goal.strip()),
+                (),
+                (),
+                connected_anchor,
             )
         gaps: set[str] = set()
         prior = messages[:-1]
@@ -89,6 +138,7 @@ class TaskContextCapsule:
             sha256_hex(current.content.strip() if current is not None else ""),
             tuple(retained),
             tuple(sorted(gaps)),
+            connected_anchor,
         )
 
     @property
@@ -113,6 +163,11 @@ class TaskContextCapsule:
             # Tool effects and execution progress have separate authoritative
             # ledgers. This input snapshot never proves they were reconstructed.
             "execution_history": "separate_evidence_required",
+            **(
+                {"connected_anchor": self.connected_anchor.summary()}
+                if self.connected_anchor is not None
+                else {}
+            ),
         }
 
     def payload(self) -> str:
@@ -178,6 +233,9 @@ class TaskContextCapsule:
                 data["current_input_digest"],
                 tuple(dialogue),
                 tuple(gaps),
+                ConnectedTaskAnchor.parse(data["connected_anchor"])
+                if "connected_anchor" in data
+                else None,
             )
             if value.prior_count < len(value.dialogue) or (not value.gaps and not value.complete):
                 raise ValueError

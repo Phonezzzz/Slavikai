@@ -8,12 +8,14 @@ adapter, its binding, or its stable operation id.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
-from shared.executor_protocol import ExecutorBinding, refused, unknown
+from shared.executor_protocol import OPERATIONS, ExecutorBinding, refused, result_wire, unknown
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.project_pin import ProjectPin
+from shared.task_context import ConnectedTaskAnchor
+from shared.task_run import canonical_json, sha256_hex
 from shared.workspace_binding import WorkspaceBinding, WorkspaceUnavailable
 
 
@@ -23,6 +25,13 @@ class ExecutorRouter(Protocol):
     def supports(self, binding: ExecutorBinding, name: str) -> bool: ...
 
     def criterion_sha256(self, binding: ExecutorBinding) -> str | None: ...
+
+    async def lookup_receipt(
+        self,
+        binding: ExecutorBinding,
+        run_id: str,
+        operation_id: str,
+    ) -> ToolResult: ...
 
     async def dispatch(
         self,
@@ -94,6 +103,75 @@ class ConnectedSessionDispatch:
     def allows_local(self, tool_name: str) -> bool:
         # The packaged documentation catalogue is not an execution lane.
         return tool_name == "capability_lookup"
+
+    async def _prove_resume_anchor(
+        self,
+        anchor: ConnectedTaskAnchor,
+        run_id: str,
+        receipts: Sequence[dict[str, JSONValue]],
+    ) -> WorkspaceBinding:
+        binding = self._binding()
+        router = self._router
+        if (
+            router is None
+            or binding is None
+            or self.pin != anchor.pin
+            or self._current_pin() != anchor.pin
+            or router.criterion_sha256(binding) != anchor.criterion_sha256
+            or not router.supports(binding, "executor_verify")
+        ):
+            raise WorkspaceUnavailable("Connected task binding or verification criterion changed")
+        # Only the trusted durable receipt IDs are queried. No operation args
+        # are reconstructed and lookup_receipt is never an execute message.
+        for item in receipts:
+            if item.get("status") != "observed":
+                raise WorkspaceUnavailable("Connected run receipt is unconfirmed")
+            name = item.get("tool")
+            if name == "capability_lookup":
+                # Packaged local docs, no remote effect or receipt.
+                continue
+            dispatch_id, expected = item.get("dispatch_id"), item.get("result_digest")
+            if (
+                name not in OPERATIONS
+                or not isinstance(dispatch_id, str)
+                or not isinstance(expected, str)
+            ):
+                raise WorkspaceUnavailable("Connected run receipt identity unavailable")
+            if self._current_pin() != anchor.pin:
+                raise WorkspaceUnavailable("Connected task binding changed")
+            result = await router.lookup_receipt(binding, run_id, dispatch_id)
+            if (result.meta or {}).get("execution_started", True) is None or sha256_hex(
+                canonical_json(result_wire(result))
+            ) != expected:
+                raise WorkspaceUnavailable("Connected run receipt hash not confirmed")
+        if self._current_pin() != anchor.pin or not router.supports(binding, "executor_verify"):
+            raise WorkspaceUnavailable("Connected task unavailable after receipt review")
+        return self.workspace_binding(self.session_id)
+
+    def prove_resume_anchor(
+        self,
+        anchor: ConnectedTaskAnchor,
+        run_id: str,
+        receipts: Sequence[dict[str, JSONValue]],
+    ) -> WorkspaceBinding:
+        """Prove the persisted anchor on the owning loop with query-only receipts."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop or not self._loop.is_running() or len(receipts) > 256:
+            raise WorkspaceUnavailable("Connected recovery proof unavailable")
+        coro = self._prove_resume_anchor(anchor, run_id, receipts)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError as exc:
+            coro.close()
+            raise WorkspaceUnavailable("Connected recovery proof unavailable") from exc
+        try:
+            return future.result(timeout=45)
+        except Exception as exc:
+            future.cancel()  # query-only; no execution is cancelled or replayed
+            raise WorkspaceUnavailable("Connected recovery proof unavailable") from exc
 
     async def _invoke(self, request: ToolRequest, run_id: str, operation_id: str) -> ToolResult:
         binding = self._binding()

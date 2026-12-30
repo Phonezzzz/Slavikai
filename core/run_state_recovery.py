@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from shared.task_context import TaskContextCapsule
     from shared.task_run import RunContinuationState, RunScope
     from shared.tool_capture import CaptureBinding
+    from shared.workspace_binding import WorkspaceBinding
 
 
 class DurablePauseRefused(Exception):
@@ -123,6 +124,7 @@ class RestoredPause:
     task_context: TaskContextCapsule | None = None
     prior_dispatch_receipts: tuple[dict[str, JSONValue], ...] = ()
     dispatch_receipts_recorded: bool = False
+    connected_binding: WorkspaceBinding | None = None
 
 
 def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:
