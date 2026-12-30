@@ -737,3 +737,153 @@ def test_agent_gateway_uses_durable_stop_fence(tmp_path: Path) -> None:
     assert refused.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
     assert refused.meta["execution_started"] is False
     assert dispatched == []
+
+
+def test_stop_after_initial_gateway_check_refuses_handler(tmp_path: Path) -> None:
+    store = _store(tmp_path / "runs.db")
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+    run = _admitted(store)
+
+    def stop_after_policy(request: ToolRequest) -> None:
+        stop.stop("alice", run.task_run_id)
+
+    gateway = replace(_gateway(registry, stop, run_id=run.task_run_id), pre_call=stop_after_policy)
+    result = gateway.call(ToolRequest("probe_read"))
+    assert not result.ok
+    assert result.meta == {
+        "reason_code": RUN_STOP_FENCE_ACTIVE,
+        "execution_started": False,
+        "run_id": run.task_run_id,
+    }
+    assert dispatched == []
+
+
+def test_stop_cannot_settle_while_admitted_handler_is_in_flight(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+    entered, finish = Event(), Event()
+
+    def handler(request: ToolRequest) -> ToolResult:
+        entered.set()
+        assert finish.wait(5)
+        dispatched.append(request.name)
+        return ToolResult.success()
+
+    registry.register("slow_read", handler, capability="read")
+    gateway = _gateway(registry, stop, run_id=run.task_run_id)
+    report = StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        call = workers.submit(gateway.call, ToolRequest("slow_read"))
+        try:
+            assert entered.wait(5)
+            restarted = UnifiedStop(_store(path))
+            stop_call = workers.submit(
+                restarted.stop, "alice", run.task_run_id, (report,), expected_targets=("process",)
+            )
+            status = stop_call.result(timeout=3)
+            assert status.requested and status.unconfirmed and not status.stopped
+            assert not gateway.call(ToolRequest("probe_read")).ok
+            assert dispatched == []
+        finally:
+            finish.set()
+        assert call.result(timeout=5).ok
+    assert dispatched == ["slow_read"]
+    assert not stop.status("alice", run.task_run_id).stopped
+    assert stop.stop("alice", run.task_run_id, (report,), expected_targets=("process",)).stopped
+    assert not gateway.call(ToolRequest("probe_read")).ok
+
+
+def test_unknown_dispatch_blocks_retry_after_restart(tmp_path: Path) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+
+    def handler(request: ToolRequest) -> ToolResult:
+        dispatched.append(request.name)
+        return ToolResult.failure(
+            "lost authenticated receipt",
+            meta={
+                "reason_code": "executor_result_unknown",
+                "execution_started": None,
+                "execution_review_required": True,
+            },
+        )
+
+    registry.register("remote_write", handler, capability="exec")
+    gateway = _gateway(registry, stop, run_id=run.task_run_id)
+    assert not gateway.call(ToolRequest("remote_write")).ok
+    restarted = UnifiedStop(_store(path))
+    retry = _gateway(registry, restarted, run_id=run.task_run_id)
+    denied = retry.call(ToolRequest("remote_write"))
+    assert not denied.ok
+    assert denied.meta["execution_started"] is False
+    assert denied.meta["execution_review_required"] is True
+    assert denied.meta["reason_code"] == "run_dispatch_unresolved"
+    assert dispatched == ["remote_write"]
+    report = StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0")
+    result = restarted.stop("alice", run.task_run_id, (report,), expected_targets=("process",))
+    assert result.requested and result.unconfirmed and not result.stopped
+
+
+def test_exact_dispatch_receipt_survives_restart_without_raw_payload(tmp_path: Path) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    registry, dispatched = _registry(tmp_path)
+    request = ToolRequest("probe_read", {"private": "do not persist this text"})
+    gateway = _gateway(registry, UnifiedStop(store), run_id=run.task_run_id)
+    assert gateway.call(request).ok
+    evidence = _store(path).run_dispatch_evidence(SCOPE, run.task_run_id)
+    assert len(evidence) == 1
+    event = evidence[0]
+    assert event["tool"] == "probe_read"
+    assert event["status"] == "observed"
+    assert len(event["subject_digest"]) == len(event["result_digest"]) == 64
+    assert "do not persist this text" not in repr(evidence)
+    assert dispatched == ["probe_read"]
+    with pytest.raises(LookupError):
+        store.run_dispatch_evidence(RunScope("bob", "session-1"), run.task_run_id)
+
+
+def test_connected_tool_losing_support_never_falls_back_to_backend(tmp_path: Path) -> None:
+    from core.approval_policy import ApprovalContext
+    from shared.workspace_binding import WorkspaceBinding
+
+    store = _store(tmp_path / "runs.db")
+    run = _admitted(store)
+    registry, dispatched = _registry(tmp_path)
+
+    class Adapter:
+        calls = 0
+
+        def supports(self, name: str) -> bool:
+            self.calls += 1
+            return self.calls == 1
+
+        def allows_local(self, name: str) -> bool:
+            return False
+
+        def workspace_binding(self, session_id: str) -> WorkspaceBinding:
+            return WorkspaceBinding("remote-id", "alice", session_id, "rev")
+
+        def dispatch(self, request: ToolRequest, *, run_id: str, operation_id: str) -> ToolResult:
+            raise AssertionError("remote capability is no longer available")
+
+    gateway = replace(
+        _gateway(registry, UnifiedStop(store), run_id=run.task_run_id),
+        approval_context=ApprovalContext(False, "session-1", set()),
+        connected_dispatch=Adapter(),
+    )
+    result = gateway.call(ToolRequest("probe_read"))
+    assert not result.ok
+    assert result.meta["execution_started"] is False
+    assert dispatched == []

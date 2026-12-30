@@ -89,6 +89,7 @@ class RunStopCensusConflictError(RunStopError):
 RUN_STOP_FENCE_ACTIVE = "run_stop_fence_active"
 RUN_STOP_FENCE_UNAVAILABLE = "run_stop_fence_unavailable"
 RUN_STOP_FENCE_SCOPE_MISSING = "run_stop_fence_scope_missing"
+RUN_DISPATCH_UNRESOLVED = "run_dispatch_unresolved"
 
 STOP_REASON_NOT_REQUESTED = "not_requested"
 STOP_REASON_NO_TARGETS = "no_targets"
@@ -225,13 +226,18 @@ def _target_outcomes(
 
 
 def _stop_summary(
-    requested: bool, expected_targets: tuple[str, ...], records: tuple[StopTargetRecord, ...]
+    requested: bool,
+    expected_targets: tuple[str, ...],
+    records: tuple[StopTargetRecord, ...],
+    pending_dispatches: int = 0,
 ) -> tuple[bool, bool, str]:
     if not requested:
         if expected_targets or records:
             raise RunStopCorruptError()
         return False, False, STOP_REASON_NOT_REQUESTED
     outcomes = _target_outcomes(expected_targets, records)
+    if pending_dispatches:
+        return False, True, STOP_REASON_UNCONFIRMED
     if not outcomes:
         return False, True, STOP_REASON_NO_TARGETS
     if all(outcome is StopSettlement.SETTLED for outcome in outcomes.values()):
@@ -251,6 +257,7 @@ class RunStopResult:
     reason_code: str
     expected_targets: tuple[str, ...]
     targets: tuple[StopTargetRecord, ...]
+    pending_dispatches: int = 0
 
     def __post_init__(self) -> None:
         try:
@@ -260,6 +267,8 @@ class RunStopResult:
         for flag in (self.requested, self.stopped, self.unconfirmed):
             if type(flag) is not bool:
                 raise RunStopCorruptError("run_stop_corrupt")
+        if type(self.pending_dispatches) is not int or self.pending_dispatches not in (0, 1):
+            raise RunStopCorruptError()
         if not isinstance(self.expected_targets, tuple) or not isinstance(self.targets, tuple):
             raise RunStopCorruptError("run_stop_corrupt")
         try:
@@ -273,7 +282,7 @@ class RunStopResult:
         if not all(isinstance(record, StopTargetRecord) for record in self.targets):
             raise RunStopCorruptError()
         if (self.stopped, self.unconfirmed, self.reason_code) != _stop_summary(
-            self.requested, self.expected_targets, self.targets
+            self.requested, self.expected_targets, self.targets, self.pending_dispatches
         ):
             raise RunStopCorruptError()
 
@@ -302,6 +311,7 @@ class RunStopResult:
             "reason_code": self.reason_code,
             "expected_targets": list(self.expected_targets),
             "targets": [record.to_payload() for record in self.targets],
+            "pending_dispatches": self.pending_dispatches,
         }
 
 
@@ -312,6 +322,7 @@ def build_run_stop_result(
     requested: bool,
     expected_targets: _Sequence[str],
     records: _Sequence[StopTargetRecord],
+    pending_dispatches: int = 0,
 ) -> RunStopResult:
     """Derive the typed result from durable facts; never invents success."""
 
@@ -323,7 +334,9 @@ def build_run_stop_result(
     except RunStopError as exc:
         raise RunStopCorruptError("run_stop_corrupt") from exc
     ordered = tuple(sorted(records, key=lambda record: record.target))
-    stopped, unconfirmed, reason_code = _stop_summary(requested, validated_expected, ordered)
+    stopped, unconfirmed, reason_code = _stop_summary(
+        requested, validated_expected, ordered, pending_dispatches
+    )
     return RunStopResult(
         principal_id=principal_id,
         run_id=run_id,
@@ -333,6 +346,7 @@ def build_run_stop_result(
         reason_code=reason_code,
         expected_targets=validated_expected,
         targets=ordered,
+        pending_dispatches=pending_dispatches,
     )
 
 
@@ -360,6 +374,20 @@ class StopStore(Protocol):
     def run_stop_records(self, principal_id: str, run_id: str) -> tuple[StopTargetRecord, ...]: ...
 
     def run_stop_status(self, principal_id: str, run_id: str) -> RunStopResult: ...
+
+    def admit_tool_dispatch(
+        self,
+        principal_id: str,
+        run_id: str,
+        tool: str,
+        subject_digest: str,
+        *,
+        session_id: str | None = None,
+    ) -> str | None: ...
+
+    def finish_tool_dispatch(
+        self, principal_id: str, run_id: str, dispatch_id: str, result_digest: str
+    ) -> None: ...
 
 
 class UnifiedStop:
@@ -418,14 +446,16 @@ class UnifiedStop:
         # crash, a capacity refusal or a later target write failure leaves the
         # dispatch ban permanently in force. Reports never create a census.
         self._store.request_run_stop(principal, run, explicit_expected)
-        if not explicit_expected:
-            status = self._store.run_stop_status(principal, run)
-            if not status.expected_targets:
-                return status
-            if any(target not in status.expected_targets for target in report_targets):
-                raise RunStopError("run_stop_unexpected_target")
+        status = self._store.run_stop_status(principal, run)
+        # A previous dispatch can still create an effect/target. The store
+        # defers the fixed target census when a dispatch is outstanding at
+        # fence creation. Never reuse a pre-completion report.
+        if status.pending_dispatches or not status.expected_targets:
+            return status
+        if any(target not in status.expected_targets for target in report_targets):
+            raise RunStopError("run_stop_unexpected_target")
         if not normalized:
-            return self._store.run_stop_status(principal, run)
+            return status
         for target, state, evidence in normalized:
             self._store.record_run_stop(principal, run, target, state, evidence)
         return self._store.run_stop_status(principal, run)
@@ -433,6 +463,27 @@ class UnifiedStop:
     def status(self, principal_id: str, run_id: str) -> RunStopResult:
         principal, run = validate_stop_scope(principal_id, run_id)
         return self._store.run_stop_status(principal, run)
+
+    def admit_dispatch(
+        self,
+        principal_id: str,
+        run_id: str,
+        tool: str,
+        subject_digest: str,
+        *,
+        session_id: str | None = None,
+    ) -> str | None:
+        """Linearize tool admission with opening the durable STOP fence."""
+        principal, run = validate_stop_scope(principal_id, run_id)
+        return self._store.admit_tool_dispatch(
+            principal, run, tool, subject_digest, session_id=session_id
+        )
+
+    def finish_dispatch(
+        self, principal_id: str, run_id: str, dispatch_id: str, result_digest: str
+    ) -> None:
+        principal, run = validate_stop_scope(principal_id, run_id)
+        self._store.finish_tool_dispatch(principal, run, dispatch_id, result_digest)
 
     def dispatch_denied(self, principal_id: str, run_id: str) -> bool:
         """True whenever STOP was requested; settlement never lifts the ban."""
@@ -446,6 +497,8 @@ _STOP_STORE_METHODS = (
     "run_stop_requested",
     "run_stop_records",
     "run_stop_status",
+    "admit_tool_dispatch",
+    "finish_tool_dispatch",
 )
 
 

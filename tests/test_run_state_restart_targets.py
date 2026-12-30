@@ -388,6 +388,7 @@ def test_v10_settlement_is_backfilled_into_reconciliation_history(tmp_path: Path
         conn.execute("DROP TRIGGER immutable_run_target_reconciliation_update")
         conn.execute("DROP TRIGGER immutable_run_target_reconciliation_delete")
         conn.execute("DROP TABLE run_target_reconciliations")
+        conn.execute("DROP TABLE run_dispatch_evidence")
         conn.execute("PRAGMA user_version = 10")
         conn.commit()
 

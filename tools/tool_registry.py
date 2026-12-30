@@ -434,6 +434,7 @@ class ToolRegistry:
         confirmed_decision: bool = False,
         effect_guard: AbstractContextManager[object] | None = None,
         policy: RunPolicy | None = None,
+        dispatch_handler: Callable[[ToolHandler, ToolRequest], ToolResult] | None = None,
     ) -> ToolResult:
         descriptor = self._tools.get(request.name)
         if not descriptor:
@@ -509,7 +510,11 @@ class ToolRegistry:
         self._logger.info("tool_call_start", extra={"tool": request.name})
         try:
             with effect_guard if effect_guard is not None else nullcontext():
-                result = descriptor.handler(request)
+                result = (
+                    dispatch_handler(descriptor.handler, request)
+                    if dispatch_handler is not None
+                    else descriptor.handler(request)
+                )
             self._logger.info(
                 "tool_call_end",
                 extra={"tool": request.name, "ok": result.ok, "error": result.error},
