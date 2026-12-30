@@ -1128,3 +1128,18 @@ def test_run_stop_caller_bridge_unconfirmed_workspace_settled_stays_unconfirmed(
     assert workspace["stopped"] is True
     assert workspace["unconfirmed"] is False
     assert backend.processes[pid].state == "killed"
+
+
+def test_run_stop_does_not_claim_settlement_with_pending_provider(tmp_path: Path) -> None:
+    store, run, caller = _empty_census_caller(tmp_path, bridge=None)
+    attempt = store.reserve_provider_attempt(
+        SCOPE, run.task_run_id, route_digest="b" * 64, token_cap=4096, reserved_tokens=2048
+    )
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.attempted and outcome.unconfirmed and not outcome.settled
+    payload = outcome.to_payload()["workspace_processes"]
+    assert payload["pending_provider_attempts"] == 1
+    assert payload["census_complete"] is True
+    store.finish_provider_attempt(SCOPE, run.task_run_id, attempt, reported_tokens=100)
+    outcome = asyncio.run(caller.stop(principal_id=SCOPE.principal_id, run_id=run.task_run_id))
+    assert outcome.settled and not outcome.unconfirmed

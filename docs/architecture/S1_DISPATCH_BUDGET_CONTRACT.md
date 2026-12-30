@@ -60,6 +60,10 @@ and unresolved dispatch now also block pause claim before consumption.
   and after restart, cannot widen the cap or silently switch model/endpoint.
   STOP, a non-RUNNING run or unresolved tool permit refuses transmission.
   Cancellation and runtime deadline are also checked before every retry.
+  A pending provider attempt blocks strict connected tool admission, even
+  after restart. STOP exposes pending provider attempts separately from
+  pending tool permits and process census; an unresolved provider attempt
+  cannot silently be called a settled overall STOP.
 - This is token reservation on the qualified local route with zero direct
   external API charges, not currency metering or a general provider billing
   guarantee. Native streaming and other/paid/fallback routes are explicitly

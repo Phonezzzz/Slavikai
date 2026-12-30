@@ -3546,6 +3546,8 @@ class TaskRunStore:
                 return None
             if self._pending_tool_dispatch(conn, principal, run) is not None:
                 raise RunStopError(RUN_DISPATCH_UNRESOLVED)
+            if session_id is not None and self._pending_provider_count(conn, principal, run):
+                raise RunStopError(RUN_DISPATCH_UNRESOLVED)
             if (
                 conn.execute(
                     "SELECT COUNT(*) FROM run_dispatch_evidence "
@@ -3714,6 +3716,17 @@ class TaskRunStore:
                 raise RunStopError("model_budget_attempt_mismatch")
 
     @staticmethod
+    def _pending_provider_count(conn: sqlite3.Connection, principal: str, run: str) -> int:
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM run_provider_attempts WHERE principal_id = ? AND run_id = ? "
+            "AND status = 'pending'",
+            (principal, run),
+        ).fetchone()[0]
+        if type(pending) is not int or pending not in (0, 1):
+            raise RunStopCorruptError()
+        return pending
+
+    @staticmethod
     def _provider_budget_status(
         conn: sqlite3.Connection, scope: RunScope, task_run_id: str
     ) -> dict[str, JSONValue]:
@@ -3741,7 +3754,7 @@ class TaskRunStore:
                 reserved += size
             elif state == "observed" and type(charge) is int and 0 <= charge <= size:
                 reported += charge
-            elif state == "refused" and charge == size:
+            elif state == "refused" and type(charge) is int and charge == size:
                 refused += size
             else:
                 raise RunStopCorruptError()
@@ -3906,6 +3919,7 @@ class TaskRunStore:
             ).fetchone()
             requested = request_row is not None
             pending_dispatches = int(self._pending_tool_dispatch(conn, principal, run) is not None)
+            pending_provider_attempts = self._pending_provider_count(conn, principal, run)
             expected_targets = (
                 self._parse_stop_expected_targets(request_row["expected_targets"])
                 if request_row is not None
@@ -3925,6 +3939,7 @@ class TaskRunStore:
             expected_targets=expected_targets,
             records=records,
             pending_dispatches=pending_dispatches,
+            pending_provider_attempts=pending_provider_attempts,
         )
 
     @staticmethod

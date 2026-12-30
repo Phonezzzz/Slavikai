@@ -187,3 +187,42 @@ def test_connected_usage_beyond_qualified_bound_is_not_released(tmp_path, monkey
     assert result.error == "model_usage_unknown"
     assert store.run_provider_budget_status(SCOPE, run_id)["reserved_tokens"] == 2048
     assert len(calls) == 1
+
+
+def test_connected_tool_cannot_admit_while_provider_result_is_unknown(tmp_path):
+    from shared.models import ToolRequest, ToolResult
+    from shared.workspace_binding import WorkspaceBinding
+
+    store, run_id = _setup(tmp_path)
+    store.reserve_provider_attempt(
+        SCOPE, run_id, route_digest="a" * 64, token_cap=4096, reserved_tokens=2048
+    )
+    effects = []
+
+    class Adapter(_Connected):
+        def supports(self, name):
+            return name == "probe_read"
+
+        def workspace_binding(self, session_id):
+            return WorkspaceBinding("remote-id", SCOPE.principal_id, session_id, "rev")
+
+        def dispatch(self, request, *, run_id, operation_id):
+            effects.append(operation_id)
+            return ToolResult.success()
+
+    registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "calls.jsonl"))
+    registry.register(
+        "probe_read", lambda request: pytest.fail("must never fallback locally"), capability="read"
+    )
+    gateway = ToolGateway(
+        registry,
+        approval_context=ApprovalContext(False, SCOPE.session_id, set()),
+        stop_fence=UnifiedStop(store),
+        stop_principal_id=SCOPE.principal_id,
+        stop_run_id=run_id,
+        connected_dispatch=Adapter(),
+    )
+    result = gateway.call(ToolRequest("probe_read"))
+    assert not result.ok
+    assert result.meta["reason_code"] == "run_dispatch_unresolved"
+    assert effects == []
