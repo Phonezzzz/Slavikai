@@ -26,6 +26,7 @@ from llm.retry import (
     request_with_retry,
     response_json_or_unknown,
 )
+from llm.route_contract import local_wire_instant
 from llm.run_budget_guard import current_provider_budget
 from llm.stream_model import (
     MAX_PENDING_TOOL_CALLS,
@@ -313,8 +314,13 @@ class LocalHttpBrain(Brain):
             payload["max_tokens"] = cfg.max_tokens
         if cfg.top_p is not None:
             payload["top_p"] = cfg.top_p
+        wire_instant = local_wire_instant(cfg, endpoint=self.base_url)
+        if wire_instant is not None:
+            payload["reasoning_effort"] = wire_instant
         if stream:
             payload["stream"] = True
+            if wire_instant is not None:
+                payload["stream_options"] = {"include_usage": True}
         return payload
 
     def _uses_sse_stream(self, config: ModelConfig | None) -> bool:

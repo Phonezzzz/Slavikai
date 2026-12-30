@@ -52,6 +52,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Literal
+from urllib.parse import urlsplit
 
 import requests
 
@@ -146,7 +147,8 @@ class RouteOptionCapabilities:
 # - deepseek: thinking {type: enabled|disabled} в payload всегда;
 #   documented Flash/Pro effort is conditional on thinking; summary is not sent.
 # - local/custom-*, openrouter, xai: thinking_enabled — system-prompt
-#   инъекция; effort/summary не отправляются.
+#   инъекция; effort/summary не отправляются по умолчанию. Исключение:
+#   явный instant/off на проверенном локальном Qwen3-маршруте ниже.
 # - chatgpt-plan-*: payload Responses без полей effort/thinking/summary
 #   (include reasoning.encrypted_content — не опция summary).
 _OPTION_CAPABILITIES: dict[str, RouteOptionCapabilities] = {
@@ -203,6 +205,48 @@ def deepseek_wire_effort(config: ModelConfig) -> Literal["low", "high", "max"] |
         return config.reasoning_effort
     # Inception's instant is not a DeepSeek effort value.
     return None
+
+
+def local_wire_instant(
+    config: ModelConfig, *, endpoint: str | None = None
+) -> Literal["none"] | None:
+    """Explicit, narrow local Qwen3 opt-in; no claim about other models.
+
+    The currently observed Ollama Qwen3:8b route uses reasoning_effort=none
+    to suppress implicit thinking. A verified context setting is necessary
+    but not itself proof of tool support or provider identity. The caller
+    still qualifies the exact model/service and enforces Run budgets.
+    """
+    if (
+        config.provider != "local"
+        or config.model != "qwen3:8b"
+        or config.reasoning_effort != "instant"
+        or config.thinking_enabled
+        or config.context_limit_source != "verified_capability"
+        or config.context_limit_tokens is None
+        or config.max_tokens is None
+        or config.input_budget_chars is None
+        or not 0 < config.max_tokens < config.context_limit_tokens
+        or not config.base_url
+        or (endpoint is not None and endpoint != config.base_url)
+    ):
+        return None
+    try:
+        target = urlsplit(config.base_url)
+        if (
+            target.scheme != "http"
+            or target.hostname not in {"127.0.0.1", "::1"}
+            or target.port is None
+            or target.username is not None
+            or target.password is not None
+            or target.path != "/v1/chat/completions"
+            or target.query
+            or target.fragment
+        ):
+            return None
+    except ValueError:
+        return None
+    return "none"
 
 
 def route_option_capabilities(provider: str, model: str | None = None) -> RouteOptionCapabilities:
@@ -269,6 +313,14 @@ def effective_route_options(
     """Сопоставить опции сессии+конфига с фактической сериализацией brain."""
     effective_config = apply_session_options(config, options)
     capabilities = route_option_capabilities(config.provider, config.model)
+    if local_wire_instant(effective_config) is not None:
+        # The user-facing option is instant; the provider wire value is none.
+        capabilities = replace(
+            capabilities,
+            effort="sent",
+            thinking="sent",
+            effort_levels=("instant",),
+        )
     discrepancies: list[OptionDiscrepancy] = []
 
     requested_effort = effective_config.reasoning_effort
