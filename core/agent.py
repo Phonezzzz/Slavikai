@@ -25,6 +25,7 @@ from core.computer_backend import (
     LocalComputerBackend,
     python_execution_reading,
 )
+from core.connected_dispatch import ConnectedGatewayDispatch
 from core.container_computer_backend import ContainerComputerBackend
 from core.decision.handler import DecisionHandler
 from core.decision.models import DecisionPacket
@@ -72,6 +73,7 @@ from shared.models import (
 )
 from shared.sandbox import CHATGPT_PLAN_STORAGE
 from shared.tool_availability import ToolAvailability
+from tools.capability_lookup_tool import CapabilityLookupTool
 from tools.desktop_browser_tool import DesktopBrowserTool
 from tools.desktop_gui_tool import DesktopGuiTool
 from tools.desktop_system_tools import (
@@ -158,7 +160,7 @@ SAFE_MODE_TOOLS_OFF = {
 }
 SKILL_CANDIDATE_TOOL_ERROR_THRESHOLD = 3
 CHAT_EXPOSED_READ_TOOLS: Final[frozenset[str]] = frozenset(
-    {"web", "workspace_list", "workspace_read", "workspace_search"}
+    {"web", "workspace_list", "workspace_read", "workspace_search", "capability_lookup"}
 )
 
 
@@ -218,11 +220,25 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         workspace_pool: ManagedWorkspacePool | None = None,
         process_registry: WorkspaceProcessRegistry | None = None,
         run_stop_store: object | None = None,
+        connected_dispatch: ConnectedGatewayDispatch | None = None,
         chatgpt_plan: ChatGPTPlan | None = None,
         fallback_workspace_root: Path | str | None = None,
         fallback_sandbox_root: Path | str | None = None,
         tool_key_handle_factory: Callable[[str, str], Callable[[], str | None]] | None = None,
     ) -> None:
+        if connected_dispatch is not None and any(
+            value is not None
+            for value in (
+                workspace_access,
+                workspace_executor,
+                workspace_pool,
+                process_registry,
+                fallback_workspace_root,
+                fallback_sandbox_root,
+            )
+        ):
+            raise ValueError("Connected executor cannot be composed with a backend-local workspace")
+        self._connected_dispatch = connected_dispatch
         if workspace_access is not None and workspace_access.principal_id != user_id:
             raise ValueError("workspace principal mismatch")
         if workspace_executor is not None and (
@@ -687,6 +703,20 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             ) = None,
         ) -> None:
             metadata = get_tool_metadata(name)
+            connected = self._connected_dispatch
+            if connected is not None and name == "workspace_terminal_run":
+                model_exposed = True
+            if connected is not None and not connected.allows_local(name):
+
+                def connected_availability() -> ToolAvailability:
+                    return (
+                        ToolAvailability.AVAILABLE
+                        if connected.supports(name)
+                        else ToolAvailability.UNAVAILABLE
+                    )
+
+                availability = connected_availability
+                unavailable_detail = None
             # No explicit capability: the tool spec is the authority
             # (E05-T03). A tool with no declared capability anywhere
             # fails fast at startup instead of registering unclassified.
@@ -708,6 +738,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 unavailable_detail=unavailable_detail,
             )
 
+        register_tool("capability_lookup", CapabilityLookupTool(), enabled=True, capability="read")
         register_tool(
             "fs",
             FilesystemTool(sandbox_root_getter=lambda: self.fallback_sandbox_root),

@@ -1126,7 +1126,11 @@ async def handle_ui_sessions_create(request: web.Request) -> web.Response:
             error_type="internal_error",
             code="session_create_failed",
         )
-    session["workspace_root"] = str(await _workspace_root_for_session(hub, session_id))
+    session["workspace_root"] = (
+        None
+        if request.app.get("connected_only") is True
+        else str(await _workspace_root_for_session(hub, session_id))
+    )
     response = json_response({"session": session})
     response.headers[UI_SESSION_HEADER] = session_id
     return response
@@ -1170,7 +1174,11 @@ async def handle_ui_session_get(request: web.Request) -> web.Response:
         return _session_replaced_response()
     if session is None:
         return _session_not_found_response()
-    session["workspace_root"] = str(await _workspace_root_for_session(hub, session_id))
+    session["workspace_root"] = (
+        None
+        if request.app.get("connected_only") is True
+        else str(await _workspace_root_for_session(hub, session_id))
+    )
     # The root was read by id after the bound snapshot: a
     # successor installed meanwhile must not lend its root (or
     # have its decision expired below) to this stale read.

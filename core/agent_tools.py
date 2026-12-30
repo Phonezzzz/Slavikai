@@ -1116,6 +1116,9 @@ class AgentToolsMixin:
         self.runtime_plan_guard_enabled = bool(enforce_plan_guard)
 
     def apply_runtime_workspace_root(self, workspace_root: str | Path | None) -> None:
+        if getattr(self, "_connected_dispatch", None) is not None:
+            self.runtime_workspace_root = None
+            return
         if isinstance(workspace_root, Path):
             workspace_root = str(workspace_root)
         if not isinstance(workspace_root, str) or not workspace_root.strip():
@@ -1232,6 +1235,7 @@ class AgentToolsMixin:
             stop_fence=stop_fence,
             stop_principal_id=self.user_id,
             stop_run_id=effective_stop_run_id,
+            connected_dispatch=getattr(self, "_connected_dispatch", None),
         )
 
     def _track_tool_error(self, request: ToolRequest, result: ToolResult) -> None:
@@ -1434,6 +1438,8 @@ class AgentToolsMixin:
             return None
 
     def _workspace_diff_pre_call(self, request: ToolRequest) -> str | None:
+        if getattr(self, "_connected_dispatch", None) is not None:
+            return None
         if request.name not in {"workspace_write", "workspace_patch"}:
             return None
         if request.name == "workspace_patch" and bool(request.args.get("dry_run", False)):

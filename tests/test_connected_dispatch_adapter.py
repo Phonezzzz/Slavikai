@@ -118,3 +118,77 @@ def test_unbound_offline_and_event_loop_no_effect():
         assert router.calls == []
 
     asyncio.run(run())
+
+
+def test_actual_agent_registrations_gateway_and_no_local_execution(tmp_path):
+    from core.agent import Agent
+    from core.task_run_storage import TaskRunStore
+    from llm.brain_base import Brain
+    from shared.task_run import RunScope, RunState, TransitionAuthority
+
+    class NoModel(Brain):
+        def generate(self, messages, config=None, tools=None):
+            raise AssertionError("No provider call permitted")
+
+    async def run():
+        binding = ExecutorBinding("owner", "project", "machine", "gen", 1, "root")
+        router = Router(binding)
+        pin = ProjectPin("project", binding.digest)
+        adapter = ConnectedSessionDispatch(
+            principal_id="owner",
+            session_id="session",
+            pin=pin,
+            router=router,
+            loop=asyncio.get_running_loop(),
+            current_pin=lambda: pin,
+        )
+        store = TaskRunStore(tmp_path / "run.db")
+        scope = RunScope("owner", "session")
+        admitted = store.admit(
+            scope,
+            request_key="connected-unit",
+            goal="read source",
+            mode="ask",
+            request_fingerprint="a" * 64,
+        )
+        run = store.transition(
+            scope,
+            admitted.task_run_id,
+            expected_version=admitted.version,
+            state=RunState.RUNNING,
+            authority=TransitionAuthority.RUNTIME,
+            reason_code="execution_claimed",
+        )
+        agent = Agent(
+            brain=NoModel(),
+            user_id="owner",
+            connected_dispatch=adapter,
+            run_stop_store=store,
+            memory_db_path=str(tmp_path / "memory.db"),
+            vectors_db_path=str(tmp_path / "vectors.db"),
+            memory_companion_db_path=str(tmp_path / "mc.db"),
+            memory_inbox_db_path=str(tmp_path / "inbox.db"),
+            canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+        )
+        agent.set_session_context("session", set())
+        gateway = agent._build_tool_gateway(stop_run_id=run.task_run_id)
+        names = {
+            tool.name for tool in agent.tool_registry.list_tool_specs(policy=gateway.run_policy)
+        }
+        assert "workspace_read" in names and "capability_lookup" in names
+        assert "shell" not in names and "desktop_file_read" not in names
+        # Read through actual registry+Gateway with durable permit, not direct adapter.
+        result = await asyncio.to_thread(
+            gateway.call, ToolRequest("workspace_read", {"path": "source.py"})
+        )
+        assert result.ok and len(router.calls) == 1
+        assert router.calls[0][1] == run.task_run_id and router.calls[0][2]
+        # Remote adapter handles paths that do not exist on the backend.
+        assert not (
+            await asyncio.to_thread(
+                gateway.call, ToolRequest("fs", {"operation": "read", "path": "source.py"})
+            )
+        ).ok
+        assert len(router.calls) == 1
+
+    asyncio.run(run())

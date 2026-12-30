@@ -70,6 +70,7 @@ from server.agent_provider import (
 )
 from server.bridge_client import BridgeClient
 from server.connected_executor import ConnectedExecutorRouter
+from server.connected_executor_config import load_connected_executor
 from server.connected_session_dispatch import ConnectedSessionDispatch
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.accept_gate import accept_middleware, accept_vary_header
@@ -1685,10 +1686,11 @@ def create_app(
                 owner_principal_id=owner_principal_id,
                 legacy_workspace_root=api.WORKSPACE_ROOT,
             )
-            try:
-                fallback_root.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
+            if app.get("connected_only") is not True:
+                try:
+                    fallback_root.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
             workspace_kwargs: dict[str, object] = {
                 "fallback_workspace_root": fallback_root,
                 "fallback_sandbox_root": fallback_root.parent,
@@ -2103,8 +2105,17 @@ def _run_server_locked(config: HttpServerConfig, *, effects_disabled: bool) -> N
         closing(asyncio.new_event_loop()) as loop,
     ):
         loop.set_default_executor(workers)
+        executor_path = os.environ.get("SLAVIK_CONNECTED_EXECUTOR_CONFIG")
+        connected_executor = (
+            load_connected_executor(
+                Path(executor_path), path.parent / "connected-executor" / "ledger.db"
+            )
+            if executor_path and not effects_disabled
+            else None
+        )
         app = create_app(
             max_request_bytes=config.max_request_bytes,
+            connected_executor=connected_executor,
             auth_config=auth_config,
             task_run_store=task_run_store,
             effects_disabled=effects_disabled,

@@ -3338,6 +3338,20 @@ async def _cancel_run_stop(
     fact of the run's own outcome and must not be read as a confirmed
     Run stop here.
     """
+    if request.app.get("connected_only") is True:
+        from server.connected_run_stop import stop_connected_run
+
+        run_id = generation.run_binding.run_id
+        if not isinstance(run_id, str) or not run_id:
+            return not_attempted(None, REASON_NO_BOUND_RUN, covers=("connected_executor",))
+        return await stop_connected_run(
+            request.app["task_run_store"],
+            request.app["ui_hub"],
+            request.app.get("connected_executor"),
+            principal_id=_request_principal_id(request) or "",
+            session_id=generation.session_id,
+            run_id=run_id,
+        )
     caller: RunStopCaller | None = request.app.get("run_stop_caller")
     if caller is None:
         return not_attempted(None, REASON_NOT_CONFIGURED)

@@ -82,3 +82,103 @@ def test_connected_project_route_and_manual_server_effect_refusal(tmp_path):
                 await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_connected_stop_proves_device_fence_and_never_uses_local_backend(tmp_path):
+    from core.task_run_storage import TaskRunStore
+    from server.connected_run_stop import stop_connected_run
+    from server.ui_hub import UIHub
+    from shared.project_pin import ProjectPin
+    from shared.task_run import RunScope, RunState, TransitionAuthority
+
+    async def run():
+        root = tmp_path / "project"
+        root.mkdir(mode=0o700)
+        private = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("owner", "work", "home", "generation", 1, "root-handle")
+        device = DeviceExecutor.create(tmp_path / "device.db", private, binding, root)
+        router = ConnectedExecutorRouter(
+            (binding,),
+            (
+                DeviceRegistration(
+                    "home",
+                    "generation",
+                    device.ledger_id,
+                    private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+                ),
+            ),
+            tmp_path / "server.db",
+            initialize=True,
+        )
+        hub = UIHub(legacy_principal_id="owner")
+        sid = await hub.create_session("owner", connected_pin=ProjectPin("work", binding.digest))
+        store = TaskRunStore(tmp_path / "runs.db")
+        scope = RunScope("owner", sid)
+        admitted = store.admit(
+            scope,
+            request_key="stop-connected",
+            goal="read source",
+            mode="auto",
+            request_fingerprint="b" * 64,
+        )
+        run = store.transition(
+            scope,
+            admitted.task_run_id,
+            expected_version=admitted.version,
+            state=RunState.RUNNING,
+            authority=TransitionAuthority.RUNTIME,
+            reason_code="execution_claimed",
+        )
+        # Offline, no claimed settlement but gateway fence is durable.
+        first = await stop_connected_run(
+            store, hub, router, principal_id="owner", session_id=sid, run_id=run.task_run_id
+        )
+        assert (
+            first.unconfirmed
+            and not first.settled
+            and store.run_stop_requested("owner", run.task_run_id)
+        )
+        from aiohttp import web
+
+        app = web.Application()
+        router.register_routes(app)
+        async with TestServer(app) as server:
+            task = asyncio.create_task(
+                device.connect_once(
+                    str(server.make_url("/executor/v1/connect")), allow_insecure_loopback=True
+                )
+            )
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                second = await stop_connected_run(
+                    store, hub, router, principal_id="owner", session_id=sid, run_id=run.task_run_id
+                )
+                assert second.settled and not second.unconfirmed
+                assert second.covers == ("connected_executor",)
+                assert not (
+                    await router.dispatch(
+                        binding,
+                        run.task_run_id,
+                        "op-after-stop",
+                        "workspace_write",
+                        {"path": "x", "content": "no"},
+                    )
+                ).ok
+                assert not (root / "x").exists()
+                foreign = await stop_connected_run(
+                    store,
+                    hub,
+                    router,
+                    principal_id="foreign",
+                    session_id=sid,
+                    run_id=run.task_run_id,
+                )
+                assert not foreign.settled
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
