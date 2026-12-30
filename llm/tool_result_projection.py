@@ -156,6 +156,55 @@ def project_tool_result(
         match_page = _fit_prefix(match_view, min(20, len(matches)), limit)
         if match_page is not None:
             return match_page
+    if tool_name == "workspace_list" and result.ok:
+        # A backend cursor belongs to the complete returned directory page.
+        # Passing it after hiding entries would make the model skip unseen
+        # files. Even nested cursors are omitted from this shallow preview.
+        tree_meta = data.get("tree_meta")
+        page_limit = tree_meta.get("max_children_per_dir") if isinstance(tree_meta, dict) else None
+        retry_limit = max(1, min(20, page_limit // 2)) if type(page_limit) is int else 10
+        list_preview: dict[str, JSONValue] = {
+            "trust": "untrusted_observation",
+            "ok": result.ok,
+            "data": {
+                "tree": [],
+                "truncated": True,
+                "next_cursor": None,
+                "retry_limit": retry_limit,
+                "cursor_available": False,
+            },
+            "projection": {
+                "kind": "list_page_omitted",
+                "truncated": True,
+                "original_chars": len(raw),
+                "guidance": (
+                    "Incomplete directory page, not EOF. Retry the same path and same input cursor "
+                    "with lower limit and recursive=false. Do not advance to an unseen cursor."
+                ),
+            },
+        }
+        summary: list[JSONValue] = []
+        tree = data.get("tree")
+        if isinstance(tree, list):
+            for node in tree:
+                if isinstance(node, dict):
+                    item = {
+                        key: node[key]
+                        for key in ("name", "path", "type")
+                        if isinstance(node.get(key), str)
+                    }
+                    if item:
+                        summary.append(item)
+
+        preview_data = list_preview["data"]
+        assert isinstance(preview_data, dict)
+
+        def list_view(count: int) -> str:
+            return encode({**list_preview, "data": {**preview_data, "tree": summary[:count]}})
+
+        # Only a superficial list of names/paths may be visible here, never
+        # the backend cursor. The explicit retry contract applies to all of it.
+        return _fit_prefix(list_view, len(summary), limit) or encode(list_preview)
     reference_text = data.get("text")
     if (
         tool_name == "capability_lookup"
