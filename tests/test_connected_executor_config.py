@@ -44,3 +44,47 @@ def test_trusted_config_no_implicit_ledger_reset(tmp_path):
     config.chmod(0o666)
     with pytest.raises(ValueError):
         load_connected_executor(config, ledger)
+
+
+def test_configuration_cli_logs_static_success_and_private_failure(monkeypatch, caplog):
+    import logging
+    import sys
+
+    from server import connected_executor_config as cli
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "validate",
+            "--config",
+            "/secret/private-config.json",
+            "--ledger",
+            "/secret/private-ledger.db",
+        ],
+    )
+    calls = []
+
+    def load(config, ledger, *, initialize):
+        calls.append((config, ledger, initialize))
+
+    monkeypatch.setattr(cli, "load_connected_executor", load)
+    with caplog.at_level(logging.INFO, logger="SlavikAI.ConnectedExecutorConfig"):
+        cli.main()
+    assert len(calls) == 1 and calls[0][2] is False
+    assert caplog.records[-1].event == "server.connected_executor_config_validated"
+    assert caplog.records[-1].getMessage() == "Connected executor configuration validated"
+
+    def fail(*args, **kwargs):
+        raise ValueError("secret config /secret/private-config.json token=do-not-log")
+
+    monkeypatch.setattr(cli, "load_connected_executor", fail)
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert exc_info.value.code == 1
+    record = caplog.records[-1]
+    assert record.event == "server.connected_executor_config_invalid"
+    assert record.exc_type == "ValueError"
+    assert record.exc_info is None
+    assert "/secret/" not in repr(vars(record))
+    assert "do-not-log" not in repr(vars(record))

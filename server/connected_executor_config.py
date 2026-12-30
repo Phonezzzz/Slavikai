@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import stat
 from pathlib import Path
 from typing import Any
 
 from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+from server.observability import install_structured_logging, log_event
 from shared.executor_protocol import ExecutorBinding
 
 _MAX_CONFIG_BYTES = 64 * 1024
@@ -75,8 +77,31 @@ def main() -> None:
         "--initialize", action="store_true", help="Create a new ledger only; never reset"
     )
     args = parser.parse_args()
-    load_connected_executor(args.config, args.ledger, initialize=args.initialize)
-    print("Connected executor configuration validated")
+    install_structured_logging()
+    logger = logging.getLogger("SlavikAI.ConnectedExecutorConfig")
+    try:
+        load_connected_executor(args.config, args.ledger, initialize=args.initialize)
+    except Exception as exc:
+        # This CLI handles private paths and configuration contents. Preserve the
+        # nonzero exit contract without leaking exception messages or arguments.
+        log_event(
+            logger,
+            logging.ERROR,
+            "server.connected_executor_config_invalid",
+            "Connected executor configuration validation failed",
+            component="connected_executor",
+            state="failed",
+            exc=exc,
+        )
+        raise SystemExit(1) from None
+    log_event(
+        logger,
+        logging.INFO,
+        "server.connected_executor_config_validated",
+        "Connected executor configuration validated",
+        component="connected_executor",
+        state="ready",
+    )
 
 
 if __name__ == "__main__":

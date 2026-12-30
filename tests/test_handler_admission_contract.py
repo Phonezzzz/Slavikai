@@ -84,10 +84,34 @@ def test_unit_per_principal_and_total_caps() -> None:
         admission.release("owner")
 
 
-def test_route_inventory_is_fully_classified() -> None:
-    """Guard: a new route without classification breaks this test."""
+@pytest.mark.parametrize("connected", [False, True])
+def test_route_inventory_is_fully_classified(tmp_path, connected: bool) -> None:
+    """Guard both actual router compositions, not only the legacy app."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+    from shared.executor_protocol import ExecutorBinding
+
+    router = None
+    if connected:
+        private = Ed25519PrivateKey.generate()
+        router = ConnectedExecutorRouter(
+            (ExecutorBinding("owner", "work", "home", "gen", 1, "root-handle"),),
+            (
+                DeviceRegistration(
+                    "home",
+                    "gen",
+                    "ledger",
+                    private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+                ),
+            ),
+            tmp_path / "ledger.db",
+            initialize=True,
+        )
     app = create_app(
-        agent=DummyAgent(),
+        agent=None if connected else DummyAgent(),
+        connected_executor=router,
         max_request_bytes=1_000_000,
         ui_storage=InMemoryUISessionStorage(),
         auth_config=HttpAuthConfig(
@@ -102,15 +126,24 @@ def test_route_inventory_is_fully_classified() -> None:
     unclassified = routes - LONG_HANDLER_ROUTES - OTHER_ROUTES
     assert unclassified == set(), f"unclassified routes: {sorted(unclassified)}"
     stale = (LONG_HANDLER_ROUTES | OTHER_ROUTES) - routes
-    assert stale <= {("GET", "/ui/assets"), ("HEAD", "/ui/assets")}, (
-        f"stale classification entries: {sorted(stale)}"
-    )
+    device_routes = {("GET", "/executor/v1/connect"), ("HEAD", "/executor/v1/connect")}
+    # The optional route must actually be present in connected composition,
+    # and absent in the legacy composition; classification remains closed.
+    assert routes & device_routes == (device_routes if connected else set())
+    expected_conditional_absence = set() if connected else device_routes
+    assert (
+        stale - {("GET", "/ui/assets"), ("HEAD", "/ui/assets")} == expected_conditional_absence
+    ), f"stale classification entries: {sorted(stale)}"
     # SSE stays with slice 45; cancel/STOP and health stay admissible.
     for key in (
         ("GET", "/ui/api/chat/events/{session_id}"),
         ("GET", "/ui/api/terminal/stream"),
         ("POST", "/ui/api/chat/cancel"),
         ("POST", "/ui/api/plan/cancel"),
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/stop"),
+        ("GET", "/ui/api/connected/projects"),
+        ("POST", "/ui/api/connected/projects/{project_id}/sessions"),
+        ("GET", "/executor/v1/connect"),
         ("GET", "/healthz"),
         ("GET", "/ui/api/diagnostics"),
     ):
@@ -122,6 +155,7 @@ def test_route_inventory_is_fully_classified() -> None:
         ("POST", "/ui/api/plan/draft"),
         ("POST", "/ui/api/plan/execute"),
         ("POST", "/ui/api/decision/respond"),
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile"),
         ("POST", "/ui/api/tts/speak"),
         ("POST", "/ui/api/stt/transcribe"),
         ("POST", "/ui/api/workspace/run"),
@@ -162,6 +196,11 @@ def _slow_app(admission: HandlerAdmission) -> tuple[web.Application, asyncio.Eve
     app.router.add_post("/ui/api/chat/send", long_handler)
     app.router.add_post("/ui/api/tts/speak", long_handler)
     app.router.add_post("/ui/api/chat/cancel", cheap)
+    app.router.add_post(
+        "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile", long_handler
+    )
+    app.router.add_post("/ui/api/connected/sessions/{session_id}/runs/{run_id}/stop", cheap)
+    app.router.add_get("/ui/api/connected/projects", cheap)
     app.router.add_get("/ui/api/sessions", cheap)
     return app, release, entered
 
@@ -216,6 +255,13 @@ def test_middleware_refuses_beyond_cap_and_keeps_cheap_and_cancel() -> None:
             assert cheap.status == 200
             cancel = await client.post("/ui/api/chat/cancel", json={})
             assert cancel.status == 200
+            receipt = await client.post("/ui/api/connected/sessions/s/runs/r/reconcile")
+            assert receipt.status == 503
+            assert (await receipt.json())["error"]["code"] == "handler_capacity_exceeded"
+            stop = await client.post("/ui/api/connected/sessions/s/runs/r/stop")
+            assert stop.status == 200
+            projects = await client.get("/ui/api/connected/projects")
+            assert projects.status == 200
             # Live handlers are not evicted or cut: releasing the
             # event lets all three finish normally.
             release.set()

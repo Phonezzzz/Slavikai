@@ -40,10 +40,13 @@ task) all free it; the bound is on concurrency, not a quota.
 
 Deliberately outside the class: the SSE streams (bounded by slice
 45, not duplicated here), the cancel/STOP routes (``chat/cancel``,
-``plan/cancel`` -- refusing a cancel at a full budget would trap
+``plan/cancel``, connected recovery STOP -- refusing a cancel at a full budget would trap
 the very generations the budget counts), health/diagnostics and
 the cheap reads/writes whose work is bounded by the body and
-session caps already.  Handler-level refusals (validation,
+session caps already. The dedicated executor WebSocket has its own
+unauthenticated handshake and configured-device limits; it is not
+charged for its whole connected lifetime against long handlers.
+Handler-level refusals (validation,
 missing/foreign session) are answered by the handler when it is
 admitted; under an exhausted budget the capacity refusal answers
 first, as with the other gates, and reveals nothing about the
@@ -95,6 +98,8 @@ _LONG_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/plan/draft"),
         ("POST", "/ui/api/plan/execute"),
         ("POST", "/ui/api/decision/respond"),
+        # Remote receipt lookup can hold the request until the device deadline.
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile"),
         ("POST", "/ui/api/tts/speak"),
         ("POST", "/ui/api/stt/transcribe"),
         ("POST", "/ui/api/provider-instances/probe"),
@@ -129,6 +134,7 @@ _OTHER_GET_PATHS: frozenset[str] = frozenset(
         "/ui/api/auth/status",
         "/ui/api/bridge/effects",
         "/ui/api/chat/events/{session_id}",
+        "/ui/api/connected/projects",
         "/ui/api/desktop/approvals",
         "/ui/api/diagnostics",
         "/ui/api/embeddings/status",
@@ -168,6 +174,8 @@ _OTHER_GET_PATHS: frozenset[str] = frozenset(
         "/ui/workspace",
         "/v1/models",
         "/workspace",
+        # Optional dedicated transport: its handshake and link caps are separate.
+        "/executor/v1/connect",
     }
 )
 
@@ -190,6 +198,9 @@ _OTHER_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/auth/login"),
         ("POST", "/ui/api/auth/logout"),
         ("POST", "/ui/api/chat/cancel"),
+        ("POST", "/ui/api/connected/projects/{project_id}/sessions"),
+        # A durable STOP fence remains admissible even at a full handler budget.
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/stop"),
         ("POST", "/ui/api/desktop/approvals"),
         ("POST", "/ui/api/desktop/approvals/reset-invalid"),
         ("POST", "/ui/api/feedback"),

@@ -64,10 +64,36 @@ def _extract_server_routes() -> set[str]:
     return routes
 
 
+def _matches_registered_route(path: str, registered: str) -> bool:
+    """Match a normalized URL or an actual concrete fixture to the route.
+
+    aiohttp's simple path variables consume one nonempty URL segment;
+    escaped slash (%2F) is one encoded segment, not a path separator.
+    Static suffixes and the complete segment count must still match.
+    """
+    pattern = re.escape(registered).replace(re.escape("{var}"), r"[^/]+")
+    return re.fullmatch(pattern, path) is not None
+
+
+def test_route_match_accepts_only_registered_segments() -> None:
+    registered = "/ui/api/connected/projects/{var}/sessions"
+    assert _matches_registered_route("/ui/api/connected/projects/{var}/sessions", registered)
+    assert _matches_registered_route("/ui/api/connected/projects/p%2Fone/sessions", registered)
+    assert not _matches_registered_route("/ui/api/connected/projects/p/one/sessions", registered)
+    assert not _matches_registered_route("/ui/api/connected/projects//sessions", registered)
+    assert not _matches_registered_route("/ui/api/connected/projects/p/reconcile", registered)
+    assert not _matches_registered_route("/ui/api/connected/projects/p/sessions/stop", registered)
+    assert not _matches_registered_route("/ui/api/{var}", "/ui/api/settings")
+
+
 def test_ui_endpoints_are_registered_in_server_router() -> None:
     ui_paths = _extract_ui_paths_from_dir(Path("ui/src"))
     server_routes = _extract_server_routes()
-    missing = sorted(path for path in ui_paths if path not in server_routes)
+    missing = sorted(
+        path
+        for path in ui_paths
+        if not any(_matches_registered_route(path, registered) for registered in server_routes)
+    )
     assert missing == [], f"UI uses unregistered API routes: {missing}"
 
 
