@@ -83,9 +83,22 @@ class AutoFileEffects:
     def count(self) -> int | None:
         return len(self.touched_paths) if self.complete else None
 
-    def observe(self, name: str, result: ToolResult) -> None:
+    def observe(self, name: str, result: ToolResult, *, connected_receipt: bool = False) -> None:
         meta = result.meta or {}
         publication = result.data.get("publication")
+        if (
+            connected_receipt
+            and name in {"workspace_terminal_run", "executor_verify"}
+            and publication == "none"
+            and meta.get("execution_started") is True
+            and meta.get("execution_review_required") is not True
+            and meta.get("workspace_changed_paths") == []
+        ):
+            # Trusted connected process adapter executes in a discarded stage.
+            # A known nonzero test/command may have no published file effects,
+            # and must not prevent a later approved fix. Legacy exec output
+            # cannot establish this property by merely echoing the same meta.
+            return
         if name == "workspace_run" and publication == "published":
             paths = result.data.get("changed_paths")
         elif name in _WORKSPACE_WRITERS and result.ok:
@@ -648,7 +661,13 @@ class ToolGateway:
             or request.name in _WORKSPACE_WRITERS
             or self.registry.get_capability(request.name) in {"write", "exec"}
         ):
-            effects.observe(request.name, result)
+            effects.observe(
+                request.name,
+                result,
+                connected_receipt=(
+                    self.connected_dispatch is not None and request.workspace_binding is not None
+                ),
+            )
         if self.post_call:
             self.post_call(request, result, context)
         return result

@@ -226,3 +226,91 @@ def test_connected_tool_cannot_admit_while_provider_result_is_unknown(tmp_path):
     assert not result.ok
     assert result.meta["reason_code"] == "run_dispatch_unresolved"
     assert effects == []
+
+
+@pytest.mark.parametrize("unknown_receipt", [False, True])
+def test_connected_isolated_test_then_write_only_with_known_no_publication(
+    tmp_path, unknown_receipt
+):
+    from core.tool_gateway import AutoFileEffects
+    from shared.models import ToolRequest, ToolResult
+    from shared.workspace_binding import WorkspaceBinding
+
+    store, run_id = _setup(tmp_path)
+    observed = []
+
+    class Adapter(_Connected):
+        def supports(self, name):
+            return name in {"workspace_terminal_run", "workspace_write"}
+
+        def workspace_binding(self, session_id):
+            return WorkspaceBinding("remote-id", SCOPE.principal_id, session_id, "rev")
+
+        def dispatch(self, request, *, run_id, operation_id):
+            observed.append(request.name)
+            if request.name == "workspace_terminal_run":
+                if unknown_receipt:
+                    return ToolResult.failure(
+                        "lost receipt",
+                        meta={"execution_started": None, "execution_review_required": True},
+                    )
+                # A nonzero real test is still known to have discarded its stage.
+                return ToolResult.failure(
+                    "one test failed",
+                    data={"publication": "none", "exit_code": 1},
+                    meta={"execution_started": True, "workspace_changed_paths": []},
+                )
+            return ToolResult.success(meta={"workspace_changed_paths": ["test.py"]})
+
+    effects = AutoFileEffects(2)
+    registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "calls.jsonl"))
+    registry.register(
+        "workspace_terminal_run",
+        lambda request: pytest.fail("must never fallback locally"),
+        capability="exec",
+    )
+    registry.register(
+        "workspace_write",
+        lambda request: pytest.fail("must never fallback locally"),
+        capability="write",
+    )
+    gateway = ToolGateway(
+        registry,
+        approval_context=ApprovalContext(False, SCOPE.session_id, set()),
+        stop_fence=UnifiedStop(store),
+        stop_principal_id=SCOPE.principal_id,
+        stop_run_id=run_id,
+        connected_dispatch=Adapter(),
+        auto_file_effects=effects,
+    )
+    outcome = gateway.call(ToolRequest("workspace_terminal_run", {"command": "python3 -m pytest"}))
+    assert not outcome.ok
+    changed = gateway.call(ToolRequest("workspace_write", {"path": "test.py", "content": "fixed"}))
+    if unknown_receipt:
+        assert not changed.ok and effects.count is None
+        assert observed == ["workspace_terminal_run"]
+    else:
+        assert changed.ok and effects.count == 1
+        assert observed == ["workspace_terminal_run", "workspace_write"]
+        assert not gateway.call(
+            ToolRequest("workspace_terminal_run", {"command": "python3 -m pytest"})
+        ).ok
+        assert effects.count == 1
+
+
+def test_legacy_terminal_cannot_assert_connected_no_publication(tmp_path):
+    from core.tool_gateway import AutoFileEffects
+    from shared.models import ToolRequest, ToolResult
+
+    effects = AutoFileEffects(2)
+    registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "calls.jsonl"))
+    registry.register(
+        "workspace_terminal_run",
+        lambda request: ToolResult.success(
+            {"publication": "none"}, meta={"execution_started": True, "workspace_changed_paths": []}
+        ),
+        capability="exec",
+    )
+    gateway = ToolGateway(registry, auto_file_effects=effects)
+    assert gateway.call(ToolRequest("workspace_terminal_run", {"command": "python3 -m pytest"})).ok
+    assert effects.count is None
