@@ -407,7 +407,7 @@ class AgentRoutingMixin:
                 outcome = self.handle_auto_command(
                     last_content,
                     skill_resolution=skill_resolution,
-                    **({"capture_binding": auto_capture} if auto_capture is not None else {}),
+                    capture_binding=auto_capture,
                 )
                 result = outcome.text
                 self._log_chat_interaction(raw_input=last_content, response_text=result)
@@ -606,12 +606,8 @@ class AgentRoutingMixin:
                 outcome = self.handle_auto_command(
                     last_content,
                     skill_resolution=skill_resolution,
-                    **({"capture_binding": auto_capture} if auto_capture is not None else {}),
-                    **(
-                        {"cancellation_token": cancellation_token}
-                        if cancellation_token is not None
-                        else {}
-                    ),
+                    capture_binding=auto_capture,
+                    cancellation_token=cancellation_token,
                 )
                 response = outcome.text
                 self.last_stream_response_raw = response
