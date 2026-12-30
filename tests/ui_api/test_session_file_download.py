@@ -56,6 +56,13 @@ class _StubHub:
     async def get_workspace_root(self, session_id: str) -> None:
         return None
 
+    def connected_project_pin_now(self, principal_id: str, session_id: str) -> None:
+        # This fixture represents a legacy local session. Model the new
+        # required UIHub interface explicitly; production must not infer a
+        # legacy binding from an absent/failed pin lookup.
+        assert principal_id == "owner-1" and session_id == "s1"
+        return None
+
 
 class _FakeRequest:
     def __init__(self, files: list[str], path: str) -> None:

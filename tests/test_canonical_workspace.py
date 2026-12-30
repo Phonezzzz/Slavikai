@@ -20,6 +20,9 @@ import pytest
 from core.approval_policy import ApprovalContext
 from core.managed_workspace import ManagedWorkspace, WorkspaceAccess, WorkspaceLimits
 from core.tool_gateway import (
+    _CONNECTED_GIT,
+    _CONNECTED_ONLY,
+    _WORKSPACE_OPERATIONS,
     _WORKSPACE_READERS,
     _WORKSPACE_WRITERS,
     AutoFileEffects,
@@ -2336,13 +2339,41 @@ def test_every_workspace_file_tool_is_fail_closed_guarded() -> None:
         "workspace_log",
         "workspace_kill",
     }
+    # Connected-only Git metadata mutation is a distinct exact-intent lane;
+    # neither generic backend file mutation nor local Git fallback is valid.
+    # Name the exceptional descriptors explicitly so future workspace_*
+    # registrations still fail this coverage test unless independently gated.
+    connected_git = {"workspace_git_stage", "workspace_git_commit"}
+    assert _CONNECTED_GIT == connected_git
+    assert connected_git <= _CONNECTED_ONLY
+    assert connected_git <= _WORKSPACE_OPERATIONS
+    assert connected_git <= TOOL_METADATA.keys()
+    assert not (guarded & connected_git)
     file_tools = {
         name
         for name in TOOL_METADATA
-        if name.startswith("workspace_") and name not in non_file_tools
+        if name.startswith("workspace_") and name not in (non_file_tools | connected_git)
     }
     assert file_tools, "no workspace file tools found in descriptors"
     assert file_tools == guarded, f"unguarded workspace file tools: {file_tools - guarded}"
+
+
+@pytest.mark.parametrize("name", ["workspace_git_stage", "workspace_git_commit"])
+def test_connected_git_never_uses_legacy_workspace_binding(tmp_path: Path, name: str) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    (workspace.root / "source.py").write_text("unchanged")
+    registry = _registry(tmp_path)
+    registry.register(
+        name, lambda _: pytest.fail("connected Git used a local handler"), capability="write"
+    )
+    gateway = _gateway(registry, access=access)
+    args = {"paths": ["source.py"], "expected_snapshot_sha256": "a" * 64}
+    if name == "workspace_git_commit":
+        args["message"] = "Synthetic commit"
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest(name, args))
+    _assert_unavailable(result)
+    assert (workspace.root / "source.py").read_text() == "unchanged"
 
 
 # --- S5 exclusive create through a symlink (Gemini high, PR #234,
