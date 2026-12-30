@@ -3177,7 +3177,7 @@
     "tests/test_computer_activity_log.py": "a09c65881c16f47d1e6cbf1e43e2eb41629d765cc31f2bb7d62450fc234cb007",
     "tests/test_computer_activity_ux.py": "bae77618d8a9c7dfbfbaca16f494e02d0fd0adad7771a68245cac4dd58bdb198",
     "tests/test_connected_artifact.py": "4a6da109b4a8e20e86aef2ff42763305de467b7845a5091f4dc6d8cef6c8e4b3",
-    "tests/test_connected_artifact_live.py": "b0b049a528a179325ee4394de748802ca34a4c16eff6dba0403f19da454f9cbb",
+    "tests/test_connected_artifact_live.py": "b1e7037fadfee753ac2e614b2e7f257b51bca78ae01573303aba5a73953e9ba8",
     "tests/test_connected_dispatch_adapter.py": "139765ae66a9e94cb9f5832a64ccf2650e33afeb76a46373869a50594e366889",
     "tests/test_connected_durable_pause.py": "da53d55a186192cded11d4267214cbd3cbd215da8bca879a690cb9e3c49d1d30",
     "tests/test_connected_executor.py": "28071fd62bf934ad94d748ebe5bec5153ea7dbb6e96f6cdd8698e19e5e4b4f96",

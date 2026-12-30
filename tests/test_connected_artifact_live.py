@@ -175,7 +175,7 @@ time.sleep(21)
                     hashlib.sha256(output).hexdigest(),
                     flush=True,
                 )
-                await router._links["home"].ws.close()
+                await router._links[binding.digest].ws.close()
                 lost = await call
                 assert not lost.ok and lost.meta["execution_started"] is None
                 release_ack.set()
