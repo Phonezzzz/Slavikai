@@ -275,3 +275,68 @@ def test_compaction_preserves_every_admitted_dialogue_message():
     assert result is not None
     for message in PRIOR:
         assert message in result.messages
+
+
+def test_restored_pause_shows_bounded_receipts_not_raw_effect_payloads(tmp_path):
+    from uuid import uuid4
+
+    brain = PausingBrain()
+    agent = _agent(tmp_path, brain)
+    binding = _binding(tmp_path)
+    with pytest.raises(ApprovalRequired):
+        AutoPresetRunner(agent, workspace_root=tmp_path).run(GOAL, capture_binding=binding)
+
+    class EvidenceStore:
+        def __init__(self, base):
+            self.base = base
+
+        def __getattr__(self, name):
+            return getattr(self.base, name)
+
+        def run_dispatch_evidence(self, scope, task_run_id, limit=128):
+            assert scope == binding.run.scope and task_run_id == binding.run.task_run_id
+            assert limit <= 12
+            return (
+                {
+                    "dispatch_id": str(uuid4()),
+                    "tool": "write_file",
+                    "status": "observed",
+                    "subject_digest": "a" * 64,
+                    "result_digest": "b" * 64,
+                    "untrusted_raw_payload": "must-not-be-in-context",
+                },
+            )
+
+    reopened = EvidenceStore(TaskRunStore(binding.store.path))
+    AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+        CaptureBinding(reopened, binding.run)
+    )
+    prompt = brain.observed[-1][0].content
+    assert "write_file" in prompt and "observed" in prompt
+    assert "must-not-be-in-context" not in prompt
+    assert "not proof of success" in prompt
+
+
+def test_pending_dispatch_refuses_restarted_pause_before_claim(tmp_path):
+    from core.auto_preset import AutoContinuationUnavailable
+
+    brain = PausingBrain()
+    agent = _agent(tmp_path, brain)
+    binding = _binding(tmp_path)
+    with pytest.raises(ApprovalRequired):
+        AutoPresetRunner(agent, workspace_root=tmp_path).run(GOAL, capture_binding=binding)
+    before = binding.store.run_state(binding.run.scope, binding.run.task_run_id)
+
+    class PendingStore:
+        def __getattr__(self, name):
+            return getattr(binding.store, name)
+
+        def run_dispatch_evidence(self, scope, task_run_id, limit=128):
+            return ({"status": "pending"},)
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_targets_unreconciled"):
+        AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+            CaptureBinding(PendingStore(), binding.run)
+        )
+    assert binding.store.run_state(binding.run.scope, binding.run.task_run_id) == before
+    assert len(brain.observed) == 1

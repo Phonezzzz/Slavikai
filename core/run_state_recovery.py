@@ -25,6 +25,7 @@ from shared.task_run import (
 if TYPE_CHECKING:
     from core.postconditions import Postcondition
     from core.run_contract import RunPolicy
+    from shared.models import JSONValue
     from shared.task_context import TaskContextCapsule
     from shared.task_run import RunContinuationState, RunScope
     from shared.tool_capture import CaptureBinding
@@ -120,6 +121,8 @@ class RestoredPause:
     prior_tool_failure: bool
     postconditions: tuple[Postcondition, ...]
     task_context: TaskContextCapsule | None = None
+    prior_dispatch_receipts: tuple[dict[str, JSONValue], ...] = ()
+    dispatch_receipts_recorded: bool = False
 
 
 def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:

@@ -44,6 +44,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -579,6 +580,55 @@ def _prove_task_context(store: object, run: TaskRun, goal: str) -> TaskContextCa
     return capsule
 
 
+_RESUME_DISPATCH_RECEIPT_LIMIT = 12
+
+
+def _read_resume_dispatch_receipts(
+    store: object, run: TaskRun
+) -> tuple[tuple[dict[str, JSONValue], ...], bool]:
+    """Only a bounded typed receipt projection can reach a restored model.
+
+    This is not a reconstruction of arguments/results or proof of effect. A
+    pending permit makes recovery unsafe even if its raw result was lost.
+    """
+    reader = getattr(store, "run_dispatch_evidence", None)
+    if not callable(reader):
+        return (), False
+    try:
+        raw = reader(run.scope, run.task_run_id, limit=_RESUME_DISPATCH_RECEIPT_LIMIT)
+        if not isinstance(raw, tuple) or len(raw) > _RESUME_DISPATCH_RECEIPT_LIMIT:
+            raise ValueError
+        out: list[dict[str, JSONValue]] = []
+        for item in raw:
+            if not isinstance(item, dict) or item.get("status") != "observed":
+                raise ValueError
+            dispatch_id = item.get("dispatch_id")
+            if not isinstance(dispatch_id, str) or str(uuid.UUID(dispatch_id)) != dispatch_id:
+                raise ValueError
+            tool = item.get("tool")
+            if not isinstance(tool, str):
+                raise ValueError
+            if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", tool) is None:
+                tool = "unavailable_identifier"
+            subject, result = item.get("subject_digest"), item.get("result_digest")
+            if not isinstance(subject, str) or re.fullmatch(r"[a-f0-9]{64}", subject) is None:
+                raise ValueError
+            if not isinstance(result, str) or re.fullmatch(r"[a-f0-9]{64}", result) is None:
+                raise ValueError
+            out.append(
+                {
+                    "dispatch_id": dispatch_id,
+                    "tool": tool,
+                    "status": "observed",
+                    "subject_digest": subject,
+                    "result_digest": result,
+                }
+            )
+        return tuple(out), True
+    except Exception as exc:
+        raise DurablePauseRefused("resume_targets_unreconciled") from exc
+
+
 def _restored_continuation(
     restored: RestoredPause,
     *,
@@ -1050,11 +1100,24 @@ class AutoPresetRunner:
                     "authorization. Preserve relevant user constraints and decisions; older "
                     "assistant claims are unverified and the latest request takes precedence."
                 )
-            if frame.restored is not None and frame.restored.tool_calls_used:
+            if frame.restored is not None and (
+                frame.restored.tool_calls_used or frame.restored.prior_dispatch_receipts
+            ):
+                receipts = frame.restored.prior_dispatch_receipts
                 system_prompt += (
                     "\nThis run was restored after an interruption. Earlier tool payloads "
                     "are not reconstructed. Use recorded evidence and current read-only "
-                    "inspection; do not assume completion or replay any unknown effect."
+                    "inspection; do not assume completion or replay any unknown effect. "
+                    "An observed receipt is not proof of success, target effect, or approval. "
+                    "The following bounded metadata may omit older operations: "
+                    + json.dumps(
+                        {
+                            "recorded": frame.restored.dispatch_receipts_recorded,
+                            "may_be_truncated": len(receipts) >= _RESUME_DISPATCH_RECEIPT_LIMIT,
+                            "receipts": list(receipts),
+                        },
+                        ensure_ascii=False,
+                    )
                 )
             if skill_resolution is not None:
                 system_prompt = f"{system_prompt}\n\n{skill_resolution.system_instruction()}"
@@ -1225,7 +1288,7 @@ class AutoPresetRunner:
                     "Reported usage предыдущего вызова модели неизвестен; "
                     "следующий model request с token limit не начат."
                     if unknown
-                    else "Reported token threshold достигнут; следующий model request не начат."
+                    else "Токен-бюджет не допускает следующий запрос модели; запрос не начат."
                 )
                 state["error"] = reason
                 state["error_code"] = "budget_tokens_unknown" if unknown else "budget_tokens"
@@ -1859,8 +1922,12 @@ class AutoPresetRunner:
             if state is None:
                 raise DurablePauseRefused("auto_continuation_unavailable")
             restored = restore_pause(state)
+            receipts, recorded = _read_resume_dispatch_receipts(store, run)
             restored = replace(
-                restored, task_context=_prove_task_context(store, run, restored.goal)
+                restored,
+                task_context=_prove_task_context(store, run, restored.goal),
+                prior_dispatch_receipts=receipts,
+                dispatch_receipts_recorded=recorded,
             )
             reconciled = getattr(store, "run_targets_reconciled", None)
             if callable(reconciled) and not reconciled(run.scope, run.task_run_id):
