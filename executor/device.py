@@ -75,7 +75,9 @@ class DeviceExecutor:
         self.writable = writable
         self.processes = processes
         if processes is not None and (
-            processes.root != root or processes.principal_id != binding.principal_id
+            processes.root != root
+            or processes.principal_id != binding.principal_id
+            or processes.root_inode != inode
         ):
             raise ValueError("executor process binding mismatch")
         self._active: dict[str, CancelToken] = {}

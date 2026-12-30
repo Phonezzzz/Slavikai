@@ -283,6 +283,13 @@ class GitPublicationWorkspace(ManagedWorkspace):
                         raise WorkspacePublicationScopeExceeded(
                             "Git stage identity or filesystem changed"
                         )
+                    mounts = read_mount_bindings()
+                    if (
+                        not mounts
+                        or crosses_nested_mount(self.root, mounts)
+                        or crosses_nested_mount(stage.root, mounts)
+                    ):
+                        raise WorkspacePublicationScopeExceeded("Git mount topology unavailable")
                     output = _capture_tree(stage_fd, binding=stage.binding, limits=limits)
                     if _capture_tree(stage_fd, binding=stage.binding, limits=limits) != output:
                         raise WorkspacePublicationScopeExceeded("Git output still changing")

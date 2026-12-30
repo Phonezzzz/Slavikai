@@ -106,7 +106,7 @@ Process commands are exact closed forms: `python -m unittest discover`,
 existing fixed Git observation image. `executor_verify` is an internal server
 operation with the exact admitted Makefile SHA256, not a model tool. All process
 work uses the prequalified rootless engine, immutable image, bounded staged
-snapshot, no network/host shell, read-only container root, and no publication.
+snapshot, no network/host shell, read-only container root, and no publication for ordinary test/observation commands.
 Model-authored code and verifier stages omit `.git` entirely and deny
 credential-like/hidden state except explicit harmless build metadata. The
 fixed Git observer uses a separate validated projection and does not return
@@ -121,3 +121,36 @@ revocation workflow. The process lane has bounded normal runtime/STOP while the
 worker is alive; an abrupt SIGKILL of the worker still requires an independent
 engine watchdog/lease qualification, and unknown receipts remain quarantined.
 The sample systemd unit is not proof of process death or production readiness.
+
+## Qualified Git stage/commit slice
+
+The optional device command profile now offers two explicit state-changing
+operations (not shell aliases): `workspace_git_stage` with exact existing file
+`paths` and `expected_snapshot_sha256`, and `workspace_git_commit` with exact
+`paths`, commit `message`, and the same expected digest. The preceding fixed
+`git status`/`git diff` observation returns `git.snapshot_sha256`, `head_oid`, and
+`index_sha256`; the full-tree digest binds HEAD, index, mode and worktree bytes.
+The commit lane independently re-observes the complete staged set and must find
+exactly the approved paths, then revalidates the full digest at mutation
+admission. Gateway approval covers exact name, paths, message, observed digest,
+scoped project binding and Run; the device cannot infer approval from chat.
+
+The qualified rootless Git command script uses literal pathspecs, local fixture
+identity, no hooks/network/global config/signing, and only `stage`/`commit`.
+The standalone Git repository is validated; linked worktrees, submodules,
+external object stores, in-progress Git operations, hidden/protected paths,
+whole-tree adds, arbitrary commands and push/rebase/force are excluded. The
+canonical `guard_git_publication` validates the staged result; only the `.git`
+subtree is exchanged atomically on the same filesystem using pinned dirfds.
+Ordinary file content and project root/file inodes are not replaced. Final STOP
+admission precedes the swap; no conditional copy fallback. A successful response
+with `publication=git_metadata_only` carries independently reread head/index/
+snapshot metadata and zero ordinary workspace changed paths. Uncertain
+publication/sync/cleanup remains a quarantined receipt, not a second commit.
+
+Run the isolated, real authenticated Linux qualification explicitly with
+`SLAVIK_RUN_CONNECTED_GIT_E2E=1` and a dedicated `SLAVIK_VERIFIER_E2E_STATE` root.
+The test uses synthetic Git repository/identity, actual fixed rootless stage and
+commit, STOP before exchange, exact old digest/foreign path/staged-set refusals,
+and lost ACK followed by reopened device/server ledgers. It is not owner-live
+product acceptance or authority to mutate a real repository.

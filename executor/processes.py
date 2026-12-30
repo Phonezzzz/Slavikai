@@ -134,6 +134,8 @@ class QualifiedRunner:
             raise ValueError("unsafe executor output limit")
         identity = root_identity(root)
         parent = root_identity(root.parent)
+        self.root_inode = identity
+        self.parent_inode = parent
         self.workspace = ProjectedWorkspace(
             root,
             principal_id=principal_id,
@@ -187,6 +189,14 @@ class QualifiedRunner:
     def execute(self, op: Operation, token: CancelToken) -> ToolResult:
         if op.binding.principal_id != self.principal_id or not self.available():
             return refused("executor_process_unavailable")
+        try:
+            if (
+                root_identity(self.root) != self.root_inode
+                or root_identity(self.root.parent) != self.parent_inode
+            ):
+                return refused("workspace_conflict")
+        except (OSError, ValueError):
+            return refused("workspace_conflict")
         if op.name in {"workspace_git_stage", "workspace_git_commit"}:
             return self._execute_git_mutation(op, token)
         command = op.args.get("command")
@@ -342,8 +352,8 @@ class QualifiedRunner:
             workspace = GitPublicationWorkspace(
                 self.root,
                 principal_id=self.principal_id,
-                identity=root_identity(self.root),
-                parent_identity=root_identity(self.root.parent),
+                identity=self.root_inode,
+                parent_identity=self.parent_inode,
                 intent=intent,
             )
             binding = WorkspaceAccess(
