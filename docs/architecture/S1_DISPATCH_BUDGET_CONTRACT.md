@@ -42,18 +42,14 @@ and unresolved dispatch now also block pause claim before consumption.
 
 ## At-wire model reservation (strict connected S1 Auto sync lane)
 
-- Only exact `LocalHttpBrain` configured as `provider=local` with loopback
-  endpoint, verified context token bound and actual wire `max_tokens` is
-  eligible. Eligibility still requires separate real model qualification;
+- Only exact `LocalHttpBrain` configured as `provider=local` with literal loopback native Ollama `/api/chat`, verified context token bound, and actual `options.num_predict` output cap is eligible. `truncate=false` and `shift=false` are explicit, not inferred from OpenAI compatibility routes. Eligibility still requires separate real model qualification;
   a configured limit alone is not proof of provider behavior. The local
   transport's existing no-redirect / no-loopback-proxy protections remain.
 - Before each actual HTTP attempt in `LocalHttpBrain.generate`, reserve the
   full independently qualified context token bound from the immutable run
   token cap. Exact provider-reported usage at or below reservation, with
   completion count at or below the wire output cap, settles actual tokens.
-  A known no-send or HTTP 425/429 refusal can retry only with a new reservation;
-  its debit is conservatively the full reservation (not asserted as reported
-  spend). Ambiguous outcome, missing usage, protocol failure or reported
+  A known no-send or HTTP 425/429 refusal is recorded conservatively; the strict native connected route does not retry automatically. Ambiguous outcome, missing usage, protocol failure or reported
   over-bound usage stays pending and cannot be automatically repeated.
 - The cap and route digest are pinned on first wire admission in
   `run_provider_attempts` (v14). Requests on the same Run, including retries
@@ -66,8 +62,7 @@ and unresolved dispatch now also block pause claim before consumption.
   cannot silently be called a settled overall STOP.
 - This is token reservation on the qualified local route with zero direct
   external API charges, not currency metering or a general provider billing
-  guarantee. Native streaming and other/paid/fallback routes are explicitly
-  unqualified for this strict lane. Existing other lanes retain their prior
+  guarantee. Provider-native streaming, the OpenAI-compatible local endpoint and other/paid/fallback routes are explicitly unqualified for this strict lane. Existing other lanes retain their prior
   policies and must not be reported as satisfying this new spending contract.
 
 `TaskRunStore.run_provider_budget_status(scope, run_id)` exposes bounded totals:
