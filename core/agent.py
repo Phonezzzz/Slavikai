@@ -924,6 +924,19 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             model_exposed=False,
         )
         register_tool(
+            "executor_artifact_observe",
+            lambda _request: ToolResult.failure("Connected artifact requires trusted gateway"),
+            enabled=self._connected_dispatch is not None,
+            capability="read",
+        )
+        register_tool(
+            "executor_artifact_run",
+            lambda _request: ToolResult.failure("Connected artifact requires trusted gateway"),
+            enabled=self._connected_dispatch is not None,
+            capability="write",
+            risk_classes=["destructive"],
+        )
+        register_tool(
             "workspace_git_stage",
             lambda _request: ToolResult.failure("Connected Git requires trusted gateway"),
             enabled=self._connected_dispatch is not None,

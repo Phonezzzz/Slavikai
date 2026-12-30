@@ -58,7 +58,7 @@ class _Link:
         self.capabilities = capabilities
         self.pending: dict[str, asyncio.Future[ToolResult]] = {}
 
-    async def request(self, wire: dict[str, object]) -> ToolResult:
+    async def request(self, wire: dict[str, object], *, timeout: float = 30) -> ToolResult:
         if self.ws.closed or len(self.pending) >= 4:
             return unknown()
         tx = secrets.token_hex(16)
@@ -66,7 +66,7 @@ class _Link:
         self.pending[tx] = future
         try:
             await self.ws.send_json({**wire, "tx": tx})
-            return await asyncio.wait_for(future, timeout=30)
+            return await asyncio.wait_for(future, timeout=timeout)
         except (OSError, TimeoutError, ConnectionError, RuntimeError):
             return unknown()
         finally:
@@ -306,7 +306,10 @@ class ConnectedExecutorRouter:
         # Any outstanding reservation is queried solely by its persisted receipt identity.
         if state == "pending":
             return await self.lookup_receipt(binding, run_id, operation_id)
-        result = await link.request({"type": "execute", "operation": operation.wire()})
+        result = await link.request(
+            {"type": "execute", "operation": operation.wire()},
+            timeout=65 if name == "executor_artifact_run" else 30,
+        )
         reason = (result.meta or {}).get("reason_code")
         if (result.meta or {}).get("execution_started", True) is None or reason in {
             "executor_receipt_missing",

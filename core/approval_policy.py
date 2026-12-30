@@ -501,7 +501,7 @@ def detect_action_intents(
     risk_intents = _risk_class_intents(tool, risk_classes or [])
     intents: list[ActionIntent] = []
 
-    if tool in {"workspace_git_stage", "workspace_git_commit"}:
+    if tool in {"workspace_git_stage", "workspace_git_commit", "executor_artifact_run"}:
         return [_intent(tool, "FS_DELETE_OVERWRITE", dict(args))]
 
     if tool in {"shell", "workspace_run", "workspace_terminal_run"}:
@@ -694,6 +694,17 @@ def _build_prompt(
     tool: str,
     details: dict[str, JSONValue],
 ) -> ApprovalPrompt:
+    if tool == "executor_artifact_run":
+        return ApprovalPrompt(
+            what=f"Однократно выполнить квалифицированную команду: {details.get('command')}",
+            why="Выполнить заранее настроенный локальный инструмент с точным входом.",
+            risk="Будет создан только указанный новый файл. Повтор и перезапись запрещены.",
+            changes=[
+                f"Вход: {details.get('input_path')} SHA256 {details.get('expected_input_sha256')}",
+                f"Новый результат: {details.get('output_path')}; ранее отсутствовал",
+                f"Профиль: {details.get('profile_sha256')}",
+            ],
+        )
     if tool in {"workspace_git_stage", "workspace_git_commit"}:
         paths = details.get("paths")
         changes = [

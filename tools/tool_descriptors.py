@@ -486,6 +486,48 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
             required=["process_id"],
         ),
     ),
+    "executor_artifact_observe": ToolMetadata(
+        capability="read",
+        description=(
+            "Read the operator-qualified exact local script command, input/output paths and "
+            "hashes, profile hash, and whether an output already exists. No execution. "
+            "Use this before running a qualified local command or reviewing an earlier effect."
+        ),
+        parameters_schema=_schema({}),
+    ),
+    "executor_artifact_run": ToolMetadata(
+        capability="write",
+        description=(
+            "Execute the exact operator-qualified script from executor_artifact_observe. "
+            "Repeat the observed command and profile/input hashes and paths, "
+            "with expected_output_sha256=null. "
+            "A new output is published once; never overwrite or retry an uncertain operation. "
+            "Exact one-time approval required."
+        ),
+        parameters_schema=_schema(
+            {
+                "profile_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "command": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 32,
+                },
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "expected_input_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "expected_output_sha256": {"type": "null"},
+            },
+            required=[
+                "profile_sha256",
+                "command",
+                "input_path",
+                "output_path",
+                "expected_input_sha256",
+                "expected_output_sha256",
+            ],
+        ),
+    ),
     "workspace_git_stage": ToolMetadata(
         capability="write",
         description=(

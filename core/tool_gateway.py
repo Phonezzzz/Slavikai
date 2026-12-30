@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
@@ -54,10 +55,12 @@ _WORKSPACE_WRITERS = frozenset(
 )
 _WORKSPACE_READERS = frozenset({"workspace_read", "workspace_list", "workspace_search"})
 _CONNECTED_GIT = frozenset({"workspace_git_stage", "workspace_git_commit"})
+_CONNECTED_EXACT_EFFECT = _CONNECTED_GIT | {"executor_artifact_run"}
+_CONNECTED_ONLY = _CONNECTED_EXACT_EFFECT | {"executor_artifact_observe"}
 _WORKSPACE_OPERATIONS = (
     _WORKSPACE_WRITERS
     | _WORKSPACE_READERS
-    | _CONNECTED_GIT
+    | _CONNECTED_ONLY
     | {"workspace_run", "workspace_terminal_run"}
 )
 
@@ -109,7 +112,14 @@ class AutoFileEffects:
             # and must not prevent a later approved fix. Legacy exec output
             # cannot establish this property by merely echoing the same meta.
             return
-        if name == "workspace_run" and publication == "published":
+        if (
+            connected_receipt
+            and name == "executor_artifact_run"
+            and result.ok
+            and publication == "artifact_only"
+        ):
+            paths = meta.get("workspace_changed_paths")
+        elif name == "workspace_run" and publication == "published":
             paths = result.data.get("changed_paths")
         elif name in _WORKSPACE_WRITERS and result.ok:
             paths = meta.get("workspace_changed_paths")
@@ -173,7 +183,7 @@ class ToolGateway:
     # Trusted pinned project adapter; selected by server composition only.
     connected_dispatch: ConnectedGatewayDispatch | None = None
     connected_verifier_authorized: bool = False
-    connected_git_approved: bool = False
+    connected_effect_approved: bool = False
 
     def _stop_fence_refusal(self) -> ToolResult | None:
         if self.stop_fence is None:
@@ -412,15 +422,15 @@ class ToolGateway:
             except (OSError, WorkspaceUnavailable) as exc:
                 return _workspace_failure(exc)
         bound_gateway = replace(self, approved_workspace_binding=approval.workspace_binding)
-        if request.name in _CONNECTED_GIT:
+        if request.name in _CONNECTED_EXACT_EFFECT:
             if (
                 self.connected_dispatch is None
                 or approval.workspace_binding is None
                 or context.execution_target != "sandbox"
                 or set(approval.required_categories) != {"FS_DELETE_OVERWRITE"}
             ):
-                raise ValueError("connected_git_approval_scope_mismatch")
-            return replace(bound_gateway, connected_git_approved=True).call(request)
+                raise ValueError("connected_effect_approval_scope_mismatch")
+            return replace(bound_gateway, connected_effect_approved=True).call(request)
         if context.execution_target == "desktop":
             # Scoped Desktop rules remain authoritative; never inject categories.
             return bound_gateway.call(request)
@@ -478,10 +488,44 @@ class ToolGateway:
         )
 
     def call(self, request: ToolRequest) -> ToolResult:
-        git_operation = request.name in _CONNECTED_GIT
-        if git_operation:
-            if self.connected_dispatch is None or self.approval_context is None:
-                return _workspace_failure(WorkspaceUnavailable("Connected Git route required."))
+        exact_effect = request.name in _CONNECTED_EXACT_EFFECT
+        if request.name in _CONNECTED_ONLY and (
+            self.connected_dispatch is None or self.approval_context is None
+        ):
+            return _workspace_failure(WorkspaceUnavailable("Pinned connected route required."))
+        if request.name == "executor_artifact_run":
+            args = request.args
+            command = args.get("command")
+            keys = {
+                "profile_sha256",
+                "command",
+                "input_path",
+                "output_path",
+                "expected_input_sha256",
+                "expected_output_sha256",
+            }
+            if (
+                set(args) != keys
+                or args.get("expected_output_sha256") is not None
+                or not all(
+                    isinstance(args.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", str(args[k]))
+                    for k in ("profile_sha256", "expected_input_sha256")
+                )
+                or not isinstance(command, list)
+                or not 1 <= len(command) <= 32
+                or not all(
+                    isinstance(v, str) and 1 <= len(v) <= 1024 and all(ord(c) >= 32 for c in v)
+                    for v in command
+                )
+                or not all(
+                    isinstance(args.get(k), str)
+                    and 1 <= len(str(args[k])) <= 1024
+                    and all(ord(c) >= 32 for c in str(args[k]))
+                    for k in ("input_path", "output_path")
+                )
+            ):
+                return _workspace_failure(WorkspaceUnavailable("Invalid exact artifact intent."))
+        if request.name in _CONNECTED_GIT:
             from executor.git_mutation import GitMutationIntent
 
             try:
@@ -533,13 +577,13 @@ class ToolGateway:
             )
         if self.approval_context is not None and not confirmed_server_tool:
             decision_context = self.approval_context
-            if git_operation:
-                # Session-wide grants and YOLO never authorize a new Git mutation.
+            if exact_effect:
+                # Session-wide grants and YOLO never authorize a new exact effect.
                 decision_context = replace(
                     decision_context,
                     safe_mode=True,
                     approved_categories={"FS_DELETE_OVERWRITE"}
-                    if self.connected_git_approved
+                    if self.connected_effect_approved
                     else set(),
                 )
             decision, scope = decide_request(
@@ -629,7 +673,7 @@ class ToolGateway:
         if effects is not None and (
             request.name == "workspace_run"
             or request.name in _WORKSPACE_WRITERS
-            or request.name in _CONNECTED_GIT
+            or request.name in _CONNECTED_EXACT_EFFECT
         ):
             if request.name in _WORKSPACE_WRITERS and binding is None:
                 return _workspace_failure(

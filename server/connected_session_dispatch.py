@@ -213,6 +213,6 @@ class ConnectedSessionDispatch:
             coro.close()
             return refused("connected_dispatch_unavailable")
         try:
-            return future.result(timeout=45)
+            return future.result(timeout=75 if request.name == "executor_artifact_run" else 45)
         except Exception:  # uncertain once it was scheduled; never replay
             return unknown()
