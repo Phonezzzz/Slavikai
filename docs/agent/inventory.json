@@ -3391,7 +3391,8 @@
     "ui/src/features/desktop/desktop-approvals-panel.tsx": "d686c48a31414b32be50019efc5e9a8e77ab5e3d98d1b668f44ec44925fcaeae",
     "ui/src/features/workspace/workspace-api.ts": "0da73c609d319778286badc7347e11cef1105323d727d3af5d429261602decb0",
     "ui/src/features/workspace/workspace-editor-pane.tsx": "b067bca0bd184141301812d52875e7890963649e6c3affdcc24605cec57c1ad8",
-    "ui/src/main.tsx": "4bcdbd2b5b2d60c021dadfc9881e7c57fdb15f842d497c7fb6106edc5e1ad5eb"
+    "ui/src/main.tsx": "4bcdbd2b5b2d60c021dadfc9881e7c57fdb15f842d497c7fb6106edc5e1ad5eb",
+    "tests/test_capability_catalog.py": "0aab2134a512c434e2b401fb64b9646e0b05325222f3745f95ccf28a47735d9b"
   },
   "capabilities": [
     {

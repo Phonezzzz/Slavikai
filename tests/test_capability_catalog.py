@@ -85,10 +85,11 @@ def _write_catalog(
     return root
 
 
-def test_real_catalog_loads_all_47() -> None:
+def test_real_catalog_loads_all_48() -> None:
     catalog = load_catalog()
-    assert len(catalog.entries) == 47
-    assert len({entry.id for entry in catalog.entries}) == 47
+    assert len(catalog.entries) == 48
+    assert len({entry.id for entry in catalog.entries}) == 48
+    assert "connected-executor" in {entry.id for entry in catalog.entries}
 
 
 @pytest.mark.parametrize(
@@ -302,7 +303,7 @@ def test_available_tools_boost_alone_never_selects() -> None:
 
 def test_every_catalog_document_fits_default_budget() -> None:
     catalog = load_catalog()
-    assert len(catalog.entries) == 47
+    assert len(catalog.entries) == 48
     for entry in catalog.entries:
         selection = select_capabilities(entry.id.replace("-", " "), catalog=catalog)
         assert selection.state == "selected", entry.id
@@ -311,6 +312,7 @@ def test_every_catalog_document_fits_default_budget() -> None:
         ("android-client", "android client"),
         ("run-stop-recovery", "run stop recovery"),
         ("client-surfaces", "интерфейс поверхности"),
+        ("connected-executor", "connected executor"),
     ):
         selection = select_capabilities(query, catalog=catalog)
         assert doc_id in [doc.entry.id for doc in selection.documents]
