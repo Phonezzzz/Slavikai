@@ -16,11 +16,17 @@ from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.brain_base import Brain
 from llm.cancellation import GenerationCancelled, cancellation_requested
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.deepseek_brain import DeepSeekBrain
 from llm.local_http_brain import LocalHttpBrain
 from llm.prompt_budget import PromptBudgetSample, measure_provider_payload
 from llm.retry import ProviderRequestError
 from llm.route_contract import classify_provider_error
-from llm.run_budget_guard import ModelBudgetRefused, RunProviderBudget, bind_provider_budget
+from llm.run_budget_guard import (
+    ModelBudgetRefused,
+    RunProviderBudget,
+    bind_provider_budget,
+    qualified_deepseek_route,
+)
 from llm.stream_model import (
     Done,
     Error,
@@ -456,9 +462,17 @@ class AgentToolLoop:
                     )
                     if getattr(gateway, "connected_dispatch", None) is not None:
                         # Strict S1 route: no fallback to another/paid adapter.
+                        # Exactly the qualified local brain, or the exact
+                        # DeepSeek brain on the qualified DeepSeek route.
                         context = gateway.approval_context
                         if (
-                            type(brain) is not LocalHttpBrain
+                            not (
+                                type(brain) is LocalHttpBrain
+                                or (
+                                    type(brain) is DeepSeekBrain
+                                    and qualified_deepseek_route(config)
+                                )
+                            )
                             or gateway.stop_fence is None
                             or not gateway.stop_principal_id
                             or not gateway.stop_run_id

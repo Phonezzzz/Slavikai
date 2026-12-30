@@ -16,12 +16,15 @@ from llm.cancellation import (
 )
 from llm.content_text import message_to_text
 from llm.retry import (
+    RetryPolicy,
+    _classify_request_error,
     reject_redirect,
     request_with_retry,
     response_json_or_unknown,
     stream_events_or_unknown,
 )
 from llm.route_contract import deepseek_wire_effort
+from llm.run_budget_guard import ModelBudgetRefused, current_provider_budget
 from llm.stream_model import (
     MAX_PENDING_TOOL_CALLS,
     StreamEvent,
@@ -220,19 +223,53 @@ class DeepSeekBrain(Brain):
     ) -> LLMResult:
         cfg = self._resolve_config(config)
         payload = self._build_payload(messages, cfg, tools=tools, stream=False)
+        budget = current_provider_budget()
+        attempt: str | None = None
+
+        def send_request() -> requests.Response:
+            nonlocal attempt
+            headers = self._build_headers()
+            if budget is not None:
+                # Durable pre-wire reservation; unqualified route or
+                # exhausted budget refuses before any wire attempt.
+                attempt = budget.reserve_deepseek(cfg, payload)
+            try:
+                response = requests.post(
+                    DEEPSEEK_ENDPOINT,
+                    json=payload,
+                    headers=headers,
+                    timeout=DEFAULT_TIMEOUT,
+                    stream=True,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                if (
+                    budget is not None
+                    and attempt is not None
+                    and _classify_request_error(exc).dispatch_state == "not_sent"
+                ):
+                    budget.finish_refused(attempt)
+                # unknown_sent keeps the reservation outstanding: the
+                # outcome is unknown and must never auto-repeat.
+                raise
+            if budget is not None and attempt is not None and response.status_code in {425, 429}:
+                # Admission refusal: charge the full reservation anyway,
+                # so a later attempt cannot grow spend past the cap.
+                try:
+                    budget.finish_refused(attempt)
+                except Exception:
+                    response.close()
+                    raise
+            return response
 
         # Headers inside the retry operation: the credential handle
         # re-gates delegation before every attempt, not just the first.
+        # Under a Run budget the qualified route gets exactly one wire
+        # attempt: no retry, no fallback to another route.
         response = request_with_retry(
-            lambda: requests.post(
-                DEEPSEEK_ENDPOINT,
-                json=payload,
-                headers=self._build_headers(),
-                timeout=DEFAULT_TIMEOUT,
-                stream=True,
-                allow_redirects=False,
-            ),
+            send_request,
             provider="deepseek",
+            policy=RetryPolicy(max_attempts=1) if budget is not None else None,
         )
         data_json = response_json_or_unknown(response, provider="deepseek")
         if not isinstance(data_json, dict):
@@ -261,6 +298,12 @@ class DeepSeekBrain(Brain):
             validate_sync_result(content, reasoning, tool_calls)
         except SyncResultTooLarge as exc:
             raise RuntimeError(str(exc)) from exc
+        if budget is not None:
+            if attempt is None:
+                raise ModelBudgetRefused("model_budget_route_unqualified")
+            # Observed usage only; missing/over-limit usage is unknown
+            # and leaves the reservation outstanding.
+            budget.finish_observed(attempt, cfg, usage)
 
         return LLMResult(
             text=content,
@@ -280,6 +323,10 @@ class DeepSeekBrain(Brain):
         if cancellation_requested(cancellation_token):
             yield from iter_cancellable((), cancellation_token=cancellation_token)
             return
+        if current_provider_budget() is not None:
+            # Streaming does not share the strict wire reservation yet;
+            # never silently substitute an unbudgeted route.
+            raise ModelBudgetRefused("model_budget_stream_unqualified")
         cfg = self._resolve_config(config)
         headers = self._build_headers()
         payload = self._build_payload(messages, cfg, tools=tools, stream=True)
