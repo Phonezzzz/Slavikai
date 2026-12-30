@@ -42,6 +42,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, cast
 
+from shared.task_run import RunScope
+
 MAX_STOP_ID_LENGTH = 256
 MAX_STOP_TARGET_LENGTH = 64
 MAX_STOP_EVIDENCE_LENGTH = 512
@@ -375,6 +377,20 @@ class StopStore(Protocol):
 
     def run_stop_status(self, principal_id: str, run_id: str) -> RunStopResult: ...
 
+    def reserve_provider_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        route_digest: str,
+        token_cap: int,
+        reserved_tokens: int,
+    ) -> str: ...
+
+    def finish_provider_attempt(
+        self, scope: RunScope, task_run_id: str, attempt_id: str, *, reported_tokens: int | None
+    ) -> None: ...
+
     def admit_tool_dispatch(
         self,
         principal_id: str,
@@ -484,6 +500,30 @@ class UnifiedStop:
     ) -> None:
         principal, run = validate_stop_scope(principal_id, run_id)
         self._store.finish_tool_dispatch(principal, run, dispatch_id, result_digest)
+
+    def reserve_provider_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        route_digest: str,
+        token_cap: int,
+        reserved_tokens: int,
+    ) -> str:
+        return self._store.reserve_provider_attempt(
+            scope,
+            task_run_id,
+            route_digest=route_digest,
+            token_cap=token_cap,
+            reserved_tokens=reserved_tokens,
+        )
+
+    def finish_provider_attempt(
+        self, scope: RunScope, task_run_id: str, attempt_id: str, *, reported_tokens: int | None
+    ) -> None:
+        self._store.finish_provider_attempt(
+            scope, task_run_id, attempt_id, reported_tokens=reported_tokens
+        )
 
     def dispatch_denied(self, principal_id: str, run_id: str) -> bool:
         """True whenever STOP was requested; settlement never lifts the ban."""

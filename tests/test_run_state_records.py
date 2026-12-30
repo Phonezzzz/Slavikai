@@ -520,6 +520,7 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
         conn.execute("DROP TABLE run_dispatch_evidence")
         conn.execute("DROP TABLE task_context_checkpoints")
         conn.execute("DROP TABLE task_context_capsules")
+        conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("PRAGMA user_version = 6")
         conn.commit()
 
@@ -527,7 +528,7 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
     assert upgraded.get(SCOPE, run_id).task_run_id == run_id
     assert upgraded.run_state(SCOPE, run_id).policy is None
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
         assert (
             conn.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='trigger' "

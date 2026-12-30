@@ -1,0 +1,189 @@
+"""S1 at-wire ModelBudget cases with inert HTTP transport; no paid calls."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import requests
+
+from core.approval_policy import ApprovalContext
+from core.run_state_stop import UnifiedStop
+from core.task_run_storage import TaskRunStore
+from core.tool_gateway import ToolGateway
+from core.tool_loop import AgentToolLoop
+from llm.local_http_brain import LocalHttpBrain
+from llm.types import ModelConfig
+from shared.models import LLMMessage
+from shared.task_run import RunScope, RunState, TransitionAuthority
+from tools.tool_logger import ToolCallLogger
+from tools.tool_registry import ToolRegistry
+
+SCOPE = RunScope("alice", "session")
+CONFIG = ModelConfig(
+    "local",
+    "synthetic-qualified-model",
+    max_tokens=128,
+    context_limit_tokens=2048,
+    context_limit_source="verified_capability",
+)
+
+
+class _Connected:
+    def supports(self, name: str) -> bool:
+        return False
+
+    def allows_local(self, name: str) -> bool:
+        return False
+
+
+def _setup(tmp_path: Path):
+    store = TaskRunStore(tmp_path / "runs.db")
+    run = store.admit(
+        SCOPE, request_key="model-run", goal="budget", mode="auto", request_fingerprint="a" * 64
+    )
+    store.transition(
+        SCOPE,
+        run.task_run_id,
+        expected_version=0,
+        state=RunState.RUNNING,
+        authority=TransitionAuthority.RUNTIME,
+        reason_code="started",
+    )
+    return store, run.task_run_id
+
+
+def _response(status: int = 200) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status
+    response._content = (
+        b'{"choices":[{"message":{"content":"ok"}}],'
+        b'"usage":{"prompt_tokens":60,"completion_tokens":40,"total_tokens":100}}'
+    )
+    response._content_consumed = True
+    response.headers["Content-Type"] = "application/json"
+    return response
+
+
+def _run(tmp_path: Path, store: TaskRunStore, run_id: str, cap: int, config=CONFIG):
+    registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "calls.jsonl"))
+    gateway = ToolGateway(
+        registry,
+        approval_context=ApprovalContext(False, SCOPE.session_id, set()),
+        stop_fence=UnifiedStop(store),
+        stop_principal_id=SCOPE.principal_id,
+        stop_run_id=run_id,
+        connected_dispatch=_Connected(),
+    )  # type: ignore[arg-type]
+    return AgentToolLoop(max_model_tokens=cap).run(
+        brain=LocalHttpBrain(config),
+        gateway=gateway,
+        messages=[LLMMessage(role="user", content="budget test")],
+        tools=[],
+        config=config,
+    )
+
+
+def test_connected_refuses_before_first_http_when_reservation_exceeds_cap(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or _response()
+    )
+    result = _run(tmp_path, store, run_id, cap=1000)
+    assert result.error == "model_token_budget_exhausted"
+    assert calls == []
+
+
+def test_connected_retry_cannot_bypass_durable_cap(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or _response(429)
+    )
+    result = _run(tmp_path, store, run_id, cap=2048)
+    assert result.error == "model_token_budget_exhausted"
+    assert len(calls) == 1
+
+
+def test_connected_budget_survives_restart_and_pins_cap_and_route(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or _response()
+    )
+    assert _run(tmp_path, store, run_id, cap=2150).error is None
+    reopened = TaskRunStore(store.path)
+    assert _run(tmp_path, reopened, run_id, cap=2150).error is None
+    assert _run(tmp_path, reopened, run_id, cap=2200).error == "model_budget_route_changed"
+    assert _run(tmp_path, reopened, run_id, cap=2150).error == "model_token_budget_exhausted"
+    assert len(calls) == 2
+
+
+def test_connected_stop_and_missing_qualification_refused_before_wire(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or _response()
+    )
+    result = _run(
+        tmp_path,
+        store,
+        run_id,
+        cap=4096,
+        config=replace(CONFIG, context_limit_source="route_configuration"),
+    )
+    assert result.error == "model_budget_route_unqualified"
+    store.request_run_stop(SCOPE.principal_id, run_id)
+    result = _run(tmp_path, store, run_id, cap=4096)
+    assert result.error == "run_stop_fence_active"
+    assert calls == []
+
+
+def test_connected_unknown_wire_attempt_retains_reservation_and_refuses_replay(
+    tmp_path, monkeypatch
+):
+    from core.tool_loop import ToolLoopExecutionError
+    from llm.retry import ProviderRequestError
+
+    store, run_id = _setup(tmp_path)
+    calls = []
+
+    def lose_receipt(*args, **kwargs):
+        calls.append(kwargs)
+        raise requests.ReadTimeout("synthetic connection broke after dispatch")
+
+    monkeypatch.setattr("llm.local_http_brain.requests.post", lose_receipt)
+    with pytest.raises(ToolLoopExecutionError) as failed:
+        _run(tmp_path, store, run_id, cap=4096)
+    assert isinstance(failed.value.cause, ProviderRequestError)
+    assert failed.value.cause.outcome_unknown
+    reopened = TaskRunStore(store.path)
+    snapshot = reopened.run_provider_budget_status(SCOPE, run_id)
+    assert snapshot["status"] == "unconfirmed"
+    assert snapshot["reserved_tokens"] == 2048
+    assert snapshot["pending_attempts"] == 1
+    assert snapshot["remaining_tokens"] == 2048
+    assert _run(tmp_path, reopened, run_id, cap=4096).error == "model_usage_unknown"
+    assert len(calls) == 1
+    assert not reopened.run_targets_reconciled(SCOPE, run_id)
+    with pytest.raises(LookupError):
+        reopened.run_provider_budget_status(RunScope("bob", "session"), run_id)
+
+
+def test_connected_usage_beyond_qualified_bound_is_not_released(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    calls = []
+    response = _response()
+    response._content = (
+        b'{"choices":[{"message":{"content":"ok"}}],'
+        b'"usage":{"prompt_tokens":60,"completion_tokens":129,"total_tokens":189}}'
+    )
+    monkeypatch.setattr(
+        "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or response
+    )
+    result = _run(tmp_path, store, run_id, cap=4096)
+    assert result.error == "model_usage_unknown"
+    assert store.run_provider_budget_status(SCOPE, run_id)["reserved_tokens"] == 2048
+    assert len(calls) == 1

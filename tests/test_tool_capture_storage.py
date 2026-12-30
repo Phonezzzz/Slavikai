@@ -67,7 +67,7 @@ def test_additive_v3_upgrade_preserves_original_history_and_has_no_fake_tool_cap
     run_id = "a17b0a38-0af1-475e-a0a1-83f225cbcec0"
     assert store.get_submission(scope, run_id).report.text == "producer-v3"
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
         for table, rows in originals.items():
             assert conn.execute(f"SELECT * FROM {table}").fetchall() == rows
         assert conn.execute("SELECT count(*) FROM tool_operations").fetchone()[0] == 0
@@ -273,6 +273,7 @@ def test_publication_migration_preserves_legacy_observation_and_rolls_back(tmp_p
         conn.execute("DROP TABLE run_dispatch_evidence")
         conn.execute("DROP TABLE task_context_checkpoints")
         conn.execute("DROP TABLE task_context_capsules")
+        conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("PRAGMA user_version = 4")
         legacy = conn.execute("SELECT * FROM tool_observations").fetchone()
 

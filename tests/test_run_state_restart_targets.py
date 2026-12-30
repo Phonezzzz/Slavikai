@@ -391,6 +391,7 @@ def test_v10_settlement_is_backfilled_into_reconciliation_history(tmp_path: Path
         conn.execute("DROP TABLE run_dispatch_evidence")
         conn.execute("DROP TABLE task_context_checkpoints")
         conn.execute("DROP TABLE task_context_capsules")
+        conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("PRAGMA user_version = 10")
         conn.commit()
 

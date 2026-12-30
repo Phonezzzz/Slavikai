@@ -203,6 +203,40 @@ _RUN_DISPATCH_SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'immutable dispatch evidence'); END;""",
 )
 
+# S1 strict at-wire model reservations. Known rejected attempts are charged
+# conservatively; an ambiguous attempt cannot be replayed or silently refunded.
+_RUN_PROVIDER_ATTEMPT_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_provider_attempts (
+        principal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        attempt_id TEXT PRIMARY KEY NOT NULL,
+        route_digest TEXT NOT NULL,
+        token_cap INTEGER NOT NULL CHECK (token_cap > 0),
+        reserved_tokens INTEGER NOT NULL
+            CHECK (reserved_tokens > 0 AND reserved_tokens <= token_cap),
+        charged_tokens INTEGER CHECK (charged_tokens >= 0 AND charged_tokens <= reserved_tokens),
+        status TEXT NOT NULL CHECK (status IN ('pending','refused','observed')),
+        admitted_at TEXT NOT NULL,
+        settled_at TEXT,
+        CHECK ((status != 'pending') =
+          (charged_tokens IS NOT NULL AND settled_at IS NOT NULL))
+    );""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_pending_provider_attempt
+       ON run_provider_attempts(principal_id, run_id) WHERE status = 'pending';""",
+    """CREATE INDEX IF NOT EXISTS run_provider_attempt_scope
+       ON run_provider_attempts(principal_id, run_id);""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_provider_attempt_delete
+    BEFORE DELETE ON run_provider_attempts
+    BEGIN SELECT RAISE(ABORT, 'immutable provider reservation'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_provider_attempt_update
+    BEFORE UPDATE ON run_provider_attempts WHEN OLD.status != 'pending'
+        OR NEW.status = 'pending' OR OLD.principal_id != NEW.principal_id
+        OR OLD.run_id != NEW.run_id OR OLD.attempt_id != NEW.attempt_id
+        OR OLD.route_digest != NEW.route_digest OR OLD.token_cap != NEW.token_cap
+        OR OLD.reserved_tokens != NEW.reserved_tokens OR OLD.admitted_at != NEW.admitted_at
+    BEGIN SELECT RAISE(ABORT, 'immutable provider reservation'); END;""",
+)
+
 _RUN_APPROVAL_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_approval_grants (
         grant_id TEXT PRIMARY KEY NOT NULL,
@@ -455,7 +489,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -468,6 +502,7 @@ class TaskRunStore:
                     target_reconciliations=version >= 11,
                     dispatch=version >= 12,
                     task_context=version >= 13,
+                    provider_attempts=version >= 14,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -489,6 +524,8 @@ class TaskRunStore:
                     self._upgrade_run_dispatch(conn)
                 if version < 13:
                     self._upgrade_task_context(conn)
+                if version < 14:
+                    self._upgrade_provider_attempts(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -503,6 +540,7 @@ class TaskRunStore:
                 self._upgrade_target_reconciliations(conn)
                 self._upgrade_run_dispatch(conn)
                 self._upgrade_task_context(conn)
+                self._upgrade_provider_attempts(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -523,6 +561,7 @@ class TaskRunStore:
             self._upgrade_target_reconciliations(conn)
             self._upgrade_run_dispatch(conn)
             self._upgrade_task_context(conn)
+            self._upgrade_provider_attempts(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -568,6 +607,7 @@ class TaskRunStore:
         target_reconciliations: bool = False,
         dispatch: bool = False,
         task_context: bool = False,
+        provider_attempts: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -722,6 +762,19 @@ class TaskRunStore:
                 "version",
                 "updated_at",
             )
+        if provider_attempts:
+            columns["run_provider_attempts"] = (
+                "principal_id",
+                "run_id",
+                "attempt_id",
+                "route_digest",
+                "token_cap",
+                "reserved_tokens",
+                "charged_tokens",
+                "status",
+                "admitted_at",
+                "settled_at",
+            )
         if dispatch:
             columns["run_dispatch_evidence"] = (
                 "principal_id",
@@ -793,6 +846,11 @@ class TaskRunStore:
                 "immutable_task_checkpoint_update",
                 "immutable_task_checkpoint_delete",
             }
+        if provider_attempts:
+            required |= {"immutable_provider_attempt_delete", "immutable_provider_attempt_update"}
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(run_provider_attempts)")}
+            if not {"one_pending_provider_attempt", "run_provider_attempt_scope"} <= indexes:
+                raise RuntimeError("Unsupported task/run current schema")
         if tables != set(columns) or not required <= triggers:
             raise RuntimeError("Unsupported task/run current schema")
         for table, names in columns.items():
@@ -968,6 +1026,12 @@ class TaskRunStore:
         for statement in _TASK_CONTEXT_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 13")
+
+    @staticmethod
+    def _upgrade_provider_attempts(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_PROVIDER_ATTEMPT_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 14")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1882,6 +1946,7 @@ class TaskRunStore:
             )
             capsule = self._read_task_context(conn, run)
             return {
+                "provider_budget": self._provider_budget_status(conn, scope, task_run_id),
                 "dispatch_evidence": list(dispatch_evidence),
                 "dispatch_evidence_truncated": dispatch_truncated,
                 "context_checkpoint": self._latest_task_checkpoint(conn, run),
@@ -2866,6 +2931,8 @@ class TaskRunStore:
     ) -> bool:
         if self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None:
             return False
+        if self._provider_budget_status(conn, scope, task_run_id).get("pending_attempts", 0):
+            return False
         current_unconfirmed = conn.execute(
             "SELECT 1 FROM run_target_reconciliations rec "
             "WHERE rec.principal_id = ? AND rec.session_id = ? AND rec.task_run_id = ? "
@@ -3525,6 +3592,177 @@ class TaskRunStore:
             )
             if cursor.rowcount != 1:
                 raise RunStopError("run_dispatch_permit_mismatch")
+
+    def reserve_provider_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        route_digest: str,
+        token_cap: int,
+        reserved_tokens: int,
+    ) -> str:
+        """Reserve before each wire attempt, including admission retries."""
+        route_digest = self._dispatch_digest(route_digest)
+        if (
+            type(token_cap) is not int
+            or type(reserved_tokens) is not int
+            or not 1 <= token_cap <= 2**53 - 1
+            or reserved_tokens < 1
+        ):
+            raise RunStopError("model_budget_route_unqualified")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            if current.state != RunState.RUNNING:
+                raise RunStopError("model_budget_run_not_running")
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id = ? AND run_id = ?",
+                    (scope.principal_id, task_run_id),
+                ).fetchone()
+                is not None
+            ):
+                raise RunStopError("run_stop_fence_active")
+            if self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None:
+                raise RunStopError("run_dispatch_unresolved")
+            rows = conn.execute(
+                "SELECT route_digest, token_cap, reserved_tokens, charged_tokens, status "
+                "FROM run_provider_attempts WHERE principal_id = ? AND run_id = ?",
+                (scope.principal_id, task_run_id),
+            ).fetchall()
+            if len(rows) >= _MAX_RUN_DISPATCH_RECORDS:
+                raise RunStopError("model_token_budget_exhausted")
+            used = 0
+            for row in rows:
+                if row["route_digest"] != route_digest or row["token_cap"] != token_cap:
+                    raise RunStopError("model_budget_route_changed")
+                if row["status"] == "pending":
+                    raise RunStopError("model_usage_unknown")
+                charge = row["charged_tokens"]
+                if (
+                    row["status"] not in {"observed", "refused"}
+                    or type(charge) is not int
+                    or type(row["reserved_tokens"]) is not int
+                    or not 0 <= charge <= row["reserved_tokens"] <= token_cap
+                ):
+                    raise RunStopCorruptError()
+                used += charge
+            if reserved_tokens > token_cap - used:
+                raise RunStopError("model_token_budget_exhausted")
+            attempt = str(uuid4())
+            conn.execute(
+                "INSERT INTO run_provider_attempts (principal_id, run_id, "
+                "attempt_id, route_digest, "
+                "token_cap, reserved_tokens, status, admitted_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (
+                    scope.principal_id,
+                    task_run_id,
+                    attempt,
+                    route_digest,
+                    token_cap,
+                    reserved_tokens,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            return attempt
+
+    def finish_provider_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        attempt_id: str,
+        *,
+        reported_tokens: int | None,
+    ) -> None:
+        """Settle by trustworthy usage, or charge entire reservation for known refusal."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            row = conn.execute(
+                "SELECT reserved_tokens, status, charged_tokens FROM run_provider_attempts "
+                "WHERE principal_id = ? AND run_id = ? AND attempt_id = ?",
+                (scope.principal_id, task_run_id, attempt_id),
+            ).fetchone()
+            if row is None:
+                raise RunStopError("model_budget_attempt_mismatch")
+            reserved = row["reserved_tokens"]
+            if reported_tokens is not None and (
+                type(reported_tokens) is not int or not 0 <= reported_tokens <= reserved
+            ):
+                raise RunStopError("model_usage_unknown")
+            status = "refused" if reported_tokens is None else "observed"
+            charged = reserved if reported_tokens is None else reported_tokens
+            if row["status"] != "pending":
+                if row["status"] == status and row["charged_tokens"] == charged:
+                    return
+                raise RunStopError("model_budget_attempt_mismatch")
+            updated = conn.execute(
+                "UPDATE run_provider_attempts SET status = ?, charged_tokens = ?, settled_at = ? "
+                "WHERE principal_id = ? AND run_id = ? AND attempt_id = ? AND status = 'pending'",
+                (
+                    status,
+                    charged,
+                    datetime.now(UTC).isoformat(),
+                    scope.principal_id,
+                    task_run_id,
+                    attempt_id,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise RunStopError("model_budget_attempt_mismatch")
+
+    @staticmethod
+    def _provider_budget_status(
+        conn: sqlite3.Connection, scope: RunScope, task_run_id: str
+    ) -> dict[str, JSONValue]:
+        rows = conn.execute(
+            "SELECT token_cap, route_digest, reserved_tokens, charged_tokens, status "
+            "FROM run_provider_attempts WHERE principal_id = ? AND run_id = ?",
+            (scope.principal_id, task_run_id),
+        ).fetchall()
+        if not rows:
+            return {"status": "not_started", "attempt_count": 0}
+        cap, route = rows[0]["token_cap"], rows[0]["route_digest"]
+        if type(cap) is not int or not 1 <= cap <= 2**53 - 1:
+            raise RunStopCorruptError()
+        TaskRunStore._dispatch_digest(route)
+        reserved = reported = refused = pending = 0
+        for row in rows:
+            if row["token_cap"] != cap or row["route_digest"] != route:
+                raise RunStopCorruptError()
+            size, charge = row["reserved_tokens"], row["charged_tokens"]
+            if type(size) is not int or not 1 <= size <= cap:
+                raise RunStopCorruptError()
+            state = row["status"]
+            if state == "pending" and charge is None:
+                pending += 1
+                reserved += size
+            elif state == "observed" and type(charge) is int and 0 <= charge <= size:
+                reported += charge
+            elif state == "refused" and charge == size:
+                refused += size
+            else:
+                raise RunStopCorruptError()
+        if pending > 1 or reserved + reported + refused > cap:
+            raise RunStopCorruptError()
+        return {
+            "status": "unconfirmed" if pending else "observed",
+            "attempt_count": len(rows),
+            "token_cap": cap,
+            "pending_attempts": pending,
+            "reserved_tokens": reserved,
+            "reported_tokens": reported,
+            "conservatively_charged_tokens": refused,
+            "remaining_tokens": cap - reserved - reported - refused,
+        }
+
+    def run_provider_budget_status(self, scope: RunScope, task_run_id: str) -> dict[str, JSONValue]:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._owned_row(conn, scope, task_run_id)
+            return self._provider_budget_status(conn, scope, task_run_id)
 
     def request_run_stop(
         self,

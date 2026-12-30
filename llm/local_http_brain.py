@@ -20,7 +20,13 @@ from llm.cancellation import (
 from llm.capabilities import CapabilityEvidence, NativeToolCapability, NativeToolQualification
 from llm.content_text import message_to_text
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
-from llm.retry import reject_redirect, request_with_retry, response_json_or_unknown
+from llm.retry import (
+    _classify_request_error,
+    reject_redirect,
+    request_with_retry,
+    response_json_or_unknown,
+)
+from llm.run_budget_guard import current_provider_budget
 from llm.stream_model import (
     MAX_PENDING_TOOL_CALLS,
     Done,
@@ -235,22 +241,50 @@ class LocalHttpBrain(Brain):
         # Never send the API key through a system proxy for loopback providers.
         proxies = proxies_for_provider_url(self.base_url)
 
+        budget = current_provider_budget()
+        attempt: str | None = None
+
         def send_request() -> requests.Response:
-            response = requests.post(
-                self.base_url,
-                json=payload,
-                # Built per attempt: handle re-gates before each retry.
-                headers=self._build_headers(cfg),
-                timeout=DEFAULT_TIMEOUT,
-                stream=True,
-                allow_redirects=False,
-                proxies=proxies,
-            )
+            nonlocal attempt
+            # Built per attempt: handle re-gates before each retry. Reserve
+            # only immediately before the real transport sends this payload.
+            headers = self._build_headers(cfg)
+            if budget is not None:
+                attempt = budget.reserve_local(cfg, self.base_url, payload)
+            try:
+                response = requests.post(
+                    self.base_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=DEFAULT_TIMEOUT,
+                    stream=True,
+                    allow_redirects=False,
+                    proxies=proxies,
+                )
+            except requests.RequestException as exc:
+                if (
+                    budget is not None
+                    and attempt is not None
+                    and _classify_request_error(exc).dispatch_state == "not_sent"
+                ):
+                    budget.finish_refused(attempt)
+                raise
+            if budget is not None and attempt is not None and response.status_code in {425, 429}:
+                # Existing retry contract recognizes these admission refusals.
+                # Charge full reservation anyway, so retries cannot grow spend.
+                try:
+                    budget.finish_refused(attempt)
+                except Exception:
+                    response.close()
+                    raise
             reject_redirect(response)
             return response
 
         response = request_with_retry(send_request, provider=cfg.provider)
-        return _parse_chat_result(response_json_or_unknown(response, provider=cfg.provider))
+        result = _parse_chat_result(response_json_or_unknown(response, provider=cfg.provider))
+        if budget is not None and attempt is not None:
+            budget.finish_observed(attempt, cfg, result.usage)
+        return result
 
     def _build_chat_payload(
         self,

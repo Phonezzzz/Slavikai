@@ -216,6 +216,7 @@ def test_v11_upgrade_does_not_invent_complete_dialogue(tmp_path):
         conn.execute("DROP TABLE task_context_checkpoints")
         conn.execute("DROP TABLE task_context_capsules")
         conn.execute("DROP TABLE run_dispatch_evidence")
+        conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("PRAGMA user_version=11")
     reopened = TaskRunStore(binding.store.path)
     assert reopened.task_context(binding.run.scope, binding.run.task_run_id) is None

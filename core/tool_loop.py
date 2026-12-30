@@ -16,9 +16,11 @@ from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.brain_base import Brain
 from llm.cancellation import GenerationCancelled, cancellation_requested
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.local_http_brain import LocalHttpBrain
 from llm.prompt_budget import PromptBudgetSample, measure_provider_payload
 from llm.retry import ProviderRequestError
 from llm.route_contract import classify_provider_error
+from llm.run_budget_guard import ModelBudgetRefused, RunProviderBudget, bind_provider_budget
 from llm.stream_model import (
     Done,
     Error,
@@ -29,6 +31,7 @@ from llm.stream_model import (
 from llm.tool_result_projection import project_result_for_generation
 from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
+from shared.task_run import RunScope
 from shared.tool_capture import CaptureBinding, ToolCaptureContext, ToolCaptureFault
 from tools.tool_registry import ToolListSnapshot
 
@@ -447,16 +450,61 @@ class AgentToolLoop:
                         messages=transformed_messages,
                         tools=tools,
                     )
-                    if model_usage is not None:
-                        model_usage = model_usage.start_call()
-                    if isinstance(brain, Brain):
-                        result = brain.generate_for_run(
-                            transformed_messages, config, tools, cancellation_token
+                    if gateway.connected_dispatch is not None:
+                        # Strict S1 route: no fallback to another/paid adapter.
+                        context = gateway.approval_context
+                        if (
+                            type(brain) is not LocalHttpBrain
+                            or gateway.stop_fence is None
+                            or not gateway.stop_principal_id
+                            or not gateway.stop_run_id
+                            or context is None
+                            or not context.session_id
+                            or token_cap is None
+                        ):
+                            raise ModelBudgetRefused("model_budget_route_unqualified")
+                        budget_guard = RunProviderBudget(
+                            gateway.stop_fence,
+                            RunScope(gateway.stop_principal_id, context.session_id),
+                            gateway.stop_run_id,
+                            token_cap,
+                            cancelled=cancellation_token.is_set
+                            if cancellation_token is not None
+                            else None,
+                            expires_at_monotonic=expires_at,
                         )
+                        try:
+                            with bind_provider_budget(budget_guard):
+                                result = brain.generate_for_run(
+                                    transformed_messages, config, tools, cancellation_token
+                                )
+                        finally:
+                            if model_usage is not None and budget_guard.wire_attempts:
+                                model_usage = model_usage.start_call()
+                        if not budget_guard.wire_attempts:
+                            raise ModelBudgetRefused("model_budget_route_unqualified")
                     else:
-                        result = brain.generate(transformed_messages, config=config, tools=tools)
+                        if model_usage is not None:
+                            model_usage = model_usage.start_call()
+                        if isinstance(brain, Brain):
+                            result = brain.generate_for_run(
+                                transformed_messages, config, tools, cancellation_token
+                            )
+                        else:
+                            result = brain.generate(
+                                transformed_messages, config=config, tools=tools
+                            )
                     if model_usage is not None and result.usage is not None:
                         model_usage = model_usage.with_reported(result.usage)
+            except ModelBudgetRefused as exc:
+                return AgentToolLoopResult(
+                    model_usage=model_usage,
+                    text=final_text,
+                    messages=history,
+                    tool_calls=executed,
+                    iterations=iteration - 1,
+                    error=exc.code,
+                )
             except GenerationCancelled:
                 return AgentToolLoopResult(
                     model_usage=model_usage,
@@ -766,6 +814,17 @@ class AgentToolLoop:
         on_generation_request: Callable[[GenerationRequestView], None] | None = None,
         transform_generation_request: GenerationTransform | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
+        if gateway.connected_dispatch is not None:
+            # Native streaming adapters do not yet share the strict wire
+            # reservation. Never silently substitute an unbudgeted route.
+            yield Error(
+                message="Connected streaming route is not qualified for budget admission.",
+                code="model_budget_stream_unqualified",
+            )
+            yield Done(finish_reason="error")
+            return AgentToolLoopResult(
+                text="", messages=list(messages), error="model_budget_stream_unqualified"
+            )
         hidden_tools = {**(hidden_tools or {})}
         history = list(messages)
         executed: list[ExecutedToolCall] = []
