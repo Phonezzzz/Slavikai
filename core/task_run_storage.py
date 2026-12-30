@@ -9,7 +9,7 @@ import stat
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -51,6 +51,7 @@ from shared.models import JSONValue, LLMMessage
 from shared.task_context import (
     MAX_TASK_CHECKPOINTS,
     ConnectedTaskAnchor,
+    TaskAmendment,
     TaskContextCapsule,
     adapter_input_checkpoint,
     validate_adapter_input_checkpoint,
@@ -490,7 +491,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -527,6 +528,8 @@ class TaskRunStore:
                     self._upgrade_task_context(conn)
                 if version < 14:
                     self._upgrade_provider_attempts(conn)
+                if version < 15:
+                    self._upgrade_task_revisions(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -542,6 +545,7 @@ class TaskRunStore:
                 self._upgrade_run_dispatch(conn)
                 self._upgrade_task_context(conn)
                 self._upgrade_provider_attempts(conn)
+                self._upgrade_task_revisions(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -563,6 +567,7 @@ class TaskRunStore:
             self._upgrade_run_dispatch(conn)
             self._upgrade_task_context(conn)
             self._upgrade_provider_attempts(conn)
+            self._upgrade_task_revisions(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -857,6 +862,24 @@ class TaskRunStore:
         for table, names in columns.items():
             if tuple(row[1] for row in conn.execute(f"PRAGMA table_info({table})")) != names:
                 raise RuntimeError("Unsupported task/run current schema")
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 15:
+            revision_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='task_revisions'"
+            ).fetchone()[0]
+            expected_sql = _ADMISSION_SCHEMA[0].replace(
+                "CHECK (revision = 1)", "CHECK (revision >= 1)"
+            )
+
+            def normalize_revision_sql(sql: str) -> str:
+                return " ".join(
+                    sql.replace(" IF NOT EXISTS", "")
+                    .replace('"task_revisions"', "task_revisions")
+                    .rstrip(";")
+                    .split()
+                )
+
+            if normalize_revision_sql(revision_sql) != normalize_revision_sql(expected_sql):
+                raise RuntimeError("Unsupported v15 task revision schema")
 
     @staticmethod
     def _validate_v2_schema(conn: sqlite3.Connection) -> None:
@@ -1033,6 +1056,46 @@ class TaskRunStore:
         for statement in _RUN_PROVIDER_ATTEMPT_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 14")
+
+    @staticmethod
+    def _upgrade_task_revisions(conn: sqlite3.Connection) -> None:
+        # SQLite CHECK constraints are not alterable in place. Keep the
+        # old table and all dependencies until a transaction can rebuild it,
+        # preserving exactly the original rows and immutable triggers.
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 15:
+                conn.commit()
+                return
+            if (
+                version != 14
+                or conn.execute("SELECT 1 FROM task_revisions WHERE revision<>1 LIMIT 1").fetchone()
+            ):
+                raise RuntimeError("Unsupported task revision migration")
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("Existing task revision foreign key violation")
+            statement = (
+                _ADMISSION_SCHEMA[0]
+                .replace("task_revisions (", "task_revisions_v15 (")
+                .replace("CHECK (revision = 1)", "CHECK (revision >= 1)")
+            )
+            conn.execute(statement)
+            conn.execute("INSERT INTO task_revisions_v15 SELECT * FROM task_revisions")
+            conn.execute("DROP TABLE task_revisions")
+            conn.execute("ALTER TABLE task_revisions_v15 RENAME TO task_revisions")
+            for trigger in _ADMISSION_SCHEMA[-2:]:
+                conn.execute(trigger)
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("Task revision migration foreign key violation")
+            conn.execute("PRAGMA user_version = 15")
+            conn.commit()
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1498,6 +1561,338 @@ class TaskRunStore:
             )
             return self._record(scope, self._owned_row(conn, scope, run_id))
 
+    def _clarification_facts(
+        self,
+        conn: sqlite3.Connection,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        expected_pause_version: int,
+    ) -> tuple[TaskRun, str, TaskContextCapsule, TaskAmendment, tuple[dict[str, JSONValue], ...]]:
+        run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+        revision = conn.execute(
+            "SELECT goal,mode FROM task_revisions WHERE task_id=? AND revision=?",
+            (run.task_id, run.task_revision),
+        ).fetchone()
+        state = self._operating_state(self._latest_records(conn, task_run_id))
+        pause = state.continuation
+        capsule = self._read_task_context(conn, run)
+        if (
+            run.state != RunState.RUNNING
+            or run.version != expected_version
+            or run.task_revision != 1
+            or revision["mode"] != "auto"
+            or capsule is None
+            or not capsule.complete
+            or capsule.connected_anchor is None
+            or not capsule.matches_goal(revision["goal"])
+            or state.policy is None
+            or pause is None
+            or pause.history_only
+            or pause.claimed
+            or state.continuation_version != expected_pause_version
+            or pause.pending_subject is None
+            or pause.pending_subject.kind != "approval"
+            or not state.approvals
+            or state.approvals[-1].decision != "pending"
+            or state.approvals[-1].subject != pause.pending_subject
+            or pause.prior_state_changing
+            or pause.prior_tool_failure
+            or not pause.file_effects_complete
+            or pause.touched_paths
+            or state.processes
+            or state.outcome is not None
+            or pause.postconditions_declared
+            or state.postconditions
+            or pause.goal != revision["goal"]
+            or pause.verifier_criterion_sha256 != capsule.connected_anchor.criterion_sha256
+            or pause.model_usage is None
+            or pause.model_usage[2] != 0
+            or pause.max_tool_calls is None
+            or pause.max_model_tokens is None
+            or pause.max_files_touched is None
+            or pause.started_at is None
+            or pause.deadline_seconds is None
+            or pause.pending_calls_remaining
+            or not self._run_targets_reconciled(conn, scope, task_run_id)
+        ):
+            raise RunConflictError("Clarification requires an exact settled read-only pause")
+        row = conn.execute(
+            "SELECT * FROM run_approval_grants WHERE principal_id=? AND session_id=? "
+            "AND task_run_id=? AND continuation_version=?",
+            (scope.principal_id, scope.session_id, task_run_id, expected_pause_version),
+        ).fetchone()
+        if row is None:
+            raise RunConflictError("Clarification requires the original unconsumed grant")
+        grant = _approval_grant_from_row(row)
+        if (
+            grant.consumed_at is not None
+            or grant.revoked_at is not None
+            or grant.subject_digest != pause.pending_subject.digest
+            or grant.policy_sha256 != state.policy.sha256
+        ):
+            raise RunConflictError("Original grant changed")
+        records, truncated = self._dispatch_evidence_page(
+            conn, scope.principal_id, task_run_id, 256
+        )
+        receipts = tuple(
+            {
+                key: record[key]
+                for key in ("dispatch_id", "tool", "subject_digest", "status", "result_digest")
+            }
+            for record in records
+        )
+        if (
+            truncated
+            or len(receipts) >= 256
+            or len(receipts) != pause.tool_calls_used
+            or any(
+                item["status"] != "observed"
+                or item["tool"]
+                not in {"workspace_read", "workspace_list", "workspace_search", "capability_lookup"}
+                for item in receipts
+            )
+        ):
+            raise RunConflictError("Clarification prefix is not provably read-only")
+        usage = self._provider_budget_status(conn, scope, task_run_id)
+        route = conn.execute(
+            "SELECT route_digest FROM run_provider_attempts "
+            "WHERE principal_id=? AND run_id=? LIMIT 1",
+            (scope.principal_id, task_run_id),
+        ).fetchone()
+        remaining = usage.get("remaining_tokens")
+        if usage.get("status") != "observed" or type(remaining) is not int or route is None:
+            raise RunConflictError("Clarification provider budget is unconfirmed")
+        deadline = datetime.fromisoformat(pause.started_at) + timedelta(
+            seconds=pause.deadline_seconds
+        )
+        tool_limit = min(
+            pause.max_tool_calls - pause.tool_calls_used, pause.max_iterations - pause.iteration
+        )
+        if deadline <= datetime.now(UTC) or remaining < 1 or tool_limit < 1:
+            raise RunConflictError("Clarification has no remaining budget")
+        amendment = TaskAmendment(
+            parent_run_id=run.task_run_id,
+            parent_revision=run.task_revision,
+            parent_pause_version=expected_pause_version,
+            prior_receipts_sha256=sha256_hex(canonical_json(list(receipts))),
+            prior_receipt_count=len(receipts),
+            policy_sha256=state.policy.sha256,
+            route_sha256=route[0],
+            remaining_tokens=remaining,
+            remaining_tool_calls=tool_limit,
+            max_files_touched=pause.max_files_touched,
+            deadline_at=deadline.isoformat(),
+        )
+        return run, revision["goal"], capsule, amendment, receipts
+
+    def clarification_preview(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        expected_pause_version: int,
+    ) -> tuple[TaskContextCapsule, TaskAmendment, tuple[dict[str, JSONValue], ...]]:
+        """Exact prior receipts for query-only device proof before an explicit amendment."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            _, _, capsule, amendment, receipts = self._clarification_facts(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=expected_version,
+                expected_pause_version=expected_pause_version,
+            )
+            return capsule, amendment, receipts
+
+    def admit_clarification(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        expected_pause_version: int,
+        request_key: str,
+        supplement: str,
+        proved: TaskAmendment,
+    ) -> tuple[TaskRun, bool, str]:
+        """Replace a fenced, exact read-only pause with an immutable new revision.
+
+        ``proved`` is a trusted server proof token, never a client-supplied value.
+        Every mutable local fact is rechecked under the same CAS transaction.
+        Returns (run, newly_admitted, combined_goal); duplicate requests never launch.
+        """
+        supplement = supplement.strip()
+        if not supplement or len(supplement.encode("utf-8")) > 8192:
+            raise ValueError("Invalid clarification")
+        if not request_key.strip() or len(request_key) > 128:
+            raise ValueError("Invalid clarification request key")
+        fingerprint = sha256_hex(
+            canonical_json(
+                {
+                    "parent_run_id": task_run_id,
+                    "expected_version": expected_version,
+                    "expected_pause_version": expected_pause_version,
+                    "supplement": supplement,
+                }
+            )
+        )
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            existing = conn.execute(
+                "SELECT * FROM task_revisions WHERE principal_id=? AND request_key=?",
+                (scope.principal_id, request_key),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["session_id"] != scope.session_id
+                    or existing["request_fingerprint"] != fingerprint
+                ):
+                    raise RunConflictError("Clarification idempotency key reused")
+                child = conn.execute(
+                    "SELECT task_run_id FROM task_runs WHERE task_id=? AND task_revision=?",
+                    (existing["task_id"], existing["revision"]),
+                ).fetchone()
+                if child is None:
+                    raise RunConflictError("Clarification run missing")
+                run = self._record(scope, self._owned_row(conn, scope, child[0]))
+                capsule = self._read_task_context(conn, run)
+                if capsule is None or capsule.amendment != proved:
+                    raise RunConflictError("Clarification lineage mismatch")
+                return run, False, existing["goal"]
+            parent, goal, original, amendment, _ = self._clarification_facts(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=expected_version,
+                expected_pause_version=expected_pause_version,
+            )
+            if amendment != proved:
+                raise RunConflictError("Clarification evidence changed")
+            pin = original.connected_anchor
+            assert pin is not None
+            marker = conn.execute(
+                "SELECT expected_targets FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                (scope.principal_id, task_run_id),
+            ).fetchone()
+            stop = conn.execute(
+                "SELECT target,state,evidence FROM run_stop_records "
+                "WHERE principal_id=? AND run_id=?",
+                (scope.principal_id, task_run_id),
+            ).fetchall()
+            if (
+                marker is None
+                or self._parse_stop_expected_targets(marker[0]) != ("connected_executor",)
+                or len(stop) != 1
+                or stop[0]["target"] != "connected_executor"
+                or stop[0]["state"] != StopTargetState.CONFIRMED.value
+                or stop[0]["evidence"] != f"device_fence:{pin.pin.binding_id}"
+            ):
+                raise RunConflictError("Original Run STOP is not confirmed")
+            state = self._operating_state(self._latest_records(conn, task_run_id))
+            revoked = conn.execute(
+                "UPDATE run_approval_grants SET revoked_at=? WHERE principal_id=? AND session_id=? "
+                "AND task_run_id=? AND continuation_version=? "
+                "AND consumed_at IS NULL AND revoked_at IS NULL",
+                (now, scope.principal_id, scope.session_id, task_run_id, expected_pause_version),
+            )
+            if revoked.rowcount != 1:
+                raise RunConflictError("Original grant was not revoked")
+            rejected = replace(state.approvals[-1], decision="rejected", recorded_at=now)
+            self._append_run_state_in_transaction(
+                conn, task_run_id, "approvals", {"entries": [rejected.to_payload()]}, now=now
+            )
+            outcome = RunOutcomeState(
+                phase="terminal",
+                terminal_reason="cancelled",
+                disposition="none",
+                verification_outcome="unknown",
+                verification_source="owner_task_clarified",
+                state_changing=False,
+                accepted_by=None,
+            )
+            self._append_run_state_in_transaction(
+                conn, task_run_id, "outcome", outcome.to_payload(), now=now
+            )
+            self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=parent.version,
+                state=RunState.ABORTED,
+                authority=TransitionAuthority.USER,
+                reason_code="owner_task_clarified",
+                now=now,
+            )
+            combined = (
+                goal
+                + "\n\nOwner supplemental requirement (preserve original constraints):\n"
+                + supplement
+            )
+            if len(combined.encode("utf-8")) > 1024 * 1024:
+                raise RunConflictError("Clarified goal exceeds accepted input limit")
+            capsule = replace(
+                TaskContextCapsule.capture(
+                    combined,
+                    [*original.dialogue, LLMMessage(role="user", content=combined)],
+                    connected_anchor=pin,
+                ),
+                amendment=amendment,
+            )
+            if not capsule.complete:
+                raise RunConflictError("Clarified task context incomplete")
+            child_id, attempt_id = str(uuid4()), str(uuid4())
+            conn.execute(
+                "INSERT INTO task_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    parent.task_id,
+                    parent.task_revision + 1,
+                    scope.principal_id,
+                    scope.session_id,
+                    request_key,
+                    combined,
+                    "auto",
+                    fingerprint,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO task_runs VALUES (?, ?, ?, ?, ?, 0, ?, NULL)",
+                (
+                    child_id,
+                    parent.task_id,
+                    parent.task_revision + 1,
+                    attempt_id,
+                    RunState.ADMITTED,
+                    now,
+                ),
+            )
+            payload = capsule.payload()
+            conn.execute(
+                "INSERT INTO task_context_capsules VALUES (?, ?, ?)",
+                (
+                    child_id,
+                    payload,
+                    self._task_context_digest(scope, child_id, payload, sequence=0),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO run_transitions (task_run_id, version, prior_state, "
+                "state, authority, reason_code, occurred_at) "
+                "VALUES (?,0,NULL,?,?,?,?)",
+                (
+                    child_id,
+                    RunState.ADMITTED,
+                    TransitionAuthority.RUNTIME,
+                    "owner_clarification_accepted",
+                    now,
+                ),
+            )
+            return self._record(scope, self._owned_row(conn, scope, child_id)), True, combined
+
     def transition(
         self,
         scope: RunScope,
@@ -1795,7 +2190,30 @@ class TaskRunStore:
             "payload_sha256"
         ] != TaskRunStore._task_context_digest(run.scope, run.task_run_id, payload, sequence=0):
             raise RunStateCorruptError("Invalid durable task context binding")
-        return TaskContextCapsule.from_payload(payload, sha256_hex(payload))
+        value = TaskContextCapsule.from_payload(payload, sha256_hex(payload))
+        if run.task_revision > 1:
+            amendment = value.amendment
+            if amendment is None:
+                raise RunStateCorruptError("Clarified Run has no immutable lineage")
+            parent = conn.execute(
+                "SELECT r.task_id,r.task_revision,r.state,t.principal_id,t.session_id "
+                "FROM task_runs r JOIN task_revisions t ON t.task_id=r.task_id AND "
+                "t.revision=r.task_revision WHERE r.task_run_id=?",
+                (amendment.parent_run_id,),
+            ).fetchone()
+            if (
+                parent is None
+                or parent["task_id"] != run.task_id
+                or parent["task_revision"] != amendment.parent_revision
+                or run.task_revision != amendment.parent_revision + 1
+                or parent["state"] != RunState.ABORTED
+                or parent["principal_id"] != run.scope.principal_id
+                or parent["session_id"] != run.scope.session_id
+            ):
+                raise RunStateCorruptError("Clarified Run lineage invalid")
+        elif value.amendment is not None:
+            raise RunStateCorruptError("Unexpected amendment on original Run")
+        return value
 
     def task_context(self, scope: RunScope, task_run_id: str) -> TaskContextCapsule | None:
         with closing(self._connect()) as conn, conn:
@@ -3588,6 +4006,29 @@ class TaskRunStore:
                 return None
             if self._pending_tool_dispatch(conn, principal, run) is not None:
                 raise RunStopError(RUN_DISPATCH_UNRESOLVED)
+            revision = conn.execute(
+                "SELECT r.task_revision,t.session_id FROM task_runs r JOIN task_revisions t "
+                "ON t.task_id=r.task_id AND t.revision=r.task_revision WHERE r.task_run_id=?",
+                (run,),
+            ).fetchone()
+            if revision is not None and revision["task_revision"] > 1:
+                exact_scope = RunScope(principal, revision["session_id"])
+                exact_run = self._record(exact_scope, self._owned_row(conn, exact_scope, run))
+                capsule = self._read_task_context(conn, exact_run)
+                amendment = capsule.amendment if capsule else None
+                if (
+                    session_id != exact_scope.session_id
+                    or amendment is None
+                    or exact_run.state != RunState.RUNNING
+                    or datetime.fromisoformat(amendment.deadline_at) <= datetime.now(UTC)
+                    or conn.execute(
+                        "SELECT COUNT(*) FROM run_dispatch_evidence "
+                        "WHERE principal_id=? AND run_id=?",
+                        (principal, run),
+                    ).fetchone()[0]
+                    >= amendment.remaining_tool_calls
+                ):
+                    raise RunStopError("run_dispatch_not_running")
             if session_id is not None and self._pending_provider_count(conn, principal, run):
                 raise RunStopError(RUN_DISPATCH_UNRESOLVED)
             if (
@@ -3660,6 +4101,16 @@ class TaskRunStore:
             current = self._record(scope, self._owned_row(conn, scope, task_run_id))
             if current.state != RunState.RUNNING:
                 raise RunStopError("model_budget_run_not_running")
+            if current.task_revision > 1:
+                capsule = self._read_task_context(conn, current)
+                amendment = capsule.amendment if capsule else None
+                if (
+                    amendment is None
+                    or route_digest != amendment.route_sha256
+                    or token_cap > amendment.remaining_tokens
+                    or datetime.fromisoformat(amendment.deadline_at) <= datetime.now(UTC)
+                ):
+                    raise RunStopError("model_budget_route_changed")
             if (
                 conn.execute(
                     "SELECT 1 FROM run_stop_requests WHERE principal_id = ? AND run_id = ?",

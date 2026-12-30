@@ -158,7 +158,15 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch, wri
 
 
 @pytest.mark.parametrize(
-    "choice", ["reject", "approve_once", "proof_failure", "publication_failure"]
+    "choice",
+    [
+        "reject",
+        "approve_once",
+        "proof_failure",
+        "publication_failure",
+        "clarify_storage",
+        "clarify_http",
+    ],
 )
 def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
     tmp_path, monkeypatch, choice
@@ -206,6 +214,22 @@ def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
                             "id": f"call-{len(wires)}",
                             "type": "function",
                             "function": {"name": name, "arguments": json.dumps(args)},
+                        }
+                    ],
+                }
+            elif choice == "clarify_http" and len(wires) == 4:
+                message = {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "new-write",
+                            "type": "function",
+                            "function": {
+                                "name": "workspace_write",
+                                "arguments": json.dumps(
+                                    {"path": "new.txt", "content": "synthetic"}
+                                ),
+                            },
                         }
                     ],
                 }
@@ -333,6 +357,272 @@ def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
                         scope, run_id, continuation_version=state.continuation_version
                     )
                     assert grant is not None and grant.consumed_at is None
+                    if choice == "clarify_http":
+                        current = store.get(scope, run_id)
+                        path = f"/ui/api/connected/sessions/{sid}/runs/{run_id}/clarify"
+                        eligible = await (await client.get(path)).json()
+                        assert eligible["eligible"] and eligible["decision_id"] == decision["id"]
+                        assert (
+                            await client.post(
+                                "/ui/api/chat/send",
+                                headers={
+                                    "X-Slavik-Session": sid,
+                                    "Idempotency-Key": "ordinary-while-pending",
+                                },
+                                json={"content": "A different task"},
+                            )
+                        ).status == 409
+                        request_body = {
+                            "content": "Preserve source file.",
+                            "decision_id": decision["id"],
+                            "expected_run_version": current.version,
+                        }
+                        stale = await client.post(
+                            path,
+                            headers={"Idempotency-Key": "stale-clarify"},
+                            json={**request_body, "expected_run_version": current.version + 1},
+                        )
+                        assert stale.status == 409
+                        assert not store.run_stop_requested(scope.principal_id, run_id)
+                        clarify = await client.post(
+                            path, headers={"Idempotency-Key": "clarify-1"}, json=request_body
+                        )
+                        assert clarify.status == 200, await clarify.text()
+                        data = await clarify.json()
+                        child = store.get(scope, data["task_run_id"])
+                        assert child.task_id == current.task_id and child.task_revision == 2
+                        assert data["task_id"] == current.task_id and data["task_revision"] == 2
+                        assert store.get(scope, run_id).state == RunState.ABORTED
+                        assert store.approval_grant(
+                            scope, run_id, grant_id=grant.grant_id
+                        ).revoked_at
+                        assert len(wires) >= 4, data
+                        combined = "Read source and do not stage anything without approval."
+                        assert any(
+                            combined in str(message) and "Preserve source file." in str(message)
+                            for message in wires[3]["messages"]
+                        )
+                        child_amendment = store.task_context(scope, child.task_run_id).amendment
+                        assert child_amendment is not None
+                        child_usage = store.run_provider_budget_status(scope, child.task_run_id)
+                        assert child_usage["token_cap"] <= child_amendment.remaining_tokens
+                        assert (
+                            child_usage["token_cap"]
+                            < store.run_provider_budget_status(scope, run_id)["token_cap"]
+                        )
+                        assert child.state == RunState.RUNNING
+                        new_decision = data["decision"]
+                        assert (
+                            new_decision["status"] == "pending"
+                            and new_decision["id"] != decision["id"]
+                        )
+                        assert (
+                            new_decision["context"]["resume_payload"]["durable_run_id"]
+                            == child.task_run_id
+                        )
+                        assert not (root / "new.txt").exists()
+                        await client.post(
+                            "/ui/api/decision/respond",
+                            headers={"X-Slavik-Session": sid},
+                            json={
+                                "session_id": sid,
+                                "decision_id": decision["id"],
+                                "choice": "approve_once",
+                            },
+                        )
+                        assert not (root / "new.txt").exists()
+                        assert (root / "source.txt").read_text() == "UNIQUE_REMOTE_SOURCE_CONTENT"
+                        assert "workspace_git_stage" not in invoked
+                        previous_count = len(wires)
+                        repeated = await client.post(
+                            path, headers={"Idempotency-Key": "clarify-1"}, json=request_body
+                        )
+                        assert repeated.status == 200, await repeated.text()
+                        assert len(wires) == previous_count
+                        child_state = store.run_state(scope, child.task_run_id)
+                        assert (
+                            child_state.policy.sha256
+                            == state.policy.sha256
+                            == child_amendment.policy_sha256
+                        )
+                        assert (
+                            child_state.continuation.max_tool_calls
+                            <= child_amendment.remaining_tool_calls
+                        )
+                        assert (
+                            child_state.continuation.max_files_touched
+                            <= child_amendment.max_files_touched
+                        )
+                        from datetime import datetime, timedelta
+
+                        assert datetime.fromisoformat(
+                            child_state.continuation.started_at
+                        ) + timedelta(
+                            seconds=child_state.continuation.deadline_seconds
+                        ) <= datetime.fromisoformat(child_amendment.deadline_at)
+                        child_grant = store.approval_grant(
+                            scope,
+                            child.task_run_id,
+                            continuation_version=child_state.continuation_version,
+                        )
+                        assert child_grant is not None and child_grant.consumed_at is None
+                        approved_child = await client.post(
+                            "/ui/api/decision/respond",
+                            headers={"X-Slavik-Session": sid},
+                            json={
+                                "session_id": sid,
+                                "decision_id": new_decision["id"],
+                                "choice": "approve_once",
+                            },
+                        )
+                        assert approved_child.status == 200, await approved_child.text()
+                        assert (root / "new.txt").read_text() == "synthetic"
+                        assert store.approval_grant(
+                            scope, child.task_run_id, grant_id=child_grant.grant_id
+                        ).consumed_at
+                        assert (
+                            store.run_provider_budget_status(scope, child.task_run_id)["token_cap"]
+                            == child_usage["token_cap"]
+                        )
+                        assert "workspace_git_stage" not in invoked
+                        return
+                    if choice == "clarify_storage":
+                        from server.connected_run_stop import stop_connected_run
+
+                        current = store.get(scope, run_id)
+                        capsule, amendment, prefix = store.clarification_preview(
+                            scope,
+                            run_id,
+                            expected_version=current.version,
+                            expected_pause_version=state.continuation_version,
+                        )
+                        assert len(prefix) == 2 and amendment.prior_receipt_count == 2
+                        from core.task_run_storage import RunConflictError
+
+                        with pytest.raises(RunConflictError):
+                            store.admit_clarification(
+                                scope,
+                                run_id,
+                                expected_version=current.version,
+                                expected_pause_version=state.continuation_version,
+                                request_key="before-stop",
+                                supplement="Preserve source file.",
+                                proved=amendment,
+                            )
+                        assert (
+                            store.approval_grant(scope, run_id, grant_id=grant.grant_id).revoked_at
+                            is None
+                        )
+                        stopped = await stop_connected_run(
+                            store,
+                            app["ui_hub"],
+                            router,
+                            principal_id=scope.principal_id,
+                            session_id=sid,
+                            run_id=run_id,
+                        )
+                        assert stopped.settled
+                        from dataclasses import replace
+
+                        with pytest.raises(RunConflictError):
+                            store.admit_clarification(
+                                scope,
+                                run_id,
+                                expected_version=current.version,
+                                expected_pause_version=state.continuation_version,
+                                request_key="tampered-cap",
+                                supplement="Preserve source file.",
+                                proved=replace(
+                                    amendment, remaining_tokens=amendment.remaining_tokens + 1
+                                ),
+                            )
+                        assert (
+                            store.approval_grant(scope, run_id, grant_id=grant.grant_id).revoked_at
+                            is None
+                        )
+
+                        def claim(key):
+                            return store.admit_clarification(
+                                scope,
+                                run_id,
+                                expected_version=current.version,
+                                expected_pause_version=state.continuation_version,
+                                request_key=key,
+                                supplement="Preserve source file.",
+                                proved=amendment,
+                            )
+
+                        keys = ("clarification-a", "clarification-b")
+                        claims = await asyncio.gather(
+                            *(asyncio.to_thread(claim, key) for key in keys), return_exceptions=True
+                        )
+                        successes = [
+                            (key, result)
+                            for key, result in zip(keys, claims, strict=True)
+                            if not isinstance(result, BaseException)
+                        ]
+                        assert (
+                            len(successes) == 1
+                            and sum(isinstance(item, RunConflictError) for item in claims) == 1
+                        )
+                        winning_key, (child, created, goal) = successes[0]
+                        assert (
+                            created
+                            and child.task_id == current.task_id
+                            and child.task_revision == 2
+                        )
+                        assert child.task_run_id != run_id and child.state == RunState.ADMITTED
+                        assert store.get(scope, run_id).state == RunState.ABORTED
+                        assert store.approval_grant(
+                            scope, run_id, grant_id=grant.grant_id
+                        ).revoked_at
+                        new_capsule = store.task_context(scope, child.task_run_id)
+                        assert new_capsule.connected_anchor == capsule.connected_anchor
+                        assert new_capsule.amendment == amendment
+                        assert goal == (
+                            "Read source and do not stage anything without approval.\n\n"
+                            "Owner supplemental requirement (preserve original constraints):\n"
+                            "Preserve source file."
+                        )
+                        repeated, created, _ = store.admit_clarification(
+                            scope,
+                            run_id,
+                            expected_version=current.version,
+                            expected_pause_version=state.continuation_version,
+                            request_key=winning_key,
+                            supplement="Preserve source file.",
+                            proved=amendment,
+                        )
+                        assert not created and repeated == child
+                        assert invoked == []
+                        from core.run_state_stop import RunStopError
+                        from shared.task_run import TransitionAuthority
+
+                        store.transition(
+                            scope,
+                            child.task_run_id,
+                            expected_version=child.version,
+                            state=RunState.RUNNING,
+                            authority=TransitionAuthority.RUNTIME,
+                            reason_code="execution_claimed",
+                        )
+                        with pytest.raises(RunStopError):
+                            store.reserve_provider_attempt(
+                                scope,
+                                child.task_run_id,
+                                route_digest=amendment.route_sha256,
+                                token_cap=amendment.remaining_tokens + 1,
+                                reserved_tokens=1,
+                            )
+                        with pytest.raises(RunStopError):
+                            store.reserve_provider_attempt(
+                                scope,
+                                child.task_run_id,
+                                route_digest="c" * 64,
+                                token_cap=amendment.remaining_tokens,
+                                reserved_tokens=1,
+                            )
+                        return
                     if choice == "publication_failure":
                         from server.http.handlers import ui_chat
 

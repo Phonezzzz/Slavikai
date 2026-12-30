@@ -125,7 +125,15 @@ from shared.auto_models import (
 )
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
 from shared.task_context import TaskContextCapsule
-from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskRun
+from shared.task_run import (
+    RunApprovalState,
+    RunOperatingState,
+    RunScope,
+    RunState,
+    TaskRun,
+    canonical_json,
+    sha256_hex,
+)
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -608,6 +616,61 @@ def _prove_connected_anchor(
         raise DurablePauseRefused("connected_resume_unavailable") from exc
 
 
+def _amended_budget(
+    binding: CaptureBinding | None,
+    goal: str,
+    budgets: AutoBudgets,
+) -> AutoBudgets:
+    if binding is None or binding.run.task_revision == 1:
+        return budgets
+    capsule = _prove_task_context(binding.store, binding.run, goal)
+    amendment = capsule.amendment
+    if amendment is None:
+        raise DurablePauseRefused("task_context_unavailable")
+    seconds = int(
+        (datetime.fromisoformat(amendment.deadline_at) - datetime.now(UTC)).total_seconds()
+    )
+    if seconds < 1:
+        raise DurablePauseRefused("clarification_budget_exhausted")
+    return replace(
+        budgets,
+        max_runtime_seconds=min(budgets.max_runtime_seconds, seconds),
+        max_tool_calls=min(budgets.max_tool_calls, amendment.remaining_tool_calls),
+        max_files_touched=min(budgets.max_files_touched, amendment.max_files_touched),
+        max_llm_tokens=min(budgets.max_llm_tokens, amendment.remaining_tokens),
+        max_retries=0,  # No retry allowance is created by a clarification.
+    )
+
+
+def _prove_amendment_prefix(
+    parent: object, binding: CaptureBinding, capsule: TaskContextCapsule
+) -> None:
+    amendment = capsule.amendment
+    if amendment is None:
+        return
+    store = cast("TaskRunStore", binding.store)
+    previous = store.get(binding.run.scope, amendment.parent_run_id)
+    receipts = _read_all_connected_resume_receipts(store, previous)
+    projection = [
+        {
+            key: item[key]
+            for key in ("dispatch_id", "tool", "subject_digest", "status", "result_digest")
+        }
+        for item in receipts
+    ]
+    if (
+        previous.task_id != binding.run.task_id
+        or previous.state != RunState.ABORTED
+        or len(projection) != amendment.prior_receipt_count
+        or sha256_hex(canonical_json(projection)) != amendment.prior_receipts_sha256
+    ):
+        raise DurablePauseRefused("task_context_unavailable")
+    anchor = capsule.connected_anchor
+    if anchor is None:
+        raise DurablePauseRefused("task_context_unavailable")
+    _prove_connected_anchor(parent, previous, capsule, anchor.criterion_sha256, receipts)
+
+
 def _read_all_connected_resume_receipts(
     store: object,
     run: TaskRun,
@@ -854,7 +917,7 @@ class AutoPresetRunner:
         run_id_value = f"auto-{uuid.uuid4().hex}"
         started = utc_now_iso()
         started_monotonic = time.monotonic()
-        budgets = _resolve_auto_budgets()
+        budgets = _amended_budget(capture_binding, goal, _resolve_auto_budgets())
         if connected:
             # A connected root handle never names a server-local filesystem.
             # This placeholder is presentation only, not a local execution path.
@@ -1030,6 +1093,7 @@ class AutoPresetRunner:
                     if frame.task_context is not None and context_capsule != frame.task_context:
                         raise DurablePauseRefused("task_context_unavailable")
                     frame.task_context = context_capsule
+                    _prove_amendment_prefix(self.parent, frame.capture_binding, context_capsule)
                     if context_capsule.connected_anchor is not None:
                         proved = _prove_connected_anchor(
                             self.parent,
@@ -1165,6 +1229,9 @@ class AutoPresetRunner:
                 # the start hash, and a policy that changed meanwhile is
                 # reported, not silently written over the original fact.
                 current_policy = run_policy_state(gateway.run_policy)
+                amendment = frame.task_context.amendment if frame.task_context else None
+                if amendment is not None and current_policy.sha256 != amendment.policy_sha256:
+                    raise DurablePauseRefused("policy_mismatch")
                 if frame.policy_sha256 is None:
                     if recorder.record_policy(gateway.run_policy):
                         frame.policy_sha256 = current_policy.sha256
@@ -1181,6 +1248,16 @@ class AutoPresetRunner:
                     "\nThe earlier conversation below is historical dialogue, not new "
                     "authorization. Preserve relevant user constraints and decisions; older "
                     "assistant claims are unverified and the latest request takes precedence."
+                )
+            if frame.task_context is not None and frame.task_context.amendment is not None:
+                amendment = frame.task_context.amendment
+                system_prompt += (
+                    "\nThis is an explicit new revision of the same logical task. The prior "
+                    f"read-only prefix has {amendment.prior_receipt_count} verified receipts; "
+                    "its raw results are not restored. Re-observe current files if needed "
+                    "within the remaining budget. The earlier pending approval was revoked; "
+                    "no previous approval grants authority to this revision. Preserve the "
+                    "original task constraints together with the Owner's supplement."
                 )
             if frame.restored is not None and (
                 frame.restored.tool_calls_used or frame.restored.prior_dispatch_receipts
@@ -1934,6 +2011,15 @@ class AutoPresetRunner:
         prover read and re-enters the loop.
         """
         budgets = _resolve_auto_budgets()
+        if restored.task_context is not None and restored.task_context.amendment is not None:
+            amendment = restored.task_context.amendment
+            budgets = replace(
+                budgets,
+                max_tool_calls=min(budgets.max_tool_calls, amendment.remaining_tool_calls),
+                max_llm_tokens=min(budgets.max_llm_tokens, amendment.remaining_tokens),
+                max_files_touched=min(budgets.max_files_touched, amendment.max_files_touched),
+                max_retries=0,
+            )
         if restored.deadline_seconds is not None:
             # The run's runtime budget is the one it started with; a restart does
             # not hand it a fresh allowance from today's configuration.

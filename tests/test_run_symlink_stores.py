@@ -57,7 +57,7 @@ def test_task_run_store_under_symlinked_run(tmp_path: Path) -> None:
     link, data = _run_link(tmp_path)
     TaskRunStore(link / "task_runs.db")
     assert (data / "task_runs.db").is_file()
-    assert _user_version(data / "task_runs.db") == 14
+    assert _user_version(data / "task_runs.db") == 15
     assert (data / "task_runs.db").stat().st_mode & 0o777 == 0o600
 
 

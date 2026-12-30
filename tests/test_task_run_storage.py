@@ -661,3 +661,48 @@ def test_task_run_server_lease_excludes_a_separate_process(tmp_path) -> None:
     restarted = subprocess.run(probe, capture_output=True, text=True, timeout=10)
     assert restarted.returncode == 0, restarted.stderr
     assert restarted.stdout.strip() == "acquired"
+
+
+def test_v14_revision_constraint_migration_preserves_existing_run(tmp_path):
+    from core.task_run_storage import _ADMISSION_SCHEMA
+    from shared.models import LLMMessage
+
+    path = tmp_path / "runs.db"
+    scope = RunScope("owner", "session")
+    store = TaskRunStore(path)
+    original = store.admit(
+        scope,
+        request_key="original",
+        goal="inspect",
+        mode="auto",
+        request_fingerprint="a" * 64,
+        context_messages=[LLMMessage(role="user", content="inspect")],
+    )
+    capsule = store.task_context(scope, original.task_run_id)
+    # Reconstruct the actual v14 immutable revision CHECK, not merely its pragma.
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(_ADMISSION_SCHEMA[0].replace("task_revisions (", "legacy_revisions ("))
+        conn.execute("INSERT INTO legacy_revisions SELECT * FROM task_revisions")
+        conn.execute("DROP TABLE task_revisions")
+        conn.execute("ALTER TABLE legacy_revisions RENAME TO task_revisions")
+        for statement in _ADMISSION_SCHEMA[-2:]:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version=14")
+    reopened = TaskRunStore(path)
+    assert reopened.get(scope, original.task_run_id) == original
+    assert reopened.task_context(scope, original.task_run_id) == capsule
+    assert len(reopened.events(scope, original.task_run_id)) == 1
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert (
+            "CHECK (revision >= 1)"
+            in conn.execute("SELECT sql FROM sqlite_master WHERE name='task_revisions'").fetchone()[
+                0
+            ]
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="immutable revision"):
+            conn.execute("UPDATE task_revisions SET goal='changed'")
+    assert TaskRunStore(path).get(scope, original.task_run_id) == original

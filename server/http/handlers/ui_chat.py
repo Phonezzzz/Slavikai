@@ -633,6 +633,137 @@ def _publish_ask_run_binding(
         return
 
 
+async def _accept_connected_clarification(
+    request: web.Request,
+    *,
+    scope: RunScope,
+    incarnation: str,
+    run_id: str,
+    decision_id: str,
+    expected_version: int,
+    request_key: str,
+    supplement: str,
+) -> tuple[TaskRun, str]:
+    """Query old receipts; claim exact decision; fence before immutable amendment."""
+    from server.connected_run_stop import stop_connected_run
+    from shared.executor_protocol import result_wire
+    from shared.task_run import canonical_json, sha256_hex
+
+    hub: UIHub = request.app["ui_hub"]
+    store: TaskRunStore = request.app["task_run_store"]
+    router = request.app.get("connected_executor")
+    decision = await hub.get_session_decision(scope.session_id)
+    payload = _durable_auto_payload(decision)
+    if (
+        decision is None
+        or decision.get("id") != decision_id
+        or decision.get("status") != "pending"
+        or payload is None
+        or payload[1] != run_id
+    ):
+        raise RunConflictError("Clarification decision changed")
+    pause_version = (await asyncio.to_thread(store.run_state, scope, run_id)).continuation_version
+    capsule, amendment, receipts = await asyncio.to_thread(
+        store.clarification_preview,
+        scope,
+        run_id,
+        expected_version=expected_version,
+        expected_pause_version=pause_version,
+    )
+    anchor = capsule.connected_anchor
+    pin = hub.connected_project_pin_now(scope.principal_id, scope.session_id)
+    binding = router.binding(scope.principal_id, pin.project_id) if router and pin else None
+    if (
+        anchor is None
+        or pin != anchor.pin
+        or binding is None
+        or binding.digest != pin.binding_id
+        or router.criterion_sha256(binding) != anchor.criterion_sha256
+        or not router.supports(binding, "executor_verify")
+    ):
+        raise RunConflictError("Clarification binding or verifier changed")
+    try:
+        async with asyncio.timeout(45):
+            for item in receipts:
+                if item["tool"] == "capability_lookup":
+                    continue
+                operation_id = item["dispatch_id"]
+                if not isinstance(operation_id, str):
+                    raise RunConflictError("Clarification receipt missing")
+                result = await router.lookup_receipt(binding, run_id, operation_id)
+                if (
+                    not result.ok
+                    or (result.meta or {}).get("execution_review_required") is True
+                    or (result.meta or {}).get("execution_started", True) is None
+                    or sha256_hex(canonical_json(result_wire(result))) != item["result_digest"]
+                ):
+                    raise RunConflictError("Clarification receipt not confirmed")
+    except TimeoutError as exc:
+        raise RunConflictError("Clarification receipt proof timed out") from exc
+    if hub.connected_project_pin_now(scope.principal_id, scope.session_id) != pin:
+        raise RunConflictError("Clarification binding changed")
+    # The same public decision CAS used by normal approval excludes a racing
+    # approval before the old Run is permanently fenced.
+    parent = store.get(scope, run_id)
+    executing = {**decision, "status": "executing"}
+    claimed, _ = await hub.transition_session_decision(
+        scope.session_id,
+        expected_id=decision_id,
+        expected_status="pending",
+        next_decision=executing,
+        principal_id=scope.principal_id,
+        expected_incarnation=incarnation,
+    )
+    if not claimed:
+        raise RunConflictError("Clarification decision was claimed")
+    child: TaskRun | None = None
+    try:
+        stopped = await stop_connected_run(
+            store,
+            hub,
+            router,
+            principal_id=scope.principal_id,
+            session_id=scope.session_id,
+            run_id=run_id,
+        )
+        if not stopped.settled:
+            raise RunConflictError("Clarification requires confirmed original STOP")
+        child, created, goal = await asyncio.to_thread(
+            store.admit_clarification,
+            scope,
+            run_id,
+            expected_version=expected_version,
+            expected_pause_version=pause_version,
+            request_key=request_key,
+            supplement=supplement,
+            proved=amendment,
+        )
+        if not created or child is None:
+            raise RunConflictError("Clarification already admitted; no repeat dispatch")
+        return child, goal
+    except Exception:
+        # Once the old decision was claimed and STOP attempted, never restore
+        # it as pending. The exact Run remains inspectable and not replayable.
+        await asyncio.to_thread(_recover_failed_ui_run, store, parent)
+        raise
+    finally:
+        try:
+            settled_decision, _ = await hub.transition_session_decision(
+                scope.session_id,
+                expected_id=decision_id,
+                expected_status="executing",
+                next_decision={**decision, "status": "rejected"},
+                principal_id=scope.principal_id,
+                expected_incarnation=incarnation,
+            )
+            if not settled_decision:
+                raise RunConflictError("Old clarification decision cleanup not confirmed")
+        except Exception:
+            if child is not None:
+                await asyncio.to_thread(_recover_failed_ui_run, store, child)
+            raise
+
+
 async def _handle_ui_send_impl(
     request: web.Request,
     *,
@@ -645,6 +776,7 @@ async def _handle_ui_send_impl(
     expected_session_id: str | None = None,
     principal_id: str | None = None,
     expected_incarnation: str | None = None,
+    clarification: tuple[str, str, int] | None = None,
 ) -> web.Response:
     header_key: str | None = None
     header_legacy_key: str | None = None
@@ -674,6 +806,7 @@ async def _handle_ui_send_impl(
     idempotency_active = False
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
+    clarified_goal: str | None = None
     regeneration: dict[str, str] | None = None
     regeneration_history: list[dict[str, JSONValue]] | None = None
     regeneration_dispatched = False
@@ -693,6 +826,14 @@ async def _handle_ui_send_impl(
     replaced_foreign = False
 
     async def _complete_idempotency(payload: dict[str, JSONValue], *, status: int) -> None:
+        if clarification is not None and admitted_run is not None and status < 300:
+            payload.update(
+                {
+                    "task_run_id": admitted_run.task_run_id,
+                    "task_id": admitted_run.task_id,
+                    "task_revision": admitted_run.task_revision,
+                }
+            )
         if (
             not idempotency_active
             or idempotency_key is None
@@ -744,7 +885,7 @@ async def _handle_ui_send_impl(
         }
         await _complete_idempotency(error_payload, status=status)
 
-    idempotency_endpoint = f"ui.{lane}.send"
+    idempotency_endpoint = f"ui.{lane}.clarify" if clarification else f"ui.{lane}.send"
 
     async def _recheck() -> None:
         """Refuse typed if the captured incarnation was replaced."""
@@ -1028,6 +1169,7 @@ async def _handle_ui_send_impl(
                     "lane": lane,
                     "attachments": attachments,
                     "bypass_root_gate": bypass_root_gate,
+                    **({"clarification": list(clarification)} if clarification else {}),
                     **(
                         {
                             "regenerate": regeneration,
@@ -1658,6 +1800,29 @@ async def _handle_ui_send_impl(
                     code="task_run_context_changed",
                 )
             command_lane = content_raw.strip().startswith("/")
+            if request.app.get("connected_only") is True:
+                current_decision = await _sandwich(hub.get_session_decision(session_id))
+                is_pending = (
+                    isinstance(current_decision, dict)
+                    and current_decision.get("status") == "pending"
+                    and _durable_auto_payload(current_decision) is not None
+                )
+                if clarification is None and is_pending:
+                    await _abort_idempotency()
+                    return error_response(
+                        status=409,
+                        message="Resolve or clarify the exact pending Run.",
+                        error_type="conflict_error",
+                        code="connected_pending_approval_requires_decision",
+                    )
+                if clarification is not None and (not is_pending or mode != "auto" or command_lane):
+                    await _abort_idempotency()
+                    return error_response(
+                        status=409,
+                        message="Clarification pause unavailable.",
+                        error_type="conflict_error",
+                        code="connected_clarification_unavailable",
+                    )
             if legacy_durable_request_key is not None and (
                 run_store.find_by_request(run_scope, legacy_durable_request_key) is not None
             ):
@@ -1714,22 +1879,49 @@ async def _handle_ui_send_impl(
                 # successor copy never inherits a stale admitted run.
                 await _recheck()
                 try:
-                    admitted_run = run_store.admit(
-                        run_scope,
-                        request_key=durable_request_key,
-                        goal=content_raw
-                        if content_raw.strip()
-                        else json.dumps(attachments, ensure_ascii=False),
-                        mode=mode,
-                        request_fingerprint=fingerprint_json_payload(request_binding),
-                        require_new=True,
-                        context_messages=_ui_messages_to_llm(
-                            accepted_history[:-1]
-                            if regeneration is not None
-                            else [*accepted_history, user_message]
-                        ),
-                        connected_anchor=connected_task_anchor(request, run_scope),
-                    )
+                    if clarification is not None:
+                        old_run_id, decision_id, expected_version = clarification
+                        assert incarnation is not None
+                        if run_store.find_by_request(run_scope, durable_request_key) is not None:
+                            raise RunConflictError("Clarification already admitted")
+                        # This is not a resume of the live Agent frame. The old
+                        # immutable pause and grant are proved by the store, and
+                        # the child must match its pinned policy/route before any
+                        # model request. Do not rely on a process-local Agent.
+                        pending = _tool_continue_decision(current_decision)
+                        if (
+                            pending is None
+                            or pending[0] != decision_id
+                            or pending[2].get("selected_model_snapshot") != selected_model
+                        ):
+                            raise RunConflictError("Clarification decision/model changed")
+                        admitted_run, clarified_goal = await _accept_connected_clarification(
+                            request,
+                            scope=run_scope,
+                            incarnation=incarnation,
+                            run_id=old_run_id,
+                            decision_id=decision_id,
+                            expected_version=expected_version,
+                            request_key=durable_request_key,
+                            supplement=content_raw,
+                        )
+                    else:
+                        admitted_run = run_store.admit(
+                            run_scope,
+                            request_key=durable_request_key,
+                            goal=content_raw
+                            if content_raw.strip()
+                            else json.dumps(attachments, ensure_ascii=False),
+                            mode=mode,
+                            request_fingerprint=fingerprint_json_payload(request_binding),
+                            require_new=True,
+                            context_messages=_ui_messages_to_llm(
+                                accepted_history[:-1]
+                                if regeneration is not None
+                                else [*accepted_history, user_message]
+                            ),
+                            connected_anchor=connected_task_anchor(request, run_scope),
+                        )
                 except RunAlreadyAdmittedError:
                     await _abort_idempotency()
                     return error_response(
@@ -1738,8 +1930,15 @@ async def _handle_ui_send_impl(
                         error_type="invalid_request_error",
                         code="task_run_continuation_unavailable",
                     )
-                except RunConflictError:
+                except (RunConflictError, ChatApprovalUnavailable):
                     await _abort_idempotency()
+                    if clarification is not None:
+                        return error_response(
+                            status=409,
+                            message="Clarification proof unavailable.",
+                            error_type="conflict_error",
+                            code="connected_clarification_unavailable",
+                        )
                     return error_response(
                         status=409,
                         message="Idempotency-Key уже связан с другим принятым запросом.",
@@ -1859,6 +2058,10 @@ async def _handle_ui_send_impl(
         )
 
         llm_messages = _ui_messages_to_llm(dispatch_history)
+        if clarified_goal is not None:
+            # UI stores the Owner's supplemental message verbatim. Only model
+            # input uses the immutable combined revision goal.
+            llm_messages[-1] = LLMMessage(role="user", content=clarified_goal)
         await _activity("context.prepared", lane)
 
         mwv_report: dict[str, JSONValue] | None = None
@@ -3388,6 +3591,112 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
 
     registry = cast(DurableChatTasks, request.app[DURABLE_CHAT_TASKS_KEY])
     return await registry.run(execute)
+
+
+async def handle_ui_clarification(request: web.Request) -> web.Response:
+    hub: UIHub = request.app["ui_hub"]
+    principal = _request_principal_id(request) or ""
+    sid, rid = request.match_info.get("session_id", ""), request.match_info.get("run_id", "")
+    if not principal or hub.connected_project_pin_now(principal, sid) is None:
+        return _session_not_found_response()
+    incarnation = await hub.capture_owned_session_incarnation(sid, principal)
+    if incarnation is None:
+        return _session_not_found_response()
+    scope = RunScope(principal, sid)
+    store: TaskRunStore = request.app["task_run_store"]
+    try:
+        run = await asyncio.to_thread(store.get, scope, rid)
+    except LookupError:
+        return _session_not_found_response()
+    if request.method == "GET":
+        decision = await hub.get_session_decision(sid)
+        payload = _durable_auto_payload(decision)
+        decision_id = decision.get("id") if decision else None
+        eligible = False
+        if (
+            decision is not None
+            and decision.get("status") == "pending"
+            and isinstance(decision_id, str)
+            and payload is not None
+            and payload[1] == rid
+        ):
+            try:
+                state = await asyncio.to_thread(store.run_state, scope, rid)
+                capsule, _, _ = await asyncio.to_thread(
+                    store.clarification_preview,
+                    scope,
+                    rid,
+                    expected_version=run.version,
+                    expected_pause_version=state.continuation_version,
+                )
+                anchor = capsule.connected_anchor
+                pin = hub.connected_project_pin_now(principal, sid)
+                router = request.app.get("connected_executor")
+                binding = router.binding(principal, pin.project_id) if router and pin else None
+                workflow = await hub.get_session_workflow(sid)
+                eligible = bool(
+                    anchor is not None
+                    and anchor.pin == pin
+                    and binding is not None
+                    and binding.digest == pin.binding_id
+                    and router.criterion_sha256(binding) == anchor.criterion_sha256
+                    and router.supports(binding, "executor_verify")
+                    and workflow.get("mode") == "auto"
+                    and workflow.get("active_generation") is None
+                    and payload[0].get("selected_model_snapshot")
+                    == await hub.get_session_model(sid)
+                )
+            except (RunConflictError, LookupError, ValueError):
+                pass
+        if await hub.capture_owned_session_incarnation(sid, principal) != incarnation:
+            return _session_not_found_response()
+        return json_response(
+            {
+                "eligible": eligible,
+                "task_run_id": rid,
+                "task_id": run.task_id,
+                "task_revision": run.task_revision,
+                "expected_run_version": run.version,
+                "decision_id": decision_id if eligible else None,
+            }
+        )
+    body = await _read_ui_send_payload(request)
+    if isinstance(body, web.Response):
+        return body
+    content, decision_id, expected = (
+        body.get("content"),
+        body.get("decision_id"),
+        body.get("expected_run_version"),
+    )
+    if (
+        set(body) != {"content", "decision_id", "expected_run_version"}
+        or not isinstance(content, str)
+        or not content.strip()
+        or content.strip().startswith("/")
+        or len(content.encode("utf-8")) > 8192
+        or not isinstance(decision_id, str)
+        or type(expected) is not int
+        or expected < 0
+        or not request.headers.get("Idempotency-Key")
+    ):
+        return error_response(
+            status=400,
+            message="Exact clarification and Idempotency-Key required.",
+            error_type="invalid_request_error",
+            code="invalid_clarification",
+        )
+    registry = cast(DurableChatTasks, request.app[DURABLE_CHAT_TASKS_KEY])
+    return await registry.run(
+        lambda: _handle_ui_send_impl(
+            request,
+            payload={"content": content},
+            lane="chat",
+            expected_session_id=sid,
+            principal_id=principal,
+            expected_incarnation=incarnation,
+            clarification=(rid, decision_id, expected),
+        )
+    )
 
 
 async def _cancel_run_stop(

@@ -69,6 +69,71 @@ class ConnectedTaskAnchor:
 
 
 @dataclass(frozen=True, slots=True)
+class TaskAmendment:
+    """Immutable lineage and reduced limits for one explicit read-only amendment."""
+
+    parent_run_id: str
+    parent_revision: int
+    parent_pause_version: int
+    prior_receipts_sha256: str
+    prior_receipt_count: int
+    policy_sha256: str
+    route_sha256: str
+    remaining_tokens: int
+    remaining_tool_calls: int
+    max_files_touched: int
+    deadline_at: str
+
+    def __post_init__(self) -> None:
+        from datetime import datetime
+        from uuid import UUID
+
+        if str(UUID(self.parent_run_id)) != self.parent_run_id:
+            raise ValueError("Invalid amendment parent")
+        if type(self.parent_revision) is not int or self.parent_revision != 1:
+            raise ValueError("Only first explicit amendment is supported")
+        for value in (
+            self.parent_pause_version,
+            self.remaining_tokens,
+            self.remaining_tool_calls,
+            self.max_files_touched,
+        ):
+            if type(value) is not int or value < 1:
+                raise ValueError("Invalid amendment budget")
+        if type(self.prior_receipt_count) is not int or not 0 <= self.prior_receipt_count < 256:
+            raise ValueError("Invalid amendment receipt census")
+        for digest in (self.prior_receipts_sha256, self.policy_sha256, self.route_sha256):
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise ValueError("Invalid amendment digest")
+        if datetime.fromisoformat(self.deadline_at).utcoffset() is None:
+            raise ValueError("Invalid amendment deadline")
+
+    def summary(self) -> dict[str, JSONValue]:
+        return {
+            "parent_run_id": self.parent_run_id,
+            "parent_revision": self.parent_revision,
+            "parent_pause_version": self.parent_pause_version,
+            "prior_receipts_sha256": self.prior_receipts_sha256,
+            "prior_receipt_count": self.prior_receipt_count,
+            "policy_sha256": self.policy_sha256,
+            "route_sha256": self.route_sha256,
+            "remaining_tokens": self.remaining_tokens,
+            "remaining_tool_calls": self.remaining_tool_calls,
+            "max_files_touched": self.max_files_touched,
+            "deadline_at": self.deadline_at,
+        }
+
+    @classmethod
+    def parse(cls, raw: object) -> TaskAmendment:
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid amendment")
+        value = cls(**raw)
+        if value.summary() != raw:
+            raise ValueError("Invalid amendment")
+        return value
+
+
+@dataclass(frozen=True, slots=True)
 class TaskContextCapsule:
     source: Literal["goal_only", "admitted_dialogue"]
     prior_count: int
@@ -77,6 +142,7 @@ class TaskContextCapsule:
     dialogue: tuple[LLMMessage, ...]
     gaps: tuple[str, ...]
     connected_anchor: ConnectedTaskAnchor | None = None
+    amendment: TaskAmendment | None = None
 
     @classmethod
     def capture(
@@ -168,6 +234,7 @@ class TaskContextCapsule:
                 if self.connected_anchor is not None
                 else {}
             ),
+            **({"amendment": self.amendment.summary()} if self.amendment is not None else {}),
         }
 
     def payload(self) -> str:
@@ -236,7 +303,10 @@ class TaskContextCapsule:
                 ConnectedTaskAnchor.parse(data["connected_anchor"])
                 if "connected_anchor" in data
                 else None,
+                TaskAmendment.parse(data["amendment"]) if "amendment" in data else None,
             )
+            if value.amendment is not None and value.connected_anchor is None:
+                raise ValueError
             if value.prior_count < len(value.dialogue) or (not value.gaps and not value.complete):
                 raise ValueError
             if source == "goal_only" and (value.prior_count or value.gaps):
