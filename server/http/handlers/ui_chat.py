@@ -53,6 +53,7 @@ from server.http.common.chat_payload import (
     _project_agent_response,
     _ui_messages_to_llm,
 )
+from server.http.common.durable_chat_tasks import DURABLE_CHAT_TASKS_KEY, DurableChatTasks
 from server.http.common.idempotency import (
     IdempotencyStore,
     duplicate_idempotency_key_refusal,
@@ -3302,16 +3303,21 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
     lane_error = _validate_endpoint_lane(payload, "chat")
     if lane_error is not None:
         return lane_error
-    if captured_incarnation is not None and declared_session_id is not None:
-        return await _handle_ui_send_impl(
-            request,
-            payload=payload,
-            lane="chat",
-            expected_session_id=declared_session_id,
-            principal_id=capture_principal_id,
-            expected_incarnation=captured_incarnation,
-        )
-    return await _handle_ui_send_impl(request, payload=payload, lane="chat")
+
+    async def execute() -> web.Response:
+        if captured_incarnation is not None and declared_session_id is not None:
+            return await _handle_ui_send_impl(
+                request,
+                payload=payload,
+                lane="chat",
+                expected_session_id=declared_session_id,
+                principal_id=capture_principal_id,
+                expected_incarnation=captured_incarnation,
+            )
+        return await _handle_ui_send_impl(request, payload=payload, lane="chat")
+
+    registry = cast(DurableChatTasks, request.app[DURABLE_CHAT_TASKS_KEY])
+    return await registry.run(execute)
 
 
 async def _cancel_run_stop(
@@ -4506,8 +4512,14 @@ async def _handle_ui_approval_continue_impl(
                     )
                 ):
                     return not_started("approval_continuation_unavailable")
-                with workspace_root_context(session_root):
+                if request.app.get("connected_only") is True:
+                    # No server filesystem context for a pinned remote project.
+                    if hub.connected_project_pin_now(bound_principal_id, session_id) is None:
+                        return not_started("connected_resume_unavailable")
                     worker = asyncio.create_task(asyncio.to_thread(resume_call))
+                else:
+                    with workspace_root_context(session_root):
+                        worker = asyncio.create_task(asyncio.to_thread(resume_call))
                 resume_finished = asyncio.Event()
                 resume_progress = asyncio.create_task(
                     _publish_auto_progress_while(

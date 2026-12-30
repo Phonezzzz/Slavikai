@@ -1698,29 +1698,68 @@ class TaskRunStore:
                 return None
             return self._record(scope, self._owned_row(conn, scope, row["task_run_id"]))
 
-    def recovery_runs(self, scope: RunScope, *, after: str = "") -> dict[str, JSONValue]:
-        """Read one bounded page of owned runs awaiting reconciliation."""
+    def recovery_runs(
+        self, scope: RunScope, *, after: str = "", include_pending: bool = False
+    ) -> dict[str, JSONValue]:
+        """One owned page of recovery runs, optionally unresolved connected effects.
+
+        A terminal run may retain an unknown effect/provider reservation. Listing
+        it does not change run state and is never authority to resume/replay.
+        Unpinned legacy consumers keep their original response shape.
+        """
+        if type(include_pending) is not bool:
+            raise ValueError("Invalid pending recovery selector")
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
+            pending_dispatch = (
+                "EXISTS (SELECT 1 FROM run_dispatch_evidence d WHERE "
+                "d.principal_id=v.principal_id AND d.run_id=r.task_run_id AND d.status='pending')"
+            )
+            pending_provider = (
+                "(SELECT COUNT(*) FROM run_provider_attempts p WHERE "
+                "p.principal_id=v.principal_id AND p.run_id=r.task_run_id AND p.status='pending')"
+            )
             rows = conn.execute(
-                "SELECT r.task_run_id, r.version, t.prior_state, t.occurred_at "
+                "SELECT r.task_run_id, r.version, t.prior_state, t.occurred_at, r.state, "
+                f"{pending_dispatch} AS pending_dispatch, "
+                f"{pending_provider} AS pending_provider_attempts "
                 "FROM task_runs r JOIN task_revisions v "
                 "ON v.task_id=r.task_id AND v.revision=r.task_revision "
                 "JOIN run_transitions t ON t.task_run_id=r.task_run_id AND t.version=r.version "
-                "WHERE v.principal_id=? AND v.session_id=? AND r.state=? AND r.task_run_id>? "
-                "ORDER BY r.task_run_id LIMIT 51",
-                (scope.principal_id, scope.session_id, RunState.RECOVERY_REQUIRED, after),
+                "WHERE v.principal_id=? AND v.session_id=? AND "
+                f"(r.state=? OR (? AND ({pending_dispatch} OR {pending_provider}>0))) "
+                "AND r.task_run_id>? ORDER BY r.task_run_id LIMIT 51",
+                (
+                    scope.principal_id,
+                    scope.session_id,
+                    RunState.RECOVERY_REQUIRED,
+                    include_pending,
+                    after,
+                ),
             ).fetchall()
+            result: list[dict[str, JSONValue]] = []
+            for row in rows[:50]:
+                state = RunState(row["state"])
+                recovery = state is RunState.RECOVERY_REQUIRED
+                item: dict[str, JSONValue] = {
+                    "task_run_id": row["task_run_id"],
+                    "run_version": row["version"],
+                    "recovery_prior_state": row["prior_state"] if recovery else None,
+                    "recovery_occurred_at": row["occurred_at"] if recovery else None,
+                }
+                if include_pending:
+                    if row["pending_provider_attempts"] not in (0, 1):
+                        raise RunStateCorruptError("Invalid pending provider attempts")
+                    item.update(
+                        {
+                            "run_state": state.value,
+                            "pending_dispatch": bool(row["pending_dispatch"]),
+                            "pending_provider_attempts": row["pending_provider_attempts"],
+                        }
+                    )
+                result.append(item)
             return {
-                "runs": [
-                    {
-                        "task_run_id": row["task_run_id"],
-                        "run_version": row["version"],
-                        "recovery_prior_state": row["prior_state"],
-                        "recovery_occurred_at": row["occurred_at"],
-                    }
-                    for row in rows[:50]
-                ],
+                "runs": result,
                 "next_cursor": rows[49]["task_run_id"] if len(rows) > 50 else None,
             }
 

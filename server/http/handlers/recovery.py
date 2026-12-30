@@ -102,6 +102,11 @@ async def handle_recovery_runs(request: web.Request) -> web.Response:
         return denied
     principal = _request_principal_id(request)
     assert principal is not None
+    hub = cast(UIHub, request.app["ui_hub"])
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal)
+    if incarnation is None:
+        return _session_not_found_response()
+    include_pending = hub.connected_project_pin_now(principal, session_id) is not None
     try:
         after = single_query_value(request.query, "after") or ""
     except ValueError:
@@ -122,9 +127,17 @@ async def handle_recovery_runs(request: web.Request) -> web.Response:
             code="invalid_recovery_cursor",
         )
     store = cast(TaskRunStore, request.app["task_run_store"])
-    evidence = await asyncio.to_thread(
-        store.recovery_runs, RunScope(principal, session_id), after=after
-    )
+    try:
+        evidence = await asyncio.to_thread(
+            store.recovery_runs,
+            RunScope(principal, session_id),
+            after=after,
+            include_pending=include_pending,
+        )
+    except (ValueError, RunStateCorruptError):
+        return _run_projection_corrupt_response()
+    if await hub.capture_owned_session_incarnation(session_id, principal) != incarnation:
+        return _session_not_found_response()
     response = json_response(evidence)
     response.headers["Cache-Control"] = "no-store"
     return response
