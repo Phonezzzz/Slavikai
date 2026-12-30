@@ -723,7 +723,7 @@ export const parseProviderModels = (value: unknown): ProviderModels[] => {
     const candidate = item as {
       provider?: unknown; display_name?: unknown; models?: unknown;
       model_display_names?: unknown; error?: unknown; status?: unknown;
-      quota_locked?: unknown;
+      quota_locked?: unknown; qualified_route?: unknown; capabilities?: unknown;
     };
     if (typeof candidate.provider !== 'string' || !Array.isArray(candidate.models)) {
       continue;
@@ -742,6 +742,10 @@ export const parseProviderModels = (value: unknown): ProviderModels[] => {
         typeof candidate.error === 'string' || candidate.error === null ? candidate.error : null,
       status: typeof candidate.status === 'string' ? candidate.status : null,
       quotaLocked: candidate.quota_locked === true,
+      qualifiedRoute: candidate.qualified_route === true,
+      capabilities: Array.isArray(candidate.capabilities)
+        ? candidate.capabilities.filter((entry): entry is string => typeof entry === 'string')
+        : undefined,
     });
   }
   return providers;

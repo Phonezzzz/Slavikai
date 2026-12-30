@@ -355,6 +355,8 @@ export type ProviderModels = {
   error: string | null;
   status?: string | null;
   quotaLocked?: boolean;
+  qualifiedRoute?: boolean;
+  capabilities?: string[];
 };
 
 export type UploadPreviewType = 'text' | 'image' | 'binary';

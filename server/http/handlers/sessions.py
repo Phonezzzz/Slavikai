@@ -233,10 +233,10 @@ async def handle_ui_models(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     if request.app.get("connected_only") is True:
-        if provider_query and provider_query != "local":
+        if provider_query and provider_query not in {"local", "deepseek"}:
             return error_response(
                 status=409,
-                message="Only the qualified local model route is available in connected mode.",
+                message="Only the qualified connected model route is available in connected mode.",
                 error_type="configuration_error",
                 code="connected_model_route_unavailable",
             )
@@ -263,16 +263,25 @@ async def handle_ui_models(request: web.Request) -> web.Response:
             != config
         ):
             catalog = await discover_connected_model(None)
+        if provider_query and catalog.provider != provider_query:
+            return error_response(
+                status=409,
+                message="Only the qualified connected model route is available in connected mode.",
+                error_type="configuration_error",
+                code="connected_model_route_unavailable",
+            )
         response = json_response(
             {
                 "providers": [
                     {
-                        "provider": "local",
-                        "display_name": "local",
+                        "provider": catalog.provider,
+                        "display_name": catalog.provider,
                         "models": list(catalog.models),
                         "error": catalog.error,
                         "status": catalog.status,
                         "catalog_source": catalog.source,
+                        "qualified_route": catalog.qualified_route,
+                        "capabilities": list(catalog.capabilities),
                     }
                 ]
             }
@@ -602,10 +611,10 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     connected_route = request.app.get("connected_only") is True
-    if connected_route and provider != "local":
+    if connected_route and provider not in {"local", "deepseek"}:
         return error_response(
             status=409,
-            message="Only the qualified local model route is available in connected mode.",
+            message="Only the qualified connected model route is available in connected mode.",
             error_type="configuration_error",
             code="connected_model_route_unavailable",
         )
@@ -712,6 +721,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             or pin.binding_id != binding.digest
             or not qualified_connected_model(connected_config)
             or connected_config is None
+            or provider != connected_config.provider
             or model_raw != connected_config.model
             or not qualified_connected_model(
                 apply_route_options(connected_config, effective_options)

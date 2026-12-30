@@ -270,6 +270,11 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
               ) : null}
               {search.trim() && currentProviderModels.length === 0 && (currentProvider?.models.length ?? 0) > 0
                 ? <p className="text-xs text-zinc-400">{t("No models found.")}</p> : null}
+              {currentProvider?.qualifiedRoute && (currentProvider.capabilities?.length ?? 0) > 0 ? (
+                <div className="mb-2 text-[11px] leading-4 text-zinc-500">
+                  {t('Qualified route')}: {currentProvider.capabilities?.join(' · ')}
+                </div>
+              ) : null}
               {currentProviderModels.length > 0 ? (
                 <div className="max-h-56 space-y-1 overflow-y-auto pr-1" data-scrollbar="auto">
                   {currentProviderModels.map((model) => {

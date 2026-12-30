@@ -116,6 +116,8 @@ def test_connected_model_catalog_and_selection_use_only_qualified_read_only_rout
                             "error": None,
                             "status": "ready",
                             "catalog_source": "endpoint",
+                            "qualified_route": True,
+                            "capabilities": [],
                         }
                     ]
                 assert wire == [("GET", "/api/tags", None)] * 2
@@ -174,5 +176,93 @@ def test_connected_model_catalog_and_selection_use_only_qualified_read_only_rout
                 row = (await (await client.get("/ui/api/models?summary=1")).json())["providers"]
                 assert row[0]["models"] == [] and row[0]["catalog_source"] == "not_checked"
                 assert len(wire) == 9
+
+    asyncio.run(run())
+
+
+def test_connected_deepseek_route_declared_from_exact_config_without_wire_probe(
+    tmp_path, monkeypatch
+):
+    """Mock exact Muse 2 gate interface until DOT integration."""
+
+    async def run():
+        config = ModelConfig(
+            "deepseek",
+            "deepseek-flash",
+            context_limit_tokens=1_048_576,
+            max_tokens=4096,
+            input_budget_chars=65_536,
+            context_limit_source="verified_capability",
+            thinking_enabled=False,
+            web_search_enabled=False,
+        )
+        gate = lambda c: c == config  # noqa: E731 - exact mock interface
+        monkeypatch.setattr(
+            "server.http.common.connected_model_catalog.qualified_deepseek_route", gate
+        )
+        monkeypatch.setattr("server.http.app.load_model_configs", lambda: config)
+        monkeypatch.setattr(
+            "server.http_api._fetch_provider_models",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("wire probe used")),
+        )
+        key = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("local_unauth", "work", "home", "gen", 1, "root")
+        router = ConnectedExecutorRouter(
+            (binding,),
+            (
+                DeviceRegistration(
+                    "home",
+                    "gen",
+                    "ledger",
+                    key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+                ),
+            ),
+            tmp_path / "ledger.db",
+            initialize=True,
+        )
+        app = create_app(
+            connected_executor=router,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+        )
+        async with TestClient(TestServer(app)) as client:
+            for path in ("/ui/api/models?summary=1", "/ui/api/models?provider=deepseek&strict=1"):
+                response = await client.get(path)
+                assert response.status == 200
+                row = (await response.json())["providers"][0]
+                assert row["provider"] == "deepseek"
+                assert row["models"] == ["deepseek-flash"]
+                assert row["qualified_route"] is True
+                assert row["catalog_source"] == "qualified_config"
+                assert "non_thinking" in row["capabilities"]
+                assert "api_key" not in str(row).lower()
+            assert (await client.get("/ui/api/models?provider=local&strict=1")).status == 409
+            assert (await client.get("/ui/api/models?provider=xai&strict=1")).status == 409
+            created = (
+                await (await client.post("/ui/api/connected/projects/work/sessions")).json()
+            )["session"]
+            headers = {"X-Slavik-Session": created["session_id"]}
+            for payload in (
+                {"provider": "local", "model": "deepseek-flash"},
+                {"provider": "deepseek", "model": "other"},
+                {
+                    "provider": "deepseek",
+                    "model": "deepseek-flash",
+                    "options": {"thinking_enabled": True},
+                },
+            ):
+                assert (
+                    await client.post("/ui/api/session-model", headers=headers, json=payload)
+                ).status == 409
+            response = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "deepseek", "model": "deepseek-flash"},
+            )
+            assert response.status == 200, await response.text()
+            assert (
+                await app["runtime_model_state"].get_session_override(created["session_id"])
+                == config
+            )
 
     asyncio.run(run())

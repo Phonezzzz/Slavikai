@@ -90,6 +90,7 @@ const russian: Readonly<Record<string, string>> = {
   "Select Agent (Auto)": "Выбрать «Агент» (Auto)",
   "Replay and direct web search are unavailable in connected mode.": "Повторный запуск и прямой веб-поиск недоступны в подключённом режиме.",
   "Local model catalog unavailable. Server-local startup is disabled.": "Каталог локальных моделей недоступен. Запуск на сервере отключён.",
+  "Qualified route": "Квалифицированный маршрут",
   "Connected executor permissions are enforced by its configured binding.": "Права исполнителя определяются его настроенной привязкой.",
   "Legacy session access changes are unavailable in connected mode.": "Изменение прежних настроек доступа недоступно в подключённом режиме.",
   "Pending device dispatch; result unknown.": "Операция на компьютере ожидает сверки; результат неизвестен.",

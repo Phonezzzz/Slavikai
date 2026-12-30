@@ -1,8 +1,10 @@
-"""Read-only discovery for S1's explicitly qualified native local route.
+"""Read-only discovery for S1's explicitly qualified connected routes.
 
 The runtime model config is the operator's route qualification input. A native
 Ollama tag listing can establish that the exact configured model is currently
-advertised by that endpoint; it does not requalify model capabilities. Never
+advertised by that endpoint; it does not requalify model capabilities. The one
+qualified DeepSeek route is declared from exact config only: catalog display
+must never probe the paid endpoint, start a model, or expose a key. Never
 probe generic environment/default URLs or other providers in connected mode.
 """
 
@@ -17,6 +19,14 @@ from llm.ollama_native import native_ollama_route
 from llm.strict_json import loads_strict
 from llm.types import ModelConfig
 
+try:
+    from llm.run_budget_guard import qualified_deepseek_route
+except ImportError:  # Muse 2 branch not integrated yet; fail closed.
+
+    def qualified_deepseek_route(config: ModelConfig | None) -> bool:
+        return False
+
+
 _MAX_CATALOG_BYTES = 256 * 1024
 _MAX_MODELS = 1024
 _MAX_MODEL_ID = 512
@@ -28,13 +38,19 @@ class ConnectedModelCatalog:
     error: str | None
     status: str
     source: str
+    provider: str = "local"
+    qualified_route: bool = False
+    capabilities: tuple[str, ...] = ()
 
 
 def qualified_connected_model(config: ModelConfig | None) -> bool:
-    """Use the same native route gate as the S1 at-wire budget guard."""
+    """Exact S1 route gate: native local route or qualified DeepSeek route."""
+    if config is None:
+        return False
+    if qualified_deepseek_route(config):
+        return True
     return bool(
-        config is not None
-        and config.base_url is not None
+        config.base_url is not None
         and native_ollama_route(config, config.base_url)
         and type(config.input_budget_chars) is int
         and config.input_budget_chars > 0
@@ -76,12 +92,31 @@ def _parse_tags(payload: object) -> tuple[str, ...]:
 
 
 async def discover_connected_model(config: ModelConfig | None) -> ConnectedModelCatalog:
+    if config is not None and qualified_deepseek_route(config):
+        # Declaration only, no wire probe: availability of the paid route is
+        # proven by the bounded run itself, never by catalog display.
+        return ConnectedModelCatalog(
+            (config.model,),
+            None,
+            "ready",
+            "qualified_config",
+            provider=config.provider,
+            qualified_route=True,
+            capabilities=(
+                "non_thinking",
+                "no_web_search",
+                f"context_tokens:{config.context_limit_tokens}",
+                f"max_output_tokens:{config.max_tokens}",
+                f"input_budget_chars:{config.input_budget_chars}",
+            ),
+        )
     if not qualified_connected_model(config) or config is None or config.base_url is None:
         return ConnectedModelCatalog(
             (),
-            "Квалифицированный локальный маршрут модели не настроен.",
+            "Квалифицированный маршрут модели не настроен.",
             "models_unavailable",
             "not_checked",
+            provider=config.provider if config is not None else "local",
         )
     endpoint = urlsplit(config.base_url)._replace(path="/api/tags").geturl()
     try:
@@ -121,4 +156,6 @@ async def discover_connected_model(config: ModelConfig | None) -> ConnectedModel
             "models_unavailable",
             "endpoint",
         )
-    return ConnectedModelCatalog((config.model,), None, "ready", "endpoint")
+    return ConnectedModelCatalog(
+        (config.model,), None, "ready", "endpoint", provider=config.provider, qualified_route=True
+    )
