@@ -1,0 +1,343 @@
+"""Model workspace adapter over the existing confined HostFsService primitives.
+
+No network exposure of Host Bridge, no arbitrary root selection. The local
+root inode is checked at each fd-relative open. This initial profile has
+one explicit root, bounded text file effects and no process/shell capability.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+from pathlib import Path
+from typing import cast
+
+from host_bridge.fs import CancelToken, FsError, HostFsService, Root, RootsRegistry
+from host_bridge.protocol import PROTOCOL_VERSION, BridgeRequest
+from shared.executor_protocol import Operation, refused, unknown
+from shared.models import JSONValue, ToolResult
+
+MAX_READ = 2_000_000
+ALLOWED_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".md",
+        ".txt",
+        ".json",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".css",
+        ".html",
+        ".sql",
+        ".sh",
+    }
+)
+
+
+def root_identity(path: Path) -> tuple[int, int]:
+    if path.resolve(strict=True) != path.absolute() or path == Path.home() or path == Path("/"):
+        raise ValueError("executor root must be a dedicated canonical directory")
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise ValueError("executor root must be private and owned")
+    return st.st_dev, st.st_ino
+
+
+class PinnedFiles(HostFsService):
+    def __init__(self, path: Path, identity: tuple[int, int], *, writable: bool) -> None:
+        self.path = path
+        self.identity = identity
+        super().__init__(
+            RootsRegistry((Root("project", path, "rw" if writable else "ro"),), (), Path.home())
+        )
+
+    def _open_root(self, root: Root) -> int:
+        fd = super()._open_root(root)
+        st = os.fstat(fd)
+        if (
+            (st.st_dev, st.st_ino) != self.identity
+            or st.st_uid != os.geteuid()
+            or st.st_mode & 0o077
+        ):
+            os.close(fd)
+            raise FsError("workspace_conflict", "executor root identity changed")
+        return fd
+
+    def _classify(
+        self, lexical: Path, *, mutation: bool, includes_descendants: bool = False
+    ) -> str:
+        rel = lexical.relative_to(self.path)
+        if any(
+            part.startswith(".") or part in {"node_modules", "venv", "__pycache__"}
+            for part in rel.parts
+        ):
+            return "deny"
+        return super()._classify(
+            lexical, mutation=mutation, includes_descendants=includes_descendants
+        )
+
+    def _read_version(self, path: str) -> bytes:
+        target = self._resolve("project", path, mutation=False, allow_root=False)
+        if target.lexical.suffix.lower() not in ALLOWED_SUFFIXES:
+            raise FsError("protected_path", "unsupported file extension")
+        if target.lexical in self._mount_points():
+            raise FsError("path_outside_root", "nested mount")
+        pfd, name = self._open_parent(target)
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd
+            )
+        finally:
+            os.close(pfd)
+        try:
+            before = os.fstat(fd)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or before.st_nlink != 1
+                or before.st_dev != self.identity[0]
+                or before.st_size > MAX_READ
+            ):
+                raise FsError("file_unavailable", "file is not a bounded, single-link regular file")
+            data = bytearray()
+            while len(data) < before.st_size:
+                chunk = os.read(fd, min(65536, before.st_size - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            after = os.fstat(fd)
+            if len(data) != before.st_size or (
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+                before.st_size,
+            ) != (after.st_mtime_ns, after.st_ctime_ns, after.st_size):
+                raise FsError("workspace_conflict", "file changed during read")
+            if b"\x00" in data:
+                raise FsError("binary_file", "binary file")
+            return bytes(data)
+        finally:
+            os.close(fd)
+
+    def _range(self, args: dict[str, JSONValue], path: str) -> ToolResult:
+        if set(args) - {
+            "path",
+            "max_bytes",
+            "offset",
+            "start_line",
+            "max_lines",
+            "expected_version",
+        }:
+            return refused("invalid_executor_arguments")
+        data = self._read_version(path)
+        version = hashlib.sha256(data).hexdigest()
+        if "expected_version" in args and args["expected_version"] != version:
+            return refused("workspace_conflict")
+        maximum = args.get("max_bytes", 4096)
+        offset = args.get("offset", 0)
+        start_line = args.get("start_line")
+        max_lines = args.get("max_lines")
+        if (
+            type(maximum) is not int
+            or maximum <= 0
+            or type(offset) is not int
+            or not 0 <= offset <= len(data)
+            or (
+                start_line is not None
+                and (type(start_line) is not int or start_line < 1 or "offset" in args)
+            )
+            or (max_lines is not None and (type(max_lines) is not int or max_lines < 1))
+        ):
+            return refused("invalid_executor_arguments")
+        if start_line is not None:
+            offset = 0
+            for _ in range(start_line - 1):
+                pos = data.find(b"\n", offset)
+                if pos < 0:
+                    return refused("offset_out_of_range")
+                offset = pos + 1
+        end = min(len(data), offset + min(maximum, 4096))
+        if max_lines is not None:
+            position = offset
+            for _ in range(min(max_lines, 4096)):
+                pos = data.find(b"\n", position, end)
+                if pos < 0:
+                    break
+                position = pos + 1
+            else:
+                end = position
+        text, consumed = self._decode_chunk(data[offset:end], at_eof=end == len(data))
+        if end > offset and consumed == 0:
+            return refused("invalid_executor_offset")
+        next_offset = offset + consumed
+        return ToolResult.success(
+            {
+                "output": text,
+                "path": path,
+                "bytes_read": consumed,
+                "offset": offset,
+                "next_offset": next_offset if next_offset < len(data) else None,
+                "start_line": data.count(b"\n", 0, offset) + 1,
+                "file_size_bytes": len(data),
+                "version": version,
+                "truncated": next_offset < len(data),
+            }
+        )
+
+    def _invoke(
+        self, op: Operation, capability: str, params: dict[str, object], token: CancelToken
+    ) -> dict[str, object]:
+        return self.handle(
+            BridgeRequest(
+                PROTOCOL_VERSION,
+                op.operation_id,
+                capability,
+                op.binding.principal_id,
+                op.run_id,
+                {"root_id": "project", **params},
+            ),
+            token,
+        )
+
+    def execute(self, op: Operation, token: CancelToken) -> ToolResult:
+        args = op.args
+        path = args.get("path", ".")
+        if not isinstance(path, str) or not path or len(path) > 1024:
+            return refused("invalid_executor_path")
+        if (
+            op.name in {"workspace_write", "workspace_patch", "workspace_read"}
+            and Path(path).suffix.lower() not in ALLOWED_SUFFIXES
+        ):
+            return refused("invalid_executor_path")
+        try:
+            token.check()
+            if op.name == "workspace_read":
+                return self._range(args, path)
+            if op.name == "workspace_list":
+                if set(args) - {"path", "recursive", "max_depth", "cursor"}:
+                    return refused("invalid_executor_arguments")
+                if args.get("recursive"):
+                    return refused("executor_list_requires_pages")
+                params: dict[str, object] = {"path": path, "limit": 100}
+                if "cursor" in args:
+                    params["cursor"] = args["cursor"]
+                result = self._invoke(op, "host.fs.list", params, token)
+                return ToolResult.success(
+                    cast(
+                        dict[str, JSONValue], {**result, "output": "ok", "tree": result["entries"]}
+                    )
+                )
+            if op.name == "workspace_write":
+                if set(args) != {"path", "content"} or not isinstance(args["content"], str):
+                    return refused("invalid_executor_arguments")
+                result = self._invoke(
+                    op,
+                    "host.fs.write",
+                    {
+                        "path": path,
+                        "content": args["content"],
+                        "mode": "overwrite",
+                        "commit": True,
+                        "create_parents": False,
+                    },
+                    token,
+                )
+            elif op.name == "workspace_patch":
+                if set(args) != {"path", "patch"} or not isinstance(args["patch"], str):
+                    return refused("invalid_executor_arguments")
+                self._read_version(path)  # deny hardlinked, oversized, binary and mount targets
+                result = self._invoke(
+                    op, "host.fs.patch", {"path": path, "patch": args["patch"]}, token
+                )
+            elif op.name == "workspace_search":
+                return self._search_content(op, path, token)
+            else:
+                return refused("executor_operation_unqualified")
+            return ToolResult.success(
+                cast(dict[str, JSONValue], {**result, "output": "ok"}),
+                meta={"workspace_changed_paths": [path]},
+            )
+        except (FsError, OSError, ValueError):
+            # After a mutator was invoked even error may represent a partial effect.
+            return (
+                unknown()
+                if op.name in {"workspace_write", "workspace_patch"}
+                else refused("executor_file_unavailable")
+            )
+
+    def _search_content(self, op: Operation, path: str, token: CancelToken) -> ToolResult:
+        query = op.args.get("query")
+        limit = op.args.get("max_matches", 20)
+        if (
+            set(op.args) - {"path", "query", "max_matches"}
+            or not isinstance(query, str)
+            or not query
+            or len(query) > 256
+            or type(limit) is not int
+            or limit < 1
+        ):
+            return refused("invalid_executor_arguments")
+        needle = query.casefold()
+        stack = [path]
+        visited = 0
+        bytes_read = 0
+        matches: list[JSONValue] = []
+        truncated = False
+        while stack and len(matches) < min(limit, 20) and visited < 300 and bytes_read < 4_000_000:
+            directory = stack.pop()
+            cursor: object = None
+            while True:
+                token.check()
+                params: dict[str, object] = {"path": directory, "limit": 100}
+                if cursor is not None:
+                    params["cursor"] = cursor
+                page = self._invoke(op, "host.fs.list", params, token)
+                for entry in cast(list[dict[str, object]], page["entries"]):
+                    visited += 1
+                    name = cast(str, entry["name"])
+                    relative = str(Path(directory) / name)
+                    if entry["type"] == "directory":
+                        stack.append(relative)
+                        continue
+                    if (
+                        entry["type"] != "file"
+                        or Path(relative).suffix.lower() not in ALLOWED_SUFFIXES
+                    ):
+                        continue
+                    if visited >= 300 or bytes_read >= 4_000_000 or len(matches) >= min(limit, 20):
+                        truncated = True
+                        break
+                    try:
+                        raw = self._read_version(relative)
+                        bytes_read += len(raw)
+                        text = raw.decode("utf-8")
+                    except (FsError, OSError, ValueError):
+                        truncated = True
+                        continue
+                    if needle in name.casefold():
+                        matches.append({"path": relative, "line": None, "snippet": name[:200]})
+                    for number, line in enumerate(text.splitlines(), 1):
+                        if len(matches) >= min(limit, 20):
+                            truncated = True
+                            break
+                        if needle in line.casefold():
+                            matches.append(
+                                {"path": relative, "line": number, "snippet": line[:200]}
+                            )
+                cursor = page["next_cursor"]
+                if (
+                    cursor is None
+                    or visited >= 300
+                    or len(matches) >= min(limit, 20)
+                    or bytes_read >= 4_000_000
+                ):
+                    truncated |= cursor is not None
+                    break
+        truncated |= bool(stack)
+        return ToolResult.success(
+            {"output": "ok", "matches": matches, "truncated": truncated, "bytes_read": bytes_read}
+        )

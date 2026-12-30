@@ -1,0 +1,256 @@
+"""Control-plane dispatcher for pre-enrolled Linux executors.
+
+The device authenticates on a dedicated outbound WSS lane; no Host Bridge
+socket or browser credential is exposed. Server and device both persist
+intent before effect admission. Unknown results are queried, never replayed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import secrets
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from executor.ledger import OperationLedger
+from shared.executor_protocol import (
+    MAX_FRAME,
+    VERSION,
+    ExecutorBinding,
+    Operation,
+    canonical,
+    identifier,
+    parse_result,
+    proof_bytes,
+    refused,
+    unknown,
+)
+from shared.models import JSONValue, ToolResult
+
+
+@dataclass(frozen=True)
+class DeviceRegistration:
+    machine_id: str
+    generation: str
+    ledger_id: str
+    public_key_hex: str
+
+    def __post_init__(self) -> None:
+        for value in (self.machine_id, self.generation, self.ledger_id):
+            identifier(value)
+        if len(bytes.fromhex(self.public_key_hex)) != 32:
+            raise ValueError("invalid executor public key")
+
+
+class _Link:
+    def __init__(self, ws: web.WebSocketResponse) -> None:
+        self.ws = ws
+        self.pending: dict[str, asyncio.Future[ToolResult]] = {}
+
+    async def request(self, wire: dict[str, object]) -> ToolResult:
+        if self.ws.closed or len(self.pending) >= 4:
+            return unknown()
+        tx = secrets.token_hex(16)
+        future: asyncio.Future[ToolResult] = asyncio.get_running_loop().create_future()
+        self.pending[tx] = future
+        try:
+            await self.ws.send_json({**wire, "tx": tx})
+            return await asyncio.wait_for(future, timeout=30)
+        except (OSError, TimeoutError, ConnectionError, RuntimeError):
+            return unknown()
+        finally:
+            self.pending.pop(tx, None)
+
+    def close_pending(self) -> None:
+        for future in self.pending.values():
+            if not future.done():
+                future.set_result(unknown())
+
+
+class ConnectedExecutorRouter:
+    def __init__(
+        self,
+        bindings: tuple[ExecutorBinding, ...],
+        devices: tuple[DeviceRegistration, ...],
+        ledger_path: Path,
+        *,
+        initialize: bool = False,
+    ) -> None:
+        self._bindings = {(b.principal_id, b.project_id): b for b in bindings}
+        self._devices = {d.machine_id: d for d in devices}
+        if len(self._bindings) != len(bindings) or len(self._devices) != len(devices):
+            raise ValueError("duplicate executor assignment")
+        if any(
+            b.machine_id not in self._devices
+            or self._devices[b.machine_id].generation != b.generation
+            for b in bindings
+        ):
+            raise ValueError("binding refers to unknown device generation")
+        if len({(b.machine_id, b.root_handle) for b in bindings}) != len(bindings):
+            raise ValueError("executor root assigned more than once")
+        identity = hashlib.sha256(
+            canonical(
+                {
+                    "protocol": VERSION,
+                    "bindings": sorted(b.digest for b in bindings),
+                    "devices": sorted(
+                        (d.machine_id, d.generation, d.ledger_id, d.public_key_hex) for d in devices
+                    ),
+                }
+            )
+        ).hexdigest()
+        self.ledger = OperationLedger(ledger_path, identity=identity, create=initialize)
+        self._links: dict[str, _Link] = {}
+        self._unauthenticated = 0
+
+    def binding(self, principal_id: str, project_id: str) -> ExecutorBinding | None:
+        return self._bindings.get((principal_id, project_id))
+
+    def _qualified(self, b: ExecutorBinding) -> bool:
+        return self.binding(b.principal_id, b.project_id) == b
+
+    def available(self, binding: ExecutorBinding) -> bool:
+        link = self._links.get(binding.machine_id)
+        return self._qualified(binding) and link is not None and not link.ws.closed
+
+    def register_routes(self, app: web.Application) -> None:
+        app.router.add_get("/executor/v1/connect", self.connect)
+
+    async def connect(self, request: web.Request) -> web.WebSocketResponse:
+        # Authentication is independent of browser session headers or ambient JWT.
+        if self._unauthenticated >= 16:
+            raise web.HTTPServiceUnavailable()
+        self._unauthenticated += 1
+        ws = web.WebSocketResponse(heartbeat=10, max_msg_size=MAX_FRAME)
+        link: _Link | None = None
+        machine = ""
+        auth_slot = True
+        try:
+            await ws.prepare(request)
+            nonce = secrets.token_hex(32)
+            await ws.send_json({"type": "challenge", "version": VERSION, "nonce": nonce})
+            proof = await ws.receive_json(timeout=5)
+            if (
+                not isinstance(proof, dict)
+                or set(proof)
+                != {"type", "version", "machine_id", "generation", "ledger_id", "signature"}
+                or proof["type"] != "authenticate"
+                or proof["version"] != VERSION
+            ):
+                raise ValueError("invalid proof")
+            machine = identifier(proof["machine_id"])
+            device = self._devices.get(machine)
+            if (
+                device is None
+                or device.generation != proof["generation"]
+                or device.ledger_id != proof["ledger_id"]
+            ):
+                raise ValueError("unknown device")
+            signature = bytes.fromhex(proof["signature"])
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(device.public_key_hex)).verify(
+                signature, proof_bytes(nonce, machine, device.generation, device.ledger_id)
+            )
+            if machine in self._links:
+                raise ValueError("device is already connected")
+            link = _Link(ws)
+            self._links[machine] = link
+            self._unauthenticated -= 1
+            auth_slot = False
+            await ws.send_json({"type": "ready", "version": VERSION})
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                wire = msg.json()
+                if (
+                    not isinstance(wire, dict)
+                    or set(wire) != {"type", "tx", "result"}
+                    or wire["type"] != "receipt"
+                ):
+                    break
+                tx = identifier(wire["tx"])
+                future = link.pending.get(tx)
+                if future is None or future.done():
+                    # A receipt after local timeout cannot mutate state; explicitly queried later.
+                    continue
+                future.set_result(parse_result(wire["result"]))
+        except (ValueError, TypeError, InvalidSignature, TimeoutError, ConnectionError):
+            pass
+        finally:
+            if auth_slot:
+                self._unauthenticated -= 1
+            if link is not None:
+                link.close_pending()
+                if self._links.get(machine) is link:
+                    del self._links[machine]
+            await ws.close()
+        return ws
+
+    async def dispatch(
+        self,
+        binding: ExecutorBinding,
+        run_id: str,
+        operation_id: str,
+        name: str,
+        args: dict[str, JSONValue],
+        *,
+        file_limit: int | None = None,
+    ) -> ToolResult:
+        if not self._qualified(binding):
+            return refused("executor_binding_mismatch")
+        try:
+            operation = Operation(binding, run_id, operation_id, name, args, file_limit)
+        except (TypeError, ValueError):
+            return refused("executor_operation_unqualified")
+        link = self._links.get(binding.machine_id)
+        if link is None or link.ws.closed:
+            try:
+                past = self.ledger.lookup(operation)
+            except (ValueError, OSError, sqlite3.Error):
+                return unknown()
+            if past.meta and past.meta.get("reason_code") == "executor_receipt_missing":
+                return refused("executor_offline")
+            return past
+        try:
+            state, old = self.ledger.reserve(operation)
+        except (ValueError, OSError, sqlite3.Error):
+            return unknown()
+        if state in {"settled", "refused"}:
+            assert old is not None
+            return old
+        # Any outstanding reservation is looked up, never executed a second time.
+        result = await link.request(
+            {"type": "execute" if state == "new" else "lookup", "operation": operation.wire()}
+        )
+        reason = (result.meta or {}).get("reason_code")
+        if (result.meta or {}).get("execution_started", True) is None or reason in {
+            "executor_receipt_missing",
+            "executor_operation_mismatch",
+        }:
+            return unknown()
+        try:
+            self.ledger.finish(operation, result)
+        except (ValueError, OSError, sqlite3.Error):
+            return unknown()
+        return result
+
+    async def stop(self, binding: ExecutorBinding, run_id: str) -> ToolResult:
+        if not self._qualified(binding):
+            return refused("executor_binding_mismatch")
+        identifier(run_id)
+        try:
+            self.ledger.stop(binding, run_id)
+        except (ValueError, OSError, sqlite3.Error):
+            return unknown()
+        link = self._links.get(binding.machine_id)
+        if link is None or link.ws.closed:
+            return unknown()
+        result = await link.request({"type": "stop", "binding": binding.wire(), "run_id": run_id})
+        if not result.ok or not self.ledger.stop(binding, run_id):
+            return unknown()
+        return result

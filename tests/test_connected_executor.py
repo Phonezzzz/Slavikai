@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+
+def test_authenticated_pinned_device_round_trip(tmp_path: Path) -> None:
+    from executor.device import DeviceExecutor
+    from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+    from shared.executor_protocol import ExecutorBinding
+
+    async def exercise() -> None:
+        private = Ed25519PrivateKey.generate()
+        public_hex = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700)
+        state = tmp_path / "device.db"
+        device = DeviceExecutor.create(state, private, binding, root)
+        registry = DeviceRegistration("home", "generation", device.ledger_id, public_hex)
+        router = ConnectedExecutorRouter(
+            (binding,), (registry,), tmp_path / "server.db", initialize=True
+        )
+        app = web.Application()
+        router.register_routes(app)
+        async with TestServer(app) as server:
+            task = asyncio.create_task(
+                device.connect_once(
+                    str(server.make_url("/executor/v1/connect")), allow_insecure_loopback=True
+                )
+            )
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                assert router.available(binding)
+                assert router.binding("foreign", "project") is None
+                forged = ExecutorBinding(
+                    "owner", "project", "other", "generation", 1, "root-handle"
+                )
+                assert not router.available(forged)
+                result = await router.dispatch(
+                    binding,
+                    "run",
+                    "op-1",
+                    "workspace_write",
+                    {"path": "test.txt", "content": "original"},
+                )
+                assert result.ok
+                assert (root / "test.txt").read_text() == "original"
+                (root / "test.txt").write_text("changed externally")
+                duplicate = await router.dispatch(
+                    binding,
+                    "run",
+                    "op-1",
+                    "workspace_write",
+                    {"path": "test.txt", "content": "original"},
+                )
+                assert duplicate.ok
+                assert (root / "test.txt").read_text() == "changed externally"
+                mismatch = await router.dispatch(
+                    binding,
+                    "run",
+                    "op-1",
+                    "workspace_write",
+                    {"path": "test.txt", "content": "bad"},
+                )
+                assert not mismatch.ok
+                assert (root / "test.txt").read_text() == "changed externally"
+                result = await router.dispatch(
+                    binding, "run", "op-2", "workspace_read", {"path": "test.txt"}
+                )
+                assert result.ok and result.data["output"] == "changed externally"
+                assert (await router.stop(binding, "run")).ok
+                assert not (
+                    await router.dispatch(
+                        binding,
+                        "run",
+                        "op-3",
+                        "workspace_write",
+                        {"path": "test.txt", "content": "bad"},
+                    )
+                ).ok
+                assert (root / "test.txt").read_text() == "changed externally"
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            unavailable = await router.dispatch(
+                binding, "new-run", "op-4", "workspace_read", {"path": "test.txt"}
+            )
+            assert not unavailable.ok
+            assert unavailable.meta["execution_started"] is False
+
+    asyncio.run(exercise())
+
+
+def test_reserved_effect_is_unknown_after_restart_and_other_run_is_blocked(tmp_path: Path) -> None:
+    from executor.device import DeviceExecutor
+    from shared.executor_protocol import ExecutorBinding, Operation
+
+    key = Ed25519PrivateKey.generate()
+    binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    state = tmp_path / "device.db"
+    device = DeviceExecutor.create(state, key, binding, root)
+    operation = Operation(
+        binding, "run", "op-1", "workspace_write", {"path": "test.txt", "content": "do not repeat"}
+    )
+    assert device.ledger.reserve(operation)[0] == "new"
+    restarted = DeviceExecutor(state, key, binding, root, device.ledger_id, create=False)
+    assert restarted.execute(operation).meta["execution_started"] is None
+    assert not (root / "test.txt").exists()
+    other = Operation(
+        binding,
+        "other-run",
+        "another",
+        "workspace_write",
+        {"path": "test.txt", "content": "different"},
+    )
+    assert restarted.execute(other).meta["reason_code"] == "executor_unresolved_operation"
+    assert restarted.stop(binding, "run").meta["execution_started"] is None
+
+
+def test_root_replacement_symlink_and_hardlink_cannot_escape(tmp_path: Path) -> None:
+    import os
+
+    from executor.device import DeviceExecutor
+    from shared.executor_protocol import ExecutorBinding, Operation
+
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    foreign = tmp_path / "foreign.txt"
+    foreign.write_text("private canary")
+    (root / "symlink.txt").symlink_to(foreign)
+    os.link(foreign, root / "hardlink.txt")
+    binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+    device = DeviceExecutor.create(
+        tmp_path / "device.db", Ed25519PrivateKey.generate(), binding, root
+    )
+    for i, path in enumerate(("../foreign.txt", "symlink.txt", "hardlink.txt")):
+        read = Operation(binding, "run", str(i), "workspace_read", {"path": path})
+        answer = device.execute(read)
+        assert not answer.ok and "private canary" not in str(answer)
+    root.rename(tmp_path / "old-root")
+    root.mkdir(mode=0o700)
+    (root / "test.txt").write_text("replacement canary")
+    result = device.execute(
+        Operation(binding, "run", "replacement", "workspace_read", {"path": "test.txt"})
+    )
+    assert not result.ok and "replacement canary" not in str(result)
+
+
+def test_wrong_key_and_replayed_proof_rejected(tmp_path: Path) -> None:
+    import aiohttp
+
+    from executor.device import DeviceExecutor
+    from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+    from shared.executor_protocol import ExecutorBinding, proof_bytes
+
+    async def exercise() -> None:
+        legitimate = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700)
+        device = DeviceExecutor.create(tmp_path / "device.db", legitimate, binding, root)
+        registration = DeviceRegistration(
+            "home",
+            "generation",
+            device.ledger_id,
+            legitimate.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+        )
+        router = ConnectedExecutorRouter(
+            (binding,), (registration,), tmp_path / "server.db", initialize=True
+        )
+        app = web.Application()
+        router.register_routes(app)
+        async with TestServer(app) as server, aiohttp.ClientSession() as session:
+            async with session.ws_connect(server.make_url("/executor/v1/connect")) as ws:
+                challenge = await ws.receive_json()
+                first_nonce = challenge["nonce"]
+                counterfeit = (
+                    Ed25519PrivateKey.generate()
+                    .sign(proof_bytes(first_nonce, "home", "generation", device.ledger_id))
+                    .hex()
+                )
+                proof = {
+                    "type": "authenticate",
+                    "version": 1,
+                    "machine_id": "home",
+                    "generation": "generation",
+                    "ledger_id": device.ledger_id,
+                    "signature": counterfeit,
+                }
+                await ws.send_json(proof)
+                assert (await ws.receive()).type in {
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSED,
+                }
+                assert not router.available(binding)
+            async with session.ws_connect(server.make_url("/executor/v1/connect")) as ws:
+                challenge = await ws.receive_json()
+                assert challenge["nonce"] != first_nonce
+                proof["signature"] = legitimate.sign(
+                    proof_bytes(first_nonce, "home", "generation", device.ledger_id)
+                ).hex()
+                await ws.send_json(proof)
+                assert (await ws.receive()).type in {
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSED,
+                }
+                assert not router.available(binding)
+
+    asyncio.run(exercise())
+
+
+def test_versioned_bounded_context_and_content_search(tmp_path: Path) -> None:
+    from executor.device import DeviceExecutor
+    from shared.executor_protocol import ExecutorBinding, Operation
+
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    data = "начало\n" + "символы\n" * 4000 + "конец\n"
+    (root / "test.txt").write_text(data)
+    binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+    device = DeviceExecutor.create(
+        tmp_path / "device.db", Ed25519PrivateKey.generate(), binding, root
+    )
+    first = device.execute(
+        Operation(
+            binding, "run", "read", "workspace_read", {"path": "test.txt", "max_bytes": 100000}
+        )
+    )
+    assert first.ok and first.data["bytes_read"] <= 4096 and first.data["truncated"] is True
+    second = device.execute(
+        Operation(
+            binding,
+            "run",
+            "read2",
+            "workspace_read",
+            {
+                "path": "test.txt",
+                "offset": first.data["next_offset"],
+                "expected_version": first.data["version"],
+            },
+        )
+    )
+    assert second.ok and second.data["offset"] == first.data["next_offset"]
+    found = device.execute(
+        Operation(binding, "run", "search", "workspace_search", {"query": "конец"})
+    )
+    assert found.ok and any(match["line"] == 4002 for match in found.data["matches"])
+    (root / "test.txt").write_text("new content")
+    stale = device.execute(
+        Operation(
+            binding,
+            "run",
+            "stale",
+            "workspace_read",
+            {"path": "test.txt", "expected_version": first.data["version"]},
+        )
+    )
+    assert stale.meta["reason_code"] == "workspace_conflict"
+
+
+def test_run_path_budget_is_locally_enforced(tmp_path: Path) -> None:
+    from executor.device import DeviceExecutor
+    from shared.executor_protocol import ExecutorBinding, Operation
+
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+    device = DeviceExecutor.create(
+        tmp_path / "device.db", Ed25519PrivateKey.generate(), binding, root, max_changed_paths=1
+    )
+    first = device.execute(
+        Operation(
+            binding, "run", "op-1", "workspace_write", {"path": "first.txt", "content": "one"}
+        )
+    )
+    assert first.ok
+    second = device.execute(
+        Operation(
+            binding, "run", "op-2", "workspace_write", {"path": "second.txt", "content": "two"}
+        )
+    )
+    assert not second.ok and second.meta["reason_code"] == "executor_file_budget_exhausted"
+    assert not (root / "second.txt").exists()
