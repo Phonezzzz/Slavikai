@@ -185,3 +185,100 @@ def test_connected_stop_proves_device_fence_and_never_uses_local_backend(tmp_pat
                 await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_exact_receipt_reconciliation_does_not_repeat_effect(tmp_path):
+    from aiohttp import web
+
+    from core.task_run_storage import TaskRunStore
+    from server.connected_run_recovery import reconcile_connected_run
+    from server.ui_hub import UIHub
+    from shared.project_pin import ProjectPin
+    from shared.task_run import RunScope, RunState, TransitionAuthority
+
+    async def run():
+        root = tmp_path / "project"
+        root.mkdir(mode=0o700)
+        private = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("owner", "work", "home", "gen", 1, "root")
+        device = DeviceExecutor.create(tmp_path / "device.db", private, binding, root)
+        router = ConnectedExecutorRouter(
+            (binding,),
+            (
+                DeviceRegistration(
+                    "home",
+                    "gen",
+                    device.ledger_id,
+                    private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+                ),
+            ),
+            tmp_path / "server.db",
+            initialize=True,
+        )
+        hub = UIHub(legacy_principal_id="owner")
+        sid = await hub.create_session("owner", connected_pin=ProjectPin("work", binding.digest))
+        scope = RunScope("owner", sid)
+        store = TaskRunStore(tmp_path / "run.db")
+        admitted = store.admit(
+            scope,
+            request_key="reconcile",
+            goal="write once",
+            mode="auto",
+            request_fingerprint="e" * 64,
+        )
+        run = store.transition(
+            scope,
+            admitted.task_run_id,
+            expected_version=admitted.version,
+            state=RunState.RUNNING,
+            authority=TransitionAuthority.RUNTIME,
+            reason_code="execution_claimed",
+        )
+        op = store.admit_tool_dispatch(
+            "owner", run.task_run_id, "workspace_write", "a" * 64, session_id=sid
+        )
+        assert op
+        app = web.Application()
+        router.register_routes(app)
+        async with TestServer(app) as server:
+            task = asyncio.create_task(
+                device.connect_once(
+                    str(server.make_url("/executor/v1/connect")), allow_insecure_loopback=True
+                )
+            )
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                result = await router.dispatch(
+                    binding,
+                    run.task_run_id,
+                    op,
+                    "workspace_write",
+                    {"path": "x.txt", "content": "first"},
+                )
+                assert result.ok and store.pending_tool_dispatch("owner", run.task_run_id) == op
+                # Lost acknowledgement between two durable ledgers: do not finish permit yet.
+                (root / "x.txt").write_text("external change")
+                recovery = await reconcile_connected_run(
+                    store, hub, router, principal_id="owner", session_id=sid, run_id=run.task_run_id
+                )
+                assert (
+                    recovery["status"] == "receipt_observed"
+                    and recovery["automatic_replay"] is False
+                )
+                assert store.pending_tool_dispatch("owner", run.task_run_id) is None
+                assert (root / "x.txt").read_text() == "external change"
+                repeat = await reconcile_connected_run(
+                    store, hub, router, principal_id="owner", session_id=sid, run_id=run.task_run_id
+                )
+                assert (
+                    repeat["status"] == "no_pending_dispatch"
+                    and (root / "x.txt").read_text() == "external change"
+                )
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())

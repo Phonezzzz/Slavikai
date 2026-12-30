@@ -524,6 +524,28 @@ async def _complete_ui_decision(
             expected_id=decision_id,
             actual_decision=current_decision,
         )
+    if request.app.get("connected_only") is True and choice not in {"reject", "abort"}:
+        # Legacy decision packets can resume server-local Git, project, shell,
+        # or plan routes even after their manual endpoints were disabled.
+        # Only a one-use Auto continuation on a currently pinned session may
+        # proceed to the existing exact durable approval/ToolGateway checks.
+        decision_context = current_decision.get("context")
+        connected_context = decision_context if isinstance(decision_context, dict) else {}
+        resume = connected_context.get("resume_payload")
+        if not (
+            hub.connected_project_pin_now(principal_id, session_id) is not None
+            and _decision_type_value(current_decision) == "tool_approval"
+            and connected_context.get("source_endpoint") in {"chat.tool_continue", "auto.run"}
+            and isinstance(resume, dict)
+            and resume.get("execution_mode") == "auto"
+            and choice == "approve_once"
+        ):
+            return error_response(
+                status=409,
+                message="Legacy or unqualified decision cannot execute on the connected computer.",
+                error_type="configuration_error",
+                code="connected_decision_unavailable",
+            )
     current_status = current_decision.get("status")
     if current_status == "pending" and _decision_is_expired(current_decision):
         expired = _decision_with_status(current_decision, status="expired", resolved=True)

@@ -2186,6 +2186,7 @@ class AutoPresetRunner:
             stderr = result.data.get("stderr")
             valid_receipt = (
                 (result.meta or {}).get("execution_started") is True
+                and (result.meta or {}).get("execution_review_required") is not True
                 and result.data.get("publication") == "none"
                 and type(code) is int
             )

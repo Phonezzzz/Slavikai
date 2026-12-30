@@ -110,3 +110,27 @@ async def create_project_session(request: web.Request) -> web.Response:
     response = json_response({"session": session})
     response.headers["X-UI-Session-Id"] = session_id
     return response
+
+
+async def reconcile_run(request: web.Request) -> web.Response:
+    from server.connected_run_recovery import reconcile_connected_run
+
+    principal = _request_principal_id(request)
+    if not principal:
+        return _refused(401, "unauthorized", "Unauthorized.")
+    session_id = request.match_info.get("session_id", "")
+    run_id = request.match_info.get("run_id", "")
+    hub: UIHub = request.app["ui_hub"]
+    if hub.connected_project_pin_now(principal, session_id) is None:
+        return _refused(404, "connected_project_not_found", "Connected session not found.")
+    result = await reconcile_connected_run(
+        request.app["task_run_store"],
+        hub,
+        request.app.get("connected_executor"),
+        principal_id=principal,
+        session_id=session_id,
+        run_id=run_id,
+    )
+    if result["status"] == "run_unavailable":
+        return _refused(404, "run_not_found", "Run not found.")
+    return json_response(result, status=409 if result["status"] == "receipt_unconfirmed" else 200)

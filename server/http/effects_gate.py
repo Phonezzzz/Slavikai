@@ -157,6 +157,7 @@ _EFFECT_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("DELETE", "/ui/api/folders/{folder_id}"),
         ("POST", "/ui/api/sessions"),
         ("POST", "/ui/api/connected/projects/{project_id}/sessions"),
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile"),
         ("DELETE", "/ui/api/sessions/{session_id}/messages/last"),
         ("POST", "/ui/api/decision/respond"),
         ("POST", "/ui/api/desktop/approvals"),
