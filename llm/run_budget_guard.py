@@ -16,6 +16,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from llm.cancellation import GenerationCancelled
+from llm.ollama_native import native_ollama_route
 from llm.prompt_budget import measure_provider_payload
 from llm.types import LLMUsage, ModelConfig
 from shared.models import JSONValue
@@ -84,6 +85,7 @@ class RunProviderBudget:
             raise ModelBudgetRefused("runtime_budget_exhausted")
         try:
             parsed = urlsplit(url)
+            options = payload.get("options")
             if (
                 config.provider != "local"
                 or parsed.scheme not in {"http", "https"}
@@ -97,7 +99,16 @@ class RunProviderBudget:
                 or type(config.max_tokens) is not int
                 or not 1 <= config.max_tokens < config.context_limit_tokens
                 or payload.get("model") != config.model
-                or payload.get("max_tokens") != config.max_tokens
+                or not native_ollama_route(config, url)
+                or payload.get("truncate") is not False
+                or payload.get("shift") is not False
+                or payload.get("think") is not False
+                or payload.get("stream") is not False
+                or not isinstance(options, dict)
+                or type(options.get("num_ctx")) is not int
+                or options.get("num_ctx") != config.context_limit_tokens
+                or type(options.get("num_predict")) is not int
+                or options.get("num_predict") != config.max_tokens
             ):
                 raise ModelBudgetRefused("model_budget_route_unqualified")
             # Exact ASCII-escaped JSON body size, equal to bytes sent by
@@ -118,6 +129,7 @@ class RunProviderBudget:
                         "context_limit": bound,
                         "max_output_tokens": config.max_tokens,
                         "input_budget_chars": config.input_budget_chars,
+                        "protocol": "ollama_native_no_truncate_v1",
                     }
                 )
             )

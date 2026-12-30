@@ -24,7 +24,10 @@ from tools.tool_registry import ToolRegistry
 SCOPE = RunScope("alice", "session")
 CONFIG = ModelConfig(
     "local",
-    "synthetic-qualified-model",
+    "qwen3:8b",
+    base_url="http://127.0.0.1:11439/api/chat",
+    thinking_enabled=False,
+    reasoning_effort="instant",
     max_tokens=128,
     context_limit_tokens=2048,
     context_limit_source="verified_capability",
@@ -60,8 +63,8 @@ def _response(status: int = 200) -> requests.Response:
     response = requests.Response()
     response.status_code = status
     response._content = (
-        b'{"choices":[{"message":{"content":"ok"}}],'
-        b'"usage":{"prompt_tokens":60,"completion_tokens":40,"total_tokens":100}}'
+        b'{"model":"qwen3:8b","done":true,"done_reason":"stop",'
+        b'"message":{"role":"assistant","content":"ok"},"prompt_eval_count":60,"eval_count":40}'
     )
     response._content_consumed = True
     response.headers["Content-Type"] = "application/json"
@@ -105,8 +108,12 @@ def test_connected_retry_cannot_bypass_durable_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or _response(429)
     )
-    result = _run(tmp_path, store, run_id, cap=2048)
-    assert result.error == "model_token_budget_exhausted"
+    from core.tool_loop import ToolLoopExecutionError
+
+    with pytest.raises(ToolLoopExecutionError):
+        _run(tmp_path, store, run_id, cap=2048)
+    assert len(calls) == 1
+    assert _run(tmp_path, store, run_id, cap=2048).error == "model_token_budget_exhausted"
     assert len(calls) == 1
 
 
@@ -180,8 +187,8 @@ def test_connected_usage_beyond_qualified_bound_is_not_released(tmp_path, monkey
     calls = []
     response = _response()
     response._content = (
-        b'{"choices":[{"message":{"content":"ok"}}],'
-        b'"usage":{"prompt_tokens":60,"completion_tokens":129,"total_tokens":189}}'
+        b'{"model":"qwen3:8b","done":true,"done_reason":"stop",'
+        b'"message":{"role":"assistant","content":"ok"},"prompt_eval_count":60,"eval_count":129}'
     )
     monkeypatch.setattr(
         "llm.local_http_brain.requests.post", lambda *a, **k: calls.append(k) or response
@@ -355,8 +362,15 @@ def test_connected_cancellable_retry_eats_reservation(tmp_path, monkeypatch):
         raise requests.HTTPError("refused", response=_response(429))
 
     monkeypatch.setattr("llm.provider_http._post", wire)
-    result = _run(tmp_path, store, run_id, cap=2048, token=asyncio.Event())
-    assert result.error == "model_token_budget_exhausted"
+    from core.tool_loop import ToolLoopExecutionError
+
+    with pytest.raises(ToolLoopExecutionError):
+        _run(tmp_path, store, run_id, cap=2048, token=asyncio.Event())
+    assert len(calls) == 1
+    assert (
+        _run(tmp_path, store, run_id, cap=2048, token=asyncio.Event()).error
+        == "model_token_budget_exhausted"
+    )
     assert len(calls) == 1
     assert store.run_provider_budget_status(SCOPE, run_id).get("pending_attempts", 0) == 0
 

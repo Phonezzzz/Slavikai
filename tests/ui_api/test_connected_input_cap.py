@@ -25,6 +25,7 @@ from server.http.app import create_app
 from server.ui_session_storage import InMemoryUISessionStorage
 from shared.executor_protocol import ExecutorBinding
 from shared.models import ToolResult
+from tests.s1_native_fixture import native_reply
 
 GOAL = """Изучи учебный Python-репозиторий в закреплённой рабочей области.
 Разберись с поведением существующего CLI, найди подходящий модуль, устрани
@@ -81,25 +82,15 @@ def test_connected_actual_wire_budget(tmp_path, monkeypatch, cap):
             wires.append(body)
             raw_wires.append(raw)
             # No real model; return terminal synthetic text only.
-            return web.json_response(
-                {
-                    "choices": [
-                        {
-                            "message": {"content": "Synthetic measurement only."},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 200, "completion_tokens": 20, "total_tokens": 220},
-                }
-            )
+            return web.json_response(native_reply({"content": "Synthetic measurement only."}))
 
         provider = web.Application()
-        provider.router.add_post("/v1/chat/completions", completion)
+        provider.router.add_post("/api/chat", completion)
         async with TestServer(provider) as endpoint:
             config = ModelConfig(
                 "local",
                 "qwen3:8b",
-                base_url=str(endpoint.make_url("/v1/chat/completions")),
+                base_url=str(endpoint.make_url("/api/chat")),
                 max_tokens=1024,
                 context_limit_tokens=8192,
                 context_limit_source="verified_capability",

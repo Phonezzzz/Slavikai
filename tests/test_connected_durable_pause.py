@@ -23,11 +23,15 @@ from shared.project_pin import ProjectPin
 from shared.task_context import ConnectedTaskAnchor
 from shared.task_run import RunScope, RunState, TransitionAuthority
 from shared.tool_capture import CaptureBinding
+from tests.s1_native_fixture import native_reply
 
 CRITERION = "c" * 64
 CONFIG = ModelConfig(
     "local",
-    "synthetic-qualified-model",
+    "qwen3:8b",
+    base_url="http://127.0.0.1:11439/api/chat",
+    thinking_enabled=False,
+    reasoning_effort="instant",
     max_tokens=128,
     context_limit_tokens=8192,
     context_limit_source="verified_capability",
@@ -129,12 +133,7 @@ def _response(tool=None, path=None):
         ]
     result = requests.Response()
     result.status_code = 200
-    result._content = json.dumps(
-        {
-            "choices": [{"message": message}],
-            "usage": {"prompt_tokens": 60, "completion_tokens": 40, "total_tokens": 100},
-        }
-    ).encode()
+    result._content = json.dumps(native_reply(message, 60, 40)).encode()
     result._content_consumed = True
     result.headers["Content-Type"] = "application/json"
     return result

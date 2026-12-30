@@ -57,6 +57,7 @@ from urllib.parse import urlsplit
 import requests
 
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.ollama_native import native_ollama_route
 from llm.retry import (
     DispatchState,
     ProviderRequestError,
@@ -313,7 +314,9 @@ def effective_route_options(
     """Сопоставить опции сессии+конфига с фактической сериализацией brain."""
     effective_config = apply_session_options(config, options)
     capabilities = route_option_capabilities(config.provider, config.model)
-    if local_wire_instant(effective_config) is not None:
+    if local_wire_instant(effective_config) is not None or native_ollama_route(
+        effective_config, effective_config.base_url or ""
+    ):
         # The user-facing option is instant; the provider wire value is none.
         capabilities = replace(
             capabilities,

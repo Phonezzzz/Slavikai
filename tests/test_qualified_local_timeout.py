@@ -21,7 +21,7 @@ SCOPE = RunScope("fixture", "coding-timeout")
 CONFIG = ModelConfig(
     "local",
     "qwen3:8b",
-    base_url="http://127.0.0.1:11439/v1/chat/completions",
+    base_url="http://127.0.0.1:11439/api/chat",
     max_tokens=1024,
     reasoning_effort="instant",
     thinking_enabled=False,
@@ -52,8 +52,8 @@ def _response(status=200):
     response = requests.Response()
     response.status_code = status
     response._content = (
-        b'{"choices":[{"message":{"content":"ok"}}],'
-        b'"usage":{"prompt_tokens":60,"completion_tokens":40,"total_tokens":100}}'
+        b'{"model":"qwen3:8b","done":true,"done_reason":"stop",'
+        b'"message":{"role":"assistant","content":"ok"},"prompt_eval_count":60,"eval_count":40}'
     )
     response._content_consumed = True
     response.headers["Content-Type"] = "application/json"
@@ -99,7 +99,7 @@ def test_connected_qualified_timeout_bounded_by_original_deadline(
         replace(CONFIG, model="other-local"),
     ],
 )
-def test_guarded_non_opt_in_keeps_default_timeout(tmp_path, monkeypatch, config):
+def test_guarded_non_opt_in_refuses_before_transport(tmp_path, monkeypatch, config):
     store, run_id = _store(tmp_path)
     token = asyncio.Event()
     guard = RunProviderBudget(store, SCOPE, run_id, 8192, token.is_set, time.monotonic() + 150)
@@ -110,11 +110,14 @@ def test_guarded_non_opt_in_keeps_default_timeout(tmp_path, monkeypatch, config)
         return _response()
 
     monkeypatch.setattr("llm.provider_http._post", wire)
-    with bind_provider_budget(guard):
+    with (
+        bind_provider_budget(guard),
+        pytest.raises(ModelBudgetRefused, match="model_budget_route_unqualified"),
+    ):
         LocalHttpBrain(config, api_key_provider=lambda: None).generate_for_run(
             MESSAGES, config, [], token
         )
-    assert calls == [30]
+    assert calls == []
 
 
 def test_unguarded_local_keeps_default_timeout(monkeypatch):
@@ -153,7 +156,7 @@ def test_too_little_deadline_refused_before_transport_and_reservation(tmp_path, 
     assert store.run_provider_budget_status(SCOPE, run_id)["attempt_count"] == 0
 
 
-def test_deadline_recomputed_per_known_refused_retry(tmp_path, monkeypatch):
+def test_native_refused_attempt_never_retried(tmp_path, monkeypatch):
     store, run_id = _store(tmp_path)
     now = time.monotonic()
     token = asyncio.Event()
@@ -172,13 +175,13 @@ def test_deadline_recomputed_per_known_refused_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "llm.local_http_brain.monotonic", lambda: now + time_advance[0], raising=False
     )
-    with bind_provider_budget(guard):
+    with bind_provider_budget(guard), pytest.raises(ProviderRequestError):
         LocalHttpBrain(CONFIG, api_key_provider=lambda: None).generate_for_run(
             MESSAGES, CONFIG, [], token
         )
-    assert calls == [69, 19]
+    assert calls == [69]
     status = store.run_provider_budget_status(SCOPE, run_id)
-    assert status["attempt_count"] == 2 and status["pending_attempts"] == 0
+    assert status["attempt_count"] == 1 and status["pending_attempts"] == 0
 
 
 def test_deadline_exhausted_after_reservation_settles_without_wire(tmp_path, monkeypatch):

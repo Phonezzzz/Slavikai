@@ -20,8 +20,10 @@ from llm.cancellation import (
 )
 from llm.capabilities import CapabilityEvidence, NativeToolCapability, NativeToolQualification
 from llm.content_text import message_to_text
+from llm.ollama_native import native_messages, native_ollama_route, parse_native_result
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
 from llm.retry import (
+    RetryPolicy,
     _classify_request_error,
     reject_redirect,
     request_with_retry,
@@ -89,6 +91,26 @@ def build_local_request_payload(
     stream: bool = False,
 ) -> dict[str, JSONValue]:
     """Pure chat JSON builder shared by transport and context admission."""
+    if native_ollama_route(cfg, endpoint):
+        options: dict[str, JSONValue] = {
+            "num_ctx": cfg.context_limit_tokens,
+            "num_predict": cfg.max_tokens,
+            "temperature": cfg.temperature,
+        }
+        if cfg.top_p is not None:
+            options["top_p"] = cfg.top_p
+        native: dict[str, JSONValue] = {
+            "model": cfg.model,
+            "messages": native_messages(_inject_local_system(messages, cfg)),
+            "options": options,
+            "stream": False,
+            "think": False,
+            "truncate": False,
+            "shift": False,
+        }
+        if tools:
+            native["tools"] = [_tool_spec_to_provider_dict(tool) for tool in tools]
+        return native
     payload: dict[str, JSONValue] = {
         "model": cfg.model,
         "messages": [message.to_provider_dict() for message in _inject_local_system(messages, cfg)],
@@ -242,7 +264,10 @@ class LocalHttpBrain(Brain):
         return self.native_tool_capability_for()
 
     def can_stream_native_tools(self) -> bool:
-        return self.native_tool_capability().allowed
+        return (
+            not native_ollama_route(self.default_config, self.base_url)
+            and self.native_tool_capability().allowed
+        )
 
     def native_tool_capability_for(self, config: ModelConfig | None = None) -> NativeToolCapability:
         if self._qualification is not None:
@@ -327,11 +352,30 @@ class LocalHttpBrain(Brain):
             reject_redirect(response)
             return response
 
-        response = request_with_retry(send_request, provider=cfg.provider)
-        result = _parse_chat_result(response_json_or_unknown(response, provider=cfg.provider))
+        native = native_ollama_route(cfg, self.base_url)
+        response = request_with_retry(
+            send_request,
+            provider=cfg.provider,
+            policy=RetryPolicy(max_attempts=1) if native else None,
+        )
+        result = self._parse_result(response_json_or_unknown(response, provider=cfg.provider), cfg)
         if budget is not None and attempt is not None:
             budget.finish_observed(attempt, cfg, result.usage)
+        self._check_native_completion(result, cfg)
         return result
+
+    def _parse_result(self, data: object, cfg: ModelConfig) -> LLMResult:
+        if native_ollama_route(cfg, self.base_url):
+            return parse_native_result(data, cfg)
+        return _parse_chat_result(data)
+
+    def _check_native_completion(self, result: LLMResult, cfg: ModelConfig) -> None:
+        if (
+            native_ollama_route(cfg, self.base_url)
+            and result.raw is not None
+            and result.raw.get("done_reason") == "length"
+        ):
+            raise ModelBudgetRefused("model_completion_truncated")
 
     def _build_chat_payload(
         self,
@@ -357,6 +401,8 @@ class LocalHttpBrain(Brain):
         идёт plain completion без поля ``stream``. Это же решение использует
         ``prepare_provider_payload``, поэтому замер совпадает с отправкой.
         """
+        if native_ollama_route(self._resolve_config(config), self.base_url):
+            return False
         return self.native_tool_capability_for(config).allowed
 
     def prepare_provider_payload(
@@ -398,6 +444,7 @@ class LocalHttpBrain(Brain):
                 messages,
                 config=config,
                 cancellation_token=cancellation_token,
+                tools=tools,
             )
             return
         if cancellation_requested(cancellation_token):
@@ -431,6 +478,7 @@ class LocalHttpBrain(Brain):
         messages: list[LLMMessage],
         config: ModelConfig | None,
         cancellation_token: asyncio.Event | None,
+        tools: list[ToolSpec] | None = None,
     ) -> Iterator[StreamEvent]:
         """Stream events for dynamic endpoints without verified SSE support.
 
@@ -442,7 +490,7 @@ class LocalHttpBrain(Brain):
             return
         try:
             result = self.generate_cancellable(
-                messages, config=config, cancellation_token=cancellation_token
+                messages, config=config, cancellation_token=cancellation_token, tools=tools
             )
         except GenerationCancelled:
             yield Done(finish_reason="cancelled")
@@ -482,7 +530,11 @@ class LocalHttpBrain(Brain):
         attempt: str | None = None
         qualified_deadline = (
             budget.expires_at_monotonic
-            if budget is not None and local_wire_instant(cfg, endpoint=self.base_url) is not None
+            if budget is not None
+            and (
+                local_wire_instant(cfg, endpoint=self.base_url) is not None
+                or native_ollama_route(cfg, self.base_url)
+            )
             else None
         )
 
@@ -525,14 +577,15 @@ class LocalHttpBrain(Brain):
             provider=cfg.provider,
             timeout=DEFAULT_TIMEOUT,
             cancellation_token=cancellation_token,
-            max_attempts=max_attempts,
+            max_attempts=1 if native_ollama_route(cfg, self.base_url) else max_attempts,
             before_attempt=reserve if budget is not None else None,
             attempt_failed=failed if budget is not None else None,
             attempt_deadline=qualified_deadline,
         )
-        result = _parse_chat_result(response_json_strict(response))
+        result = self._parse_result(response_json_strict(response), cfg)
         if budget is not None and attempt is not None:
             budget.finish_observed(attempt, cfg, result.usage)
+        self._check_native_completion(result, cfg)
         return result
 
     def _inject_system(self, messages: list[LLMMessage], config: ModelConfig) -> list[LLMMessage]:

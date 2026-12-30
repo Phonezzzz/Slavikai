@@ -524,6 +524,23 @@ def measure_provider_payload(
         )
         for reserve_key in reserve_keys
     )
+    # Strict native Ollama uses the nested num_predict field. Only this
+    # explicit no-context-shift request shape is recognized; do not infer
+    # a reserve from arbitrary provider options or conflicting aliases.
+    options = payload.get("options")
+    if (
+        payload.get("truncate") is False
+        and payload.get("shift") is False
+        and payload.get("think") is False
+        and payload.get("stream") is False
+        and isinstance(options, dict)
+        and "num_predict" in options
+    ):
+        value = options["num_predict"]
+        if type(value) is int and value > 0:
+            reserve_values.add(value)
+        else:
+            invalid_reserve_alias = True
     output_reserve_tokens = (
         reserve_values.pop() if len(reserve_values) == 1 and not invalid_reserve_alias else None
     )

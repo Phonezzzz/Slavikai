@@ -19,6 +19,7 @@ from server.connected_executor import ConnectedExecutorRouter, DeviceRegistratio
 from server.http.app import create_app
 from server.ui_session_storage import InMemoryUISessionStorage
 from shared.executor_protocol import ExecutorBinding
+from tests.s1_native_fixture import native_reply
 
 
 @pytest.mark.parametrize("write", [False, True])
@@ -49,25 +50,15 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch, wri
                 }
             else:
                 message = {"content": "I read the source."}
-            return web.json_response(
-                {
-                    "choices": [
-                        {
-                            "message": message,
-                            "finish_reason": "tool_calls" if len(wires) == 1 else "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 200, "completion_tokens": 20, "total_tokens": 220},
-                }
-            )
+            return web.json_response(native_reply(message))
 
         provider = web.Application()
-        provider.router.add_post("/v1/chat/completions", completion)
+        provider.router.add_post("/api/chat", completion)
         async with TestServer(provider) as endpoint:
             config = ModelConfig(
                 "local",
                 "qwen3:8b",
-                base_url=str(endpoint.make_url("/v1/chat/completions")),
+                base_url=str(endpoint.make_url("/api/chat")),
                 max_tokens=512,
                 context_limit_tokens=8192,
                 context_limit_source="verified_capability",
@@ -154,7 +145,8 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch, wri
                         and "executor_verify" not in names
                         and "shell" not in names
                     )
-                    assert wires[0]["max_tokens"] == 512
+                    assert wires[0]["options"]["num_predict"] == 512
+                    assert wires[0]["truncate"] is False and wires[0]["shift"] is False
                     assert (root / "source.txt").read_text() == (
                         "updated" if write else "UNIQUE_REMOTE_SOURCE_CONTENT"
                     )
