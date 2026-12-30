@@ -424,6 +424,19 @@ class LocalHttpBrain(Brain):
         # cancelled, даже если отмена запрошена во время запроса.
         yield from stream_events_from_result(result)
 
+    def generate_for_run(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None,
+        tools: list[ToolSpec],
+        cancellation_token: asyncio.Event | None,
+    ) -> LLMResult:
+        # Activate cancellable transport only for the specifically guarded S1
+        # run; preserve the existing local/non-connected execution contract.
+        if current_provider_budget() is not None and cancellation_token is not None:
+            return self.generate_cancellable(messages, config, cancellation_token, tools)
+        return self.generate(messages, config=config, tools=tools)
+
     def generate_cancellable(
         self,
         messages: list[LLMMessage],
@@ -437,16 +450,36 @@ class LocalHttpBrain(Brain):
         cfg = self._resolve_config(config)
         if cancellation_token is None:
             return self.generate(messages, config=config, tools=tools)
+        payload = self._build_chat_payload(cfg, messages, tools)
+        budget = current_provider_budget()
+        attempt: str | None = None
+
+        def reserve() -> None:
+            nonlocal attempt
+            if budget is not None:
+                attempt = budget.reserve_local(cfg, self.base_url, payload)
+
+        def failed(exc: requests.RequestException) -> None:
+            if budget is not None and attempt is not None:
+                failure = _classify_request_error(exc)
+                if failure.dispatch_state == "not_sent" or failure.status_code in {425, 429}:
+                    budget.finish_refused(attempt)
+
         response = post_plain_completion(
             url=self.base_url,
             headers_provider=lambda: self._build_headers(cfg),
-            payload=self._build_chat_payload(cfg, messages, tools),
+            payload=payload,
             provider=cfg.provider,
             timeout=DEFAULT_TIMEOUT,
             cancellation_token=cancellation_token,
             max_attempts=max_attempts,
+            before_attempt=reserve if budget is not None else None,
+            attempt_failed=failed if budget is not None else None,
         )
-        return _parse_chat_result(response_json_strict(response))
+        result = _parse_chat_result(response_json_strict(response))
+        if budget is not None and attempt is not None:
+            budget.finish_observed(attempt, cfg, result.usage)
+        return result
 
     def _inject_system(self, messages: list[LLMMessage], config: ModelConfig) -> list[LLMMessage]:
         system_messages: list[LLMMessage] = []

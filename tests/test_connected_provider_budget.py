@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 
@@ -66,7 +67,7 @@ def _response(status: int = 200) -> requests.Response:
     return response
 
 
-def _run(tmp_path: Path, store: TaskRunStore, run_id: str, cap: int, config=CONFIG):
+def _run(tmp_path: Path, store: TaskRunStore, run_id: str, cap: int, config=CONFIG, token=None):
     registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "calls.jsonl"))
     gateway = ToolGateway(
         registry,
@@ -82,6 +83,7 @@ def _run(tmp_path: Path, store: TaskRunStore, run_id: str, cap: int, config=CONF
         messages=[LLMMessage(role="user", content="budget test")],
         tools=[],
         config=config,
+        cancellation_token=token,
     )
 
 
@@ -314,3 +316,92 @@ def test_legacy_terminal_cannot_assert_connected_no_publication(tmp_path):
     gateway = ToolGateway(registry, auto_file_effects=effects)
     assert gateway.call(ToolRequest("workspace_terminal_run", {"command": "python3 -m pytest"})).ok
     assert effects.count is None
+
+
+@pytest.mark.parametrize(
+    "cap,expected_wire,error", [(1000, 0, "model_token_budget_exhausted"), (2048, 1, None)]
+)
+def test_connected_cancellable_reservation_precedes_async_send(
+    tmp_path, monkeypatch, cap, expected_wire, error
+):
+    store, run_id = _setup(tmp_path)
+    calls = []
+
+    async def wire(*args, **kwargs):
+        calls.append(args)
+        status = store.run_provider_budget_status(SCOPE, run_id)
+        assert status["pending_attempts"] == 1
+        assert status["reserved_tokens"] == 2048
+        return _response()
+
+    monkeypatch.setattr("llm.provider_http._post", wire)
+    monkeypatch.setattr(
+        "llm.local_http_brain.requests.post",
+        lambda *a, **k: pytest.fail("cancellation token must reach transport"),
+    )
+    result = _run(tmp_path, store, run_id, cap=cap, token=asyncio.Event())
+    assert result.error == error
+    assert len(calls) == expected_wire
+    assert store.run_provider_budget_status(SCOPE, run_id).get("pending_attempts", 0) == 0
+
+
+def test_connected_cancellable_retry_eats_reservation(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    calls = []
+
+    async def wire(*args, **kwargs):
+        calls.append(args)
+        raise requests.HTTPError("refused", response=_response(429))
+
+    monkeypatch.setattr("llm.provider_http._post", wire)
+    result = _run(tmp_path, store, run_id, cap=2048, token=asyncio.Event())
+    assert result.error == "model_token_budget_exhausted"
+    assert len(calls) == 1
+    assert store.run_provider_budget_status(SCOPE, run_id).get("pending_attempts", 0) == 0
+
+
+def test_connected_cancellable_unknown_does_not_repeat(tmp_path, monkeypatch):
+    from core.tool_loop import ToolLoopExecutionError
+    from llm.retry import ProviderRequestError
+
+    store, run_id = _setup(tmp_path)
+    calls = []
+
+    async def wire(*args, **kwargs):
+        calls.append(args)
+        raise requests.ReadTimeout("unknown")
+
+    monkeypatch.setattr("llm.provider_http._post", wire)
+    with pytest.raises(ToolLoopExecutionError) as failed:
+        _run(tmp_path, store, run_id, cap=4096, token=asyncio.Event())
+    assert isinstance(failed.value.cause, ProviderRequestError)
+    assert failed.value.cause.outcome_unknown
+    assert store.run_provider_budget_status(SCOPE, run_id)["pending_attempts"] == 1
+    assert (
+        _run(tmp_path, store, run_id, cap=4096, token=asyncio.Event()).error
+        == "model_usage_unknown"
+    )
+    assert len(calls) == 1
+
+
+def test_connected_cancellable_cancel_after_admission_keeps_unknown(tmp_path, monkeypatch):
+    store, run_id = _setup(tmp_path)
+    token = asyncio.Event()
+    calls = []
+
+    async def wire(*args, **kwargs):
+        calls.append(args)
+        token.set()
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr("llm.provider_http._post", wire)
+    result = _run(tmp_path, store, run_id, cap=4096, token=token)
+    assert result.cancelled
+    assert store.run_provider_budget_status(SCOPE, run_id)["pending_attempts"] == 1
+    assert not store.run_targets_reconciled(SCOPE, run_id)
+    reopened = TaskRunStore(store.path)
+    assert (
+        _run(tmp_path, reopened, run_id, cap=4096, token=asyncio.Event()).error
+        == "model_usage_unknown"
+    )
+    assert len(calls) == 1

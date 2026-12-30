@@ -15,6 +15,7 @@ from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 
 from llm.cancellation import GenerationCancelled, bind_cancellation_resource, cancellation_requested
 from llm.retry import ProviderRequestError, RetryPolicy
+from llm.run_budget_guard import ModelBudgetRefused
 from llm.stream_model import MAX_STREAM_LINE_CHARS, StreamLineTooLong
 from llm.strict_json import MAX_PROVIDER_RESPONSE_BYTES, ResponseBodyTooLarge
 from shared.models import JSONValue
@@ -303,6 +304,8 @@ def post_plain_completion(
     timeout: int,
     cancellation_token: asyncio.Event,
     max_attempts: int = 3,
+    before_attempt: Callable[[], None] | None = None,
+    attempt_failed: Callable[[requests.RequestException], None] | None = None,
 ) -> requests.Response:
     # Вызов выполняется в существующем generation worker, новый worker не нужен.
     with asyncio.Runner() as runner:
@@ -314,7 +317,15 @@ def post_plain_completion(
                     raise GenerationCancelled("Provider request cancelled")
                 # Headers built per attempt so a bounded credential
                 # handle re-gates delegation before every retry.
-                return operation.run(_post(url, headers_provider(), payload, timeout))
+                headers = headers_provider()
+                if before_attempt is not None:
+                    before_attempt()
+                try:
+                    return operation.run(_post(url, headers, payload, timeout))
+                except requests.RequestException as exc:
+                    if attempt_failed is not None:
+                        attempt_failed(exc)
+                    raise
 
             try:
                 return RetryPolicy(max_attempts=max_attempts).run(
@@ -324,6 +335,8 @@ def post_plain_completion(
                     stop_requested=cancellation_token.is_set,
                 )
             except Exception as exc:
+                if isinstance(exc, ModelBudgetRefused):
+                    raise
                 if isinstance(exc, ProviderRequestError) and exc.outcome_unknown:
                     # Случившийся unknown не маскируется отменой: вызывающий
                     # обязан видеть, что генерация могла выполниться.
