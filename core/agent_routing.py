@@ -85,6 +85,22 @@ def _text_response_events(
     yield Done()
 
 
+def _connected_route_refusal(agent: object, text: str) -> AgentResponse | None:
+    if getattr(agent, "_connected_dispatch", None) is None:
+        return None
+    if not text.startswith("/") and getattr(agent, "runtime_mode", "ask") != "desktop":
+        return None
+    message = (
+        "Эта команда или режим пока не поддерживается подключённым компьютером. "
+        "На сервере пользовательская команда не запускалась. Выбери Ask или Auto."
+    )
+    return AgentResponse(
+        message,
+        runtime_result=LocalResponseOutcome("connected_route_unavailable"),
+        failure=ResponseFailure("connected_execution_route_unavailable", message),
+    )
+
+
 def _ordinary_chat_result(
     result: AgentToolLoopResult | LLMResult, web: WebSearchEvidence, blocked: str | None
 ) -> bool:
@@ -306,6 +322,9 @@ class AgentRoutingMixin:
             return AgentResponse("[Пустое сообщение]")
 
         last_content = messages[-1].content.strip()
+        refusal = _connected_route_refusal(self, last_content)
+        if refusal is not None:
+            return refusal
         self._last_user_input = last_content
         record_in_history = self._should_record_in_history(last_content)
         outcome: AutoRunOutcome | None = None
@@ -481,6 +500,14 @@ class AgentRoutingMixin:
             return
 
         last_content = messages[-1].content.strip()
+        refusal = _connected_route_refusal(self, last_content)
+        if refusal is not None:
+            self.last_stream_response_raw = refusal.text
+            assert refusal.failure is not None
+            yield Error(message=refusal.text, code=refusal.failure.code)
+            yield ResponseProduced(refusal)
+            yield Done(finish_reason="error")
+            return
         self._last_user_input = last_content
         record_in_history = self._should_record_in_history(last_content)
         self.last_stream_response_raw = None

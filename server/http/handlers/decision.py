@@ -2750,6 +2750,7 @@ async def _complete_ui_decision(
         "auto_continuation_unavailable",
         "task_context_unavailable",
         "task_context_incomplete",
+        "connected_resume_unavailable",
         "policy_mismatch",
         "policy_unrecorded",
         "resume_already_claimed",

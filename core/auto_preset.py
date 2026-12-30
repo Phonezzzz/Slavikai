@@ -720,7 +720,8 @@ class AutoPresetRunner:
         # binder additionally derives suggestions from the loop's own
         # tool calls, so a run with no declared bar still gets its
         # write verified.
-        if postcondition_reader is None:
+        connected = getattr(self.parent, "_connected_dispatch", None) is not None
+        if postcondition_reader is None and not connected:
             # F1 (Codex), Auto twin of the desktop default: the real
             # user auto path passed no reader, so a successful write
             # had no typed proof. Default from the parent's desktop
@@ -736,13 +737,18 @@ class AutoPresetRunner:
         started = utc_now_iso()
         started_monotonic = time.monotonic()
         budgets = _resolve_auto_budgets()
-        runtime_root = get_workspace_root().resolve()
-        if run_root_override is not None:
-            run_root = run_root_override.resolve()
-        elif runtime_root != WORKSPACE_ROOT:
-            run_root = runtime_root
+        if connected:
+            # A connected root handle never names a server-local filesystem.
+            # This placeholder is presentation only, not a local execution path.
+            run_root = Path("/__slavik_connected_executor__")
         else:
-            run_root = self.workspace_root
+            runtime_root = get_workspace_root().resolve()
+            if run_root_override is not None:
+                run_root = run_root_override.resolve()
+            elif runtime_root != WORKSPACE_ROOT:
+                run_root = runtime_root
+            else:
+                run_root = self.workspace_root
         # Критерий проверки фиксируется доверенным кодом до запуска агента
         # (условие 2 владельца); resume его не перезахватывает — frame
         # персистится в _PausedRun. Вместе с критерием фиксируется и
@@ -750,9 +756,17 @@ class AutoPresetRunner:
         # на старте (нет файла или критерий отклонён чтением) требует
         # repository verification до конца run, что бы агент ни подложил
         # во время loop.
-        criterion = _read_criterion(run_root)
-        criterion_sha256 = criterion.sha256 if criterion.status == "ok" else None
-        repo_verification_required = is_repo_workspace(run_root) and criterion.status != "ok"
+        if connected:
+            # The remote executor must pin and verify the actual remote criterion.
+            # Until that contract is wired there is no server-local substitute.
+            criterion_sha256 = None
+            criterion_rejected = False
+            repo_verification_required = True
+        else:
+            criterion = _read_criterion(run_root)
+            criterion_sha256 = criterion.sha256 if criterion.status == "ok" else None
+            criterion_rejected = criterion.status == "rejected"
+            repo_verification_required = is_repo_workspace(run_root) and criterion.status != "ok"
         state: dict[str, JSONValue] = {
             "run_id": run_id_value,
             "status": AutoRunStatus.RUNNING.value,
@@ -804,7 +818,7 @@ class AutoPresetRunner:
             capture_binding,
             verifier_criterion_sha256=criterion_sha256,
             repo_verification_required=repo_verification_required,
-            verifier_criterion_rejected=criterion.status == "rejected",
+            verifier_criterion_rejected=criterion_rejected,
             bound_postconditions=bound_postconditions,
             postcondition_reader=postcondition_reader,
         )
@@ -1833,6 +1847,8 @@ class AutoPresetRunner:
             or run.scope.session_id != self.parent.session_id
         ):
             raise AutoContinuationUnavailable("auto_continuation_unavailable")
+        if getattr(self.parent, "_connected_dispatch", None) is not None:
+            raise AutoContinuationUnavailable("connected_resume_unavailable")
         source = _PauseSource(store=store, run=run)
         try:
             state = read_durable_pause(
@@ -2077,6 +2093,20 @@ class AutoPresetRunner:
         staged snapshot; the executor re-checks the criterion hash on
         those exact bytes before any process starts.
         """
+        if getattr(self.parent, "_connected_dispatch", None) is not None:
+            reason = "connected_verifier_unavailable"
+            return VerificationResult(
+                status=VerificationStatus.ERROR,
+                command=[],
+                exit_code=None,
+                stdout="",
+                stderr=reason,
+                duration_seconds=0.0,
+                error=reason,
+                fail_type="verifier_unavailable",
+                excerpt=reason,
+                verifier_profile="repository",
+            )
         if not loop_result.tool_calls or read_only_complete:
             if not (loop_result.text or "").strip():
                 reason = "auto_no_observable_result"
@@ -2220,6 +2250,8 @@ class AutoPresetRunner:
         держит ``_workspace_executor``/``_workspace_access`` как приватные
         атрибуты; stub-родители в тестах их не имеют — getattr.
         """
+        if getattr(self.parent, "_connected_dispatch", None) is not None:
+            return None, None
         python_executor = getattr(self.parent, "_workspace_executor", None)
         if not isinstance(python_executor, RootlessPythonExecutor):
             return None, None

@@ -15,7 +15,7 @@ from shared.task_run import ProducerKind, ProducerReport, TaskRun
 class LocalResponseOutcome:
     """Наблюдаемый локальный ответ/decision, без утверждения о tool execution или acceptance."""
 
-    reason: Literal["memory", "skill_blocked", "decision_required"]
+    reason: Literal["memory", "skill_blocked", "decision_required", "connected_route_unavailable"]
     execution_started: Literal[False] = False
 
 
