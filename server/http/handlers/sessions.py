@@ -947,6 +947,7 @@ async def handle_ui_sessions_list(request: web.Request) -> web.Response:
             "last_message_lane": item["last_message_lane"],
             "title_override": item["title_override"],
             "folder_id": item["folder_id"],
+            "connected_project": item["connected_project"],
         }
         for item in sessions
     ]

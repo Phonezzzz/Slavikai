@@ -252,6 +252,13 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     next_mode = _normalize_mode_value(mode_raw, default="ask")
+    if request.app.get("connected_only") is True and next_mode != "auto":
+        return error_response(
+            status=409,
+            message="Для подключённого компьютера пока доступен только Auto.",
+            error_type="configuration_error",
+            code="connected_execution_route_unavailable",
+        )
     if next_mode == "desktop":
         # Desktop mode drives the owner's host: owner-only. Members
         # keep ask/plan/act/auto.
@@ -456,7 +463,9 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
         {
             "ok": True,
             "session_id": session_id,
-            "workspace_root": str(effective_root),
+            "workspace_root": None
+            if request.app.get("connected_only") is True
+            else str(effective_root),
             "mode": _normalize_mode_value(updated.get("mode"), default="ask"),
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),

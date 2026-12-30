@@ -40,6 +40,13 @@ async def workspace_root_for_session(
     resolved_principal = principal_id
     if resolved_principal is None:
         resolved_principal = await hub.get_session_principal_id(session_id)
+    if (
+        resolved_principal
+        and hub.connected_project_pin_now(resolved_principal, session_id) is not None
+    ):
+        # Opaque marker for legacy runtime state serialization only. Never resolve
+        # or create a backend filesystem root for a connected project.
+        return Path("/__slavik_connected_executor__")
     resolved_owner = owner_principal_id or hub.legacy_principal_id
     own_root = fallback_root
     if resolved_principal:

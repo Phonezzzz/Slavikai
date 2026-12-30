@@ -53,6 +53,17 @@ def test_connected_project_route_and_manual_server_effect_refusal(tmp_path):
             assert response.status == 200
             session = (await response.json())["session"]
             sid = session["session_id"]
+            assert session["mode"] == "auto"
+            listed_sessions = await (await client.get("/ui/api/sessions")).json()
+            matching = next(s for s in listed_sessions["sessions"] if s["session_id"] == sid)
+            assert matching["connected_project"] == session["connected_project"]
+            assert listed.status == 200 and (await listed.json())["connected_only"] is True
+            assert response.headers["X-Slavik-Session"] == sid
+            assert (
+                await client.post(
+                    "/ui/api/mode", headers={"X-Slavik-Session": sid}, json={"mode": "desktop"}
+                )
+            ).status == 409
             assert session["connected_project"] == {
                 "project_id": "work",
                 "binding_id": binding.digest,

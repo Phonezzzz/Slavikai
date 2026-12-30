@@ -107,13 +107,11 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch):
                         if router.available(binding):
                             break
                         await asyncio.sleep(0.01)
-                    sid = (
-                        await (await client.post("/ui/api/connected/projects/work/sessions")).json()
-                    )["session"]["session_id"]
-                    mode = await client.post(
-                        "/ui/api/mode", headers={"X-Slavik-Session": sid}, json={"mode": "auto"}
-                    )
-                    assert mode.status == 200, await mode.text()
+                    created = await (
+                        await client.post("/ui/api/connected/projects/work/sessions")
+                    ).json()
+                    sid = created["session"]["session_id"]
+                    assert created["session"]["mode"] == "auto"
                     response = await client.post(
                         "/ui/api/chat/send",
                         headers={"X-Slavik-Session": sid},

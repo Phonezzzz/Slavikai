@@ -68,7 +68,13 @@ async def projects(request: web.Request) -> web.Response:
         return _refused(401, "unauthorized", "Unauthorized.")
     router = request.app.get("connected_executor")
     if not isinstance(router, ConnectedExecutorRouter):
-        return json_response({"configured": False, "projects": []})
+        return json_response(
+            {
+                "configured": False,
+                "connected_only": request.app.get("connected_only") is True,
+                "projects": [],
+            }
+        )
     cards: list[JSONValue] = []
     for binding in router.projects(principal):
         cards.append(
@@ -81,7 +87,7 @@ async def projects(request: web.Request) -> web.Response:
                 "capabilities": sorted(router.capabilities(binding)),
             }
         )
-    return json_response({"configured": True, "projects": cards})
+    return json_response({"configured": True, "connected_only": True, "projects": cards})
 
 
 async def create_project_session(request: web.Request) -> web.Response:
@@ -108,7 +114,7 @@ async def create_project_session(request: web.Request) -> web.Response:
         return _refused(500, "session_create_failed", "Session creation not confirmed.")
     session["workspace_root"] = None
     response = json_response({"session": session})
-    response.headers["X-UI-Session-Id"] = session_id
+    response.headers["X-Slavik-Session"] = session_id
     return response
 
 

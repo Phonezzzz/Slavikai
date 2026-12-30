@@ -337,6 +337,7 @@ class SessionListItem(TypedDict):
     last_message_lane: MessageLane | None
     title_override: str | None
     folder_id: str | None
+    connected_project: dict[str, JSONValue] | None
 
 
 class _SessionListSortableItem(TypedDict):
@@ -350,6 +351,7 @@ class _SessionListSortableItem(TypedDict):
     last_message_lane: MessageLane | None
     title_override: str | None
     folder_id: str | None
+    connected_project: dict[str, JSONValue] | None
 
 
 DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -1734,6 +1736,8 @@ class UIHub:
                 new_id = uuid.uuid4().hex
             self._sessions[new_id] = self._new_session_state(normalized_principal)
             self._sessions[new_id].connected_pin = connected_pin
+            if connected_pin is not None:
+                self._sessions[new_id].mode = "auto"
             if await self._persist_session_locked(new_id):
                 raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=new_id)
@@ -2382,6 +2386,12 @@ class UIHub:
                         "last_message_lane": last_lane,
                         "title_override": state.title_override,
                         "folder_id": state.folder_id,
+                        "connected_project": {
+                            "project_id": state.connected_pin.project_id,
+                            "binding_id": state.connected_pin.binding_id,
+                        }
+                        if state.connected_pin is not None
+                        else None,
                     },
                 )
             items.sort(key=lambda item: item["updated_at"], reverse=True)
@@ -2397,6 +2407,7 @@ class UIHub:
                     "last_message_lane": item["last_message_lane"],
                     "title_override": item["title_override"],
                     "folder_id": item["folder_id"],
+                    "connected_project": item["connected_project"],
                 }
                 for item in items
             ]

@@ -36,9 +36,8 @@ def test_connected_download_never_reads_backend_workspace(tmp_path, monkeypatch)
         from server.http.handlers.sessions import _workspace_root_for_session
 
         actual = await _workspace_root_for_session(app["ui_hub"], sid)
-        assert actual.is_relative_to(tmp_path)
-        actual.mkdir(parents=True, exist_ok=True)
-        (actual / "demo.txt").write_text("SYNTHETIC-SERVER-CONTENT")
+        assert str(actual) == "/__slavik_connected_executor__"
+        assert not actual.exists()
         async with TestClient(TestServer(app)) as client:
             r = await client.get(f"/ui/api/sessions/{sid}/files/download?path=demo.txt")
             body = await r.text()
