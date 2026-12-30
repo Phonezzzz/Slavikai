@@ -38,6 +38,7 @@ from llm.retry import ProviderRequestError, visible_provider_error
 from llm.route_contract import classify_provider_error
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, Usage
 from llm.types import LLMResult, ToolSpec, WebSearchEvidence
+from shared.auto_models import AutoRunStatus
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
@@ -88,11 +89,21 @@ def _text_response_events(
 def _connected_route_refusal(agent: object, text: str) -> AgentResponse | None:
     if getattr(agent, "_connected_dispatch", None) is None:
         return None
-    if not text.startswith("/") and getattr(agent, "runtime_mode", "ask") != "desktop":
+    memory_request = getattr(agent, "is_explicit_memory_request", None)
+    if (
+        not text.startswith("/")
+        and getattr(agent, "runtime_mode", "ask") == "auto"
+        and not (callable(memory_request) and memory_request(text))
+    ):
         return None
+    # S1's durable at-wire reservation currently qualifies only the connected
+    # Auto path. Ask/Act/Plan (including direct provider fallback), desktop,
+    # slash commands and the separate model-assisted memory preview must not
+    # escape that admission contract. No legacy server fallback is allowed.
     message = (
-        "Эта команда или режим пока не поддерживается подключённым компьютером. "
-        "На сервере пользовательская команда не запускалась. Выбери Ask или Auto."
+        "Для подключённого компьютера пока доступен только Auto для задач. "
+        "Этот режим или команда ещё не квалифицированы; запрос модели не отправлен, "
+        "пользовательская команда на сервере не запускалась."
     )
     return AgentResponse(
         message,
@@ -187,6 +198,7 @@ class AgentRoutingMixin:
             *,
             skill_resolution: SkillResolution | None = None,
             capture_binding: CaptureBinding | None = None,
+            cancellation_token: asyncio.Event | None = None,
         ) -> AutoRunOutcome: ...
         def is_explicit_memory_request(self, text: str) -> bool: ...
         def build_memory_save_preview(
@@ -595,10 +607,19 @@ class AgentRoutingMixin:
                     last_content,
                     skill_resolution=skill_resolution,
                     **({"capture_binding": auto_capture} if auto_capture is not None else {}),
+                    **(
+                        {"cancellation_token": cancellation_token}
+                        if cancellation_token is not None
+                        else {}
+                    ),
                 )
                 response = outcome.text
                 self.last_stream_response_raw = response
-                yield from _text_response_events(response, runtime_result=outcome)
+                if outcome.status == AutoRunStatus.CANCELLED:
+                    yield ResponseProduced(AgentResponse(response, runtime_result=outcome))
+                    yield Done(finish_reason="cancelled")
+                else:
+                    yield from _text_response_events(response, runtime_result=outcome)
                 return
             if runtime_mode == "desktop":
                 desktop_response = self._run_desktop_response(

@@ -1764,6 +1764,7 @@ class AgentToolsMixin:
         *,
         skill_resolution: SkillResolution | None = None,
         capture_binding: CaptureBinding | None = None,
+        cancellation_token: asyncio.Event | None = None,
     ) -> AutoRunOutcome:
         goal_clean = goal.strip() or "auto run"
         self.tracer.log("auto_invoke", f"Auto preset canonical loop: {goal_clean}")
@@ -1771,6 +1772,7 @@ class AgentToolsMixin:
             goal_clean,
             skill_resolution=skill_resolution,
             capture_binding=capture_binding,
+            cancellation_token=cancellation_token,
         )
 
     def cancel_auto_run(
