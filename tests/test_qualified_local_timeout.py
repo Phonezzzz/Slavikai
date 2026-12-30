@@ -273,3 +273,43 @@ def test_elapsed_absolute_attempt_deadline_never_enters_wire(monkeypatch):
             attempt_deadline=time.monotonic() - 0.1,
         )
     assert failed.value.dispatch_state == "not_sent"
+
+
+@pytest.mark.parametrize(
+    "output,context,remaining,expected",
+    [
+        (2048, 8192, 360, 270),
+        (2048, 8192, 170.8, 169),
+        (2048, 8192, 51.8, 50),
+        (2048, 8192, None, 30),
+        (1024, 8192, 360, 90),
+        (2048, 16384, 360, 90),
+    ],
+)
+def test_only_qualified_native_2048_timeout_extended_with_original_deadline(
+    tmp_path, monkeypatch, output, context, remaining, expected
+):
+    cfg = replace(CONFIG, max_tokens=output, context_limit_tokens=context)
+    store, run_id = _store(tmp_path)
+    now = time.monotonic()
+    token = asyncio.Event()
+    deadline = None if remaining is None else now + remaining
+    guard = RunProviderBudget(store, SCOPE, run_id, context, token.is_set, deadline)
+    observed = []
+
+    async def wire(url, headers, payload, timeout):
+        assert payload["options"]["num_ctx"] == context
+        assert payload["options"]["num_predict"] == output
+        assert payload["truncate"] is False and payload["shift"] is False
+        assert store.run_provider_budget_status(SCOPE, run_id)["reserved_tokens"] == context
+        observed.append(timeout)
+        return _response()
+
+    monkeypatch.setattr("llm.provider_http._post", wire)
+    monkeypatch.setattr("llm.local_http_brain.monotonic", lambda: now)
+    with bind_provider_budget(guard):
+        result = LocalHttpBrain(cfg, api_key_provider=lambda: None).generate_for_run(
+            MESSAGES, cfg, [], token
+        )
+    assert result.usage.total_tokens == 100
+    assert observed == [expected] and guard.wire_attempts == 1

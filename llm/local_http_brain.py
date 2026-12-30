@@ -50,6 +50,10 @@ DEFAULT_TIMEOUT: Final[int] = 30
 # Measured coding-size local generation may exceed the old default. Only
 # the explicitly qualified connected instant route may borrow this extra time.
 QUALIFIED_CONNECTED_TIMEOUT: Final[int] = 90
+# Qwen3:8b at ctx8192 actually decoded the 512-token cap in 58.9s.
+# One exact native 2048-cap attempt needs room for ~233s under the
+# same measured throughput. Never extend another route or Run deadline.
+QUALIFIED_NATIVE_2048_TIMEOUT: Final[int] = 270
 
 
 class ChatResponseError(RuntimeError):
@@ -546,7 +550,14 @@ class LocalHttpBrain(Brain):
             remaining = int(qualified_deadline - monotonic()) - 1
             if remaining < 1:
                 raise ModelBudgetRefused("runtime_budget_exhausted")
-            return min(QUALIFIED_CONNECTED_TIMEOUT, remaining)
+            ceiling = (
+                QUALIFIED_NATIVE_2048_TIMEOUT
+                if native_ollama_route(cfg, self.base_url)
+                and cfg.context_limit_tokens == 8192
+                and cfg.max_tokens == 2048
+                else QUALIFIED_CONNECTED_TIMEOUT
+            )
+            return min(ceiling, remaining)
 
         def reserve() -> int | None:
             nonlocal attempt
