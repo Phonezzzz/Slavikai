@@ -7,7 +7,7 @@ import math
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
@@ -31,7 +31,7 @@ from llm.stream_model import (
 from llm.tool_result_projection import project_result_for_generation
 from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
-from shared.task_run import RunScope
+from shared.task_run import RunScope, RunState, TaskRun
 from shared.tool_capture import CaptureBinding, ToolCaptureContext, ToolCaptureFault
 from tools.tool_registry import ToolListSnapshot
 
@@ -370,11 +370,15 @@ class AgentToolLoop:
         )
         call_cap = continuation.max_tool_calls if continuation is not None else self.max_tool_calls
         prior_calls = continuation.calls_used if continuation is not None else 0
-        expires_at = (
-            continuation.expires_at_monotonic
-            if continuation is not None
-            else self.expires_at_monotonic
-        )
+        deadlines = [
+            value
+            for value in (
+                self.expires_at_monotonic,
+                continuation.expires_at_monotonic if continuation is not None else None,
+            )
+            if value is not None
+        ]
+        expires_at = min(deadlines) if deadlines else None
         current_guard = brain.tool_dispatch_guard(config) if isinstance(brain, Brain) else None
         for iteration in range(first_iteration, maximum + 1):
             if cancellation_requested(cancellation_token):
@@ -641,10 +645,42 @@ class AgentToolLoop:
                         cancelled=True,
                         model_usage=model_usage,
                     )
+                call_gateway = gateway
+                if (
+                    tool_call.name == "executor_artifact_run"
+                    and call_index == len(result.tool_calls) - 1
+                    and capture_binding is not None
+                    and gateway.connected_dispatch is not None
+                    and gateway.stop_run_id == capture_binding.run.task_run_id
+                    and gateway.stop_principal_id == capture_binding.run.scope.principal_id
+                    and expires_at is not None
+                ):
+                    current_run = getattr(capture_binding.store, "get", None)
+                    if callable(current_run):
+
+                        def aborted(get_run: Callable[..., TaskRun] = current_run) -> bool:
+                            if cancellation_requested(cancellation_token):
+                                return True
+                            try:
+                                current = get_run(
+                                    capture_binding.run.scope, capture_binding.run.task_run_id
+                                )
+                                return (
+                                    current.state is not RunState.RUNNING
+                                    or current.task_revision != capture_binding.run.task_revision
+                                )
+                            except Exception:
+                                return True
+
+                        call_gateway = replace(
+                            gateway,
+                            connected_effect_wait_deadline=expires_at,
+                            connected_effect_wait_aborted=aborted,
+                        )
                 try:
                     pause = continuation.approval if continuation is not None else None
                     if resuming and call_index == 0 and isinstance(pause, ApprovalRequest):
-                        tool_result = gateway.call_approved_once(
+                        tool_result = call_gateway.call_approved_once(
                             _captured_tool_request(tool_call, capture_binding),
                             pause,
                         )
@@ -655,7 +691,7 @@ class AgentToolLoop:
                         and pause.control_returned
                     ):
                         # «Готово»: тот же вызов завершается свежим observation.
-                        tool_result = gateway.call_user_auth_resumed(
+                        tool_result = call_gateway.call_user_auth_resumed(
                             _captured_tool_request(tool_call, capture_binding),
                             pause,
                         )
@@ -663,7 +699,7 @@ class AgentToolLoop:
                         # Обычный dispatch; для UserAuthRequest без возврата
                         # управления это явный retry — новая попытка входа.
                         tool_result = _dispatch_model_tool_call(
-                            gateway=gateway,
+                            gateway=call_gateway,
                             tool_call=tool_call,
                             allowed_tool_names=allowed_tool_names,
                             capture_binding=capture_binding,

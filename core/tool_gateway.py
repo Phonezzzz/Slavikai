@@ -184,6 +184,8 @@ class ToolGateway:
     connected_dispatch: ConnectedGatewayDispatch | None = None
     connected_verifier_authorized: bool = False
     connected_effect_approved: bool = False
+    connected_effect_wait_deadline: float | None = None
+    connected_effect_wait_aborted: Callable[[], bool] | None = None
 
     def _stop_fence_refusal(self) -> ToolResult | None:
         if self.stop_fence is None:
@@ -299,7 +301,34 @@ class ToolGateway:
         try:
             if use_remote:
                 assert connected is not None
-                result = connected.dispatch(request, run_id=run, operation_id=permit)
+                wait = getattr(connected, "dispatch_with_receipt_wait", None)
+                if (
+                    request.name == "executor_artifact_run"
+                    and self.connected_effect_wait_deadline is not None
+                    and self.connected_effect_wait_aborted is not None
+                    and callable(wait)
+                ):
+
+                    def aborted() -> bool:
+                        try:
+                            return fence.dispatch_denied(principal, run) or bool(
+                                self.connected_effect_wait_aborted
+                                and self.connected_effect_wait_aborted()
+                            )
+                        except Exception:
+                            return True
+
+                    result = wait(
+                        request,
+                        run_id=run,
+                        operation_id=permit,
+                        deadline=self.connected_effect_wait_deadline,
+                        aborted=aborted,
+                    )
+                    if not isinstance(result, ToolResult):
+                        raise ValueError("invalid connected receipt result")
+                else:
+                    result = connected.dispatch(request, run_id=run, operation_id=permit)
             else:
                 result = handler(request)
         except UserAuthRequired:

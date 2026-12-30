@@ -55,8 +55,19 @@ async def reconcile_connected_run(
             )
         )
         await asyncio.to_thread(store.finish_tool_dispatch, principal_id, run_id, permit, digest)
-        # Do not transition the run to RUNNING or synthesize missing output;
-        # the caller receives a scoped proof, not a replay permission.
+        # A live worker may already be awaiting this precise artifact receipt.
+        # This explicit user action can unblock it, never a restarted worker or
+        # a different run. The durable ledger remains the authority.
+        current = await asyncio.to_thread(store.get, run.scope, run_id)
+        delivered = False
+        signal = getattr(router, "signal_reconciled_receipt", None)
+        if (
+            callable(signal)
+            and current.state.value == "running"
+            and hub.connected_project_pin_now(principal_id, session_id) == pin
+        ):
+            delivered = bool(signal(binding, session_id, run_id, permit, result))
+        # No state transition or command replay is authorized here.
         return {
             **base,
             "status": "receipt_observed",
@@ -64,6 +75,7 @@ async def reconcile_connected_run(
             "receipt_sha256": digest,
             "result_ok": result.ok,
             "execution_started": started,
+            "live_waiter_signalled": delivered,
         }
     except Exception:
         return {**base, "status": "receipt_unconfirmed"}

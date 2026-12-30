@@ -136,6 +136,7 @@ class ConnectedExecutorRouter:
         self.ledger = OperationLedger(ledger_path, identity=identity, create=initialize)
         self._links: dict[str, _Link] = {}
         self._unauthenticated = 0
+        self._receipt_waiters: dict[tuple[str, str, str, str], asyncio.Future[ToolResult]] = {}
 
     def binding(self, principal_id: str, project_id: str) -> ExecutorBinding | None:
         return self._bindings.get((principal_id, project_id))
@@ -267,6 +268,54 @@ class ConnectedExecutorRouter:
                     del self._links[link.binding_digest]
             await ws.close()
         return ws
+
+    def begin_receipt_wait(
+        self,
+        binding: ExecutorBinding,
+        session_id: str,
+        run_id: str,
+        operation_id: str,
+    ) -> asyncio.Future[ToolResult] | None:
+        """App-loop only: ephemeral bridge to the already active worker."""
+        key = (binding.digest, session_id, run_id, operation_id)
+        if (
+            not self._qualified(binding)
+            or key in self._receipt_waiters
+            or len(self._receipt_waiters) >= 128
+        ):
+            return None
+        future: asyncio.Future[ToolResult] = asyncio.get_running_loop().create_future()
+        self._receipt_waiters[key] = future
+        return future
+
+    def end_receipt_wait(
+        self,
+        binding: ExecutorBinding,
+        session_id: str,
+        run_id: str,
+        operation_id: str,
+        future: asyncio.Future[ToolResult],
+    ) -> None:
+        key = (binding.digest, session_id, run_id, operation_id)
+        if self._receipt_waiters.get(key) is future:
+            del self._receipt_waiters[key]
+        if not future.done():
+            future.cancel()
+
+    def signal_reconciled_receipt(
+        self,
+        binding: ExecutorBinding,
+        session_id: str,
+        run_id: str,
+        operation_id: str,
+        result: ToolResult,
+    ) -> bool:
+        """Called only after explicit scoped reconciliation persisted exact digest."""
+        future = self._receipt_waiters.get((binding.digest, session_id, run_id, operation_id))
+        if future is None or future.done():
+            return False
+        future.set_result(result)
+        return True
 
     async def dispatch(
         self,
