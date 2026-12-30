@@ -70,6 +70,8 @@ EVENT_CODES = frozenset(
         "chat.live_stream_failed",
         "chat.provider_close_failed",
         "chat.regeneration_acceptance_unconfirmed",
+        "chat.resume_publication_failed",
+        "chat.run_recovery_unconfirmed",
         "chat.send_failed",
         "chat.stop_settlement_late",
         "chat.stop_unconfirmed",

@@ -157,7 +157,9 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch, wri
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("choice", ["reject", "approve_once", "proof_failure"])
+@pytest.mark.parametrize(
+    "choice", ["reject", "approve_once", "proof_failure", "publication_failure"]
+)
 def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
     tmp_path, monkeypatch, choice
 ):
@@ -327,14 +329,63 @@ def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
                         return
                     assert decision is not None
                     assert decision["status"] == "pending"
+                    grant = store.approval_grant(
+                        scope, run_id, continuation_version=state.continuation_version
+                    )
+                    assert grant is not None and grant.consumed_at is None
+                    if choice == "publication_failure":
+                        from server.http.handlers import ui_chat
+
+                        original = ui_chat._drain_auto_progress
+
+                        async def broken_drain(*args, **kwargs):
+                            if invoked:
+                                raise RuntimeError("synthetic post-grant publication failure")
+                            return await original(*args, **kwargs)
+
+                        monkeypatch.setattr(ui_chat, "_drain_auto_progress", broken_drain)
+                    answer_choice = "approve_once" if choice == "publication_failure" else choice
                     answer = await client.post(
                         "/ui/api/decision/respond",
                         headers={"X-Slavik-Session": sid},
-                        json={"session_id": sid, "decision_id": decision["id"], "choice": choice},
+                        json={
+                            "session_id": sid,
+                            "decision_id": decision["id"],
+                            "choice": answer_choice,
+                        },
                     )
                     assert answer.status == 200, await answer.text()
+                    if choice == "publication_failure":
+                        response = await answer.json()
+                        assert response["resume_started"] is True
+                        assert response["status"] == "resolved"
+                        assert response["resume"]["ok"] is False
+                        assert response["resume"]["error"] == "connected_resume_recovery_required"
+                        assert response["resume"]["data"]["automatic_replay"] is False
+                        assert store.get(scope, run_id).state == RunState.RECOVERY_REQUIRED
+                        consumed = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+                        assert consumed is not None and consumed.consumed_at is not None
+                        receipts = store.run_dispatch_evidence(scope, run_id)
+                        assert len(receipts) == 3 and all(
+                            item["status"] == "observed" for item in receipts
+                        )
+                        snapshot = await (
+                            await client.get("/ui/api/status", headers=headers)
+                        ).json()
+                        assert (
+                            snapshot["active_generation"] is None and snapshot["auto_state"] is None
+                        )
+                        await client.post(
+                            "/ui/api/decision/respond",
+                            headers={"X-Slavik-Session": sid},
+                            json={
+                                "session_id": sid,
+                                "decision_id": decision["id"],
+                                "choice": "approve_once",
+                            },
+                        )
                     assert invoked.count("workspace_git_stage") == (
-                        1 if choice == "approve_once" else 0
+                        1 if answer_choice == "approve_once" else 0
                     )
                     assert (root / "source.txt").read_text() == "UNIQUE_REMOTE_SOURCE_CONTENT"
                 finally:

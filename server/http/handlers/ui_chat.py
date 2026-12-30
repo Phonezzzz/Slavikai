@@ -4279,6 +4279,7 @@ async def _handle_ui_approval_continue_impl(
     registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
     stream_id = uuid.uuid4().hex
     worker: asyncio.Task[AgentResponse] | None = None
+    accepted_run: TaskRun | None = None
     created_rule: DesktopApprovalRule | None = None
     started = False
     scope = _agent_scope(request, session_id)
@@ -4429,7 +4430,6 @@ async def _handle_ui_approval_continue_impl(
                 workflow_snapshot=current_workflow,
             )
             await _recheck()
-            accepted_run: TaskRun | None = None
             if restart_run_id is not None:
                 # The run is named by its durable record; the store enforces
                 # ownership, so a run of another principal or session is
@@ -4938,9 +4938,68 @@ async def _handle_ui_approval_continue_impl(
                 if added_categories and not started:
                     categories = await session_store.revoke(scope, added_categories)
                     agent.set_session_context(session_id, categories)
-    except (ApprovalStoreCapacityError, DesktopApprovalCapacityError):
-        increment_metric("request_resource_denials_total", reason="approval_limit")
-        return not_started("approval_capacity_exceeded")
+    except Exception as exc:
+        if request.app.get("connected_only") is True and worker is not None and accepted_run:
+            # A worker was launched on this exact Run. Even if its response
+            # or publication failed, the approved effect may have reached the
+            # device. Never restore the decision as pending or claim no start.
+            started = True
+            if not worker.done():
+                generation.token.set()
+                try:
+                    await asyncio.shield(worker)
+                except Exception:  # noqa: BLE001 - preserve durable effect evidence
+                    pass
+            recovered = False
+            try:
+                recovered = await asyncio.to_thread(
+                    _recover_failed_ui_run, request.app["task_run_store"], accepted_run
+                )
+                if recovered:
+                    await _bound_committed(
+                        hub.set_session_workflow(
+                            session_id,
+                            auto_state=None,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=expected_incarnation,
+                        )
+                    )
+            except Exception:  # noqa: BLE001 - report uncertainty, not success
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "chat.run_recovery_unconfirmed",
+                    "Run recovery transition not confirmed",
+                    component="ui_chat",
+                    state="failed",
+                    reason_code="run_recovery_unconfirmed",
+                )
+            log_event(
+                logger,
+                logging.ERROR,
+                "chat.resume_publication_failed",
+                "Connected resume result not confirmed",
+                component="ui_chat",
+                state="failed",
+                reason_code="resume_publication_failed",
+                exc=exc,
+                **correlation_fields(session_id=session_id),
+            )
+            return {
+                "ok": False,
+                "error": (
+                    "connected_resume_recovery_required"
+                    if recovered
+                    else "connected_resume_recovery_unconfirmed"
+                ),
+                "resume_started": True,
+                "result_recorded": False,
+                "data": {"run_id": accepted_run.task_run_id, "automatic_replay": False},
+            }
+        if isinstance(exc, (ApprovalStoreCapacityError, DesktopApprovalCapacityError)):
+            increment_metric("request_resource_denials_total", reason="approval_limit")
+            return not_started("approval_capacity_exceeded")
+        raise
     finally:
         try:
             if created_rule is not None and not started:
