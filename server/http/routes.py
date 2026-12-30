@@ -128,11 +128,11 @@ def register_routes(app: web.Application) -> None:
     )
     app.router.add_get(
         "/ui/api/connected/sessions/{session_id}/runs/{run_id}/clarify",
-        ui_chat.handle_ui_clarification,
+        ui_chat.handle_ui_clarification_get,
     )
     app.router.add_post(
         "/ui/api/connected/sessions/{session_id}/runs/{run_id}/clarify",
-        ui_chat.handle_ui_clarification,
+        ui_chat.handle_ui_clarification_post,
     )
     app.router.add_get("/ui/api/sessions", sessions.handle_ui_sessions_list)
     app.router.add_post("/ui/api/sessions", sessions.handle_ui_sessions_create)

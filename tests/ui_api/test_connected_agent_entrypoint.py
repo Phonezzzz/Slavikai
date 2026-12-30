@@ -416,6 +416,40 @@ def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
                             "decision_id": decision["id"],
                             "expected_run_version": current.version,
                         }
+                        body_on_get = await client.get(path, data=b"{}")
+                        assert body_on_get.status == 400
+                        assert (await body_on_get.json())["error"]["code"] == "unexpected_body"
+                        body_on_head = await client.head(path, data=b"{}")
+                        assert body_on_head.status == 400
+                        query_get = await client.get(path + "?session_id=other")
+                        assert query_get.status == 400
+                        assert (await query_get.json())["error"][
+                            "code"
+                        ] == "unknown_query_parameter"
+                        query_post = await client.post(
+                            path + "?session_id=other",
+                            headers={"Idempotency-Key": "query-rejected"},
+                            json=request_body,
+                        )
+                        assert query_post.status == 400
+                        assert (await query_post.json())["error"][
+                            "code"
+                        ] == "unknown_query_parameter"
+                        duplicate = await client.post(
+                            path,
+                            headers=[
+                                ("Origin", str(client.make_url("/")).rstrip("/")),
+                                ("Idempotency-Key", "first"),
+                                ("Idempotency-Key", "second"),
+                            ],
+                            json=request_body,
+                        )
+                        assert duplicate.status == 400
+                        assert (await duplicate.json())["error"][
+                            "code"
+                        ] == "duplicate_idempotency_key"
+                        assert not store.run_stop_requested(scope.principal_id, run_id)
+                        assert store.get(scope, run_id) == current and len(wires) == 3
                         stale = await client.post(
                             path,
                             headers={"Idempotency-Key": "stale-clarify"},

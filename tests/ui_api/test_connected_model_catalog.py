@@ -31,6 +31,16 @@ def test_connected_model_catalog_and_selection_use_only_qualified_read_only_rout
                 return web.json_response({"models": [{"name": "unqualified:latest"}]})
             if mode == "redirect":
                 raise web.HTTPFound("/api/chat")
+            if mode in {"coded", "duplicate-coding", "duplicate-identity"}:
+                values = {
+                    "coded": ["gzip"],
+                    "duplicate-coding": ["identity", "gzip"],
+                    "duplicate-identity": ["identity", "identity"],
+                }[mode]
+                result = web.json_response({"models": [{"name": "qwen3:8b"}]})
+                for value in values:
+                    result.headers.add("Content-Encoding", value)
+                return result
             if mode == "bad":
                 return web.Response(
                     text='{"models":[],"models":[{"name":"qwen3:8b"}]}',
@@ -145,17 +155,24 @@ def test_connected_model_catalog_and_selection_use_only_qualified_read_only_rout
                 assert (await response.json())["selected_model"] == selected
                 assert await app["runtime_model_state"].get_session_override(sid) == config
                 assert wire == [("GET", "/api/tags", None)] * 3
-                for unavailable in ("missing", "redirect", "bad"):
+                for unavailable in (
+                    "missing",
+                    "redirect",
+                    "bad",
+                    "coded",
+                    "duplicate-coding",
+                    "duplicate-identity",
+                ):
                     mode = unavailable
                     response = await client.get("/ui/api/models?summary=1")
                     row = (await response.json())["providers"]
                     assert row[0]["models"] == [] and row[0]["error"]
-                assert wire == [("GET", "/api/tags", None)] * 6
+                assert wire == [("GET", "/api/tags", None)] * 9
                 await app["runtime_model_state"].set_global_main(
                     replace(config, model="unqualified:latest")
                 )
                 row = (await (await client.get("/ui/api/models?summary=1")).json())["providers"]
                 assert row[0]["models"] == [] and row[0]["catalog_source"] == "not_checked"
-                assert len(wire) == 6
+                assert len(wire) == 9
 
     asyncio.run(run())

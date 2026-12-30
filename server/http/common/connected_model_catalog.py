@@ -95,10 +95,15 @@ async def discover_connected_model(config: ModelConfig | None) -> ConnectedModel
             async with client.get(
                 endpoint, allow_redirects=False, headers={"Accept-Encoding": "identity"}
             ) as response:
+                # This is the upstream HTTP client's response, not an incoming
+                # machine request or an outgoing Slavik response. Refuse even
+                # duplicate identity encodings; do not decode a provider body.
+                encodings = response.headers.getall("Content-Encoding", [])
                 if (
                     response.status != 200
                     or response.content_type != "application/json"
-                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                    or len(encodings) > 1
+                    or (encodings and encodings[0].lower() != "identity")
                 ):
                     return _unavailable()
                 buffer = bytearray()

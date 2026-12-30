@@ -180,6 +180,7 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
         return (module, name)
 
     functions: dict[tuple[str, str], tuple[set[str], set[tuple[str, str]]]] = {}
+    definitions: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
     scanned = 0
     for path in sorted((ROOT / "server" / "http").rglob("*.py")):
         if path.name == "query_params.py":
@@ -239,10 +240,87 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
                             dotted += "." + ".".join(reversed(parts))
                         callees.add(resolve(dotted, node.func.attr))
             functions[(module, fn.name)] = (params, callees)
+            definitions[(module, fn.name)] = fn
     assert scanned > 0
     assert functions
 
-    def closure(start: tuple[str, str]) -> frozenset[str]:
+    send_impl = ("server.http.handlers.ui_chat", "_handle_ui_send_impl")
+    resolver = (
+        "server.http.common.auth",
+        "_resolve_ui_session_id_for_principal",
+    )
+
+    def prove_bound_clarification(start: tuple[str, str]) -> None:
+        """The path-bound POST cannot take the unbound send resolver branch.
+
+        Keep the transitive scanner conservative everywhere else. Verify the
+        exact call and control flow before dropping only the unreachable
+        query-reading edge, not any other query in this handler or its helpers.
+        """
+        assert start == ("server.http.handlers.ui_chat", "handle_ui_clarification_post")
+        fn = definitions[start]
+        calls = [
+            node
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_handle_ui_send_impl"
+        ]
+        assert len(calls) == 1
+        kwargs = {kw.arg: ast.dump(kw.value) for kw in calls[0].keywords}
+        assert kwargs["expected_session_id"] == ast.dump(ast.Name(id="sid", ctx=ast.Load()))
+        assert kwargs["expected_incarnation"] == ast.dump(
+            ast.Name(id="incarnation", ctx=ast.Load())
+        )
+        assert kwargs["principal_id"] == ast.dump(ast.Name(id="principal", ctx=ast.Load()))
+        scope = definitions[(start[0], "_clarification_scope")]
+        match_reads = [
+            node
+            for node in ast.walk(scope)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "match_info"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+        ]
+        assert {node.args[0].value for node in match_reads} == {"session_id", "run_id"}
+        assert any(
+            isinstance(node, ast.If)
+            and ast.dump(node.test) == ast.dump(ast.parse("incarnation is None", mode="eval").body)
+            and any(isinstance(statement, ast.Return) for statement in node.body)
+            for node in ast.walk(scope)
+        )
+        expected = ast.dump(
+            ast.parse(
+                "expected_incarnation is not None and expected_session_id is not None", mode="eval"
+            ).body
+        )
+        impl = definitions[send_impl]
+        branches = [
+            node
+            for node in ast.walk(impl)
+            if isinstance(node, ast.If) and ast.dump(node.test) == expected
+        ]
+        assert len(branches) == 1
+
+        def resolve_calls(nodes: list[ast.stmt]) -> set[ast.Call]:
+            return {
+                node
+                for statement in nodes
+                for node in ast.walk(statement)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == resolver[1]
+            }
+
+        assert len(resolve_calls(impl.body)) == 1
+        assert resolve_calls(branches[0].orelse) == resolve_calls(impl.body)
+        assert not resolve_calls(branches[0].body)
+        assert resolver in functions[send_impl][1]
+
+    def closure(start: tuple[str, str], *, path_bound_send: bool = False) -> frozenset[str]:
         seen: set[tuple[str, str]] = set()
         params: set[str] = set()
         stack = [start]
@@ -253,7 +331,9 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
             seen.add(current)
             own, callees = functions[current]
             params |= own
-            stack.extend(callees)
+            stack.extend(
+                callees - {resolver} if path_bound_send and current == send_impl else callees
+            )
         return frozenset(params)
 
     routes_tree = ast.parse((ROOT / "server" / "http" / "routes.py").read_text(encoding="utf-8"))
@@ -279,7 +359,14 @@ def _actual_route_parameters() -> dict[tuple[str, str], frozenset[str]]:
             node.args[1].value, ast.Name
         ), f"routes.py:{node.lineno}: unsupported handler pattern for {method} {path}"
         handler_module = "server.http.handlers." + node.args[1].value.id
-        actual[(method, path)] = closure((handler_module, node.args[1].attr))
+        handler = (handler_module, node.args[1].attr)
+        path_bound_send = (method, path) == (
+            "POST",
+            "/ui/api/connected/sessions/{session_id}/runs/{run_id}/clarify",
+        )
+        if path_bound_send:
+            prove_bound_clarification(handler)
+        actual[(method, path)] = closure(handler, path_bound_send=path_bound_send)
     assert actual
     return actual
 

@@ -57,6 +57,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from config.http_server_config import HttpAuthConfig
 from server.http_api import create_app
 from server.ui_session_storage import InMemoryUISessionStorage
+from tests.http_contract_ast import is_catalog_upstream_encoding_read
 from tests.ui_api.fakes import DummyAgent
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -649,6 +650,7 @@ def test_no_response_compression_site_exists() -> None:
     scan fails too.
     """
     sites: set[tuple[str, str]] = set()
+    upstream_reads = 0
     scanned = 0
     for path in sorted((ROOT / "server").rglob("*.py")):
         scanned += 1
@@ -658,6 +660,11 @@ def test_no_response_compression_site_exists() -> None:
                 sites.add((str(path.relative_to(ROOT)), "enable_compression"))
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if node.value.lower() == "content-encoding":
-                    sites.add((str(path.relative_to(ROOT)), "content-encoding"))
+                    relative = path.relative_to(ROOT).as_posix()
+                    if is_catalog_upstream_encoding_read(relative, tree, node):
+                        upstream_reads += 1
+                    else:
+                        sites.add((relative, "content-encoding"))
     assert scanned > 0
+    assert upstream_reads == 1
     assert sites == {("server/http/content_encoding_gate.py", "content-encoding")}

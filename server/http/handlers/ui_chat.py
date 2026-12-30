@@ -3627,7 +3627,9 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
     return await registry.run(execute)
 
 
-async def handle_ui_clarification(request: web.Request) -> web.Response:
+async def _clarification_scope(
+    request: web.Request,
+) -> tuple[UIHub, str, str, str, str, RunScope, TaskRunStore, TaskRun] | web.Response:
     hub: UIHub = request.app["ui_hub"]
     principal = _request_principal_id(request) or ""
     sid, rid = request.match_info.get("session_id", ""), request.match_info.get("run_id", "")
@@ -3642,57 +3644,77 @@ async def handle_ui_clarification(request: web.Request) -> web.Response:
         run = await asyncio.to_thread(store.get, scope, rid)
     except LookupError:
         return _session_not_found_response()
-    if request.method in {"GET", "HEAD"}:
-        decision = await hub.get_session_decision(sid)
-        payload = _durable_auto_payload(decision)
-        decision_id = decision.get("id") if decision else None
-        eligible = False
-        if (
-            decision is not None
-            and decision.get("status") == "pending"
-            and isinstance(decision_id, str)
-            and payload is not None
-            and payload[1] == rid
-        ):
-            try:
-                state = await asyncio.to_thread(store.run_state, scope, rid)
-                capsule, _, _ = await asyncio.to_thread(
-                    store.clarification_preview,
-                    scope,
-                    rid,
-                    expected_version=run.version,
-                    expected_pause_version=state.continuation_version,
-                )
-                anchor = capsule.connected_anchor
-                pin = hub.connected_project_pin_now(principal, sid)
-                router = request.app.get("connected_executor")
-                binding = router.binding(principal, pin.project_id) if router and pin else None
-                workflow = await hub.get_session_workflow(sid)
-                eligible = bool(
-                    anchor is not None
-                    and anchor.pin == pin
-                    and binding is not None
-                    and binding.digest == pin.binding_id
-                    and router.criterion_sha256(binding) == anchor.criterion_sha256
-                    and router.supports(binding, "executor_verify")
-                    and workflow.get("mode") == "auto"
-                    and workflow.get("active_generation") is None
-                    and payload[0].get("selected_model_snapshot")
-                    == await hub.get_session_model(sid)
-                )
-            except (RunConflictError, LookupError, ValueError):
-                pass
-        if await hub.capture_owned_session_incarnation(sid, principal) != incarnation:
-            return _session_not_found_response()
-        return json_response(
-            {
-                "eligible": eligible,
-                "task_run_id": rid,
-                "task_id": run.task_id,
-                "task_revision": run.task_revision,
-                "expected_run_version": run.version,
-                "decision_id": decision_id if eligible else None,
-            }
+    return hub, principal, sid, rid, incarnation, scope, store, run
+
+
+async def handle_ui_clarification_get(request: web.Request) -> web.Response:
+    scoped = await _clarification_scope(request)
+    if isinstance(scoped, web.Response):
+        return scoped
+    hub, principal, sid, rid, incarnation, scope, store, run = scoped
+    decision = await hub.get_session_decision(sid)
+    payload = _durable_auto_payload(decision)
+    decision_id = decision.get("id") if decision else None
+    eligible = False
+    if (
+        decision is not None
+        and decision.get("status") == "pending"
+        and isinstance(decision_id, str)
+        and payload is not None
+        and payload[1] == rid
+    ):
+        try:
+            state = await asyncio.to_thread(store.run_state, scope, rid)
+            capsule, _, _ = await asyncio.to_thread(
+                store.clarification_preview,
+                scope,
+                rid,
+                expected_version=run.version,
+                expected_pause_version=state.continuation_version,
+            )
+            anchor = capsule.connected_anchor
+            pin = hub.connected_project_pin_now(principal, sid)
+            router = request.app.get("connected_executor")
+            binding = router.binding(principal, pin.project_id) if router and pin else None
+            workflow = await hub.get_session_workflow(sid)
+            eligible = bool(
+                anchor is not None
+                and anchor.pin == pin
+                and binding is not None
+                and binding.digest == pin.binding_id
+                and router.criterion_sha256(binding) == anchor.criterion_sha256
+                and router.supports(binding, "executor_verify")
+                and workflow.get("mode") == "auto"
+                and workflow.get("active_generation") is None
+                and payload[0].get("selected_model_snapshot") == await hub.get_session_model(sid)
+            )
+        except (RunConflictError, LookupError, ValueError):
+            pass
+    if await hub.capture_owned_session_incarnation(sid, principal) != incarnation:
+        return _session_not_found_response()
+    return json_response(
+        {
+            "eligible": eligible,
+            "task_run_id": rid,
+            "task_id": run.task_id,
+            "task_revision": run.task_revision,
+            "expected_run_version": run.version,
+            "decision_id": decision_id if eligible else None,
+        }
+    )
+
+
+async def handle_ui_clarification_post(request: web.Request) -> web.Response:
+    scoped = await _clarification_scope(request)
+    if isinstance(scoped, web.Response):
+        return scoped
+    _hub, principal, sid, rid, incarnation, _scope, _store, _run = scoped
+    try:
+        idempotency_key, _legacy_key = read_idempotency_key_header(request)
+    except AmbiguousHeaderError:
+        status, code, message = duplicate_idempotency_key_refusal()
+        return error_response(
+            status=status, message=message, error_type="invalid_request_error", code=code
         )
     body = await _read_ui_send_payload(request)
     if isinstance(body, web.Response):
@@ -3711,7 +3733,7 @@ async def handle_ui_clarification(request: web.Request) -> web.Response:
         or not isinstance(decision_id, str)
         or type(expected) is not int
         or expected < 0
-        or not request.headers.get("Idempotency-Key")
+        or idempotency_key is None
     ):
         return error_response(
             status=400,

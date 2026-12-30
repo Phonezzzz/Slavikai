@@ -51,6 +51,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from config.http_server_config import HttpAuthConfig
 from server.http_api import create_app
 from server.ui_session_storage import InMemoryUISessionStorage
+from tests.http_contract_ast import is_catalog_upstream_encoding_read
 from tests.ui_api.fakes import DummyAgent
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -394,6 +395,7 @@ def test_gate_is_the_only_content_encoding_read() -> None:
     """Guard: no second judgement site can silently widen the
     contract, and the body readers stay the two known sites."""
     encoding_sites: set[str] = set()
+    upstream_reads = 0
     read_sites: set[str] = set()
     scanned = 0
     for path in sorted((ROOT / "server").rglob("*.py")):
@@ -402,7 +404,10 @@ def test_gate_is_the_only_content_encoding_read() -> None:
         relative = path.relative_to(ROOT).as_posix()
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and node.value == "Content-Encoding":
-                encoding_sites.add(relative)
+                if is_catalog_upstream_encoding_read(relative, tree, node):
+                    upstream_reads += 1
+                else:
+                    encoding_sites.add(relative)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if (
                     node.func.attr == "read"
@@ -413,6 +418,7 @@ def test_gate_is_the_only_content_encoding_read() -> None:
                 if node.func.attr == "multipart":
                     read_sites.add(relative)
     assert scanned > 0
+    assert upstream_reads == 1
     assert encoding_sites == {"server/http/content_encoding_gate.py"}
     # The gate drains a refused body through json_body, so the
     # body readers stay the two known sites: the one JSON reader
