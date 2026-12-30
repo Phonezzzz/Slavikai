@@ -13,6 +13,7 @@ from pathlib import Path
 from shared.executor_protocol import (
     ExecutorBinding,
     Operation,
+    ReceiptQuery,
     canonical,
     parse_result,
     refused,
@@ -187,27 +188,56 @@ class OperationLedger:
             )
             return "new", None
 
+    def receipt_key(
+        self, binding: ExecutorBinding, run_id: str, operation_id: str
+    ) -> ReceiptQuery | None:
+        with self.transaction() as con:
+            row = con.execute(
+                "SELECT digest FROM operations WHERE id=? AND binding=? AND run=?",
+                (operation_id, binding.digest, run_id),
+            ).fetchone()
+            return None if row is None else ReceiptQuery(binding, run_id, operation_id, row[0])
+
     def finish(self, operation: Operation, result: ToolResult) -> None:
+        self.finish_receipt(ReceiptQuery.from_operation(operation), result)
+
+    def finish_receipt(self, query: ReceiptQuery, result: ToolResult) -> None:
+        encoded = canonical(result_wire(result)).decode()
         with self.transaction() as con:
             changed = con.execute(
-                "UPDATE operations SET result=? WHERE id=? AND digest=? AND result IS NULL",
-                (canonical(result_wire(result)).decode(), operation.operation_id, operation.digest),
+                "UPDATE operations SET result=? WHERE id=? AND digest=? "
+                "AND binding=? AND run=? AND result IS NULL",
+                (
+                    encoded,
+                    query.operation_id,
+                    query.operation_digest,
+                    query.binding.digest,
+                    query.run_id,
+                ),
             ).rowcount
             if changed != 1:
                 row = con.execute(
-                    "SELECT digest,result FROM operations WHERE id=?", (operation.operation_id,)
+                    "SELECT digest,result,binding,run FROM operations WHERE id=?",
+                    (query.operation_id,),
                 ).fetchone()
-                if row != (operation.digest, canonical(result_wire(result)).decode()):
+                if row != (query.operation_digest, encoded, query.binding.digest, query.run_id):
                     raise ValueError("executor settlement mismatch")
 
     def lookup(self, operation: Operation) -> ToolResult:
+        return self.lookup_receipt(ReceiptQuery.from_operation(operation))
+
+    def lookup_receipt(self, query: ReceiptQuery) -> ToolResult:
         with self.transaction() as con:
             row = con.execute(
-                "SELECT digest,result FROM operations WHERE id=?", (operation.operation_id,)
+                "SELECT digest,result,binding,run FROM operations WHERE id=?", (query.operation_id,)
             ).fetchone()
             if row is None:
                 return refused("executor_receipt_missing")
-            if row[0] != operation.digest:
+            if (row[0], row[2], row[3]) != (
+                query.operation_digest,
+                query.binding.digest,
+                query.run_id,
+            ):
                 return refused("executor_operation_mismatch")
             return unknown() if row[1] is None else parse_result(json.loads(row[1]))
 

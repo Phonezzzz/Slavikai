@@ -126,6 +126,51 @@ class Operation:
         return hashlib.sha256(canonical(self.wire())).hexdigest()
 
 
+@dataclass(frozen=True)
+class ReceiptQuery:
+    """Query-only identity: safe to reconstruct from persisted intent, never executes."""
+
+    binding: ExecutorBinding
+    run_id: str
+    operation_id: str
+    operation_digest: str
+
+    def __post_init__(self) -> None:
+        identifier(self.run_id)
+        identifier(self.operation_id)
+        if not isinstance(self.operation_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", self.operation_digest
+        ):
+            raise ValueError("invalid receipt digest")
+
+    @classmethod
+    def from_operation(cls, operation: Operation) -> ReceiptQuery:
+        return cls(operation.binding, operation.run_id, operation.operation_id, operation.digest)
+
+    def wire(self) -> dict[str, JSONValue]:
+        return {
+            "binding": self.binding.wire(),
+            "run_id": self.run_id,
+            "operation_id": self.operation_id,
+            "operation_digest": self.operation_digest,
+        }
+
+    @classmethod
+    def parse(cls, raw: object) -> ReceiptQuery:
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != {"binding", "run_id", "operation_id", "operation_digest"}
+            or not isinstance(raw["binding"], dict)
+        ):
+            raise ValueError("invalid receipt query")
+        return cls(
+            ExecutorBinding(**raw["binding"]),
+            raw["run_id"],
+            raw["operation_id"],
+            raw["operation_digest"],
+        )
+
+
 def proof_bytes(
     nonce: str,
     machine: str,

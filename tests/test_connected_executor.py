@@ -553,3 +553,102 @@ def test_lost_budget_denial_ack_is_reconciled_without_unresolved_project(tmp_pat
                 await asyncio.gather(second, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+def test_fresh_router_recovers_exact_receipt_without_original_arguments(tmp_path: Path) -> None:
+    import threading
+
+    from executor.device import DeviceExecutor
+    from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+    from shared.executor_protocol import ExecutorBinding
+
+    async def exercise() -> None:
+        private = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700)
+        state = tmp_path / "device.db"
+        device = DeviceExecutor.create(state, private, binding, root)
+        registration = DeviceRegistration(
+            "home",
+            "generation",
+            device.ledger_id,
+            private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+        )
+        server_state = tmp_path / "server.db"
+        router = ConnectedExecutorRouter((binding,), (registration,), server_state, initialize=True)
+        app = web.Application()
+        router.register_routes(app)
+        entered = threading.Event()
+        released = threading.Event()
+        original = device.files.execute
+
+        def pause(operation, token):
+            answer = original(operation, token)
+            if operation.operation_id == "lost":
+                entered.set()
+                assert released.wait(5)
+            return answer
+
+        device.files.execute = pause
+        async with TestServer(app) as server:
+            first = asyncio.create_task(
+                device.connect_once(
+                    str(server.make_url("/executor/v1/connect")), allow_insecure_loopback=True
+                )
+            )
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                call = asyncio.create_task(
+                    router.dispatch(
+                        binding,
+                        "run",
+                        "lost",
+                        "workspace_write",
+                        {"path": "one.txt", "content": "original"},
+                    )
+                )
+                assert await asyncio.to_thread(entered.wait, 5)
+                assert (root / "one.txt").read_text() == "original"
+                await router._links["home"].ws.close()
+                assert (await call).meta["execution_started"] is None
+                released.set()
+                await asyncio.wait_for(first, 5)
+            finally:
+                released.set()
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+        # Both endpoints reopened. The recovery caller retains only IDs, never tool args.
+        (root / "one.txt").write_text("replacement")
+        reopened = DeviceExecutor(state, private, binding, root, device.ledger_id, create=False)
+        recovered_router = ConnectedExecutorRouter((binding,), (registration,), server_state)
+        second_app = web.Application()
+        recovered_router.register_routes(second_app)
+        async with TestServer(second_app) as second_server:
+            second = asyncio.create_task(
+                reopened.connect_once(
+                    str(second_server.make_url("/executor/v1/connect")),
+                    allow_insecure_loopback=True,
+                )
+            )
+            try:
+                for _ in range(100):
+                    if recovered_router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                unrelated = await recovered_router.lookup_receipt(binding, "different-run", "lost")
+                assert not unrelated.ok and unrelated.meta["execution_started"] is None
+                result = await recovered_router.lookup_receipt(binding, "run", "lost")
+                assert result.ok and (root / "one.txt").read_text() == "replacement"
+                settled = await recovered_router.dispatch(
+                    binding, "run", "next", "workspace_write", {"path": "one.txt", "content": "new"}
+                )
+                assert settled.ok and (root / "one.txt").read_text() == "new"
+            finally:
+                second.cancel()
+                await asyncio.gather(second, return_exceptions=True)
+
+    asyncio.run(exercise())

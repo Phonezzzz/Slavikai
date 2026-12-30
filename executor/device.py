@@ -23,6 +23,7 @@ from shared.executor_protocol import (
     VERSION,
     ExecutorBinding,
     Operation,
+    ReceiptQuery,
     canonical,
     identifier,
     proof_bytes,
@@ -153,6 +154,11 @@ class DeviceExecutor:
             return refused("executor_binding_mismatch")
         return self.ledger.lookup(operation)
 
+    def lookup_receipt(self, query: ReceiptQuery) -> ToolResult:
+        if query.binding != self.binding:
+            return refused("executor_binding_mismatch")
+        return self.ledger.lookup_receipt(query)
+
     def stop(self, binding: ExecutorBinding, run_id: str) -> ToolResult:
         if binding != self.binding:
             return refused("executor_binding_mismatch")
@@ -242,6 +248,9 @@ class DeviceExecutor:
                                 )
                             else:
                                 result = await asyncio.to_thread(self.lookup, operation)
+                        elif kind == "lookup_receipt":
+                            query = ReceiptQuery.parse(message["query"])
+                            result = await asyncio.to_thread(self.lookup_receipt, query)
                         elif kind == "stop":
                             raw = message["binding"]
                             if not isinstance(raw, dict):
@@ -268,6 +277,7 @@ class DeviceExecutor:
                         if not isinstance(wire, dict) or wire.get("type") not in {
                             "execute",
                             "lookup",
+                            "lookup_receipt",
                             "stop",
                         }:
                             break
@@ -277,6 +287,8 @@ class DeviceExecutor:
                         if set(wire) != (
                             {"type", "tx", "binding", "run_id"}
                             if wire["type"] == "stop"
+                            else {"type", "tx", "query"}
+                            if wire["type"] == "lookup_receipt"
                             else {"type", "tx", "operation"}
                         ):
                             break

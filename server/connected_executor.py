@@ -303,18 +303,63 @@ class ConnectedExecutorRouter:
         if state in {"settled", "refused"}:
             assert old is not None
             return old
-        # Any outstanding reservation is looked up, never executed a second time.
-        result = await link.request(
-            {"type": "execute" if state == "new" else "lookup", "operation": operation.wire()}
-        )
+        # Any outstanding reservation is queried solely by its persisted receipt identity.
+        if state == "pending":
+            return await self.lookup_receipt(binding, run_id, operation_id)
+        result = await link.request({"type": "execute", "operation": operation.wire()})
         reason = (result.meta or {}).get("reason_code")
         if (result.meta or {}).get("execution_started", True) is None or reason in {
             "executor_receipt_missing",
             "executor_operation_mismatch",
+            "executor_binding_mismatch",
         }:
             return unknown()
         try:
             self.ledger.finish(operation, result)
+        except (ValueError, OSError, sqlite3.Error):
+            return unknown()
+        return result
+
+    async def lookup_receipt(
+        self, binding: ExecutorBinding, run_id: str, operation_id: str
+    ) -> ToolResult:
+        """Recover a known durable operation without rehydrating model arguments.
+
+        Only an exact server intent and authenticated same binding may settle.
+        A missing receipt is not evidence that dispatch failed to execute.
+        """
+        if not self._qualified(binding):
+            return refused("executor_binding_mismatch")
+        try:
+            identifier(run_id)
+            identifier(operation_id)
+            query = self.ledger.receipt_key(binding, run_id, operation_id)
+            if query is None:
+                return unknown()
+            past = self.ledger.lookup_receipt(query)
+            if (past.meta or {}).get("reason_code") in {
+                "executor_receipt_missing",
+                "executor_operation_mismatch",
+                "executor_binding_mismatch",
+            }:
+                return unknown()
+            if (past.meta or {}).get("execution_started", True) is not None:
+                return past
+        except (ValueError, OSError, sqlite3.Error):
+            return unknown()
+        link = self._links.get(binding.machine_id)
+        if link is None or link.ws.closed or link.binding_digest != binding.digest:
+            return unknown()
+        result = await link.request({"type": "lookup_receipt", "query": query.wire()})
+        reason = (result.meta or {}).get("reason_code")
+        if (result.meta or {}).get("execution_started", True) is None or reason in {
+            "executor_receipt_missing",
+            "executor_operation_mismatch",
+            "executor_binding_mismatch",
+        }:
+            return unknown()
+        try:
+            self.ledger.finish_receipt(query, result)
         except (ValueError, OSError, sqlite3.Error):
             return unknown()
         return result
