@@ -44,6 +44,10 @@ async def handle_recovery_evidence(request: web.Request) -> web.Response:
         return denied
     principal = _request_principal_id(request)
     assert principal is not None  # The session ownership check requires a verified principal.
+    hub = cast(UIHub, request.app["ui_hub"])
+    incarnation = await hub.capture_owned_session_incarnation(session_id, principal)
+    if incarnation is None:
+        return _session_not_found_response()
 
     run_id = request.match_info["run_id"]
     try:
@@ -82,6 +86,10 @@ async def handle_recovery_evidence(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="recovery_evidence_unavailable",
         )
+    except RunStateCorruptError:
+        return _run_projection_corrupt_response()
+    if await hub.capture_owned_session_incarnation(session_id, principal) != incarnation:
+        return _session_not_found_response()
     response = json_response(evidence)
     response.headers["Cache-Control"] = "no-store"
     return response

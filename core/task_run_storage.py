@@ -47,7 +47,13 @@ from core.run_state_targets import (
     plan_restart_targets,
     validate_target_evidence,
 )
-from shared.models import JSONValue
+from shared.models import JSONValue, LLMMessage
+from shared.task_context import (
+    MAX_TASK_CHECKPOINTS,
+    TaskContextCapsule,
+    adapter_input_checkpoint,
+    validate_adapter_input_checkpoint,
+)
 from shared.task_run import (
     MAX_RUN_STATE_PAYLOAD_BYTES,
     MAX_RUN_STATE_REFS,
@@ -309,6 +315,34 @@ _RUN_STATE_SCHEMA = (
 )
 
 
+_TASK_CONTEXT_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS task_context_capsules (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(task_run_id),
+        payload TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL
+    );""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_task_context_update
+    BEFORE UPDATE ON task_context_capsules
+    BEGIN SELECT RAISE(ABORT, 'immutable task context'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_task_context_delete
+    BEFORE DELETE ON task_context_capsules
+    BEGIN SELECT RAISE(ABORT, 'immutable task context'); END;""",
+    """CREATE TABLE IF NOT EXISTS task_context_checkpoints (
+        task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
+        sequence INTEGER NOT NULL CHECK (sequence >= 1),
+        payload TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        PRIMARY KEY (task_run_id, sequence)
+    );""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_task_checkpoint_update
+    BEFORE UPDATE ON task_context_checkpoints
+    BEGIN SELECT RAISE(ABORT, 'immutable task checkpoint'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_task_checkpoint_delete
+    BEFORE DELETE ON task_context_checkpoints
+    BEGIN SELECT RAISE(ABORT, 'immutable task checkpoint'); END;""",
+)
+
+
 class RunConflictError(ValueError):
     pass
 
@@ -421,7 +455,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -433,6 +467,7 @@ class TaskRunStore:
                     target_settlements=version >= 10,
                     target_reconciliations=version >= 11,
                     dispatch=version >= 12,
+                    task_context=version >= 13,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -452,6 +487,8 @@ class TaskRunStore:
                     self._upgrade_target_reconciliations(conn)
                 if version < 12:
                     self._upgrade_run_dispatch(conn)
+                if version < 13:
+                    self._upgrade_task_context(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -465,6 +502,7 @@ class TaskRunStore:
                 self._upgrade_target_settlements(conn)
                 self._upgrade_target_reconciliations(conn)
                 self._upgrade_run_dispatch(conn)
+                self._upgrade_task_context(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -484,6 +522,7 @@ class TaskRunStore:
             self._upgrade_target_settlements(conn)
             self._upgrade_target_reconciliations(conn)
             self._upgrade_run_dispatch(conn)
+            self._upgrade_task_context(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -528,6 +567,7 @@ class TaskRunStore:
         target_settlements: bool = False,
         target_reconciliations: bool = False,
         dispatch: bool = False,
+        task_context: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -658,6 +698,14 @@ class TaskRunStore:
                 "recorded_at",
                 "reconciliation_id",
             )
+        if task_context:
+            columns["task_context_capsules"] = ("task_run_id", "payload", "payload_sha256")
+            columns["task_context_checkpoints"] = (
+                "task_run_id",
+                "sequence",
+                "payload",
+                "payload_sha256",
+            )
         if stop_fence:
             columns["run_stop_requests"] = (
                 "principal_id",
@@ -738,6 +786,13 @@ class TaskRunStore:
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(run_dispatch_evidence)")}
             if not {"one_pending_run_dispatch", "run_dispatch_scope"} <= indexes:
                 raise RuntimeError("Unsupported task/run current schema")
+        if task_context:
+            required |= {
+                "immutable_task_context_update",
+                "immutable_task_context_delete",
+                "immutable_task_checkpoint_update",
+                "immutable_task_checkpoint_delete",
+            }
         if tables != set(columns) or not required <= triggers:
             raise RuntimeError("Unsupported task/run current schema")
         for table, names in columns.items():
@@ -907,6 +962,12 @@ class TaskRunStore:
         for statement in _RUN_DISPATCH_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 12")
+
+    @staticmethod
+    def _upgrade_task_context(conn: sqlite3.Connection) -> None:
+        for statement in _TASK_CONTEXT_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 13")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1286,6 +1347,7 @@ class TaskRunStore:
         mode: str,
         request_fingerprint: str,
         require_new: bool = False,
+        context_messages: Sequence[LLMMessage] | None = None,
     ) -> TaskRun:
         if len(request_fingerprint) != 64 or any(
             char not in "0123456789abcdef" for char in request_fingerprint
@@ -1297,6 +1359,8 @@ class TaskRunStore:
             raise ValueError("Invalid accepted goal")
         if mode not in {"ask", "plan", "act", "auto", "desktop"}:
             raise ValueError("Invalid execution mode")
+        context = TaskContextCapsule.capture(goal, context_messages)
+        capsule_payload = context.payload()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
@@ -1327,6 +1391,11 @@ class TaskRunStore:
                     raise RunAlreadyAdmittedError(
                         "Admission already exists; context recovery required"
                     )
+                if (
+                    context_messages is not None
+                    and self._read_task_context(conn, record) != context
+                ):
+                    raise RunConflictError("Admission key already belongs to different dialogue")
                 return record
             task_id, run_id, attempt_id = (str(uuid4()) for _ in range(3))
             now = datetime.now(UTC).isoformat()
@@ -1345,6 +1414,14 @@ class TaskRunStore:
             conn.execute(
                 "INSERT INTO task_runs VALUES (?, ?, 1, ?, ?, 0, ?, NULL)",
                 (run_id, task_id, attempt_id, RunState.ADMITTED, now),
+            )
+            conn.execute(
+                "INSERT INTO task_context_capsules VALUES (?, ?, ?)",
+                (
+                    run_id,
+                    capsule_payload,
+                    self._task_context_digest(scope, run_id, capsule_payload, sequence=0),
+                ),
             )
             conn.execute(
                 "INSERT INTO run_transitions "
@@ -1583,6 +1660,115 @@ class TaskRunStore:
                 "next_cursor": rows[49]["task_run_id"] if len(rows) > 50 else None,
             }
 
+    @staticmethod
+    def _task_context_digest(scope: RunScope, run_id: str, payload: str, *, sequence: int) -> str:
+        return sha256_hex(
+            canonical_json(
+                [
+                    "S1/task-context/v1",
+                    scope.principal_id,
+                    scope.session_id,
+                    run_id,
+                    sequence,
+                    payload,
+                ]
+            )
+        )
+
+    @staticmethod
+    def _read_task_context(conn: sqlite3.Connection, run: TaskRun) -> TaskContextCapsule | None:
+        row = conn.execute(
+            "SELECT payload, payload_sha256 FROM task_context_capsules WHERE task_run_id=?",
+            (run.task_run_id,),
+        ).fetchone()
+        if row is None:
+            # Pre-migration runs cannot be assumed to have had no prior dialogue.
+            return None
+        payload = row["payload"]
+        if not isinstance(payload, str) or row[
+            "payload_sha256"
+        ] != TaskRunStore._task_context_digest(run.scope, run.task_run_id, payload, sequence=0):
+            raise RunStateCorruptError("Invalid durable task context binding")
+        return TaskContextCapsule.from_payload(payload, sha256_hex(payload))
+
+    def task_context(self, scope: RunScope, task_run_id: str) -> TaskContextCapsule | None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            return self._read_task_context(conn, run)
+
+    def record_task_checkpoint(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        iteration: int,
+        goal: str,
+        messages: Sequence[LLMMessage],
+    ) -> dict[str, JSONValue]:
+        """Durably record a bounded input checkpoint before an adapter call."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            if run.state != RunState.RUNNING:
+                raise RunConflictError("Task checkpoint requires a running attempt")
+            capsule = self._read_task_context(conn, run)
+            if capsule is None or not capsule.complete or not capsule.matches_goal(goal):
+                raise RunStateCorruptError("Task context unavailable for checkpoint")
+            latest = self._latest_task_checkpoint(conn, run)
+            sequence = 1 if latest is None else cast(int, latest["sequence"]) + 1
+            if sequence > MAX_TASK_CHECKPOINTS:
+                raise RunConflictError("Task checkpoint capacity reached")
+            checkpoint = adapter_input_checkpoint(
+                capsule, sequence=sequence, iteration=iteration, goal=goal, messages=messages
+            )
+            validate_adapter_input_checkpoint(checkpoint, sequence=sequence)
+            payload = canonical_json(checkpoint)
+            conn.execute(
+                "INSERT INTO task_context_checkpoints VALUES (?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    sequence,
+                    payload,
+                    self._task_context_digest(scope, task_run_id, payload, sequence=sequence),
+                ),
+            )
+            return checkpoint
+
+    @staticmethod
+    def _latest_task_checkpoint(
+        conn: sqlite3.Connection, run: TaskRun
+    ) -> dict[str, JSONValue] | None:
+        row = conn.execute(
+            "SELECT sequence, payload, payload_sha256 FROM task_context_checkpoints "
+            "WHERE task_run_id=? ORDER BY sequence DESC LIMIT 1",
+            (run.task_run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        sequence = row["sequence"]
+        count = conn.execute(
+            "SELECT COUNT(*) FROM task_context_checkpoints WHERE task_run_id=?",
+            (run.task_run_id,),
+        ).fetchone()[0]
+        payload = row["payload"]
+        if (
+            type(sequence) is not int
+            or sequence != count
+            or not isinstance(payload, str)
+            or len(payload.encode("utf-8")) > 4096
+            or row["payload_sha256"]
+            != TaskRunStore._task_context_digest(
+                run.scope, run.task_run_id, payload, sequence=sequence
+            )
+        ):
+            raise RunStateCorruptError("Invalid durable task checkpoint binding")
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            raise RunStateCorruptError("Invalid durable task checkpoint") from None
+        return validate_adapter_input_checkpoint(data, sequence=sequence)
+
     def recovery_evidence(
         self,
         scope: RunScope,
@@ -1694,9 +1880,19 @@ class TaskRunStore:
             dispatch_evidence, dispatch_truncated = self._dispatch_evidence_page(
                 conn, scope.principal_id, task_run_id, 128
             )
+            capsule = self._read_task_context(conn, run)
             return {
                 "dispatch_evidence": list(dispatch_evidence),
                 "dispatch_evidence_truncated": dispatch_truncated,
+                "context_checkpoint": self._latest_task_checkpoint(conn, run),
+                "task_context": capsule.summary()
+                if capsule is not None
+                else {
+                    "complete": False,
+                    "source": "legacy_unknown",
+                    "gaps": ["not_recorded"],
+                    "execution_history": "separate_evidence_required",
+                },
                 "task_id": run.task_id,
                 "task_revision": run.task_revision,
                 "task_run_id": run.task_run_id,

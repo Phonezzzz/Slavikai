@@ -1685,6 +1685,11 @@ async def _handle_ui_send_impl(
                         mode=mode,
                         request_fingerprint=fingerprint_json_payload(request_binding),
                         require_new=True,
+                        context_messages=_ui_messages_to_llm(
+                            accepted_history[:-1]
+                            if regeneration is not None
+                            else [*accepted_history, user_message]
+                        ),
                     )
                 except RunAlreadyAdmittedError:
                     await _abort_idempotency()

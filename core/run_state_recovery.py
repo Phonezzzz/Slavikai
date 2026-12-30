@@ -25,6 +25,7 @@ from shared.task_run import (
 if TYPE_CHECKING:
     from core.postconditions import Postcondition
     from core.run_contract import RunPolicy
+    from shared.task_context import TaskContextCapsule
     from shared.task_run import RunContinuationState, RunScope
     from shared.tool_capture import CaptureBinding
 
@@ -118,6 +119,7 @@ class RestoredPause:
     prior_state_changing: bool
     prior_tool_failure: bool
     postconditions: tuple[Postcondition, ...]
+    task_context: TaskContextCapsule | None = None
 
 
 def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:

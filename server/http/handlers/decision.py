@@ -2748,6 +2748,8 @@ async def _complete_ui_decision(
         # The run's pause record is not there (its write is best-effort): the
         # resume refused before the claim, so the same answer can be retried.
         "auto_continuation_unavailable",
+        "task_context_unavailable",
+        "task_context_incomplete",
         "policy_mismatch",
         "policy_unrecorded",
         "resume_already_claimed",

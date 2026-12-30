@@ -518,6 +518,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                         mode=runtime_mode,
                         request_fingerprint=fingerprint_json_payload(binding),
                         require_new=True,
+                        context_messages=parsed.messages,
                     )
                 except RunAlreadyAdmittedError:
                     return error_response(

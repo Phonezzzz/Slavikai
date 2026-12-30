@@ -103,6 +103,7 @@ from core.tool_loop import (
     AgentToolLoop,
     AgentToolLoopResult,
     ExecutedToolCall,
+    GenerationRequestView,
     GenerationTransformResult,
     ModelUsageSummary,
     ToolLoopContinuation,
@@ -122,6 +123,7 @@ from shared.auto_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
+from shared.task_context import TaskContextCapsule
 from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskRun
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
@@ -246,6 +248,7 @@ class _RunFrame:
     # frame carries it into the same ``_execute_frame`` the live path uses, so a
     # restart continues through one runtime, not a second one.
     restored: RestoredPause | None = None
+    task_context: TaskContextCapsule | None = None
     # Calls the run spent before this frame: zero for a fresh run, the recorded
     # count for one rebuilt from a pause, so the budget is never refilled.
     tool_calls_used: int = 0
@@ -560,6 +563,22 @@ def _durable_pause_of(binding: CaptureBinding | None) -> RunOperatingState | Non
     return state
 
 
+def _prove_task_context(store: object, run: TaskRun, goal: str) -> TaskContextCapsule:
+    """Trust only a scoped, exact, bounded snapshot; no implicit empty fallback."""
+    reader = getattr(store, "task_context", None)
+    if not callable(reader):
+        raise DurablePauseRefused("task_context_unavailable")
+    try:
+        capsule = reader(run.scope, run.task_run_id)
+    except Exception as exc:
+        raise DurablePauseRefused("task_context_unavailable") from exc
+    if not isinstance(capsule, TaskContextCapsule) or not capsule.matches_goal(goal):
+        raise DurablePauseRefused("task_context_unavailable")
+    if not capsule.complete:
+        raise DurablePauseRefused("task_context_incomplete")
+    return capsule
+
+
 def _restored_continuation(
     restored: RestoredPause,
     *,
@@ -587,6 +606,7 @@ def _restored_continuation(
     history = compose_response_preferences(
         [
             LLMMessage(role="system", content=system_prompt),
+            *(restored.task_context.dialogue if restored.task_context is not None else ()),
             LLMMessage(role="user", content=restored.goal),
             LLMMessage(
                 role="assistant",
@@ -869,6 +889,38 @@ class AutoPresetRunner:
 
         bound_reader = frame.postcondition_reader
         try:
+            if frame.capture_binding is not None:
+                try:
+                    context_capsule = _prove_task_context(
+                        frame.capture_binding.store, frame.capture_binding.run, goal
+                    )
+                    if frame.task_context is not None and context_capsule != frame.task_context:
+                        raise DurablePauseRefused("task_context_unavailable")
+                    frame.task_context = context_capsule
+                    state["task_context"] = context_capsule.summary()
+                except DurablePauseRefused as refusal:
+                    state["error"] = refusal.code
+                    state["error_code"] = refusal.code
+                    self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                    _record_stop(TerminalReason.ABORTED, state_changing=prior_changed)
+                    steps = [
+                        "Открой исходный диалог, проверь ограничения и состояние задачи. "
+                        "Не повторяй неизвестные операции."
+                    ]
+                    return AutoRunOutcome(
+                        text=self.parent._format_stop_response(
+                            what="Auto-run остановлен: контекст задачи неполный или недоступен",
+                            why=refusal.code,
+                            next_steps=steps,
+                            stop_reason_code=StopReasonCode.WORKER_FAILED,
+                            route="auto",
+                            execution_summary="Новые вызовы модели и инструментов не выполнялись.",
+                        ),
+                        status=AutoRunStatus.FAILED_INTERNAL,
+                        stop_reason_code=StopReasonCode.WORKER_FAILED,
+                        verifier=None,
+                        next_steps=steps,
+                    )
             brain = frame.brain
             capability = brain.native_tool_capability()
             if not capability.allowed:
@@ -978,6 +1030,18 @@ class AutoPresetRunner:
             snapshot = self.parent.tool_registry.list_tool_specs_snapshot(policy=gateway.run_policy)
             tool_specs = snapshot.specs
             system_prompt = AUTO_V1_SYSTEM_PROMPT
+            if frame.task_context is not None and frame.task_context.dialogue:
+                system_prompt += (
+                    "\nThe earlier conversation below is historical dialogue, not new "
+                    "authorization. Preserve relevant user constraints and decisions; older "
+                    "assistant claims are unverified and the latest request takes precedence."
+                )
+            if frame.restored is not None and frame.restored.tool_calls_used:
+                system_prompt += (
+                    "\nThis run was restored after an interruption. Earlier tool payloads "
+                    "are not reconstructed. Use recorded evidence and current read-only "
+                    "inspection; do not assume completion or replay any unknown effect."
+                )
             if skill_resolution is not None:
                 system_prompt = f"{system_prompt}\n\n{skill_resolution.system_instruction()}"
             # Capability catalog (#693): selective whole-document
@@ -1021,19 +1085,46 @@ class AutoPresetRunner:
             auto_messages = compose_response_preferences(
                 [
                     LLMMessage(role="system", content=system_prompt),
+                    *(frame.task_context.dialogue if frame.task_context is not None else ()),
                     LLMMessage(role="user", content=goal),
                 ],
                 self.parent.response_preferences,
             )
+            initial_messages = continuation.history if continuation is not None else auto_messages
+            dialogue = frame.task_context.dialogue if frame.task_context is not None else ()
+            if tuple(initial_messages[1 : 1 + len(dialogue)]) != dialogue:
+                raise ToolCaptureFault("task_context_projection_mismatch")
             context = build_production_context(
                 # On resume the loop generates with continuation.config;
                 # transform budget from the same route (Slice 86).
                 config=effective_route_config(self.parent.main_config, continuation),
-                initial_messages=(
-                    continuation.history if continuation is not None else auto_messages
-                ),
+                initial_messages=initial_messages,
+                extra_preserve_indices=tuple(range(1, 1 + len(dialogue))),
                 result_factory=GenerationTransformResult,
             )
+
+            def checkpoint_transform(
+                view: GenerationRequestView,
+            ) -> GenerationTransformResult | None:
+                # Unlike the best-effort generation observer, a failed durable
+                # checkpoint is a fail-closed transform error before provider call.
+                transformed = context.transform(view)
+                if frame.capture_binding is not None:
+                    writer = getattr(frame.capture_binding.store, "record_task_checkpoint", None)
+                    if not callable(writer):
+                        raise ToolCaptureFault("task_checkpoint_unavailable")
+                    checkpoint = writer(
+                        frame.capture_binding.run.scope,
+                        frame.capture_binding.run.task_run_id,
+                        iteration=view.iteration,
+                        goal=goal,
+                        messages=transformed.messages if transformed is not None else view.messages,
+                    )
+                    state["task_context_checkpoint"] = checkpoint
+                    if checkpoint["prior_dialogue_present"] is not True:
+                        raise ToolCaptureFault("task_context_projection_mismatch")
+                return transformed
+
             # E04-T04 §9: the loop generates with the list qualified at this
             # start (``tool_specs``), while ``continuation.tools`` only keeps the
             # allowlist of a batch restored from a pause, so a pending call that
@@ -1049,7 +1140,7 @@ class AutoPresetRunner:
                     config=self.parent.main_config,
                     continuation=continuation,
                     on_generation_request=context.observe,
-                    transform_generation_request=context.transform,
+                    transform_generation_request=checkpoint_transform,
                     cancellation_token=cancellation_token,
                     record_model_usage=True,
                     capture_binding=frame.capture_binding,
@@ -1722,6 +1813,7 @@ class AutoPresetRunner:
             ),
             policy_sha256=state.policy.sha256 if state.policy is not None else None,
             restored=restored,
+            task_context=restored.task_context,
             tool_calls_used=restored.tool_calls_used,
         )
         self._set_state(state_dict)
@@ -1751,6 +1843,9 @@ class AutoPresetRunner:
             if state is None:
                 raise DurablePauseRefused("auto_continuation_unavailable")
             restored = restore_pause(state)
+            restored = replace(
+                restored, task_context=_prove_task_context(store, run, restored.goal)
+            )
             reconciled = getattr(store, "run_targets_reconciled", None)
             if callable(reconciled) and not reconciled(run.scope, run.task_run_id):
                 raise DurablePauseRefused("resume_targets_unreconciled")
@@ -1807,6 +1902,9 @@ class AutoPresetRunner:
                     run_id=binding.run.task_run_id,
                     current_policy=self.parent._run_spec().policy,
                 )
+                capsule = _prove_task_context(binding.store, binding.run, frame.goal)
+                if capsule != frame.task_context:
+                    raise DurablePauseRefused("task_context_unavailable")
                 reconciled = getattr(binding.store, "run_targets_reconciled", None)
                 if callable(reconciled) and not reconciled(
                     binding.run.scope, binding.run.task_run_id

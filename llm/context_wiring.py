@@ -131,6 +131,7 @@ class ProductionContext[TransformResultT]:
         result_factory: Callable[..., TransformResultT],
         memory_refs: Sequence[MemoryProvenanceRef] = (),
         preserved_manifest: PreservedManifest | None = None,
+        extra_preserve_indices: Sequence[int] = (),
     ) -> None:
         self._config = config
         self.route_budget: RouteContextBudget | None = (
@@ -144,7 +145,9 @@ class ProductionContext[TransformResultT]:
         self._transform: ContextTransform[TransformResultT] = ContextTransform(
             result_factory=result_factory,
             route_budget=self.route_budget,
-            preserve_indices=selection.protected_indices,
+            preserve_indices=tuple(
+                sorted(set(selection.protected_indices) | set(extra_preserve_indices))
+            ),
             preserved_manifest=(
                 preserved_manifest
                 if preserved_manifest is not None
@@ -242,6 +245,7 @@ def build_production_context(
     result_factory: Callable[..., GenerationTransformResult],
     memory_refs: Sequence[MemoryProvenanceRef] = (),
     preserved_manifest: PreservedManifest | None = None,
+    extra_preserve_indices: Sequence[int] = (),
 ) -> ProductionContext[GenerationTransformResult]:
     """Build the per-run context pair for Agent / Auto Run composition."""
     return ProductionContext(
@@ -250,4 +254,5 @@ def build_production_context(
         result_factory=result_factory,
         memory_refs=memory_refs,
         preserved_manifest=preserved_manifest,
+        extra_preserve_indices=extra_preserve_indices,
     )
