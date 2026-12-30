@@ -1718,6 +1718,10 @@ async def _handle_ui_send_impl(
                         error_type="invalid_request_error",
                         code="task_run_continuation_unavailable",
                     )
+                if request.app.get("connected_only") is True:
+                    # The canonical connected Run is minted here, not by a
+                    # desktop tool. Capture it before any model/effect awaits.
+                    active_generation.run_binding.bind(admitted_run.task_run_id)
                 await _recheck()
                 try:
                     admitted_run = run_store.transition(
@@ -4518,8 +4522,12 @@ async def _handle_ui_approval_continue_impl(
                     return not_started("approval_continuation_unavailable")
                 if request.app.get("connected_only") is True:
                     # No server filesystem context for a pinned remote project.
-                    if hub.connected_project_pin_now(bound_principal_id, session_id) is None:
+                    if (
+                        hub.connected_project_pin_now(bound_principal_id, session_id) is None
+                        or accepted_run is None
+                    ):
                         return not_started("connected_resume_unavailable")
+                    generation.run_binding.bind(accepted_run.task_run_id)
                     worker = asyncio.create_task(asyncio.to_thread(resume_call))
                 else:
                     with workspace_root_context(session_root):
