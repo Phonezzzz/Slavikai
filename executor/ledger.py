@@ -66,6 +66,14 @@ class OperationLedger:
                 )
             elif con.execute("SELECT value FROM identity").fetchall() != [(identity,)]:
                 raise ValueError("executor ledger identity mismatch")
+        if create:
+            parent = os.open(
+                self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

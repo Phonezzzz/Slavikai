@@ -301,6 +301,9 @@ class ConnectedExecutorRouter:
         if link is None or link.ws.closed or link.binding_digest != binding.digest:
             return unknown()
         result = await link.request({"type": "stop", "binding": binding.wire(), "run_id": run_id})
-        if not result.ok or not self.ledger.stop(binding, run_id):
+        try:
+            if not result.ok or not self.ledger.stop(binding, run_id):
+                return unknown()
+        except (ValueError, OSError, sqlite3.Error):
             return unknown()
         return result

@@ -455,3 +455,101 @@ def test_known_pre_effect_refusals_are_durable_exact_receipts(tmp_path: Path) ->
     )
     assert restarted.lookup(mismatch).meta["reason_code"] == "executor_operation_mismatch"
     assert (root / "one.txt").read_text() == "1" and not (root / "two.txt").exists()
+
+
+def test_lost_budget_denial_ack_is_reconciled_without_unresolved_project(tmp_path: Path) -> None:
+    import threading
+
+    from executor.device import DeviceExecutor
+    from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+    from shared.executor_protocol import ExecutorBinding
+
+    async def exercise() -> None:
+        private = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700)
+        state = tmp_path / "device.db"
+        device = DeviceExecutor.create(state, private, binding, root, max_changed_paths=1)
+        registration = DeviceRegistration(
+            "home",
+            "generation",
+            device.ledger_id,
+            private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+        )
+        router = ConnectedExecutorRouter(
+            (binding,), (registration,), tmp_path / "server.db", initialize=True
+        )
+        app = web.Application()
+        router.register_routes(app)
+        entered = threading.Event()
+        released = threading.Event()
+        original = device.execute
+
+        def pause_after_denial(operation, connection=None):
+            answer = original(operation, connection)
+            if operation.operation_id == "denied":
+                assert answer.meta["reason_code"] == "executor_file_budget_exhausted"
+                entered.set()
+                assert released.wait(5)
+            return answer
+
+        device.execute = pause_after_denial
+        async with TestServer(app) as server:
+            url = str(server.make_url("/executor/v1/connect"))
+            first = asyncio.create_task(device.connect_once(url, allow_insecure_loopback=True))
+            args = {"path": "two.txt", "content": "denied"}
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                assert (
+                    await router.dispatch(
+                        binding,
+                        "run",
+                        "first",
+                        "workspace_write",
+                        {"path": "one.txt", "content": "first"},
+                    )
+                ).ok
+                task = asyncio.create_task(
+                    router.dispatch(binding, "run", "denied", "workspace_write", args)
+                )
+                assert await asyncio.to_thread(entered.wait, 5)
+                await router._links["home"].ws.close()
+                assert (await task).meta["execution_started"] is None
+                released.set()
+                await asyncio.wait_for(first, 5)
+            finally:
+                released.set()
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+            reopened = DeviceExecutor(
+                state, private, binding, root, device.ledger_id, create=False, max_changed_paths=1
+            )
+            second = asyncio.create_task(reopened.connect_once(url, allow_insecure_loopback=True))
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                recovered = await router.dispatch(binding, "run", "denied", "workspace_write", args)
+                assert recovered.meta["reason_code"] == "executor_file_budget_exhausted"
+                assert recovered.meta["execution_started"] is False
+                assert not (root / "two.txt").exists()
+                assert (
+                    await router.dispatch(
+                        binding,
+                        "run",
+                        "settled",
+                        "workspace_write",
+                        {"path": "one.txt", "content": "after"},
+                    )
+                ).ok
+                assert (root / "one.txt").read_text() == "after"
+            finally:
+                second.cancel()
+                await asyncio.gather(second, return_exceptions=True)
+
+    asyncio.run(exercise())

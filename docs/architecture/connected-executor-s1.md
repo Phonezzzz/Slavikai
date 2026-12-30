@@ -1,0 +1,123 @@
+# S1 connected-executor implementation slice
+
+This is the initial one-project device implementation. It is not a claim that
+S1, all eight USABLE scenarios, pairing UX, or production deployment are complete.
+
+## Trust and binding
+
+The backend controls the user/session/Run policy and dispatches only after the
+existing ToolGateway's authorization. The device is a separate, unprivileged
+local identity. It makes an outbound WSS connection; it never exposes the Host
+Bridge AF_UNIX socket or accepts a browser credential as a device credential.
+TLS validation uses the system trust store; redirects and cleartext outside
+explicit loopback tests are rejected. The TLS endpoint must be the configured
+service; terminate TLS only at the trusted ingress, keep the backend listener
+private, and exempt only `/executor/v1/connect` from browser authentication
+(the Ed25519 proof gate independently authenticates it). Do not expose an
+unprotected backend listener or disable verification.
+
+An operator-provisioned immutable binding fixes `principal_id`, `project_id`,
+`machine_id`, installation `generation`, positive binding `epoch` and opaque
+`root_handle`. The device proves the fresh server nonce, machine/generation,
+ledger incarnation, exact binding digest and qualified capability list with its
+Ed25519 private key; no model argument specifies a machine or grant. A reconnect
+with another binding, a replaced root inode, or an unrecognized ledger is
+refused. Capabilities are requalified locally before use and absence is not a
+server-side fallback. This initial worker connects one binding at a time; it does
+not implement migration, dynamic pairing, or multiple simultaneous project roots.
+
+## Local operator setup (not a production install procedure)
+
+Use a dedicated non-root Linux account and an isolated project copy without
+credentials, historical secret material, user state or unrelated files. The
+private project root and its parent must be canonical, owned, and mode 0700;
+executor state is disjoint from the project and has its own private directory.
+Install the pinned product dependencies in an isolated venv. No key is placed
+in the project, on GitHub, in model context, or in shared Agent-Workspace.
+
+Create `config.json` mode 0600 under the private executor state directory:
+
+```json
+{
+  "binding": {
+    "principal_id": "owner@example.invalid",
+    "project_id": "project-a",
+    "machine_id": "linux-home",
+    "generation": "initial-unique-generation",
+    "epoch": 1,
+    "root_handle": "local-root-a"
+  },
+  "root": "/home/slavik-executor/projects/project-a",
+  "server_url": "wss://executor.example.invalid/executor/v1/connect",
+  "writable": true,
+  "max_changed_paths": 64
+}
+```
+
+Run `python -m executor --config /absolute/private/config.json provision` once.
+Outputs only the four public registration fields (machine ID, generation,
+ledger ID, public key hex). The raw private key and SQLite ledger remain mode
+0600 in the state directory. A second provision refuses even when the previous
+attempt was incomplete. Register the public fields and exact binding in the
+trusted server configuration; the server ledger must be explicitly initialized
+once, then reopened on subsequent boots. Do not initialize a missing or restored
+ledger with a previously registered generation. Loss/restoration needs owner
+review and a new registration/binding generation; no automatic replay.
+
+`python -m executor --config /absolute/private/config.json run` starts the
+worker. The example `deploy/slavikai-executor.service.example` is a user-unit
+template, not an installed service. A lifecycle without GUI login requires an
+operator-configured persistent service account / user manager. Do not enable
+rootful or unconfined execution to satisfy readiness.
+
+Optional `process` in local config requires an already independently qualified
+RootlessPodmanProfile state root, explicit positive capture limits
+(`file_bytes`, `total_bytes`, `entries`, `depth`), staging limits (`slot_bytes`
+page-aligned, `slot_inodes`, `slots`), and `max_output_bytes` 1024..131072. The
+worker does not automatically download images, install packages, change host
+configuration, or create the qualified rootless state. If qualification fails,
+terminal/verifier capabilities are absent; file capabilities remain scoped.
+
+## Effects and recovery
+
+The server records exact `(operation ID, immutable binding, Run ID, canonical
+name/args/budget digest)` before sending. The device reserves the same operation
+before executing and persists terminal receipts or known no-effect refusals.
+A lost reply returns `execution_started=null`, `executor_result_unknown`,
+`execution_review_required=true`. Reconnect queries the exact receipt; it does
+not resend an uncertain effect. A different payload under the same ID is never
+executed. Unresolved reservations block new project operations until reconciled;
+there is no generic retry or automatic migration. Server-side and device-side
+STOP fences are durable; while an admitted effect remains active/unconfirmed,
+STOP is not reported settled. A subsequent STOP may confirm only after worker
+settlement. File mutations are scoped existing HostFs primitives, relative paths,
+fd/no-follow boundary, atomic publication; no creation of implicit parent
+folders, no arbitrary root selection. Distinct changed paths are additionally
+capped by the locally configured hard maximum and admitted Run limit.
+
+Text reads support byte/line selection, SHA256 version, cursor, 4096-byte model
+chunk; list is a bounded page, search scans bounded text and returns limited
+matches. File writes/patches are bounded single-file operations; static hidden
+and obvious credential paths are denied. A safe project is a provisioning
+requirement, not a claim that filenames identify all possible secrets.
+
+Process commands are exact closed forms: `python -m unittest discover`,
+`python -m compileall -q .`, `git status`, `git diff`. The latter two use the
+existing fixed Git observation image. `executor_verify` is an internal server
+operation with the exact admitted Makefile SHA256, not a model tool. All process
+work uses the prequalified rootless engine, immutable image, bounded staged
+snapshot, no network/host shell, read-only container root, and no publication.
+Model-authored code and verifier stages omit `.git` entirely and deny
+credential-like/hidden state except explicit harmless build metadata. The
+fixed Git observer uses a separate validated projection and does not return
+raw buffers or diffs for protected changed paths. Failure/cleanup ambiguity is
+not a successful receipt.
+
+Remaining work before S1 acceptance: application/UI/Android route integration,
+real model-driven end-to-end trials, owner-approved provisioning on actual
+endpoint, long-running/background process handles, dynamic multi-project
+binding/migration and local Project Journal, comprehensive permission/grant
+revocation workflow. The process lane has bounded normal runtime/STOP while the
+worker is alive; an abrupt SIGKILL of the worker still requires an independent
+engine watchdog/lease qualification, and unknown receipts remain quarantined.
+The sample systemd unit is not proof of process death or production readiness.

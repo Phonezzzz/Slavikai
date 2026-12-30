@@ -64,3 +64,21 @@ def test_stage_admission_denies_hidden_credentials_and_omits_git_history(tmp_pat
     stage = workspace.stage(snapshot, storage=tmp_path)
     assert (stage.root / "test.py").read_text() == "pass"
     assert not (stage.root / ".git").exists()
+
+
+def test_failed_git_observation_never_exports_raw_partial_buffers() -> None:
+    from core.workspace_python_execution import WorkspacePythonOutcome
+    from executor.processes import QualifiedRunner
+
+    outcome = WorkspacePythonOutcome(
+        "finished",
+        b"SYNTHETIC_GIT_RAW_CANARY",
+        b"SYNTHETIC_GIT_STDERR_CANARY",
+        1,
+        True,
+        None,
+        "none",
+    )
+    result = QualifiedRunner._result(outcome, "git-observe")
+    assert not result.ok and result.meta["execution_started"] is True
+    assert "SYNTHETIC_GIT" not in str(result)

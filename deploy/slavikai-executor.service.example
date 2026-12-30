@@ -1,0 +1,18 @@
+# Example only. Install under a dedicated unprivileged device account.
+# Owner must provision private config, root and rootless profile separately.
+[Unit]
+Description=SlavikAI connected executor (outbound device lane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=/opt/slavikai-executor
+ExecStart=/opt/slavikai-executor/venv/bin/python -m executor --config %h/.local/state/slavik-executor/config.json run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

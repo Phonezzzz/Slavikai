@@ -294,20 +294,28 @@ class QualifiedRunner:
             "publication": "none",
             "output_truncated": len(outcome.stdout) > 4096 or len(outcome.stderr) > 4096,
         }
+        if kind == "git-observe":
+            # Raw encoded diff or diagnostics must never escape, even on failure.
+            data["stdout"] = ""
+            data["stderr"] = ""
         if kind == "git-observe" and outcome.exit_code == 0:
             from server.http.common.workspace_git import _parse_observation
 
             try:
                 parsed = _parse_observation(outcome.stdout)
             except (ValueError, TypeError):
-                return refused("executor_git_observation_invalid")
+                return ToolResult.failure(
+                    "executor_git_observation_invalid", meta={"execution_started": True}
+                )
             # Limit rendered diffs without altering structured provenance.
             # A removed tracked credential can appear in diff though absent on disk.
             # Refuse the full Git projection (including raw encoded output) if so.
             for key in ("staged", "unstaged", "untracked", "conflicted"):
                 entries = parsed.get(key)
                 if not isinstance(entries, list):
-                    return refused("executor_git_observation_invalid")
+                    return ToolResult.failure(
+                        "executor_git_observation_invalid", meta={"execution_started": True}
+                    )
                 for entry in entries:
                     if (
                         not isinstance(entry, dict)

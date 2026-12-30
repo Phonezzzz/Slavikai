@@ -66,7 +66,12 @@ def protected_project_path(path: Path) -> bool:
 
 
 def root_identity(path: Path) -> tuple[int, int]:
-    if path.resolve(strict=True) != path.absolute() or path == Path.home() or path == Path("/"):
+    if (
+        not path.is_absolute()
+        or path.resolve(strict=True) != path
+        or path == Path.home()
+        or path == Path("/")
+    ):
         raise ValueError("executor root must be a dedicated canonical directory")
     st = path.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -122,6 +127,7 @@ class PinnedFiles(HostFsService):
             if (
                 not stat.S_ISREG(before.st_mode)
                 or before.st_nlink != 1
+                or before.st_uid != os.geteuid()
                 or before.st_dev != self.identity[0]
                 or before.st_size > MAX_READ
             ):
@@ -251,7 +257,11 @@ class PinnedFiles(HostFsService):
                         if op.name == "workspace_patch":
                             return refused("executor_file_not_found")
                     else:
-                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or info.st_nlink != 1
+                            or info.st_uid != os.geteuid()
+                        ):
                             return refused("executor_file_unavailable")
                 finally:
                     os.close(parent)
