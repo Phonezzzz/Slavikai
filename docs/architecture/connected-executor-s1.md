@@ -125,12 +125,8 @@ fixed Git observer uses a separate validated projection and does not return
 raw buffers or diffs for protected changed paths. Failure/cleanup ambiguity is
 not a successful receipt.
 
-Remaining work before S1 acceptance: application/UI/Android route integration,
-real model-driven end-to-end trials, owner-approved provisioning on actual
-endpoint, long-running/background process handles, dynamic multi-project
-binding/migration and local Project Journal, comprehensive permission/grant
-revocation workflow. All connected process containers opt into the pinned
-Podman 5.7.0/conmon engine's `--timeout=20` runtime cap, independent of the
+Application integration, additive Web/Android surfaces, exact-run STOP and separate project workers on one physical machine are implemented in this candidate. Remaining work includes real model-driven end-to-end acceptance, permanent operator-approved enrollment, general machine migration, long-running/background process handles, local Project Journal and comprehensive permission/grant revocation. All connected process containers opt into the pinned
+Podman 5.7.0/conmon engine's `--timeout=20` runtime cap for standard fixed operations, independent of the
 worker-side timeout and STOP. Other runtime profiles are not changed. The
 opt-in `SLAVIK_RUN_CONNECTED_DEADMAN_E2E=1` test kills the actual synthetic
 controller after observing its container and descendant, checks their
@@ -181,3 +177,5 @@ The test uses synthetic Git repository/identity, actual fixed rootless stage and
 commit, STOP before exchange, exact old digest/foreign path/staged-set refusals,
 and lost ACK followed by reopened device/server ledgers. It is not owner-live
 product acceptance or authority to mutate a real repository.
+
+The explicitly operator-qualified absent-only artifact operation has a separate trusted 30–45 s cap and no-clobber publication; see [artifact contract](connected-artifact-s1.md). Exact-run STOP survives client disconnect and restart, and connected operation receipts are queried without replay. Physical test evidence is limited to declared synthetic project roots, not Owner-live acceptance.

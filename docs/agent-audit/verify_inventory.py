@@ -166,6 +166,9 @@ def source_snapshot() -> dict[str, Any]:
         if enabled in {"True", "False"}:
             default = enabled == "True"
             fallback = default
+        elif enabled == "self._connected_dispatch is not None":
+            # Conditional pinned executor only; disabled in unbound default.
+            default = fallback = False
         else:
             expr = ast.parse(enabled, mode="eval").body
             if not isinstance(expr, ast.Call) or ast.unparse(expr.func) != "self.tools_enabled.get":
