@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { reconcileConnectedRun, type ConnectedReconciliation } from '../connected-projects';
+import { reconcileConnectedRun, stopConnectedRun, type ConnectedReconciliation, type ConnectedRecoveryStop } from '../connected-projects';
 import { useLanguage } from '../language';
 
 type Run = {
@@ -63,10 +63,14 @@ export function RecoveryRunsView({ sessionId, sessionHeader, connected = false }
   const [error, setError] = useState<string | null>(null);
   const pending = useRef<AbortController | null>(null);
   const receiptPending = useRef<AbortController | null>(null);
+  const stopPending = useRef<AbortController | null>(null);
+  const [stopResult, setStopResult] = useState<ConnectedRecoveryStop | null>(null);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const [stopLoading, setStopLoading] = useState(false);
   const [receipt, setReceipt] = useState<ConnectedReconciliation | null>(null);
   const [receiptError, setReceiptError] = useState<string | null>(null);
   const [receiptLoading, setReceiptLoading] = useState(false);
-  useEffect(() => () => { pending.current?.abort(); receiptPending.current?.abort(); }, []);
+  useEffect(() => () => { pending.current?.abort(); receiptPending.current?.abort(); stopPending.current?.abort(); }, []);
   const lookupReceipt = async (runId: string) => {
     receiptPending.current?.abort();
     const controller = new AbortController();
@@ -80,6 +84,24 @@ export function RecoveryRunsView({ sessionId, sessionHeader, connected = false }
     } finally { if (!controller.signal.aborted) setReceiptLoading(false); }
   };
   const selectedRun = runs?.runs.find((run) => run.task_run_id === selected);
+  const stopSelectedRun = async () => {
+    if (!connected || !selected || selectedRun?.task_run_id !== selected || stopPending.current) return;
+    // Capture the exact row before POST. Switching the selection aborts only
+    // this displayed request, not the durable server fence it may have created.
+    const runId = selected;
+    const controller = new AbortController();
+    stopPending.current = controller;
+    setStopResult(null); setStopError(null); setStopLoading(true);
+    try {
+      const answer = await stopConnectedRun(sessionId, runId, sessionHeader, controller.signal);
+      if (!controller.signal.aborted && stopPending.current === controller) setStopResult(answer);
+    } catch (error) {
+      if (!controller.signal.aborted && stopPending.current === controller) setStopError(
+        error instanceof Error ? error.message : 'STOP status unknown; the fence may have been requested.');
+    } finally {
+      if (stopPending.current === controller) { stopPending.current = null; setStopLoading(false); }
+    }
+  };
 
   const read = async (runId?: string, after?: string) => {
     pending.current?.abort();
@@ -90,6 +112,8 @@ export function RecoveryRunsView({ sessionId, sessionHeader, connected = false }
     if (!runId && !after) setRuns(null);
     if (!after) {
       receiptPending.current?.abort();
+      stopPending.current?.abort(); stopPending.current = null;
+      setStopResult(null); setStopError(null); setStopLoading(false);
       setReceipt(null); setReceiptError(null); setReceiptLoading(false);
       setSelected(runId ?? null);
       setEvidence(null);
@@ -165,6 +189,19 @@ export function RecoveryRunsView({ sessionId, sessionHeader, connected = false }
           {t('Refresh selected run evidence')}
         </button>
       )}
+      {connected && selectedRun && <div className="space-y-1 break-all rounded-lg border border-zinc-800 p-2 text-xs">
+        <p>{t('STOP applies only to the selected run:')} {selectedRun.task_run_id}</p>
+        <button type="button" className="rounded bg-zinc-800 px-2 py-1 text-rose-300 disabled:opacity-50" disabled={stopLoading} onClick={() => void stopSelectedRun()}>{t('STOP selected run')}</button>
+        {stopLoading && <p role="status">{t('STOP requested; waiting for evidence.')}</p>}
+        {stopError && <p role="alert" className="text-amber-300">{t('STOP status unknown; the fence may have been requested.')} {t(stopError)}</p>}
+        {stopResult?.run_id === selected && <div role="status">
+          <p>{t(stopResult.state === 'settled' ? 'STOP settlement confirmed for this run.' : 'STOP not fully confirmed. Recheck the selected run before retrying.')}</p>
+          {stopResult.reason && <p>{t('Reason:')} {stopResult.reason}</p>}
+          {stopResult.pendingDispatches !== null && <p>{t('Pending device dispatches:')} {stopResult.pendingDispatches}</p>}
+          {stopResult.pendingProviderAttempts !== null && <p>{t('Pending provider attempts:')} {stopResult.pendingProviderAttempts}</p>}
+          <p>{t('No automatic replay.')}</p>
+        </div>}
+      </div>}
       {connected && selected && <div className="space-y-1 break-all text-xs">
         <button type="button" className="underline disabled:opacity-50" disabled={receiptLoading} onClick={() => void lookupReceipt(selected)}>{t('Look up device receipt (no replay)')}</button>
         {receiptLoading && <p role="status">{t('Reading data…')}</p>}

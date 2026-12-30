@@ -162,3 +162,51 @@ it('queries a connected run receipt without replay, distinguishing unknown provi
   expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/reconcile'))).toHaveLength(1);
   expect(fetcher.mock.calls.find(([url]) => url.endsWith('/reconcile'))?.[1]?.method).toBe('POST');
 });
+
+it('separately STOPs the exact selected connected run and never conflates an unconfirmed provider with settlement', async () => {
+  const fetcher = vi.fn(async (url:string, init?:RequestInit) => {
+    if (url.endsWith('/recovery')) return json({runs:[{...run,run_state:'recovery_required',pending_dispatch:true,pending_provider_attempts:1}],next_cursor:null});
+    if (url.endsWith('/recovery-evidence')) return json({operations:[],next_cursor:null,external_effects:'unreconciled',recovery_reason:'server_restart_requires_reconciliation',submission:null});
+    if (url.endsWith('/stop') && init?.method === 'POST') return json({session_id:'A',run_stop:{run_id:'run-a',covers:['connected_executor'],attempted:true,settled:false,unconfirmed:true,reason:'connected_stop_unconfirmed',workspace_processes:{stopped:false,pending_dispatches:0,pending_provider_attempts:1}}});
+    throw Error('Unexpected request');
+  });
+  vi.stubGlobal('fetch',fetcher);
+  render(<RecoveryRunsView connected sessionId="A" sessionHeader="X-Test"/>);
+  fireEvent.click(screen.getByRole('button',{name:'Show runs needing reconciliation'}));
+  fireEvent.click(await screen.findByRole('button',{name:/run-a/}));
+  fireEvent.click(screen.getByRole('button',{name:'STOP selected run'}));
+  expect(await screen.findByText('STOP not fully confirmed. Recheck the selected run before retrying.')).toBeTruthy();
+  expect(screen.getByText('Pending provider attempts: 1')).toBeTruthy();
+  expect(fetcher.mock.calls.filter(([url])=>url.endsWith('/stop'))).toHaveLength(1);
+  expect(fetcher.mock.calls.find(([url])=>url.endsWith('/stop'))).toEqual(['/ui/api/connected/sessions/A/runs/run-a/stop',{method:'POST',headers:{'X-Test':'A'},signal:expect.any(AbortSignal)}]);
+  expect(fetcher.mock.calls.some(([url])=>url.endsWith('/reconcile'))).toBe(false);
+});
+it('does not render a STOP control on legacy recovery surface', async () => {
+  vi.stubGlobal('fetch',vi.fn(async (url:string)=>url.endsWith('/recovery')?json({runs:[run],next_cursor:null}):json({operations:[],next_cursor:null,external_effects:'unknown',recovery_reason:'unknown',submission:null})));
+  render(<RecoveryRunsView sessionId="A" sessionHeader="X-Test"/>);
+  fireEvent.click(screen.getByRole('button',{name:'Show runs needing reconciliation'}));
+  fireEvent.click(await screen.findByRole('button',{name:/run-a/}));
+  expect(screen.queryByRole('button',{name:'STOP selected run'})).toBeNull();
+});
+
+it('late STOP response cannot be shown against a different selected run', async () => {
+  let finish!: (response:Response)=>void;
+  const fetcher=vi.fn(async (url:string, init?:RequestInit)=> {
+    if(url.endsWith('/recovery'))return json({runs:[run,{...run,task_run_id:'run-b'}],next_cursor:null});
+    if(url.endsWith('/recovery-evidence'))return json({operations:[],next_cursor:null,external_effects:'unknown',recovery_reason:'unknown',submission:null});
+    if(url.endsWith('/stop')&&init?.method==='POST')return new Promise<Response>(resolve=>{finish=resolve;});
+    throw Error('Unexpected request');
+  });
+  vi.stubGlobal('fetch',fetcher);
+  render(<RecoveryRunsView connected sessionId="A" sessionHeader="X-Test"/>);
+  fireEvent.click(screen.getByRole('button',{name:'Show runs needing reconciliation'}));
+  fireEvent.click(await screen.findByRole('button',{name:/run-a/}));
+  const stop=screen.getByRole('button',{name:'STOP selected run'});
+  fireEvent.click(stop); fireEvent.click(stop);
+  expect(fetcher.mock.calls.filter(([url])=>url.endsWith('/stop'))).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button',{name:/run-b/}));
+  await act(async()=>finish(json({session_id:'A',run_stop:{run_id:'run-a',covers:['connected_executor'],attempted:true,settled:false,unconfirmed:true}})));
+  expect(screen.queryByText('STOP not fully confirmed. Recheck the selected run before retrying.')).toBeNull();
+  expect(screen.getByText('STOP applies only to the selected run: run-b')).toBeTruthy();
+  expect(fetcher.mock.calls.find(([url])=>url.endsWith('/stop'))?.[1]?.signal?.aborted).toBe(true);
+});

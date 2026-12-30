@@ -52,6 +52,14 @@ export function connectLanguage() {
 }
 
 const russian: Readonly<Record<string, string>> = {
+  "STOP applies only to the selected run:": "STOP применяется только к выбранному запуску:",
+  "STOP selected run": "STOP выбранного запуска",
+  "STOP requested; waiting for evidence.": "STOP запрошен; ожидание подтверждения.",
+  "STOP status unknown; the fence may have been requested.": "Исход STOP неизвестен; запрет новых операций мог быть установлен.",
+  "STOP settlement confirmed for this run.": "STOP для этого запуска подтверждён.",
+  "STOP not fully confirmed. Recheck the selected run before retrying.": "STOP подтверждён не полностью. Проверьте выбранный запуск перед повтором.",
+  "Pending device dispatches:": "Ожидающие операции компьютера:",
+  "Pending provider attempts:": "Ожидающие запросы к модели:",
   "Connected approvals allow only a qualified one-time Auto operation or rejection.": "Для подключённого исполнителя доступно только однократное подтверждение допустимой Auto-операции или отказ.",
   "Decision is unavailable in connected mode.": "Это решение недоступно в подключённом режиме.",
   "Connected STOP not fully confirmed. Device processes or model request may still be pending; check run reconciliation.": "STOP подтверждён не полностью. Процессы компьютера или запрос модели ещё могут выполняться; проверьте сверку запусков.",

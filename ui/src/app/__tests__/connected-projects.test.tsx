@@ -63,3 +63,13 @@ it('filters risk escalation from connected decisions but keeps exact one-use Aut
   expect(connectedDecisionView(decision,{kind:'unbound'})?.options.map(x=>x.action)).toEqual(['reject']);
   expect(decision?.options).toHaveLength(4);
 });
+
+it('validates recovery STOP identity and refuses false settlement when provider work remains pending', async () => {
+  const { stopConnectedRun } = await import('../connected-projects');
+  const stop = {run_id:'r',covers:['connected_executor'],attempted:true,settled:true,unconfirmed:false,reason:'settled',workspace_processes:{stopped:true,pending_dispatches:0,pending_provider_attempts:1}};
+  const fetcher=vi.fn().mockResolvedValueOnce(json({session_id:'s',run_stop:stop})).mockResolvedValueOnce(json({session_id:'wrong',run_stop:stop})).mockResolvedValueOnce(json({session_id:'s',run_stop:{...stop,workspace_processes:{...stop.workspace_processes,pending_provider_attempts:0}}}));
+  vi.stubGlobal('fetch',fetcher);
+  expect((await stopConnectedRun('s','r','X-Test')).state).toBe('unknown');
+  await expect(stopConnectedRun('s','r','X-Test')).rejects.toThrow();
+  expect((await stopConnectedRun('s','r','X-Test')).state).toBe('settled');
+});

@@ -1,4 +1,4 @@
-import { extractErrorMessage } from './session-payload';
+import { classifyHostStop, extractErrorMessage } from './session-payload';
 import type { UiDecision } from './types';
 
 export type ConnectedProjectCard = {
@@ -109,4 +109,35 @@ export function connectedDecisionView(decision: UiDecision | null, pin: Connecte
     || (oneUseAuto && option.action === 'approve_once'));
   return { ...decision, options,
     default_option_id: options.some((option) => option.id === decision.default_option_id) ? decision.default_option_id : null };
+}
+
+export type ConnectedRecoveryStop = {
+  session_id: string;
+  run_id: string;
+  state: 'settled' | 'unconfirmed' | 'unknown';
+  reason: string | null;
+  pendingDispatches: number | null;
+  pendingProviderAttempts: number | null;
+};
+// Explicit STOP for the exact saved Run, independent of receipt lookup. An
+// HTTP answer is not settlement until the typed census confirms all scopes.
+export async function stopConnectedRun(sessionId: string, runId: string, sessionHeader: string, signal?: AbortSignal): Promise<ConnectedRecoveryStop> {
+  const response = await fetch(`/ui/api/connected/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/stop`, {
+    method: 'POST', headers: { [sessionHeader]: sessionId }, signal,
+  });
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(extractErrorMessage(payload, 'STOP status unknown; the fence may have been requested.'));
+  const body = record(payload);
+  const stop = record(body?.run_stop);
+  if (body?.session_id !== sessionId || !stop || stop.run_id !== runId || !Array.isArray(stop.covers) || !stop.covers.includes('connected_executor')) {
+    throw new Error('STOP status unknown; the fence may have been requested.');
+  }
+  const census = record(stop.workspace_processes);
+  const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const state = classifyHostStop(stop);
+  return { session_id: sessionId, run_id: runId,
+    state: state === 'settled' || state === 'unconfirmed' ? state : 'unknown',
+    reason: nonempty(stop.reason) ? stop.reason : null,
+    pendingDispatches: count(census?.pending_dispatches),
+    pendingProviderAttempts: count(census?.pending_provider_attempts) };
 }
