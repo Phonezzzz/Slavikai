@@ -31,6 +31,7 @@ from core.rootless_podman import (
 from core.rootless_staging import BoundedStage, RootlessStagePool, StagingLimits
 from core.workspace_python_execution import WorkspacePythonOutcome, _IsolatedRunner
 from executor.artifact import ArtifactScriptProfile, ArtifactWorkspace
+from executor.diagnostics import diagnostic_argv, qualify_project_diagnostic
 from executor.files import protected_project_path, root_identity
 from executor.git_mutation import GitMutationIntent, GitPublicationWorkspace, snapshot_git_metadata
 from host_bridge.fs import CancelToken
@@ -253,6 +254,10 @@ class QualifiedRunner:
             kind = classify_command(command)
             if kind is not None:
                 argv = tuple(shlex.split(command))
+            else:
+                diagnostic = diagnostic_argv(command)
+                if diagnostic is not None:
+                    kind, argv = "project-diagnostic", diagnostic
         if kind is None:
             return refused("executor_command_not_allowlisted")
         if kind in {"git-observe", "verify"} and self.profile.command_revision is None:
@@ -265,6 +270,7 @@ class QualifiedRunner:
 
             for_git = kind == "git-observe"
             observed_metadata: dict[str, JSONValue] = {}
+            process_profile = PYTHON_COMMANDS
             workspace = self.git_workspace if for_git else self.workspace
             binding = WorkspaceAccess(
                 workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
@@ -278,11 +284,19 @@ class QualifiedRunner:
             )
 
             def validate(snapshot: WorkspaceSnapshot) -> None:
-                if crosses_nested_mount(self.root, read_mount_bindings()):
+                nonlocal process_profile
+                mounts = read_mount_bindings()
+                if not mounts or crosses_nested_mount(self.root, mounts):
                     raise WorkspaceUnavailable("nested mount in isolated project")
                 validate_stage_snapshot(
                     snapshot, for_git=for_git, declared_output=self.declared_output
                 )
+                if kind == "project-diagnostic":
+                    process_profile = qualify_project_diagnostic(
+                        snapshot,
+                        argv,
+                        reserved_script=self.artifact.script if self.artifact else None,
+                    )
                 if for_git:
                     observed_metadata.update(snapshot_git_metadata(snapshot))
                 if criterion is not None:
@@ -308,7 +322,7 @@ class QualifiedRunner:
                     bounded,
                     argv,
                     cwd=".",
-                    process_profile=PYTHON_COMMANDS,
+                    process_profile=process_profile,
                     process_id=uuid.uuid4().hex,
                     engine_timeout_seconds=CONNECTED_ENGINE_TIMEOUT_SECONDS,
                 )
