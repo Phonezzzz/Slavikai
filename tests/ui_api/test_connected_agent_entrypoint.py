@@ -6,7 +6,6 @@ import asyncio
 import json
 
 import pytest
-
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
