@@ -147,7 +147,8 @@ scoped project binding and Run; the device cannot infer approval from chat.
 
 The qualified rootless Git command script uses literal pathspecs, local fixture
 identity, no hooks/network/global config/signing, and only `stage`/`commit`.
-The standalone Git repository is validated; linked worktrees, submodules,
+The standalone Git repository is validated; its .git directory must not be group-
+or world-writable (initialize with a restrictive umask). Linked worktrees, submodules,
 external object stores, in-progress Git operations, hidden/protected paths,
 whole-tree adds, arbitrary commands and push/rebase/force are excluded. The
 canonical `guard_git_publication` validates the staged result; only the `.git`

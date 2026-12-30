@@ -31,7 +31,14 @@ pytestmark = pytest.mark.skipif(
 def _git(root: Path, *args: str) -> str:
     # Test fixture/evidence only, never a remotely requested command.
     return subprocess.run(
-        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True, timeout=10
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        # External umask 0002 otherwise creates .git mode 0775, which the
+        # product correctly refuses for its dedicated mutation root.
+        umask=0o077,
     ).stdout.strip()
 
 
