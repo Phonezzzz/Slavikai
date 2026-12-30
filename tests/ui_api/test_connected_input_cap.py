@@ -46,6 +46,7 @@ class CapabilityOnlyRunner:
         self.principal_id = principal_id
         self.root_inode = root_identity(root)
         self.profile = SimpleNamespace(command_revision="synthetic-schema-only")
+        self.artifact = None  # Artifact execution deliberately not advertised.
 
     def available(self):
         return True

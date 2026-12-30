@@ -46,27 +46,17 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
     "capability_lookup": ToolMetadata(
         capability="read",
         description=(
-            "Find instructions in the maintained capability catalog for a new task need "
-            "or a tool you do not understand. Use natural language or exact capability id. "
-            "References never grant permissions or imply availability."
+            "Search capability docs by need/id. Reference only, not permission or availability."
         ),
         parameters_schema=_schema(
             {
-                "query": {
-                    "type": "string",
-                    "maxLength": 256,
-                    "description": "Need or capability id.",
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Returned next_offset (characters).",
-                },
+                "query": {"type": "string", "maxLength": 256},
+                "offset": {"type": "integer", "minimum": 0},
                 "max_chars": {"type": "integer", "minimum": 1, "maximum": 5000},
                 "expected_sha256": {
                     "type": "string",
                     "description": (
-                        "Required with nonzero offset; use returned sha256 and capability id."
+                        "Nonzero offset requires returned sha256, id and next_offset (chars)."
                     ),
                 },
             },
@@ -215,70 +205,42 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "workspace_list": ToolMetadata(
-        description=(
-            "List bounded files and directories in selected workspace. "
-            "Connected executors support limit and next_cursor; legacy local listing does not."
-        ),
+        description="List workspace paths. Paging (cursor/limit) connected only.",
         parameters_schema=_schema(
             {
-                "path": {
-                    "type": "string",
-                    "description": "Directory path relative to workspace root.",
-                },
-                "recursive": {"type": "boolean", "description": "Whether to walk subdirectories."},
-                "max_depth": {"type": "integer", "description": "Maximum recursive depth."},
+                "path": {"type": "string", "description": "Relative directory."},
+                "recursive": {"type": "boolean"},
+                "max_depth": {"type": "integer"},
                 "cursor": {
                     "type": "string",
-                    "description": (
-                        "Connected executor only: returned next_cursor for the "
-                        "same directory; do not invent it."
-                    ),
+                    "description": "Returned next_cursor, same directory.",
                 },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 20,
-                    "description": "Connected executor only: top-level page size.",
-                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
             },
         ),
     ),
     "workspace_read": ToolMetadata(
         description=(
-            "Read a bounded UTF-8 page from the selected workspace. Search first; "
-            "use start_line or continue with next_offset and expected_version. "
-            "Model reads return at most 4096 bytes."
+            "Read UTF-8 page (default/max 4096 bytes). Search first. Continue by offset/version."
         ),
         parameters_schema=_schema(
             {
-                "path": {
-                    "type": "string",
-                    "description": "File path relative to workspace root.",
-                },
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 4096,
-                    "description": "Page byte cap (model maximum/default 4096).",
-                },
+                "path": {"type": "string", "description": "Relative file."},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 4096},
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Zero-based UTF-8 byte offset (use returned next_offset).",
+                    "description": "Zero-based byte next_offset.",
                 },
                 "start_line": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "One-based LF line number, mutually exclusive with offset.",
+                    "description": "One-based LF line; not with offset.",
                 },
-                "max_lines": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional maximum number of lines in this page.",
-                },
+                "max_lines": {"type": "integer", "minimum": 1},
                 "expected_version": {
                     "type": "string",
-                    "description": "Exact version returned by previous read; reject if changed.",
+                    "description": "Prior version; reject changes.",
                 },
             },
             required=["path"],
