@@ -61,6 +61,9 @@ def test_connected_project_route_and_manual_server_effect_refusal(tmp_path):
             assert (await client.post("/ui/api/terminal", json={"session_id": sid})).status == 409
             assert (await client.get(f"/ui/api/workspace/tree?session_id={sid}")).status == 409
             assert (await client.post("/ui/api/settings/chats/import", json={})).status == 409
+            assert (
+                await client.get(f"/ui/api/sessions/{sid}/files/download?path=demo.txt")
+            ).status == 409
             assert (await client.get(f"/ui/api/sessions/{sid}")).status == 200
             task = asyncio.create_task(
                 device.connect_once(

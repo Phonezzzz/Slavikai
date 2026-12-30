@@ -86,6 +86,7 @@ class ConnectedExecutorRouter:
         ledger_path: Path,
         *,
         initialize: bool = False,
+        verifier_criteria: dict[str, str] | None = None,
     ) -> None:
         self._bindings = {(b.principal_id, b.project_id): b for b in bindings}
         self._devices = {d.machine_id: d for d in devices}
@@ -99,11 +100,26 @@ class ConnectedExecutorRouter:
             raise ValueError("binding refers to unknown device generation")
         if len({(b.machine_id, b.root_handle) for b in bindings}) != len(bindings):
             raise ValueError("executor root assigned more than once")
+        self._verifier_criteria = dict(verifier_criteria or {})
+        allowed_digests = {b.digest for b in bindings}
+        if any(
+            digest not in allowed_digests
+            or not isinstance(criterion, str)
+            or len(criterion) != 64
+            or any(c not in "0123456789abcdef" for c in criterion)
+            for digest, criterion in self._verifier_criteria.items()
+        ):
+            raise ValueError("Invalid trusted verifier criterion")
         identity = hashlib.sha256(
             canonical(
                 {
                     "protocol": VERSION,
                     "bindings": sorted(b.digest for b in bindings),
+                    **(
+                        {"verifier_criteria": self._verifier_criteria}
+                        if self._verifier_criteria
+                        else {}
+                    ),
                     "devices": sorted(
                         (d.machine_id, d.generation, d.ledger_id, d.public_key_hex) for d in devices
                     ),
@@ -129,7 +145,12 @@ class ConnectedExecutorRouter:
             and link.binding_digest == binding.digest
         )
 
+    def criterion_sha256(self, binding: ExecutorBinding) -> str | None:
+        return self._verifier_criteria.get(binding.digest) if self._qualified(binding) else None
+
     def supports(self, binding: ExecutorBinding, name: str) -> bool:
+        if name == "executor_verify" and self.criterion_sha256(binding) is None:
+            return False
         link = self._links.get(binding.machine_id)
         return self.available(binding) and link is not None and name in link.capabilities
 
@@ -138,7 +159,11 @@ class ConnectedExecutorRouter:
 
     def capabilities(self, binding: ExecutorBinding) -> frozenset[str]:
         link = self._links.get(binding.machine_id)
-        return link.capabilities if self.available(binding) and link is not None else frozenset()
+        return (
+            frozenset(name for name in link.capabilities if self.supports(binding, name))
+            if self.available(binding) and link is not None
+            else frozenset()
+        )
 
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/executor/v1/connect", self.connect)
@@ -249,6 +274,11 @@ class ConnectedExecutorRouter:
     ) -> ToolResult:
         if not self._qualified(binding):
             return refused("executor_binding_mismatch")
+        if name == "executor_verify" and (
+            self.criterion_sha256(binding) is None
+            or args != {"criterion_sha256": self.criterion_sha256(binding)}
+        ):
+            return refused("executor_verifier_criterion_mismatch")
         try:
             operation = Operation(binding, run_id, operation_id, name, args, file_limit)
         except (TypeError, ValueError):

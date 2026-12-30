@@ -192,3 +192,89 @@ def test_actual_agent_registrations_gateway_and_no_local_execution(tmp_path):
         assert len(router.calls) == 1
 
     asyncio.run(run())
+
+
+def test_connected_verifier_only_internal_exact_pinned_criterion(tmp_path):
+    from core.agent import Agent
+    from core.task_run_storage import TaskRunStore
+    from llm.brain_base import Brain
+    from shared.task_run import RunScope, RunState, TransitionAuthority
+
+    class NoModel(Brain):
+        def generate(self, messages, config=None, tools=None):
+            raise AssertionError("No model request")
+
+    class VerifiedRouter(Router):
+        def supports(self, binding, name):
+            return super().supports(binding, name) or (
+                self.online and binding == self.assignment and name == "executor_verify"
+            )
+
+        def criterion_sha256(self, binding):
+            return "c" * 64 if binding == self.assignment else None
+
+        async def dispatch(self, binding, run_id, operation_id, name, args, *, file_limit=None):
+            self.calls.append((binding, run_id, operation_id, name, args, file_limit))
+            return ToolResult.success(
+                {"exit_code": 0, "stdout": "verified", "publication": "none", "changed_paths": []},
+                meta={"execution_started": True, "workspace_changed_paths": []},
+            )
+
+    async def run():
+        binding = ExecutorBinding("owner", "work", "machine", "gen", 1, "root")
+        pin = ProjectPin("work", binding.digest)
+        router = VerifiedRouter(binding)
+        adapter = ConnectedSessionDispatch(
+            principal_id="owner",
+            session_id="session",
+            pin=pin,
+            router=router,
+            loop=asyncio.get_running_loop(),
+            current_pin=lambda: pin,
+        )
+        store = TaskRunStore(tmp_path / "run.db")
+        scope = RunScope("owner", "session")
+        admitted = store.admit(
+            scope,
+            request_key="connected-verify",
+            goal="verify",
+            mode="auto",
+            request_fingerprint="d" * 64,
+        )
+        run = store.transition(
+            scope,
+            admitted.task_run_id,
+            expected_version=admitted.version,
+            state=RunState.RUNNING,
+            authority=TransitionAuthority.RUNTIME,
+            reason_code="execution_claimed",
+        )
+        agent = Agent(
+            brain=NoModel(),
+            user_id="owner",
+            connected_dispatch=adapter,
+            run_stop_store=store,
+            memory_db_path=str(tmp_path / "memory.db"),
+            vectors_db_path=str(tmp_path / "vectors.db"),
+            memory_companion_db_path=str(tmp_path / "mc.db"),
+            memory_inbox_db_path=str(tmp_path / "inbox.db"),
+            canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+        )
+        agent.set_session_context("session", set())
+        agent.set_runtime_state(
+            mode="auto", active_plan=None, active_task=None, enforce_plan_guard=False
+        )
+        gateway = agent._build_tool_gateway(stop_run_id=run.task_run_id)
+        assert not (
+            await asyncio.to_thread(
+                gateway.call, ToolRequest("executor_verify", {"criterion_sha256": "c" * 64})
+            )
+        ).ok
+        assert not (await asyncio.to_thread(gateway.verify_connected, "d" * 64)).ok
+        assert (await asyncio.to_thread(gateway.verify_connected, "c" * 64)).ok
+        assert len(router.calls) == 1 and router.calls[0][3] == "executor_verify"
+        assert "executor_verify" not in {
+            tool.name for tool in agent.tool_registry.list_tool_specs(policy=gateway.run_policy)
+        }
+
+    asyncio.run(run())

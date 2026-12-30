@@ -29,14 +29,19 @@ async def connected_only_gate(
         # These legacy surfaces resolve physical basement paths or launch local
         # processes. Until a particular route is routed to the device under its
         # own full contract, refuse it rather than substitute the server.
-        if path.startswith(
-            ("/ui/api/workspace/", "/ui/api/terminal", "/ui/api/desktop/", "/ui/api/plan/")
-        ) or path in {
-            "/ui/api/tools/project",
-            "/ui/api/settings/chats/import",
-            "/ui/api/local/ollama/start",
-            "/ui/api/runtime/init",
-        }:
+        if (
+            path.startswith(
+                ("/ui/api/workspace/", "/ui/api/terminal", "/ui/api/desktop/", "/ui/api/plan/")
+            )
+            or (path.startswith("/ui/api/sessions/") and path.endswith("/files/download"))
+            or path
+            in {
+                "/ui/api/tools/project",
+                "/ui/api/settings/chats/import",
+                "/ui/api/local/ollama/start",
+                "/ui/api/runtime/init",
+            }
+        ):
             return _refused(
                 409,
                 "connected_surface_unavailable",

@@ -99,7 +99,7 @@ from core.run_state_recovery import (
 from core.run_state_stop import stop_fence_for
 from core.skills.index import SkillResolution
 from core.skills.runtime import skill_run_metadata, skill_run_report
-from core.tool_gateway import AutoFileEffects
+from core.tool_gateway import AutoFileEffects, ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
     AgentToolLoopResult,
@@ -807,9 +807,10 @@ class AutoPresetRunner:
         # repository verification до конца run, что бы агент ни подложил
         # во время loop.
         if connected:
-            # The remote executor must pin and verify the actual remote criterion.
-            # Until that contract is wired there is no server-local substitute.
-            criterion_sha256 = None
+            # Capture only the trusted server provisioning criterion, never local backend files.
+            adapter = getattr(self.parent, "_connected_dispatch", None)
+            lookup = getattr(adapter, "criterion_sha256", None)
+            criterion_sha256 = lookup() if callable(lookup) else None
             criterion_rejected = False
             repo_verification_required = True
         else:
@@ -1421,6 +1422,7 @@ class AutoPresetRunner:
                 read_only_complete=read_only_complete,
                 principal_id=frame.principal_id,
                 session_id=frame.session_id,
+                connected_gateway=gateway,
             )
             # A verifier may take time; observe the current classification
             # again before projecting even an informational failure. This
@@ -2128,6 +2130,7 @@ class AutoPresetRunner:
         read_only_complete: bool = False,
         principal_id: str | None = None,
         session_id: str | None = None,
+        connected_gateway: ToolGateway | None = None,
     ) -> VerificationResult | None:
         """Honest verification after a clean loop.
 
@@ -2161,18 +2164,55 @@ class AutoPresetRunner:
         those exact bytes before any process starts.
         """
         if getattr(self.parent, "_connected_dispatch", None) is not None:
-            reason = "connected_verifier_unavailable"
+            if connected_gateway is None or criterion_sha256 is None:
+                reason = "connected_verifier_unavailable"
+                return VerificationResult(
+                    VerificationStatus.ERROR,
+                    [],
+                    None,
+                    "",
+                    reason,
+                    0.0,
+                    error=reason,
+                    fail_type="verifier_unavailable",
+                    excerpt=reason,
+                    verifier_profile="repository",
+                )
+            started = time.monotonic()
+            result = connected_gateway.verify_connected(criterion_sha256)
+            elapsed = time.monotonic() - started
+            code = result.data.get("exit_code")
+            stdout = result.data.get("stdout")
+            stderr = result.data.get("stderr")
+            valid_receipt = (
+                (result.meta or {}).get("execution_started") is True
+                and result.data.get("publication") == "none"
+                and type(code) is int
+            )
+            status = (
+                VerificationStatus.PASSED
+                if valid_receipt and result.ok and code == 0
+                else VerificationStatus.FAILED
+                if valid_receipt and code != 0
+                else VerificationStatus.ERROR
+            )
+            remote_reason = (
+                None
+                if status == VerificationStatus.PASSED
+                else result.error or "connected_verifier_unconfirmed"
+            )
             return VerificationResult(
-                status=VerificationStatus.ERROR,
-                command=[],
-                exit_code=None,
-                stdout="",
-                stderr=reason,
-                duration_seconds=0.0,
-                error=reason,
-                fail_type="verifier_unavailable",
-                excerpt=reason,
-                verifier_profile="repository",
+                status,
+                ["make", "-f", "Makefile", "check"],
+                code if type(code) is int else None,
+                stdout if isinstance(stdout, str) else "",
+                stderr if isinstance(stderr, str) else "",
+                elapsed,
+                error=remote_reason,
+                fail_type=None
+                if status == VerificationStatus.PASSED
+                else "connected_verifier_failure",
+                verifier_profile="canonical",
             )
         if not loop_result.tool_calls or read_only_complete:
             if not (loop_result.text or "").strip():

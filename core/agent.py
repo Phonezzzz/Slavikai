@@ -738,6 +738,29 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 unavailable_detail=unavailable_detail,
             )
 
+        # Registered but never model-exposed. Only ToolGateway.verify_connected
+        # obtains the internal canonical-verifier authority for an admitted Auto run.
+        self.tool_registry.register(
+            "executor_verify",
+            lambda _request: ToolResult.failure("Connected verifier requires trusted gateway"),
+            enabled=True,
+            capability="exec",
+            risk_classes=["execute"],
+            description="Server-only canonical verification on the pinned executor.",
+            parameters_schema={
+                "type": "object",
+                "properties": {"criterion_sha256": {"type": "string"}},
+                "required": ["criterion_sha256"],
+                "additionalProperties": False,
+            },
+            model_exposed=False,
+            confirmed_decision_only=True,
+            execution_targets={"sandbox"},
+            availability=lambda: ToolAvailability.AVAILABLE
+            if self._connected_dispatch is not None
+            and self._connected_dispatch.supports("executor_verify")
+            else ToolAvailability.UNAVAILABLE,
+        )
         register_tool("capability_lookup", CapabilityLookupTool(), enabled=True, capability="read")
         register_tool(
             "fs",

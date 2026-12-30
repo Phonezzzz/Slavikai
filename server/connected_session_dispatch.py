@@ -22,6 +22,8 @@ class ExecutorRouter(Protocol):
 
     def supports(self, binding: ExecutorBinding, name: str) -> bool: ...
 
+    def criterion_sha256(self, binding: ExecutorBinding) -> str | None: ...
+
     async def dispatch(
         self,
         binding: ExecutorBinding,
@@ -79,6 +81,14 @@ class ConnectedSessionDispatch:
             binding is not None
             and self._router is not None
             and self._router.supports(binding, tool_name)
+        )
+
+    def criterion_sha256(self) -> str | None:
+        binding = self._binding()
+        return (
+            self._router.criterion_sha256(binding)
+            if self._router is not None and binding is not None
+            else None
         )
 
     def allows_local(self, tool_name: str) -> bool:

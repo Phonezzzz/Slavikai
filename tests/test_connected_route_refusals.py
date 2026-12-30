@@ -61,7 +61,16 @@ def test_connected_auto_never_reads_or_verifies_local_workspace(tmp_path, monkey
     monkeypatch.setattr(runner, "_verifier_command_executor", forbidden)
     outcome = runner.run("inspect the connected project")
     assert not local_calls
-    assert brain.observed
-    assert outcome.verifier is not None
-    assert outcome.verifier.error == "connected_verifier_unavailable"
+    # The strict connected budget guard must also reject the unqualified fake model.
+    assert not brain.observed
+    from core.tool_loop import AgentToolLoopResult
+
+    verification = runner._verify_after_loop(
+        run_id="synthetic",
+        goal="inspect",
+        run_root=tmp_path,
+        budgets=auto._resolve_auto_budgets(),
+        loop_result=AgentToolLoopResult("done", []),
+    )
+    assert verification is not None and verification.error == "connected_verifier_unavailable"
     assert not outcome.canonical_outcome or not outcome.canonical_outcome.is_full_done

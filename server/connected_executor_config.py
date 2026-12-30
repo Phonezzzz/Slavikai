@@ -42,7 +42,9 @@ def load_connected_executor(
     data = json.loads(contents, object_pairs_hook=_unique_object)
     if (
         not isinstance(data, dict)
-        or set(data) != {"version", "bindings", "devices"}
+        or not {"version", "bindings", "devices"} <= set(data)
+        or set(data) - {"version", "bindings", "devices", "verifier_criteria"}
+        or not isinstance(data.get("verifier_criteria", {}), dict)
         or type(data["version"]) is not int
         or data["version"] != 1
         or not isinstance(data["bindings"], list)
@@ -56,7 +58,13 @@ def load_connected_executor(
         devices = tuple(DeviceRegistration(**item) for item in data["devices"])
     except (TypeError, ValueError) as exc:
         raise ValueError("Invalid executor configuration entries") from exc
-    return ConnectedExecutorRouter(bindings, devices, ledger_path, initialize=initialize)
+    return ConnectedExecutorRouter(
+        bindings,
+        devices,
+        ledger_path,
+        initialize=initialize,
+        verifier_criteria=data.get("verifier_criteria"),
+    )
 
 
 def main() -> None:

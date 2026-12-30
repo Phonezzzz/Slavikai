@@ -149,6 +149,7 @@ class ToolGateway:
     stop_run_id: str | None = None
     # Trusted pinned project adapter; selected by server composition only.
     connected_dispatch: ConnectedGatewayDispatch | None = None
+    connected_verifier_authorized: bool = False
 
     def _stop_fence_refusal(self) -> ToolResult | None:
         if self.stop_fence is None:
@@ -425,7 +426,33 @@ class ToolGateway:
             raise ValueError("user_auth_subject_mismatch")
         return self.call(replace(request, user_auth_resume=pause.attempt_id))
 
+    def verify_connected(self, criterion_sha256: str) -> ToolResult:
+        """Auto runtime verifies the exact preselected criterion, not a model command."""
+        connected = self.connected_dispatch
+        if (
+            connected is None
+            or self.run_policy is None
+            or self.run_policy.mode != "auto"
+            or self.stop_fence is None
+            or connected.criterion_sha256() != criterion_sha256
+            or not connected.supports("executor_verify")
+        ):
+            return _workspace_failure(
+                WorkspaceUnavailable("Connected verifier unavailable or criterion changed.")
+            )
+        return replace(self, confirmed_decision=True, connected_verifier_authorized=True).call(
+            ToolRequest("executor_verify", {"criterion_sha256": criterion_sha256})
+        )
+
     def call(self, request: ToolRequest) -> ToolResult:
+        if request.name == "executor_verify" and not self.connected_verifier_authorized:
+            return ToolResult.failure(
+                "Connected verifier is reserved for the trusted Auto runtime.",
+                meta={
+                    "reason_code": "connected_verifier_internal_only",
+                    "execution_started": False,
+                },
+            )
         fence_refusal = self._stop_fence_refusal()
         if fence_refusal is not None:
             return fence_refusal
