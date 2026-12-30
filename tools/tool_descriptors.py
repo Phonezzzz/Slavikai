@@ -215,7 +215,10 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "workspace_list": ToolMetadata(
-        description="List files and directories inside the selected workspace.",
+        description=(
+            "List bounded files and directories in selected workspace. "
+            "Connected executors support limit and next_cursor; legacy local listing does not."
+        ),
         parameters_schema=_schema(
             {
                 "path": {
@@ -224,6 +227,19 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
                 },
                 "recursive": {"type": "boolean", "description": "Whether to walk subdirectories."},
                 "max_depth": {"type": "integer", "description": "Maximum recursive depth."},
+                "cursor": {
+                    "type": "string",
+                    "description": (
+                        "Connected executor only: returned next_cursor for the "
+                        "same directory; do not invent it."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Connected executor only: top-level page size.",
+                },
             },
         ),
     ),

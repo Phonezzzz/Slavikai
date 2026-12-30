@@ -115,7 +115,10 @@ class PinnedFiles(HostFsService):
 
     def _read_version(self, path: str, *, max_bytes: int = MAX_READ) -> bytes:
         target = self._resolve("project", path, mutation=False, allow_root=False)
-        if target.lexical.suffix.lower() not in ALLOWED_SUFFIXES:
+        if (
+            target.lexical.suffix.lower() not in ALLOWED_SUFFIXES
+            and target.lexical.name != "Makefile"
+        ):
             raise FsError("protected_path", "unsupported file extension")
         if target.lexical in self._mount_points():
             raise FsError("path_outside_root", "nested mount")
@@ -245,6 +248,7 @@ class PinnedFiles(HostFsService):
         if (
             op.name in {"workspace_write", "workspace_patch", "workspace_read"}
             and Path(path).suffix.lower() not in ALLOWED_SUFFIXES
+            and not (op.name == "workspace_read" and Path(path).name == "Makefile")
         ):
             return refused("invalid_executor_path")
         # Validate root, permitted relative path and parent before admitting any
@@ -513,9 +517,9 @@ class PinnedFiles(HostFsService):
                     if entry["type"] == "directory":
                         stack.append(relative)
                         continue
-                    if (
-                        entry["type"] != "file"
-                        or Path(relative).suffix.lower() not in ALLOWED_SUFFIXES
+                    if entry["type"] != "file" or (
+                        Path(relative).suffix.lower() not in ALLOWED_SUFFIXES
+                        and Path(relative).name != "Makefile"
                     ):
                         continue
                     if visited >= 300 or bytes_read >= 4_000_000 or len(matches) >= min(limit, 20):

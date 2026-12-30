@@ -1462,6 +1462,15 @@ class ListFilesTool:
             }
 
     def handle(self, request: ToolRequest) -> ToolResult:
+        if "cursor" in request.args or "limit" in request.args:
+            return ToolResult.failure(
+                "Cursor pagination is available only on a connected executor; "
+                "narrow the local directory instead.",
+                meta={
+                    "reason_code": "local_list_pagination_unavailable",
+                    "execution_started": False,
+                },
+            )
         root = get_workspace_root()
         raw_path = str(request.args.get("path") or "").strip()
         recursive = bool(request.args.get("recursive", False))
