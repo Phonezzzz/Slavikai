@@ -126,7 +126,14 @@ class Operation:
         return hashlib.sha256(canonical(self.wire())).hexdigest()
 
 
-def proof_bytes(nonce: str, machine: str, generation: str, ledger: str) -> bytes:
+def proof_bytes(
+    nonce: str,
+    machine: str,
+    generation: str,
+    ledger: str,
+    binding_digest: str,
+    capabilities: tuple[str, ...],
+) -> bytes:
     return canonical(
         {
             "protocol": "slavik-executor",
@@ -135,6 +142,8 @@ def proof_bytes(nonce: str, machine: str, generation: str, ledger: str) -> bytes
             "machine_id": machine,
             "generation": generation,
             "ledger_id": ledger,
+            "binding_digest": binding_digest,
+            "capabilities": list(capabilities),
         }
     )
 

@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from executor.ledger import OperationLedger
 from shared.executor_protocol import (
     MAX_FRAME,
+    OPERATIONS,
     VERSION,
     ExecutorBinding,
     Operation,
@@ -49,8 +50,12 @@ class DeviceRegistration:
 
 
 class _Link:
-    def __init__(self, ws: web.WebSocketResponse) -> None:
+    def __init__(
+        self, ws: web.WebSocketResponse, binding_digest: str, capabilities: frozenset[str]
+    ) -> None:
         self.ws = ws
+        self.binding_digest = binding_digest
+        self.capabilities = capabilities
         self.pending: dict[str, asyncio.Future[ToolResult]] = {}
 
     async def request(self, wire: dict[str, object]) -> ToolResult:
@@ -117,7 +122,23 @@ class ConnectedExecutorRouter:
 
     def available(self, binding: ExecutorBinding) -> bool:
         link = self._links.get(binding.machine_id)
-        return self._qualified(binding) and link is not None and not link.ws.closed
+        return (
+            self._qualified(binding)
+            and link is not None
+            and not link.ws.closed
+            and link.binding_digest == binding.digest
+        )
+
+    def supports(self, binding: ExecutorBinding, name: str) -> bool:
+        link = self._links.get(binding.machine_id)
+        return self.available(binding) and link is not None and name in link.capabilities
+
+    def projects(self, principal_id: str) -> tuple[ExecutorBinding, ...]:
+        return tuple(b for b in self._bindings.values() if b.principal_id == principal_id)
+
+    def capabilities(self, binding: ExecutorBinding) -> frozenset[str]:
+        link = self._links.get(binding.machine_id)
+        return link.capabilities if self.available(binding) and link is not None else frozenset()
 
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/executor/v1/connect", self.connect)
@@ -139,7 +160,16 @@ class ConnectedExecutorRouter:
             if (
                 not isinstance(proof, dict)
                 or set(proof)
-                != {"type", "version", "machine_id", "generation", "ledger_id", "signature"}
+                != {
+                    "type",
+                    "version",
+                    "machine_id",
+                    "generation",
+                    "ledger_id",
+                    "signature",
+                    "binding_digest",
+                    "capabilities",
+                }
                 or proof["type"] != "authenticate"
                 or proof["version"] != VERSION
             ):
@@ -152,13 +182,29 @@ class ConnectedExecutorRouter:
                 or device.ledger_id != proof["ledger_id"]
             ):
                 raise ValueError("unknown device")
+            binding_digest = proof["binding_digest"]
+            caps = proof["capabilities"]
+            if not isinstance(binding_digest, str) or not any(
+                b.digest == binding_digest and b.machine_id == machine
+                for b in self._bindings.values()
+            ):
+                raise ValueError("unknown device project binding")
+            if (
+                not isinstance(caps, list)
+                or not all(isinstance(cap, str) and cap in OPERATIONS for cap in caps)
+                or caps != sorted(set(caps))
+            ):
+                raise ValueError("invalid device capabilities")
             signature = bytes.fromhex(proof["signature"])
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(device.public_key_hex)).verify(
-                signature, proof_bytes(nonce, machine, device.generation, device.ledger_id)
+                signature,
+                proof_bytes(
+                    nonce, machine, device.generation, device.ledger_id, binding_digest, tuple(caps)
+                ),
             )
             if machine in self._links:
                 raise ValueError("device is already connected")
-            link = _Link(ws)
+            link = _Link(ws, binding_digest, frozenset(caps))
             self._links[machine] = link
             self._unauthenticated -= 1
             auth_slot = False
@@ -208,7 +254,7 @@ class ConnectedExecutorRouter:
         except (TypeError, ValueError):
             return refused("executor_operation_unqualified")
         link = self._links.get(binding.machine_id)
-        if link is None or link.ws.closed:
+        if link is None or link.ws.closed or link.binding_digest != binding.digest:
             try:
                 past = self.ledger.lookup(operation)
             except (ValueError, OSError, sqlite3.Error):
@@ -217,6 +263,10 @@ class ConnectedExecutorRouter:
                 return refused("executor_offline")
             return past
         try:
+            if name not in link.capabilities:
+                past = self.ledger.lookup(operation)
+                if past.meta and past.meta.get("reason_code") == "executor_receipt_missing":
+                    return refused("executor_capability_unavailable")
             state, old = self.ledger.reserve(operation)
         except (ValueError, OSError, sqlite3.Error):
             return unknown()
@@ -248,7 +298,7 @@ class ConnectedExecutorRouter:
         except (ValueError, OSError, sqlite3.Error):
             return unknown()
         link = self._links.get(binding.machine_id)
-        if link is None or link.ws.closed:
+        if link is None or link.ws.closed or link.binding_digest != binding.digest:
             return unknown()
         result = await link.request({"type": "stop", "binding": binding.wire(), "run_id": run_id})
         if not result.ok or not self.ledger.stop(binding, run_id):

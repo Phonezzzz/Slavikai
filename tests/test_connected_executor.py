@@ -40,6 +40,10 @@ def test_authenticated_pinned_device_round_trip(tmp_path: Path) -> None:
                         break
                     await asyncio.sleep(0.01)
                 assert router.available(binding)
+                assert router.supports(binding, "workspace_read")
+                assert not router.supports(binding, "workspace_terminal_run")
+                assert router.projects("foreign") == ()
+                assert router.projects("owner") == (binding,)
                 assert router.binding("foreign", "project") is None
                 forged = ExecutorBinding(
                     "owner", "project", "other", "generation", 1, "root-handle"
@@ -187,7 +191,16 @@ def test_wrong_key_and_replayed_proof_rejected(tmp_path: Path) -> None:
                 first_nonce = challenge["nonce"]
                 counterfeit = (
                     Ed25519PrivateKey.generate()
-                    .sign(proof_bytes(first_nonce, "home", "generation", device.ledger_id))
+                    .sign(
+                        proof_bytes(
+                            first_nonce,
+                            "home",
+                            "generation",
+                            device.ledger_id,
+                            binding.digest,
+                            tuple(sorted(device.capabilities())),
+                        )
+                    )
                     .hex()
                 )
                 proof = {
@@ -197,6 +210,8 @@ def test_wrong_key_and_replayed_proof_rejected(tmp_path: Path) -> None:
                     "generation": "generation",
                     "ledger_id": device.ledger_id,
                     "signature": counterfeit,
+                    "binding_digest": binding.digest,
+                    "capabilities": sorted(device.capabilities()),
                 }
                 await ws.send_json(proof)
                 assert (await ws.receive()).type in {
@@ -208,7 +223,14 @@ def test_wrong_key_and_replayed_proof_rejected(tmp_path: Path) -> None:
                 challenge = await ws.receive_json()
                 assert challenge["nonce"] != first_nonce
                 proof["signature"] = legitimate.sign(
-                    proof_bytes(first_nonce, "home", "generation", device.ledger_id)
+                    proof_bytes(
+                        first_nonce,
+                        "home",
+                        "generation",
+                        device.ledger_id,
+                        binding.digest,
+                        tuple(sorted(device.capabilities())),
+                    )
                 ).hex()
                 await ws.send_json(proof)
                 assert (await ws.receive()).type in {
@@ -292,3 +314,105 @@ def test_run_path_budget_is_locally_enforced(tmp_path: Path) -> None:
     )
     assert not second.ok and second.meta["reason_code"] == "executor_file_budget_exhausted"
     assert not (root / "second.txt").exists()
+
+
+def test_lost_ack_reconnect_queries_existing_receipt_without_repeat(tmp_path: Path) -> None:
+    import threading
+
+    from executor.device import DeviceExecutor
+    from server.connected_executor import ConnectedExecutorRouter, DeviceRegistration
+    from shared.executor_protocol import ExecutorBinding
+
+    async def exercise() -> None:
+        private = Ed25519PrivateKey.generate()
+        binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700)
+        state = tmp_path / "device.db"
+        device = DeviceExecutor.create(state, private, binding, root)
+        registration = DeviceRegistration(
+            "home",
+            "generation",
+            device.ledger_id,
+            private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+        )
+        router = ConnectedExecutorRouter(
+            (binding,), (registration,), tmp_path / "server.db", initialize=True
+        )
+        app = web.Application()
+        router.register_routes(app)
+        entered = threading.Event()
+        released = threading.Event()
+        original = device.files.execute
+
+        def pause_after_write(operation, token):
+            result = original(operation, token)
+            if operation.operation_id == "lost":
+                entered.set()
+                assert released.wait(5)
+            return result
+
+        device.files.execute = pause_after_write
+        async with TestServer(app) as server:
+            url = str(server.make_url("/executor/v1/connect"))
+            first = asyncio.create_task(device.connect_once(url, allow_insecure_loopback=True))
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                args = {"path": "test.txt", "content": "committed"}
+                call = asyncio.create_task(
+                    router.dispatch(binding, "run", "lost", "workspace_write", args)
+                )
+                assert await asyncio.to_thread(entered.wait, 5)
+                assert (root / "test.txt").read_text() == "committed"
+                # Drop the real WebSocket after actual file publication, before receipt.
+                await router._links["home"].ws.close()
+                result = await call
+                assert not result.ok and result.meta["execution_started"] is None
+                released.set()
+                await asyncio.wait_for(first, 5)
+            finally:
+                released.set()
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+            (root / "test.txt").write_text("new content must survive")
+            resumed = DeviceExecutor(state, private, binding, root, device.ledger_id, create=False)
+            second = asyncio.create_task(resumed.connect_once(url, allow_insecure_loopback=True))
+            try:
+                for _ in range(100):
+                    if router.available(binding):
+                        break
+                    await asyncio.sleep(0.01)
+                result = await router.dispatch(binding, "run", "lost", "workspace_write", args)
+                assert result.ok
+                assert (root / "test.txt").read_text() == "new content must survive"
+            finally:
+                second.cancel()
+                await asyncio.gather(second, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_invalid_mutation_does_not_quarantine_project(tmp_path: Path) -> None:
+    from executor.device import DeviceExecutor
+    from shared.executor_protocol import ExecutorBinding, Operation
+
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+    device = DeviceExecutor.create(
+        tmp_path / "device.db", Ed25519PrivateKey.generate(), binding, root
+    )
+    result = device.execute(
+        Operation(
+            binding, "run", "bad", "workspace_write", {"path": "../other.txt", "content": "wrong"}
+        )
+    )
+    assert result.meta["execution_started"] is False
+    assert not (tmp_path / "other.txt").exists()
+    valid = device.execute(
+        Operation(binding, "run", "good", "workspace_write", {"path": "ok.txt", "content": "good"})
+    )
+    assert valid.ok and (root / "ok.txt").read_text() == "good"

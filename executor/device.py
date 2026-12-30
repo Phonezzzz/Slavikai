@@ -105,9 +105,19 @@ class DeviceExecutor:
             processes=processes,
         )
 
+    def capabilities(self) -> frozenset[str]:
+        names = {"workspace_list", "workspace_read", "workspace_search"}
+        if self.writable:
+            names.update({"workspace_write", "workspace_patch"})
+        if self.processes is not None:
+            names.update(self.processes.capabilities())
+        return frozenset(names)
+
     def execute(self, operation: Operation, connection: str | None = None) -> ToolResult:
         if operation.binding != self.binding:
             return refused("executor_binding_mismatch")
+        if operation.name in {"workspace_write", "workspace_patch"} and not self.writable:
+            return refused("executor_root_read_only")
         with self._lock:
             if connection is not None and self._connection != connection:
                 return refused("executor_connection_lost")
@@ -187,12 +197,15 @@ class DeviceExecutor:
                     or len(challenge["nonce"]) != 64
                 ):
                     raise ValueError("invalid executor challenge")
+                capabilities = tuple(sorted(self.capabilities()))
                 signature = self.key.sign(
                     proof_bytes(
                         challenge["nonce"],
                         self.binding.machine_id,
                         self.binding.generation,
                         self.ledger_id,
+                        self.binding.digest,
+                        capabilities,
                     )
                 ).hex()
                 await ws.send_json(
@@ -203,6 +216,8 @@ class DeviceExecutor:
                         "generation": self.binding.generation,
                         "ledger_id": self.ledger_id,
                         "signature": signature,
+                        "binding_digest": self.binding.digest,
+                        "capabilities": list(capabilities),
                     }
                 )
                 ready = await ws.receive_json(timeout=5)
@@ -259,10 +274,22 @@ class DeviceExecutor:
                         # Reserve a separate slot for STOP during file execution.
                         if len(tasks) >= (4 if wire["type"] == "stop" else 2):
                             break
+                        if set(wire) != (
+                            {"type", "tx", "binding", "run_id"}
+                            if wire["type"] == "stop"
+                            else {"type", "tx", "operation"}
+                        ):
+                            break
                         identifier(wire.get("tx"))
                         task = asyncio.create_task(respond(wire))
                         tasks.add(task)
-                        task.add_done_callback(tasks.discard)
+
+                        def finished(done: asyncio.Task[None]) -> None:
+                            tasks.discard(done)
+                            if not done.cancelled():
+                                done.exception()
+
+                        task.add_done_callback(finished)
                 finally:
                     # No late mutation after a lost connection is claimed safe.
                     # Abort work in progress, then await all bounded local tasks.

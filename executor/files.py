@@ -13,7 +13,14 @@ import stat
 from pathlib import Path
 from typing import cast
 
-from host_bridge.fs import CancelToken, FsError, HostFsService, Root, RootsRegistry
+from host_bridge.fs import (
+    MAX_FS_CHUNK_BYTES,
+    CancelToken,
+    FsError,
+    HostFsService,
+    Root,
+    RootsRegistry,
+)
 from host_bridge.protocol import PROTOCOL_VERSION, BridgeRequest
 from shared.executor_protocol import Operation, refused, unknown
 from shared.models import JSONValue, ToolResult
@@ -206,6 +213,8 @@ class PinnedFiles(HostFsService):
     def execute(self, op: Operation, token: CancelToken) -> ToolResult:
         args = op.args
         path = args.get("path", ".")
+        if path == "" and op.name in {"workspace_list", "workspace_search"}:
+            path = "."
         if not isinstance(path, str) or not path or len(path) > 1024:
             return refused("invalid_executor_path")
         if (
@@ -213,6 +222,28 @@ class PinnedFiles(HostFsService):
             and Path(path).suffix.lower() not in ALLOWED_SUFFIXES
         ):
             return refused("invalid_executor_path")
+        # Validate root, permitted relative path and parent before admitting any
+        # publish-side operation. These refusals are definitely effect-free.
+        if op.name in {"workspace_write", "workspace_patch"}:
+            try:
+                token.check()
+                target = self._resolve("project", path, mutation=True, allow_root=False)
+                parent, name = self._open_parent(target)
+                try:
+                    try:
+                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        if op.name == "workspace_patch":
+                            return refused("executor_file_not_found")
+                    else:
+                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            return refused("executor_file_unavailable")
+                finally:
+                    os.close(parent)
+                if op.name == "workspace_patch":
+                    self._read_version(path)
+            except (FsError, OSError, ValueError):
+                return refused("executor_file_unavailable")
         try:
             token.check()
             if op.name == "workspace_read":
@@ -234,6 +265,8 @@ class PinnedFiles(HostFsService):
             if op.name == "workspace_write":
                 if set(args) != {"path", "content"} or not isinstance(args["content"], str):
                     return refused("invalid_executor_arguments")
+                if len(args["content"].encode("utf-8")) > MAX_FS_CHUNK_BYTES:
+                    return refused("executor_write_too_large")
                 result = self._invoke(
                     op,
                     "host.fs.write",
@@ -249,7 +282,6 @@ class PinnedFiles(HostFsService):
             elif op.name == "workspace_patch":
                 if set(args) != {"path", "patch"} or not isinstance(args["patch"], str):
                     return refused("invalid_executor_arguments")
-                self._read_version(path)  # deny hardlinked, oversized, binary and mount targets
                 result = self._invoke(
                     op, "host.fs.patch", {"path": path, "patch": args["patch"]}, token
                 )
@@ -261,7 +293,15 @@ class PinnedFiles(HostFsService):
                 cast(dict[str, JSONValue], {**result, "output": "ok"}),
                 meta={"workspace_changed_paths": [path]},
             )
-        except (FsError, OSError, ValueError):
+        except FsError as exc:
+            if exc.code in {"invalid_patch", "patch_mismatch", "effect_build_failed"}:
+                return refused(exc.code)
+            return (
+                unknown()
+                if op.name in {"workspace_write", "workspace_patch"}
+                else refused("executor_file_unavailable")
+            )
+        except (OSError, ValueError):
             # After a mutator was invoked even error may represent a partial effect.
             return (
                 unknown()

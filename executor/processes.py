@@ -257,6 +257,15 @@ class QualifiedRunner:
             except (ValueError, TypeError):
                 return refused("executor_git_observation_invalid")
             # Limit rendered diffs without altering structured provenance.
+            diff = parsed.get("diff")
+            if isinstance(diff, str) and len(diff) > 4096:
+                parsed["diff"] = diff[:4096]
+                parsed["diff_truncated"] = True
+            for key in ("staged", "unstaged", "untracked", "conflicted"):
+                entries = parsed.get(key)
+                if isinstance(entries, list) and len(entries) > 100:
+                    parsed[key] = entries[:100]
+                    parsed[f"{key}_truncated"] = True
             data["git"] = parsed
         if outcome.exit_code == 0 and outcome.reason_code is None:
             return ToolResult.success(
