@@ -398,6 +398,9 @@ def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
                         path = f"/ui/api/connected/sessions/{sid}/runs/{run_id}/clarify"
                         eligible = await (await client.get(path)).json()
                         assert eligible["eligible"] and eligible["decision_id"] == decision["id"]
+                        head = await client.head(path)
+                        assert head.status == 200 and not await head.read()
+                        assert not store.run_stop_requested(scope.principal_id, run_id)
                         assert (
                             await client.post(
                                 "/ui/api/chat/send",

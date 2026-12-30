@@ -3642,7 +3642,7 @@ async def handle_ui_clarification(request: web.Request) -> web.Response:
         run = await asyncio.to_thread(store.get, scope, rid)
     except LookupError:
         return _session_not_found_response()
-    if request.method == "GET":
+    if request.method in {"GET", "HEAD"}:
         decision = await hub.get_session_decision(sid)
         payload = _durable_auto_payload(decision)
         decision_id = decision.get("id") if decision else None

@@ -19,7 +19,7 @@ bootstrap; constructor не является recovery API и не принима
 
 Initial task revision — 1. `task_id`, `task_run_id`, `attempt_id` генерируются независимо;
 содержимое goal/session/trace не определяет identity. Initial revision сохраняет exact goal
-и execution mode; дальнейшие revision/retry semantics ещё не реализованы.
+и execution mode; scoped explicit connected clarification (v15) может создать только revision 2 и новый Run того же task_id после доказанного read-only prefix, точного STOP и отзыва старого grant, с унаследованными оставшимися бюджетами. Общий retry/revision произвольной задачи не реализован.
 Admission key unique в principal scope. Повтор exact request возвращает исходный run,
 включая его текущий state; другой goal/mode/session или fingerprint с тем же key отклоняется.
 Fingerprint — обязательный SHA-256 exact structured accepted request; он не заменяет goal.

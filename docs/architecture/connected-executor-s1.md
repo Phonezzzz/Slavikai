@@ -179,3 +179,5 @@ and lost ACK followed by reopened device/server ledgers. It is not owner-live
 product acceptance or authority to mutate a real repository.
 
 The explicitly operator-qualified absent-only artifact operation has a separate trusted 30–45 s cap and no-clobber publication; see [artifact contract](connected-artifact-s1.md). Exact-run STOP survives client disconnect and restart, and connected operation receipts are queried without replay. Physical test evidence is limited to declared synthetic project roots, not Owner-live acceptance.
+
+At an eligible read-only connected approval pause, explicit Owner clarification admits a new immutable revision of the same logical task with remaining budgets, after verified old receipts, exact STOP and grant revocation. See [clarification contract](../refinement/connected-task-clarification.md). In a live Run with a single final artifact effect, an exact authenticated receipt may be supplied by explicit reconciliation before the original deadline; the worker continues using the original result, without command replay. This live wait is not backend-restart continuation.
