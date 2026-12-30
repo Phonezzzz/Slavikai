@@ -247,18 +247,20 @@ class GitPublicationWorkspace(ManagedWorkspace):
         identity: tuple[int, int],
         parent_identity: tuple[int, int],
         intent: GitMutationIntent,
+        declared_output: str | None = None,
     ) -> None:
         super().__init__(
             root, principal_id=principal_id, identity=identity, parent_identity=parent_identity
         )
         self.intent = intent
+        self.declared_output = declared_output
         self._retain_retired = False
         self._retired_limits: WorkspaceLimits | None = None
 
     def stage(self, snapshot: WorkspaceSnapshot, *, storage: Path | None = None) -> WorkspaceStage:
         from executor.processes import validate_stage_snapshot
 
-        validate_stage_snapshot(snapshot, for_git=True)
+        validate_stage_snapshot(snapshot, for_git=True, declared_output=self.declared_output)
         return super().stage(snapshot, storage=storage)
 
     def _publish(

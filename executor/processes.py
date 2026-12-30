@@ -30,6 +30,7 @@ from core.rootless_podman import (
 )
 from core.rootless_staging import BoundedStage, RootlessStagePool, StagingLimits
 from core.workspace_python_execution import WorkspacePythonOutcome, _IsolatedRunner
+from executor.artifact import ArtifactScriptProfile, ArtifactWorkspace
 from executor.files import protected_project_path, root_identity
 from executor.git_mutation import GitMutationIntent, GitPublicationWorkspace, snapshot_git_metadata
 from host_bridge.fs import CancelToken
@@ -64,15 +65,19 @@ def _git_path(path: str) -> bool:
     return path == ".git" or path.startswith(".git/")
 
 
-def validate_stage_snapshot(snapshot: WorkspaceSnapshot, *, for_git: bool) -> None:
+def validate_stage_snapshot(
+    snapshot: WorkspaceSnapshot, *, for_git: bool, declared_output: str | None = None
+) -> None:
     """Never stage unqualified private names into code controlled by the model.
 
     The no-publish test lane projects Git's private graph out entirely. Only
     fixed observation code may receive it, and even there credential-bearing
     config/unsupported Git state are refused before staging.
     """
+    if declared_output in snapshot.directories:
+        raise WorkspaceUnavailable("declared artifact must be a file")
     for path in (*snapshot.directories, *(item.path for item in snapshot.files)):
-        if _git_path(path):
+        if _git_path(path) or path == declared_output:
             continue
         if protected_project_path(Path(path)):
             raise WorkspaceUnavailable(
@@ -101,18 +106,26 @@ class ProjectedWorkspace(ManagedWorkspace):
         identity: tuple[int, int],
         parent_identity: tuple[int, int],
         for_git: bool,
+        declared_output: str | None = None,
     ) -> None:
         super().__init__(
             root, principal_id=principal_id, identity=identity, parent_identity=parent_identity
         )
         self.for_git = for_git
+        self.declared_output = declared_output
 
     def stage(self, snapshot: WorkspaceSnapshot, *, storage: Path | None = None) -> WorkspaceStage:
-        validate_stage_snapshot(snapshot, for_git=self.for_git)
+        validate_stage_snapshot(
+            snapshot, for_git=self.for_git, declared_output=self.declared_output
+        )
         if not self.for_git:
             snapshot = replace(
                 snapshot,
-                files=tuple(item for item in snapshot.files if not _git_path(item.path)),
+                files=tuple(
+                    item
+                    for item in snapshot.files
+                    if not _git_path(item.path) and item.path != self.declared_output
+                ),
                 directories=tuple(path for path in snapshot.directories if not _git_path(path)),
             )
         return super().stage(snapshot, storage=storage)
@@ -127,8 +140,11 @@ class QualifiedRunner:
         staging_pool: RootlessStagePool,
         limits: WorkspaceLimits,
         max_output_bytes: int,
+        artifact: ArtifactScriptProfile | None = None,
     ) -> None:
         self.root = root
+        self.artifact = artifact
+        self.declared_output = artifact.output_path if artifact else None
         self.principal_id = principal_id
         self.profile = profile
         self.staging_pool = staging_pool
@@ -144,9 +160,15 @@ class QualifiedRunner:
             identity=identity,
             parent_identity=parent,
             for_git=False,
+            declared_output=self.declared_output,
         )
         self.git_workspace = ProjectedWorkspace(
-            root, principal_id=principal_id, identity=identity, parent_identity=parent, for_git=True
+            root,
+            principal_id=principal_id,
+            identity=identity,
+            parent_identity=parent,
+            for_git=True,
+            declared_output=self.declared_output,
         )
         self.limits = limits
         self.max_output_bytes = max_output_bytes
@@ -161,13 +183,14 @@ class QualifiedRunner:
         limits: WorkspaceLimits,
         staging_limits: StagingLimits,
         max_output_bytes: int,
+        artifact: ArtifactScriptProfile | None = None,
     ) -> QualifiedRunner:
         if root.is_relative_to(state) or state.is_relative_to(root):
             raise ValueError("execution state overlaps project root")
         profile = RootlessPodmanProfile.qualify(state)
         pool = RootlessStagePool.open(profile, staging_limits)
         try:
-            return cls(root, principal_id, profile, pool, limits, max_output_bytes)
+            return cls(root, principal_id, profile, pool, limits, max_output_bytes, artifact)
         except BaseException:
             pool.close()
             raise
@@ -184,6 +207,8 @@ class QualifiedRunner:
         if not self.available():
             return frozenset()
         caps = {"workspace_terminal_run"}
+        if self.artifact is not None:
+            caps.update({"executor_artifact_observe", "executor_artifact_run"})
         if self.profile.command_revision is not None:
             caps.update({"executor_verify", "workspace_git_stage", "workspace_git_commit"})
         return frozenset(caps)
@@ -199,6 +224,8 @@ class QualifiedRunner:
                 return refused("workspace_conflict")
         except (OSError, ValueError):
             return refused("workspace_conflict")
+        if op.name in {"executor_artifact_observe", "executor_artifact_run"}:
+            return self._execute_artifact(op, token)
         if op.name in {"workspace_git_stage", "workspace_git_commit"}:
             return self._execute_git_mutation(op, token)
         command = op.args.get("command")
@@ -253,7 +280,9 @@ class QualifiedRunner:
             def validate(snapshot: WorkspaceSnapshot) -> None:
                 if crosses_nested_mount(self.root, read_mount_bindings()):
                     raise WorkspaceUnavailable("nested mount in isolated project")
-                validate_stage_snapshot(snapshot, for_git=for_git)
+                validate_stage_snapshot(
+                    snapshot, for_git=for_git, declared_output=self.declared_output
+                )
                 if for_git:
                     observed_metadata.update(snapshot_git_metadata(snapshot))
                 if criterion is not None:
@@ -305,6 +334,93 @@ class QualifiedRunner:
                 )
             observation.update(observed_metadata)
         return result
+
+    def _execute_artifact(self, op: Operation, token: CancelToken) -> ToolResult:
+        artifact = self.artifact
+        if artifact is None:
+            return refused("executor_artifact_unqualified")
+        try:
+            from core.managed_workspace import WorkspaceAccess
+
+            workspace = ArtifactWorkspace(
+                self.root,
+                principal_id=self.principal_id,
+                identity=self.root_inode,
+                parent_identity=self.parent_inode,
+                artifact=artifact,
+            )
+            binding = WorkspaceAccess(
+                workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
+            ).bind()
+
+            def validate(snapshot: WorkspaceSnapshot) -> None:
+                mounts = read_mount_bindings()
+                if not mounts or crosses_nested_mount(self.root, mounts):
+                    raise WorkspaceUnavailable("artifact mount topology unavailable")
+                artifact.check_intent(snapshot, op.args)
+
+            if op.name == "executor_artifact_observe":
+                if op.args:
+                    return refused("invalid_executor_arguments")
+                if token.cancelled:
+                    return refused("executor_run_stopped")
+                try:
+                    observation = artifact.observe(workspace.capture(binding, limits=self.limits))
+                except (OSError, ValueError):
+                    return refused("executor_artifact_observation_unavailable")
+                return ToolResult.success(
+                    observation, meta={"execution_started": True, "workspace_changed_paths": []}
+                )
+            runner = _IsolatedRunner(
+                profile=self.profile,
+                workspace=workspace,
+                limits=self.limits,
+                max_output_bytes=self.max_output_bytes,
+                staging_pool=self.staging_pool,
+            )
+            outcome = runner._execute_isolated(
+                binding,
+                timeout=artifact.timeout_seconds,
+                capture=None,
+                admit=lambda snapshot, bounded: self.profile.create_process_container(
+                    bounded,
+                    artifact.argv,
+                    cwd=".",
+                    process_profile=artifact.process_profile(),
+                    process_id=uuid.uuid4().hex,
+                    engine_timeout_seconds=artifact.timeout_seconds,
+                ),
+                publish=True,
+                validate=validate,
+                cancelled=lambda: token.cancelled,
+                publish_on_success_only=True,
+            )
+            if (
+                outcome.publication == "retained"
+                or outcome.cleanup_warning
+                or outcome.state == "unknown"
+            ):
+                return unknown()
+            if outcome.execution_started is False:
+                return refused(outcome.reason_code or "executor_artifact_refused")
+            if outcome.execution_started is None:
+                return unknown()
+            if outcome.publication != "published" or outcome.exit_code != 0:
+                return ToolResult.failure(
+                    outcome.reason_code or "executor_artifact_not_published",
+                    meta={"execution_started": True, "workspace_changed_paths": []},
+                )
+            observation = artifact.observe(workspace.capture(binding, limits=self.limits))
+            if outcome.snapshot_sha256 != observation[
+                "output_sha256"
+            ] or outcome.changed_paths != frozenset({artifact.output_path}):
+                return unknown()
+            return ToolResult.success(
+                {**observation, "publication": "artifact_only"},
+                meta={"execution_started": True, "workspace_changed_paths": [artifact.output_path]},
+            )
+        except (OSError, ValueError):
+            return unknown()
 
     def _execute_git_mutation(self, op: Operation, token: CancelToken) -> ToolResult:
         if self.profile.command_revision is None:
@@ -362,6 +478,7 @@ class QualifiedRunner:
                 identity=self.root_inode,
                 parent_identity=self.parent_inode,
                 intent=intent,
+                declared_output=self.declared_output,
             )
             binding = WorkspaceAccess(
                 workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
@@ -376,7 +493,9 @@ class QualifiedRunner:
             prior: dict[str, JSONValue] = {}
 
             def validate(snapshot: WorkspaceSnapshot) -> None:
-                validate_stage_snapshot(snapshot, for_git=True)
+                validate_stage_snapshot(
+                    snapshot, for_git=True, declared_output=self.declared_output
+                )
                 if _snapshot_sha256(snapshot) != intent.expected_snapshot_sha256:
                     raise WorkspaceConflict("approved Git snapshot changed")
                 if not set(intent.paths).issubset({item.path for item in snapshot.files}):

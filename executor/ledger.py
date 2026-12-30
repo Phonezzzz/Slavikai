@@ -154,8 +154,11 @@ class OperationLedger:
             if max_changed_paths is not None and operation.name in {
                 "workspace_write",
                 "workspace_patch",
+                "executor_artifact_run",
             }:
-                path = operation.args.get("path")
+                path = operation.args.get(
+                    "output_path" if operation.name == "executor_artifact_run" else "path"
+                )
                 if not isinstance(path, str) or not path or len(path) > 1024:
                     return self._record_refusal(con, operation, "invalid_executor_path")
                 pair = (operation.binding.digest, operation.run_id)

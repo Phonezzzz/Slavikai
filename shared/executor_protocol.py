@@ -25,6 +25,8 @@ OPERATIONS = frozenset(
         "workspace_git_stage",
         "workspace_git_commit",
         "executor_verify",
+        "executor_artifact_observe",
+        "executor_artifact_run",
     }
 )
 

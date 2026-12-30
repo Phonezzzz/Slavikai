@@ -115,7 +115,9 @@ class DeviceExecutor:
         if self.processes is not None:
             names.update(self.processes.capabilities())
         if not self.writable:
-            names.difference_update({"workspace_git_stage", "workspace_git_commit"})
+            names.difference_update(
+                {"workspace_git_stage", "workspace_git_commit", "executor_artifact_run"}
+            )
         return frozenset(names)
 
     def execute(self, operation: Operation, connection: str | None = None) -> ToolResult:
@@ -123,7 +125,13 @@ class DeviceExecutor:
             return refused("executor_binding_mismatch")
         if (
             operation.name
-            in {"workspace_write", "workspace_patch", "workspace_git_stage", "workspace_git_commit"}
+            in {
+                "workspace_write",
+                "workspace_patch",
+                "workspace_git_stage",
+                "workspace_git_commit",
+                "executor_artifact_run",
+            }
             and not self.writable
         ):
             return self.ledger.reject(operation, "executor_root_read_only")
@@ -136,7 +144,16 @@ class DeviceExecutor:
             if state != "new":
                 assert existing is not None
                 return existing
-            token = CancelToken(deadline=time.monotonic() + 25, request_id=operation.operation_id)
+            duration = 25
+            if (
+                operation.name == "executor_artifact_run"
+                and self.processes is not None
+                and self.processes.artifact is not None
+            ):
+                duration = self.processes.artifact.timeout_seconds + 10
+            token = CancelToken(
+                deadline=time.monotonic() + duration, request_id=operation.operation_id
+            )
             self._active[operation.run_id] = token
         try:
             if operation.name in {"workspace_git_stage", "workspace_git_commit"}:
@@ -148,7 +165,12 @@ class DeviceExecutor:
                     result = refused("executor_process_unavailable")
                 else:
                     result = self.processes.execute(operation, token)
-            elif operation.name in {"workspace_terminal_run", "executor_verify"}:
+            elif operation.name in {
+                "workspace_terminal_run",
+                "executor_verify",
+                "executor_artifact_observe",
+                "executor_artifact_run",
+            }:
                 result = (
                     self.processes.execute(operation, token)
                     if self.processes is not None

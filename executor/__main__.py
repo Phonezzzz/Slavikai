@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 from core.managed_workspace import WorkspaceLimits
 from core.rootless_staging import StagingLimits
+from executor.artifact import ArtifactScriptProfile
 from executor.device import DeviceExecutor
 from executor.files import root_identity
 from executor.processes import QualifiedRunner
@@ -36,6 +37,7 @@ class ProcessConfig:
     limits: WorkspaceLimits
     staging: StagingLimits
     max_output_bytes: int
+    artifact: ArtifactScriptProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -132,18 +134,37 @@ def load_config(path: Path) -> DeviceConfig:
     process = None
     if "process" in raw:
         p = raw["process"]
-        if not isinstance(p, dict) or set(p) != {
+        if not isinstance(p, dict) or set(p) - {"artifact"} != {
             "state_root",
             "capture_limits",
             "staging_limits",
             "max_output_bytes",
         }:
             raise ValueError("invalid process configuration")
+        artifact = None
+        if "artifact" in p:
+            a = p["artifact"]
+            if (
+                not isinstance(a, dict)
+                or set(a)
+                != {
+                    "script",
+                    "script_sha256",
+                    "argv",
+                    "input_path",
+                    "output_path",
+                    "timeout_seconds",
+                }
+                or not isinstance(a["argv"], list)
+            ):
+                raise ValueError("invalid artifact profile")
+            artifact = ArtifactScriptProfile(**{**a, "argv": tuple(a["argv"])})
         process = ProcessConfig(
             Path(p["state_root"]),
             WorkspaceLimits(**p["capture_limits"]),
             StagingLimits(**p["staging_limits"]),
             p["max_output_bytes"],
+            artifact,
         )
         root_identity(process.state)
         if process.state.is_relative_to(root) or root.is_relative_to(process.state):
@@ -239,6 +260,7 @@ def run(config: DeviceConfig) -> None:
                     limits=p.limits,
                     staging_limits=p.staging,
                     max_output_bytes=p.max_output_bytes,
+                    artifact=p.artifact,
                 )
             except (OSError, ValueError) as exc:
                 logging.warning("Qualified process lane unavailable: %s", type(exc).__name__)

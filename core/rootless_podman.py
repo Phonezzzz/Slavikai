@@ -332,7 +332,7 @@ def _engine_timeout_args(seconds: int | None) -> list[str]:
     """Trusted opt-in connected runtime fence (Podman/conmon, not controller)."""
     if seconds is None:
         return []
-    if type(seconds) is not int or not 1 <= seconds <= 20:
+    if type(seconds) is not int or not 1 <= seconds <= 45:
         raise WorkspaceUnavailable("invalid connected engine timeout")
     return [f"--timeout={seconds}"]
 
