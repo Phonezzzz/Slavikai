@@ -807,6 +807,7 @@ async def _handle_ui_send_impl(
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
     clarified_goal: str | None = None
+    clarification_execution_entered = False
     regeneration: dict[str, str] | None = None
     regeneration_history: list[dict[str, JSONValue]] | None = None
     regeneration_dispatched = False
@@ -2230,6 +2231,8 @@ async def _handle_ui_send_impl(
                 if active_generation.token.is_set():
                     raise _ChatGenerationCancelled
                 regeneration_dispatched = True
+            if clarification is not None:
+                clarification_execution_entered = True
             response_raw: str
             agent_response: AgentResponse | None = None
             auto_capture_args = (
@@ -3489,6 +3492,37 @@ async def _handle_ui_send_impl(
     finally:
         set_runtime_workspace_root(None)
         try:
+            if (
+                clarification is not None
+                and admitted_run is not None
+                and not clarification_execution_entered
+            ):
+                # The old Run has already been fenced/revoked. A failed
+                # history/model/context CAS must not leave the new revision
+                # apparently RUNNING or invite ordinary repeat admission.
+                try:
+                    recovered = await asyncio.to_thread(
+                        _recover_failed_ui_run, request.app["task_run_store"], admitted_run
+                    )
+                    if recovered and session_id is not None:
+                        await _bound_committed(
+                            hub.set_session_workflow(
+                                session_id,
+                                auto_state=None,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
+                            )
+                        )
+                except Exception:  # noqa: BLE001 - original refusal remains visible
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        "chat.run_recovery_unconfirmed",
+                        "Clarified Run recovery transition not confirmed",
+                        component="ui_chat",
+                        state="failed",
+                        reason_code="run_recovery_unconfirmed",
+                    )
             if regeneration_dispatched:
                 # Also clean up on storage/projection errors before the normal
                 # result branch could settle the Ask's local continuation.

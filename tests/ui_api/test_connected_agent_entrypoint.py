@@ -166,6 +166,7 @@ def test_ui_auto_native_call_reaches_connected_device(tmp_path, monkeypatch, wri
         "publication_failure",
         "clarify_storage",
         "clarify_http",
+        "clarify_append_failure",
     ],
 )
 def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
@@ -357,6 +358,41 @@ def test_qualified_connected_git_pause_is_visible_and_live_decision_works(
                         scope, run_id, continuation_version=state.continuation_version
                     )
                     assert grant is not None and grant.consumed_at is None
+                    if choice == "clarify_append_failure":
+                        from server.ui_hub import MessageHistoryConflictError
+
+                        current = store.get(scope, run_id)
+                        path = f"/ui/api/connected/sessions/{sid}/runs/{run_id}/clarify"
+
+                        async def broken_append(*args, **kwargs):
+                            raise MessageHistoryConflictError("synthetic append CAS conflict")
+
+                        monkeypatch.setattr(
+                            app["ui_hub"], "append_message_with_history", broken_append
+                        )
+                        request_body = {
+                            "content": "Preserve source file.",
+                            "decision_id": decision["id"],
+                            "expected_run_version": current.version,
+                        }
+                        clarify = await client.post(
+                            path, headers={"Idempotency-Key": "append-failure"}, json=request_body
+                        )
+                        assert clarify.status == 409, await clarify.text()
+                        assert store.get(scope, run_id).state == RunState.ABORTED
+                        recovery = await (
+                            await client.get(f"/ui/api/sessions/{sid}/runs/recovery")
+                        ).json()
+                        assert len(recovery["runs"]) == 1
+                        child = store.get(scope, recovery["runs"][0]["task_run_id"])
+                        assert child.task_id == current.task_id and child.task_revision == 2
+                        assert child.state == RunState.RECOVERY_REQUIRED
+                        assert len(wires) == 3 and invoked == []
+                        repeated = await client.post(
+                            path, headers={"Idempotency-Key": "append-failure"}, json=request_body
+                        )
+                        assert repeated.status == 409 and len(wires) == 3
+                        return
                     if choice == "clarify_http":
                         current = store.get(scope, run_id)
                         path = f"/ui/api/connected/sessions/{sid}/runs/{run_id}/clarify"
