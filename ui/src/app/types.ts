@@ -273,6 +273,7 @@ export type SessionSummary = {
   last_message_lane: MessageLane | null;
   title_override?: string | null;
   folder_id?: string | null;
+  connected_project?: unknown;
 };
 
 export type FolderSummary = {

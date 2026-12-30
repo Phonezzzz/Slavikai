@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
+import { reconcileConnectedRun, type ConnectedReconciliation } from '../connected-projects';
 import { useLanguage } from '../language';
 
 type Run = {
   task_run_id: string;
-  recovery_prior_state: string;
-  recovery_occurred_at: string;
+  recovery_prior_state: string | null;
+  recovery_occurred_at: string | null;
+  run_state?: string;
+  pending_dispatch?: boolean;
+  pending_provider_attempts?: number;
 };
 
 type Operation = {
@@ -44,9 +48,10 @@ type Evidence = Page<{
   operations: Operation[];
 }>;
 
-export function RecoveryRunsView({ sessionId, sessionHeader }: {
+export function RecoveryRunsView({ sessionId, sessionHeader, connected = false }: {
   sessionId: string;
   sessionHeader: string;
+  connected?: boolean;
 }) {
   const { t } = useLanguage();
   const captureText = (retained: number, seen: number, eof: boolean) =>
@@ -57,7 +62,24 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => pending.current?.abort(), []);
+  const receiptPending = useRef<AbortController | null>(null);
+  const [receipt, setReceipt] = useState<ConnectedReconciliation | null>(null);
+  const [receiptError, setReceiptError] = useState<string | null>(null);
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  useEffect(() => () => { pending.current?.abort(); receiptPending.current?.abort(); }, []);
+  const lookupReceipt = async (runId: string) => {
+    receiptPending.current?.abort();
+    const controller = new AbortController();
+    receiptPending.current = controller;
+    setReceipt(null); setReceiptError(null); setReceiptLoading(true);
+    try {
+      const answer = await reconcileConnectedRun(sessionId, runId, sessionHeader, controller.signal);
+      if (!controller.signal.aborted) setReceipt(answer);
+    } catch (error) {
+      if (!controller.signal.aborted) setReceiptError(error instanceof Error ? error.message : 'Receipt status unknown; no replay was requested.');
+    } finally { if (!controller.signal.aborted) setReceiptLoading(false); }
+  };
+  const selectedRun = runs?.runs.find((run) => run.task_run_id === selected);
 
   const read = async (runId?: string, after?: string) => {
     pending.current?.abort();
@@ -67,6 +89,8 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
     setError(null);
     if (!runId && !after) setRuns(null);
     if (!after) {
+      receiptPending.current?.abort();
+      setReceipt(null); setReceiptError(null); setReceiptLoading(false);
       setSelected(runId ?? null);
       setEvidence(null);
     }
@@ -120,8 +144,10 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
                 aria-pressed={selected === run.task_run_id}
                 onClick={() => void read(run.task_run_id)}
               >
-                {run.task_run_id} · {run.recovery_prior_state} · {run.recovery_occurred_at}
+                {run.task_run_id} · {run.run_state ?? run.recovery_prior_state ?? t('unknown')}{run.recovery_occurred_at ? ` · ${run.recovery_occurred_at}` : ''}
               </button>
+              {connected && run.pending_dispatch === true && <p className="text-amber-300">{t('Pending device dispatch; result unknown.')}</p>}
+              {connected && typeof run.pending_provider_attempts === 'number' && run.pending_provider_attempts > 0 && <p className="text-amber-300">{t('Provider outcome unknown. No automatic replay.')}</p>}
             </li>
           ))}
         </ul>
@@ -139,6 +165,18 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
           {t('Refresh selected run evidence')}
         </button>
       )}
+      {connected && selected && <div className="space-y-1 break-all text-xs">
+        <button type="button" className="underline disabled:opacity-50" disabled={receiptLoading} onClick={() => void lookupReceipt(selected)}>{t('Look up device receipt (no replay)')}</button>
+        {receiptLoading && <p role="status">{t('Reading data…')}</p>}
+        {receiptError && <p role="alert">{t(receiptError)}</p>}
+        {receipt?.run_id === selected && <div role="status">
+          <p>{t(receipt.status === 'receipt_observed' ? 'Device receipt observed; run settlement is not confirmed.' : receipt.status === 'no_pending_dispatch' ? 'No pending device dispatch found; run settlement is not confirmed.' : 'Device receipt unconfirmed. Keep the run for reconciliation.')}</p>
+          <p>{t('Run state')}: {receipt.run_state} · {t('No automatic replay.')}</p>
+          {receipt.receipt_sha256 && <p>SHA-256: {receipt.receipt_sha256}</p>}
+          {receipt.result_ok !== undefined && <p>{t(receipt.result_ok ? 'Device reported success.' : 'Device reported failure.')} · {t(receipt.execution_started ? 'Execution started.' : 'Execution did not start.')}</p>}
+          {typeof selectedRun?.pending_provider_attempts === 'number' && selectedRun.pending_provider_attempts > 0 && <p className="text-amber-300">{t('Provider outcome unknown. No automatic replay.')}</p>}
+        </div>}
+      </div>}
       {evidence && selected && (
         <div className="space-y-2 break-all text-xs">
           <h4>{t('Run evidence')} {selected}</h4>

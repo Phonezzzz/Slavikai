@@ -31,6 +31,8 @@ type SessionDrawerProps = {
   mode: SessionMode;
   modelLabel: string;
   selectedModelValue: string | null;
+  connectedOnly?: boolean;
+  connectedPinned?: boolean;
 };
 
 const SAFE_MODE_BLOCKED_TOOLS = new Set<ToolKey>(['web', 'shell', 'project', 'tts', 'stt']);
@@ -100,7 +102,7 @@ export function SessionDrawer({
   sessionHeader,
   mode,
   modelLabel,
-  selectedModelValue,
+  selectedModelValue, connectedOnly = false, connectedPinned = false,
 }: SessionDrawerProps) {
   const { t } = useLanguage();
   const [loading, setLoading] = useState(false);
@@ -218,7 +220,7 @@ export function SessionDrawer({
   };
 
   const handleSave = async () => {
-    if (!sessionId || !ready || !securityRevision || saving || pendingWrites.current.has(sessionId)) {
+    if (connectedOnly || !sessionId || !ready || !securityRevision || saving || pendingWrites.current.has(sessionId)) {
       return;
     }
     const wantsDangerousMode = policyProfile === 'yolo';
@@ -337,16 +339,16 @@ export function SessionDrawer({
 
                 <p className="text-xs text-zinc-400">{t(MODE_LABELS[mode])} · {t("Mode is selected by the message input.")}</p>
                 <p className="rounded-xl bg-amber-950/25 p-3 text-xs text-amber-200 ring-1 ring-amber-700/30">
-                  {t("Actions on this computer follow its access rules and approvals.")}
+                  {t(connectedOnly ? "Connected executor permissions are enforced by its configured binding." : "Actions on this computer follow its access rules and approvals.")}
                 </p>
                 <button type="button" disabled={!sessionId || pausedLoading} onClick={() => void loadPausedRequest()} className="text-xs text-zinc-300 underline disabled:opacity-50">{t(pausedLoading ? 'Reading paused model request...' : 'Show paused model request')}</button>
                 {pausedSnapshot !== null ? <PausedModelRequestView snapshot={pausedSnapshot} sessionId={sessionId} /> : null}
                 {isOpen && sessionId && (
-                  <RecoveryRunsView key={sessionId} sessionId={sessionId} sessionHeader={sessionHeader} />
+                  <RecoveryRunsView key={sessionId} sessionId={sessionId} sessionHeader={sessionHeader} connected={connectedPinned} />
                 )}
               </section>
 
-              {ready ? <fieldset disabled={saving} className="contents">
+              {connectedOnly ? <p className="text-sm text-zinc-400">{t('Legacy session access changes are unavailable in connected mode.')}</p> : ready ? <fieldset disabled={saving} className="contents">
               <section className="space-y-4 rounded-2xl bg-zinc-900/40 p-4">
                 <div className="space-y-1">
                   <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Safety")}</div>
@@ -505,7 +507,7 @@ export function SessionDrawer({
                     onClick={() => {
                       void handleSave();
                     }}
-                    disabled={saving || loading || !ready}
+                    disabled={connectedOnly || saving || loading || !ready}
                     className="rounded-full bg-zinc-100 px-3.5 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {t(saving ? 'Saving...' : 'Save session controls')}

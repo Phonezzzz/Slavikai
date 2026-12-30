@@ -144,3 +144,21 @@ it('retries a failed evidence read and explicitly refreshes late observations', 
     expect(init.method ?? 'GET').toBe('GET');
   }
 });
+
+it('queries a connected run receipt without replay, distinguishing unknown provider work', async () => {
+  const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url.endsWith('/recovery')) return json({ runs:[{...run, recovery_prior_state:null, recovery_occurred_at:null, run_state:'failed', pending_dispatch:true, pending_provider_attempts:1}],next_cursor:null });
+    if (url.endsWith('/recovery-evidence')) return json({ operations:[], next_cursor:null, external_effects:'unreconciled', recovery_reason:'unknown', submission:null });
+    if (url.endsWith('/reconcile')) return json({run_id:'run-a',run_state:'failed',automatic_replay:false,status:'receipt_observed',operation_id:'op',receipt_sha256:'a'.repeat(64),result_ok:true,execution_started:true});
+    throw new Error('Unexpected request');
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<RecoveryRunsView connected sessionId="A" sessionHeader="X-Test"/>);
+  fireEvent.click(screen.getByRole('button',{name:'Show runs needing reconciliation'}));
+  fireEvent.click(await screen.findByRole('button',{name:/run-a · failed/}));
+  fireEvent.click(screen.getByRole('button',{name:'Look up device receipt (no replay)'}));
+  expect(await screen.findByText('Device receipt observed; run settlement is not confirmed.')).toBeTruthy();
+  expect(screen.getAllByText('Provider outcome unknown. No automatic replay.')).toHaveLength(2);
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/reconcile'))).toHaveLength(1);
+  expect(fetcher.mock.calls.find(([url]) => url.endsWith('/reconcile'))?.[1]?.method).toBe('POST');
+});

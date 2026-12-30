@@ -1,3 +1,5 @@
+import { connectedDecisionView, loadConnectedProjects, parseConnectedPin, resolveConnectedBinding, type ConnectedProjectCard } from './connected-projects';
+import { ConnectedProjectControl } from './components/connected-project-control';
 import { useBrowserSubject } from './browser-subject';
 import { useLanguage } from './language';
 import { PlanPanel } from './components/plan-panel';
@@ -70,6 +72,8 @@ export default function App() {
   const { t } = useLanguage();
   const transportRef = useRef<SessionTransportBridge | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [creatingPinnedSession, setCreatingPinnedSession] = useState(false);
+  const connectedControlRef = useRef<HTMLDivElement>(null);
 
   const [activeView, setActiveView] = useState<AppView>(() => {
     if (typeof window === 'undefined') {
@@ -221,6 +225,7 @@ export default function App() {
     loadSessions,
     loadModels,
     loadComposerSettings,
+    loadConnectedCatalog: loadConnectedProjects,
     onStatusMessage: setStatusMessage,
     transportRef,
   });
@@ -245,6 +250,44 @@ export default function App() {
     onPlanQuotaExhausted: () => { void loadModels().catch(() => undefined); },
   });
   transportRef.current = transport.bridge;
+  const pinnedBinding = resolveConnectedBinding(runtime.connectedCatalog, runtime.connectedPin);
+  // Refresh read-only availability while a connected lane is visible. Offline status
+  // never authorizes switching hosts; send remains bound to the exact session pin.
+  useEffect(() => {
+    if (!runtime.connectedOnly) return;
+    const refresh = () => { if (!document.hidden) void runtime.refreshConnectedCatalog(); };
+    const timer = window.setInterval(refresh, 15000);
+    window.addEventListener('focus', refresh);
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh); };
+  }, [runtime.connectedOnly]);
+  const displayedDecision = runtime.connectedOnly ? connectedDecisionView(runtime.pendingDecision, runtime.connectedPin) : runtime.pendingDecision;
+  const executionRefusal = runtime.connectedOnly
+    ? runtime.connectedPin.kind !== 'pinned' ? 'Select a connected project for a new session.'
+      : !pinnedBinding ? 'Pinned binding unavailable or changed. No computer fallback.'
+      : pinnedBinding.state !== 'online' ? 'Connected executor is not confirmed online. Refresh its status.'
+      : runtime.sessionMode !== 'auto' ? 'Connected sessions support only Agent (Auto) mode.'
+      : runtime.selectedModel?.provider !== 'local' ? 'Select a local model for connected execution.'
+      : null
+    : null;
+  const handleNewChat = () => {
+    setMobileSidebarOpen(false);
+    setView('chat');
+    if (runtime.connectedOnly) {
+      connectedControlRef.current?.querySelector<HTMLElement>('select, button')?.focus();
+      void runtime.refreshConnectedCatalog();
+      return;
+    }
+    overlays.resetSessionSurfaceState();
+    void runtime.handleCreateConversation();
+  };
+  const createPinnedSession = async (card: ConnectedProjectCard) => {
+    setCreatingPinnedSession(true);
+    try {
+      setView('chat');
+      overlays.resetSessionSurfaceState();
+      await runtime.handleCreateConversation(card);
+    } finally { setCreatingPinnedSession(false); }
+  };
 
   const repositoryActions = useRepositoryActions({
     sessionId: runtime.selectedConversation,
@@ -288,22 +331,27 @@ export default function App() {
     waitingApproval: runtime.pendingDecision?.blocking === true && runtime.pendingDecision.status === 'pending',
     agentWorking: runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running' || !!transport.streamingAssistantCanvasMessage?.content,
   });
-  const slavikAvatarState = derivedAvatarState === 'idle' && avatarDoneUntil > Date.now() ? 'done' : derivedAvatarState;
+  const slavikAvatarState = !runtime.connectedOnly && derivedAvatarState === 'idle' && avatarDoneUntil > Date.now() ? 'done' : derivedAvatarState;
   const selectedModelValue = runtime.selectedModel
     ? `${runtime.selectedModel.provider}::${runtime.selectedModel.model}`
     : null;
   const historyChats = useMemo(
     () =>
-      sessions.map((session) => ({
-        id: session.session_id,
-        title: session.title,
-        messageCount: session.message_count,
-        chatMessageCount: session.chat_message_count,
-        workspaceMessageCount: session.workspace_message_count,
-        date: session.updated_at,
-        group: groupSessionByDate(session.updated_at),
-      })),
-    [sessions],
+      sessions.map((session) => {
+        const pin = parseConnectedPin(session.connected_project);
+        const binding = resolveConnectedBinding(runtime.connectedCatalog, pin);
+        return {
+          id: session.session_id,
+          title: session.title,
+          messageCount: session.message_count,
+          chatMessageCount: session.chat_message_count,
+          workspaceMessageCount: session.workspace_message_count,
+          date: session.updated_at,
+          group: groupSessionByDate(session.updated_at),
+          projectLabel: pin.kind === 'pinned' ? `${pin.project_id}${binding ? ` · ${binding.machine_id}` : ''}` : undefined,
+        };
+      }),
+    [sessions, runtime.connectedCatalog],
   );
   const searchChats = useMemo(
     () =>
@@ -403,6 +451,7 @@ export default function App() {
   };
 
   const handleWorkspaceSidebarAction = () => {
+    if (runtime.connectedOnly) { setStatusMessage(t('Manual server workspace is unavailable in connected mode.')); return; }
     setView(activeView === 'workspace' ? 'chat' : 'workspace');
   };
 
@@ -673,13 +722,9 @@ export default function App() {
           overlays.resetSessionSurfaceState();
           void runtime.handleSelectConversation(sessionId);
         }}
-        onNewChat={() => {
-          setMobileSidebarOpen(false);
-          setView('chat');
-          overlays.resetSessionSurfaceState();
-          void runtime.handleCreateConversation();
-        }}
+        onNewChat={handleNewChat}
         onDeleteChat={(sessionId) => {
+          if (runtime.connectedOnly) { setStatusMessage(t('Connected sessions must be preserved for recovery.')); return; }
           void runtime.handleDeleteConversation(sessionId);
         }}
         onRenameChat={(sessionId) => {
@@ -692,7 +737,7 @@ export default function App() {
           setMobileSidebarOpen(false);
           overlays.setSearchOpen(true);
         }}
-        onOpenWorkspace={() => {
+        onOpenWorkspace={runtime.connectedOnly ? undefined : () => {
           setMobileSidebarOpen(false);
           handleWorkspaceSidebarAction();
         }}
@@ -707,7 +752,7 @@ export default function App() {
         onCloseMobile={() => setMobileSidebarOpen(false)}
         compact={false}
         avatarState={slavikAvatarState}
-        workspaceActive={activeView === 'workspace'}
+        workspaceActive={!runtime.connectedOnly && activeView === 'workspace'}
         className="border-r border-white/5"
       />
       </MobileNavigationPanel>
@@ -715,11 +760,21 @@ export default function App() {
       <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 flex-col">
           <EmbeddingNotice key={settingsVersion} />
-          <HostStopWarningBanner message={transport.hostStopWarning} />
+          <HostStopWarningBanner message={runtime.connectedOnly && transport.hostStopWarning
+            ? t('Connected STOP not fully confirmed. Device processes or model request may still be pending; check run reconciliation.')
+            : transport.hostStopWarning} />
+          {runtime.connectedOnly && <div ref={connectedControlRef} className="px-3 py-1">
+            <ConnectedProjectControl catalog={runtime.connectedCatalog} pin={runtime.connectedPin}
+              sessionId={runtime.selectedConversation} error={runtime.connectedCatalogError ? t(runtime.connectedCatalogError) : null}
+              busy={runtime.connectedBusy || creatingPinnedSession} onCreate={createPinnedSession}
+              onRefresh={() => { void runtime.refreshConnectedCatalog(); }} />
+            {executionRefusal && <p role="status" className="px-1 text-xs text-amber-300">{t(executionRefusal)}</p>}
+            {displayedDecision?.status === 'pending' && <p className="px-1 text-xs text-zinc-400">{t('Connected approvals allow only a qualified one-time Auto operation or rejection.')}</p>}
+          </div>}
           <div className="min-h-0 flex-1">
           <ChatSessionScreen
-            workflowPanel={runtime.sessionMode === 'plan' || runtime.sessionMode === 'act'
-              || runtime.activePlan?.status === 'unknown' || runtime.activeTask?.status === 'unknown' ? <PlanPanel
+            workflowPanel={!runtime.connectedOnly && (runtime.sessionMode === 'plan' || runtime.sessionMode === 'act'
+              || runtime.activePlan?.status === 'unknown' || runtime.activeTask?.status === 'unknown') ? <PlanPanel
               key={runtime.selectedConversation}
               mode={runtime.sessionMode} plan={runtime.activePlan} task={runtime.activeTask}
               modeTransitions={runtime.modeTransitions}
@@ -740,17 +795,18 @@ export default function App() {
             /> : null}
             composerControls={
               <div className="mb-2">
-                <PlanQuotaBanner
+                {!runtime.connectedOnly && <PlanQuotaBanner
                   lockedProviders={providerModels.filter((item) => item.quotaLocked)}
                   onClearLock={(provider) => { void clearPlanQuotaLock(provider); }}
-                />
+                />}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <SessionModelPicker
                     key={runtime.selectedConversation}
-                    sessionId={runtime.selectedConversation}
+                    sessionId={runtime.connectedOnly && runtime.connectedPin.kind !== 'pinned' ? null : runtime.selectedConversation}
                     modelLabel={modelLabel}
-                    providerModels={providerModels}
+                    providerModels={runtime.connectedOnly ? providerModels.filter((item) => item.provider === 'local') : providerModels}
+                    connectedOnly={runtime.connectedOnly}
                     selectedModelValue={selectedModelValue}
                     modelsLoading={modelsLoading}
                     savingModel={runtime.savingModel}
@@ -768,7 +824,8 @@ export default function App() {
                     hasModel={runtime.selectedModel !== null}
                     onChange={(options) => { void runtime.handleSetRouteOptions(options); }}
                   />
-                  <ComposerModes
+                  {runtime.connectedOnly ? <button type="button" className="rounded-full bg-zinc-800 px-2.5 py-1 text-xs disabled:opacity-50" disabled={runtime.connectedPin.kind !== 'pinned' || runtime.modeBusy || transport.generationActive || runtime.sessionMode === 'auto' || runtime.modeTransitions?.targets.auto.allowed !== true}
+                    onClick={() => void runtime.handleChangeMode('auto')}>{t(runtime.sessionMode === 'auto' ? 'Agent (Auto)' : 'Select Agent (Auto)')}</button> : <ComposerModes
                     sessionId={runtime.selectedConversation}
                     mode={runtime.sessionMode}
                     transitions={runtime.modeTransitions}
@@ -777,7 +834,7 @@ export default function App() {
                       || runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'}
                     decision={runtime.pendingDecision}
                     onChangeMode={runtime.handleChangeMode}
-                  />
+                  />}
                 </div>
                 {transport.lastUsage ? (
                   <span role="status" className="text-xs text-zinc-500">
@@ -809,21 +866,32 @@ export default function App() {
             artifactPanelOpen={overlays.artifactPanelOpen}
             artifactViewerArtifactId={overlays.artifactViewerArtifactId}
             artifacts={transport.artifacts}
-            decision={runtime.pendingDecision}
+            decision={displayedDecision}
             decisionBusy={runtime.decisionBusy || runtime.modeBusy}
             decisionError={runtime.decisionError}
             runtimeMode={runtime.sessionMode}
-            onSendMessage={transport.handleSendChat}
+            connectedOnly={runtime.connectedOnly}
+            sendDisabled={executionRefusal !== null}
+            onSendMessage={async (payload) => {
+              if (executionRefusal) { setStatusMessage(t(executionRefusal)); return false; }
+              if (runtime.connectedOnly && (payload.regenerateLast || payload.webSearch)) {
+                setStatusMessage(t('Replay and direct web search are unavailable in connected mode.')); return false;
+              }
+              return transport.handleSendChat(payload);
+            }}
             onCancelSend={transport.handleCancelChat}
             onSendFeedback={handleSendFeedback}
             onOpenSessionDrawer={() => overlays.setSessionDrawerOpen(true)}
             onToggleForceCanvasNext={() => overlays.setForceCanvasNext((prev) => !prev)}
             onDecisionRespond={(choice, editedAction) => {
+              if (runtime.connectedOnly && !displayedDecision?.options.some((option) => option.action === choice)) {
+                setStatusMessage(t('Decision is unavailable in connected mode.')); return;
+              }
               void runtime.handleDecisionRespond(
                 choice,
                 editedAction,
-                repositoryActions.handleDecisionResume,
-                repositoryActions.handleDecisionRejected,
+                runtime.connectedOnly ? undefined : repositoryActions.handleDecisionResume,
+                runtime.connectedOnly ? undefined : repositoryActions.handleDecisionRejected,
               );
             }}
             onOpenArtifactPanel={() => {
@@ -839,7 +907,7 @@ export default function App() {
           />
           </div>
         </div>
-        {activeView === 'workspace' ? (
+        {!runtime.connectedOnly && activeView === 'workspace' ? (
           <div className="h-full min-h-0 w-[48vw] min-w-[420px] max-w-[920px] border-l border-zinc-800 bg-zinc-950 shadow-[-12px_0_30px_rgba(0,0,0,0.28)] max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-20 max-lg:w-[min(92vw,760px)] max-lg:min-w-0">
             <WorkspaceSessionScreen
               sessionId={runtime.selectedConversation}
@@ -896,15 +964,11 @@ export default function App() {
           void runtime.handleSelectConversation(sessionId);
           overlays.setSearchOpen(false);
         }}
-        onNewChat={() => {
-          setView('chat');
-          overlays.resetSessionSurfaceState();
-          void runtime.handleCreateConversation();
-        }}
+        onNewChat={() => { overlays.setSearchOpen(false); handleNewChat(); }}
       />
 
       <RepositoryPanel
-        isOpen={overlays.repositoryPanelOpen}
+        isOpen={!runtime.connectedOnly && overlays.repositoryPanelOpen}
         onClose={() => overlays.setRepositoryPanelOpen(false)}
         pendingDecision={runtime.pendingDecision}
         onRunGithubImport={(repoUrl, branch) => repositoryActions.handleWorkspaceGithubImport(repoUrl, branch)}
@@ -922,6 +986,8 @@ export default function App() {
         mode={runtime.sessionMode}
         modelLabel={modelLabel}
         selectedModelValue={selectedModelValue}
+        connectedOnly={runtime.connectedOnly}
+        connectedPinned={runtime.connectedPin.kind === 'pinned'}
       />
 
       <GlobalSettingsShell

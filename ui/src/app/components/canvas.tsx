@@ -165,6 +165,8 @@ interface CanvasProps {
   // this tab sent OR a live generation was restored/observed, so a
   // tab that did not send still shows Stop instead of Send.
   generationActive?: boolean;
+  connectedOnly?: boolean;
+  sendDisabled?: boolean;
   avatarState?: SlavikAvatarState;
   generationCancelling?: boolean;
   canCancelGeneration?: boolean;
@@ -371,6 +373,7 @@ export function Canvas({
   pendingMessage = null,
   streamingAssistantMessage = null,
   generationActive = false,
+  connectedOnly = false, sendDisabled = false,
   avatarState = "idle",
   generationCancelling = false,
   canCancelGeneration = false,
@@ -522,7 +525,7 @@ export function Canvas({
   }, [longPasteThresholdChars]);
   const decisionState = getDecisionDisplayState(decision, decisionBusy, decisionError);
   const composerBlocked = decisionState.isBlocking;
-  const webSearchAvailable = modelProvider !== null && modelProvider.trim().length > 0;
+  const webSearchAvailable = !connectedOnly && modelProvider !== null && modelProvider.trim().length > 0;
   const actionsDisabled = composerBlocked;
   const isCanvasStatus =
     typeof statusMessage === "string"
@@ -665,7 +668,7 @@ export function Canvas({
   };
 
   const handleSend = async () => {
-    if (generationActive || isTranscribing) {
+    if (generationActive || isTranscribing || sendDisabled) {
       return;
     }
     const trimmed = inputValue.trim();
@@ -728,7 +731,7 @@ export function Canvas({
   };
 
   const handleRefreshMessage = (message: CanvasMessage) => {
-    if (!message.parentUserMessageId) {
+    if (connectedOnly || sendDisabled || !message.parentUserMessageId) {
       return;
     }
     const source = messages.find(
@@ -1164,7 +1167,7 @@ export function Canvas({
                   ? !canCancelGeneration || !onCancelSend
                   : (!inputValue.trim() && composerAttachments.length === 0)
                     || isTranscribing
-                    || composerBlocked
+                    || composerBlocked || sendDisabled
               }
               className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed ${
                 generationActive
@@ -1173,7 +1176,7 @@ export function Canvas({
                     : "bg-zinc-800 text-zinc-500"
                   : (inputValue.trim() || composerAttachments.length > 0)
                     && !isTranscribing
-                    && !composerBlocked
+                    && !composerBlocked && !sendDisabled
                     ? "bg-zinc-100 hover:bg-white text-zinc-900"
                     : "bg-zinc-800 text-zinc-500"
               }`}
@@ -1313,11 +1316,11 @@ export function Canvas({
                     feedbackRating={feedbackRating}
                     feedbackBusy={feedbackBusyMessageId === msg.messageId}
                     generationActive={generationActive}
-                    canRefresh={
+                    canRefresh={!connectedOnly && !sendDisabled && (
                       msg.role === "assistant"
                       && !!msg.parentUserMessageId
                       && msg.messageId === latestAssistantMessageId
-                    }
+                    )}
                     canFeedback={canFeedback}
                     onCopy={() => {
                       void handleCopyMessage(msg);

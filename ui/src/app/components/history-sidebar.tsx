@@ -24,6 +24,7 @@ export interface ChatItem {
   messageCount: number;
   chatMessageCount?: number;
   workspaceMessageCount?: number;
+  projectLabel?: string;
   date: string;
   group: "today" | "yesterday" | "older";
 }
@@ -127,6 +128,7 @@ function ChatGroup({
             <div className="truncate py-0.5 text-sm text-zinc-200" title={formatDate(chat.date)}>
               {chat.title}
             </div>
+            {chat.projectLabel && <div className="truncate text-[11px] text-zinc-500" title={chat.projectLabel}>{chat.projectLabel}</div>}
           </div>
 
           <div
@@ -414,6 +416,7 @@ export function HistorySidebar({
         </button>
         <button
           onClick={onOpenWorkspace}
+          disabled={!onOpenWorkspace}
           className={`${iconButtonClass} ${workspaceActive ? "bg-zinc-700 text-zinc-200" : ""}`}
           title={workspaceButtonLabel}
           aria-label={workspaceButtonLabel}
@@ -547,6 +550,7 @@ export function HistorySidebar({
         </button>
         <button
           onClick={onOpenWorkspace}
+          disabled={!onOpenWorkspace}
           className={`${navRowClass} ${workspaceActive ? "bg-zinc-700 text-zinc-200" : ""}`}
           aria-pressed={workspaceActive}
         >

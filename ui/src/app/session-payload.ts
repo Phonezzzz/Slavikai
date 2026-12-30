@@ -156,7 +156,17 @@ export const classifyHostStop = (runStop: unknown): HostStopState => {
     attempted?: unknown;
     settled?: unknown;
     unconfirmed?: unknown;
+    covers?: unknown;
+    workspace_processes?: unknown;
   };
+  // Connected device proof cannot settle a still-pending dispatch or provider attempt.
+  if (Array.isArray(body.covers) && body.covers.includes('connected_executor')) {
+    if (body.unconfirmed === true) return 'unconfirmed';
+    if (body.attempted === true && body.settled === true && body.unconfirmed === false) {
+      const scope = body.workspace_processes as { stopped?: unknown; pending_dispatches?: unknown; pending_provider_attempts?: unknown } | null;
+      if (!scope || scope.stopped !== true || scope.pending_dispatches !== 0 || scope.pending_provider_attempts !== 0) return 'unknown';
+    }
+  }
   if (typeof body.attempted !== 'boolean') {
     return 'unknown';
   }
@@ -854,6 +864,7 @@ export const parseSessions = (value: unknown): SessionSummary[] => {
       last_message_lane?: unknown;
       title_override?: unknown;
       folder_id?: unknown;
+      connected_project?: unknown;
     };
     if (
       typeof candidate.session_id !== 'string'
@@ -887,6 +898,7 @@ export const parseSessions = (value: unknown): SessionSummary[] => {
           : null,
       title_override: typeof candidate.title_override === 'string' ? candidate.title_override : null,
       folder_id: typeof candidate.folder_id === 'string' ? candidate.folder_id : null,
+      ...(candidate.connected_project !== undefined ? { connected_project: candidate.connected_project } : {}),
     });
   }
   return sessions;

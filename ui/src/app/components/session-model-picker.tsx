@@ -11,6 +11,7 @@ type SessionModelPickerProps = {
   providerModels: ProviderModels[];
   selectedModelValue: string | null;
   modelsLoading?: boolean;
+  connectedOnly?: boolean;
   savingModel?: boolean;
   onLoadProviderModels: (provider: string) => Promise<ProviderModels | null>;
   onStartLocalOllama: () => Promise<ProviderModels | null>;
@@ -50,7 +51,7 @@ const compactStatusText = (value: string): string => {
 
 export function SessionModelPicker({ sessionId, modelLabel, providerModels, selectedModelValue,
   modelsLoading = false, savingModel = false, onLoadProviderModels, onStartLocalOllama, onSelectModel,
-  onClearPlanQuotaLock,
+  onClearPlanQuotaLock, connectedOnly = false,
 }: SessionModelPickerProps) {
   const { t } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -206,7 +207,8 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
             </div>
 
             <div className="min-h-[150px] rounded-xl bg-zinc-900/50 p-2">
-              {currentProviderName === 'local' && (currentProvider?.models.length ?? 0) === 0 ? (
+              {connectedOnly && (!currentProviderName || (currentProviderName === 'local' && (currentProvider?.models.length ?? 0) === 0)) ? <p className="text-xs text-zinc-400">{t('Local model catalog unavailable. Server-local startup is disabled.')}</p> : null}
+              {currentProviderName === 'local' && (currentProvider?.models.length ?? 0) === 0 && !connectedOnly ? (
                 <div className="flex h-full min-h-[132px] flex-col justify-center gap-2">
                   <button
                     type="button"

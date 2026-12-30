@@ -14,6 +14,8 @@ type ChatSessionScreenProps = {
   pendingMessage: CanvasMessage | null;
   streamingAssistantMessage: CanvasMessage | null;
   generationActive: boolean;
+  connectedOnly?: boolean;
+  sendDisabled?: boolean;
   avatarState?: SlavikAvatarState;
   generationCancelling: boolean;
   canCancelGeneration: boolean;
@@ -54,6 +56,7 @@ export function ChatSessionScreen({
   pendingMessage,
   streamingAssistantMessage,
   generationActive,
+  connectedOnly, sendDisabled,
   avatarState,
   generationCancelling,
   canCancelGeneration,
@@ -94,6 +97,7 @@ export function ChatSessionScreen({
           pendingMessage={pendingMessage}
           streamingAssistantMessage={streamingAssistantMessage}
           generationActive={generationActive}
+          connectedOnly={connectedOnly} sendDisabled={sendDisabled}
           avatarState={avatarState}
           generationCancelling={generationCancelling}
           canCancelGeneration={canCancelGeneration}

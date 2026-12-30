@@ -141,3 +141,17 @@ it('completed assistant messages keep a still avatar, never a video', () => {
   }
   expect(container.querySelector('video')).toBeNull();
 });
+
+it('connected refusal blocks a new send but does not disable STOP for an active generation', () => {
+  const send = vi.fn(async () => true);
+  const stop = vi.fn(async () => true);
+  const { rerender } = render(<Canvas sessionId="C" connectedOnly sendDisabled onSendMessage={send} onCancelSend={stop}/>);
+  const composer = screen.getByPlaceholderText('Ask anything');
+  fireEvent.change(composer, {target:{value:'work'}});
+  expect((screen.getByRole('button',{name:'Send'}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.keyDown(composer, {key:'Enter'});
+  expect(send).not.toHaveBeenCalled();
+  rerender(<Canvas sessionId="C" connectedOnly sendDisabled generationActive canCancelGeneration onSendMessage={send} onCancelSend={stop}/>);
+  fireEvent.click(screen.getByRole('button',{name:'Stop generation'}));
+  expect(stop).toHaveBeenCalledTimes(1);
+});

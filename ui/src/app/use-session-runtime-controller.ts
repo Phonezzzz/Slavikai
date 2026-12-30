@@ -1,3 +1,4 @@
+import { createConnectedSession, parseConnectedPin, type ConnectedCatalog, type ConnectedPin, type ConnectedProjectCard } from './connected-projects';
 import { useBrowserSubject } from './browser-subject';
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 
@@ -81,6 +82,7 @@ type UseSessionRuntimeControllerOptions = {
   sessionHeader: string;
   providerModels: ProviderModels[];
   loadSessions: () => Promise<SessionSummary[]>;
+  loadConnectedCatalog?: () => Promise<ConnectedCatalog>;
   loadModels: () => Promise<ProviderModels[]>;
   loadComposerSettings: () => Promise<ComposerUiSettings>;
   onStatusMessage: (message: string | null) => void;
@@ -109,7 +111,13 @@ export type SessionRuntimeControllerResult = {
   planCancelling: boolean;
   modeError: string | null;
   handleSelectConversation: (sessionId: string) => Promise<void>;
-  handleCreateConversation: () => Promise<void>;
+  handleCreateConversation: (project?: ConnectedProjectCard) => Promise<void>;
+  connectedCatalog: ConnectedCatalog | null;
+  connectedCatalogError: string | null;
+  connectedPin: ConnectedPin;
+  connectedOnly: boolean;
+  connectedBusy: boolean;
+  refreshConnectedCatalog: () => Promise<ConnectedCatalog | null>;
   handleDeleteConversation: (sessionId: string) => Promise<void>;
   handleSetModel: (provider: string, model: string) => Promise<boolean>;
   handleSetRouteOptions: (options: RouteOptions | null) => Promise<boolean>;
@@ -408,12 +416,52 @@ export function useSessionRuntimeController({
   loadSessions,
   loadModels,
   loadComposerSettings,
+  loadConnectedCatalog,
   onStatusMessage,
   transportRef,
 }: UseSessionRuntimeControllerOptions): SessionRuntimeControllerResult {
   const browserSubject = useBrowserSubject();
   const resyncFetchInFlightRef = useRef(false);
   const reconcileGuardRef = useRef(new RootReconcileGuard());
+  const legacyCatalog: ConnectedCatalog = { configured: false, connected_only: false, projects: [] };
+  const connectedCatalogRef = useRef<ConnectedCatalog | null>(loadConnectedCatalog ? null : legacyCatalog);
+  const connectedPinRef = useRef<ConnectedPin>({ kind: 'unbound' });
+  const [connectedCatalog, setConnectedCatalog] = useState(connectedCatalogRef.current);
+  const [connectedCatalogError, setConnectedCatalogError] = useState<string | null>(null);
+  const [connectedPin, setConnectedPin] = useState<ConnectedPin>(connectedPinRef.current);
+  const knownPinRef = useRef(false);
+  const [knownPin, setKnownPin] = useState(false);
+  const notePin = () => { knownPinRef.current = true; setKnownPin(true); };
+  const [connectedBusy, setConnectedBusy] = useState(false);
+  const connectedRequestRef = useRef(0);
+  const createRequestRef = useRef(false);
+  const applyConnectedPin = (pin: ConnectedPin) => { connectedPinRef.current = pin; setConnectedPin(pin); if (pin.kind !== 'unbound') notePin(); };
+  const restrictedNow = () => knownPinRef.current || connectedCatalogRef.current?.connected_only !== false || connectedPinRef.current.kind !== 'unbound';
+  const connectedOnly = knownPin || connectedCatalog?.connected_only !== false || connectedPin.kind !== 'unbound';
+  const refreshConnectedCatalog = async (): Promise<ConnectedCatalog | null> => {
+    if (!loadConnectedCatalog) return legacyCatalog;
+    const request = ++connectedRequestRef.current;
+    // While refresh is pending, leave the last checked cards visible, but do not claim new availability.
+    setConnectedBusy(true);
+    try {
+      const catalog = await loadConnectedCatalog();
+      if (request === connectedRequestRef.current) {
+        connectedCatalogRef.current = catalog;
+        setConnectedCatalog(catalog);
+        setConnectedCatalogError(null);
+      }
+      return catalog;
+    } catch (error) {
+      if (request === connectedRequestRef.current) {
+        connectedCatalogRef.current = null;
+        setConnectedCatalog(null);
+        setConnectedCatalogError(error instanceof Error ? error.message : 'Connected projects unavailable.');
+      }
+      return null;
+    } finally {
+      if (request === connectedRequestRef.current) setConnectedBusy(false);
+    }
+  };
   const [selectedConversation, setSelectedConversation] = useState<string | null>(null);
   const securitySessionRef = useRef(selectedConversation);
   securitySessionRef.current = selectedConversation;
@@ -451,6 +499,7 @@ export function useSessionRuntimeController({
     setPlanCancelling(false);
     initialStateAbortRef.current?.abort();
     workflowEvidenceRef.current.clear();
+    applyConnectedPin({ kind: 'unbound' });
     setSessionMode('unknown');
     setActivePlan(null);
     setActiveTask(null);
@@ -800,6 +849,7 @@ export function useSessionRuntimeController({
   const loadConversation = async (
     sessionId: string,
     generation: number,
+    expectedProject?: ConnectedProjectCard,
   ): Promise<SelectedModel | null> => {
     const workflowVersion = workflowVersionRef.current;
     const generationCapture = transportRef.current?.captureGenerationSnapshot();
@@ -841,6 +891,11 @@ export function useSessionRuntimeController({
 
     if (!reconcileGuardRef.current.isCurrent(generation)) return null;
     const session = (sessionPayload as { session?: { selected_model?: unknown } }).session;
+    const pin = parseConnectedPin((session as { connected_project?: unknown } | undefined)?.connected_project);
+    if (expectedProject && (pin.kind !== 'pinned' || pin.project_id !== expectedProject.project_id || pin.binding_id !== expectedProject.binding_id)) {
+      applyConnectedPin({kind:'unknown'});
+      throw new Error('Pinned session creation not confirmed. Refresh the project list and chat history before retrying.');
+    }
     const securityRequest = Symbol();
     securityRequestRef.current = securityRequest;
     let securitySummary = DEFAULT_SESSION_SECURITY_SUMMARY;
@@ -870,9 +925,9 @@ export function useSessionRuntimeController({
       generationCapture,
     });
     if (securityRequestRef.current === securityRequest) setSessionSecuritySummary(securitySummary);
-    setWorkspaceRoot(
-      parseWorkspaceRoot((session as { workspace_root?: unknown } | undefined)?.workspace_root),
-    );
+    applyConnectedPin(pin);
+    setWorkspaceRoot(restrictedNow() ? '' :
+      parseWorkspaceRoot((session as { workspace_root?: unknown } | undefined)?.workspace_root));
     applySnapshotWorkflowFields({
       mode: parseSessionMode((session as { mode?: unknown } | undefined)?.mode),
       activePlan: parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan),
@@ -913,21 +968,28 @@ export function useSessionRuntimeController({
     return parsedSelectedModel;
   };
 
-  const createConversation = async (generation: number, activateOnSuccess = false): Promise<{
+  const createConversation = async (generation: number, activateOnSuccess = false, project?: ConnectedProjectCard): Promise<{
     generation: number;
     sessionId: string | null;
     selectedModel: SelectedModel | null;
   }> => {
     const workflowVersion = workflowVersionRef.current;
     const generationCapture = transportRef.current?.captureGenerationSnapshot();
-    const response = await fetch('/ui/api/sessions', {
-      method: 'POST',
-    });
-    const payload: unknown = await response.json();
-    if (!response.ok) {
-      throw new Error(extractErrorMessage(payload, 'Failed to create chat.'));
+    let payload: unknown;
+    let headerSession: string | null = null;
+    if (project) {
+      if (!connectedCatalogRef.current?.configured || !connectedCatalogRef.current.projects.some((item) =>
+        item.project_id === project.project_id && item.binding_id === project.binding_id)) {
+        throw new Error('Refresh connected projects before creating a session.');
+      }
+      payload = await createConnectedSession(project);
+    } else {
+      if (restrictedNow()) throw new Error('Select a connected project for a new session.');
+      const response = await fetch('/ui/api/sessions', { method: 'POST' });
+      payload = await response.json();
+      if (!response.ok) throw new Error(extractErrorMessage(payload, 'Failed to create chat.'));
+      headerSession = response.headers.get(sessionHeader);
     }
-    const headerSession = response.headers.get(sessionHeader);
     const payloadSession = extractSessionIdFromPayload(payload);
     const nextSession = (headerSession && headerSession.trim()) || payloadSession || null;
     const session = (payload as { session?: { messages?: unknown; selected_model?: unknown } }).session;
@@ -973,9 +1035,10 @@ export function useSessionRuntimeController({
       generationCapture,
     });
     const sessionModel = parseSelectedModel(session?.selected_model);
-    setWorkspaceRoot(
-      parseWorkspaceRoot((session as { workspace_root?: unknown } | undefined)?.workspace_root),
-    );
+    const pin = parseConnectedPin((session as { connected_project?: unknown } | undefined)?.connected_project);
+    applyConnectedPin(pin);
+    setWorkspaceRoot(restrictedNow() ? '' :
+      parseWorkspaceRoot((session as { workspace_root?: unknown } | undefined)?.workspace_root));
     applySnapshotWorkflowFields({
       mode: parseSessionMode((session as { mode?: unknown } | undefined)?.mode),
       activePlan: parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan),
@@ -1035,7 +1098,10 @@ export function useSessionRuntimeController({
       try {
         const modelsPromise = loadModels();
         const composerPromise = loadComposerSettings().catch(() => null);
+        const connectedPromise = refreshConnectedCatalog();
         const listedSessions = await loadSessions();
+        if (listedSessions.some((session) => parseConnectedPin(session.connected_project).kind !== 'unbound')) notePin();
+        await connectedPromise;
 
         const storedSession = loadLastSessionId(browserSubject);
         const storedExists =
@@ -1044,7 +1110,7 @@ export function useSessionRuntimeController({
         if (!nextSession && listedSessions.length > 0) {
           nextSession = listedSessions[0].session_id;
         }
-        if (!nextSession) {
+        if (!nextSession && !restrictedNow()) {
           const created = await createConversation(generation);
           nextSession = created.sessionId;
         }
@@ -1064,7 +1130,7 @@ export function useSessionRuntimeController({
           if (cancelled || !reconcileGuardRef.current.isCurrent(generation)) {
             return;
           }
-          if (nextSession && !selectedFromSession && !lastModelApplied) {
+          if (nextSession && !selectedFromSession && !lastModelApplied && !restrictedNow()) {
             const lastModel = loadLastModel(browserSubject);
             if (lastModel && isModelAvailable(lastModel, models)) {
               const applied = await applySessionModel(
@@ -1129,16 +1195,17 @@ export function useSessionRuntimeController({
     sessionId: string,
     generation: number,
   ): Promise<void> => {
+    if (restrictedNow()) return;
     try {
       const rootResponse = await fetch('/ui/api/workspace/root', {
         headers: { [sessionHeader]: sessionId },
       });
-      if (!reconcileGuardRef.current.isCurrent(generation)) {
+      if (!reconcileGuardRef.current.isCurrent(generation) || restrictedNow()) {
         return;
       }
       if (rootResponse.ok) {
         const rootPayload: unknown = await rootResponse.json();
-        if (!reconcileGuardRef.current.isCurrent(generation)) {
+        if (!reconcileGuardRef.current.isCurrent(generation) || restrictedNow()) {
           return;
         }
         const rootPath = parseWorkspaceRoot(
@@ -1153,10 +1220,12 @@ export function useSessionRuntimeController({
     }
   };
 
-  const handleCreateConversation = async () => {
+  const handleCreateConversation = async (project?: ConnectedProjectCard) => {
+    if (createRequestRef.current) return;
+    createRequestRef.current = true;
     let generation = reconcileGuardRef.current.snapshot();
     try {
-      const created = await createConversation(generation, true);
+      const created = await createConversation(generation, true, project);
       generation = created.generation;
       if (!reconcileGuardRef.current.isCurrent(generation)) {
         return;
@@ -1169,7 +1238,7 @@ export function useSessionRuntimeController({
       setSelectedConversation(nextSession);
       applyDecision(null);
       setDecisionError(null);
-      await loadConversation(nextSession, generation);
+      await loadConversation(nextSession, generation, project);
       if (!reconcileGuardRef.current.isCurrent(generation)) {
         return;
       }
@@ -1179,7 +1248,7 @@ export function useSessionRuntimeController({
       if (!reconcileGuardRef.current.isCurrent(generation)) {
         return;
       }
-      if (!created.selectedModel && providerModels.length > 0) {
+      if (!created.selectedModel && providerModels.length > 0 && !restrictedNow()) {
         const lastModel = loadLastModel(browserSubject);
         if (lastModel && isModelAvailable(lastModel, providerModels)) {
           const applied = await applySessionModel(
@@ -1197,6 +1266,8 @@ export function useSessionRuntimeController({
       transportRef.current?.abandonInitialLoad();
       const message = error instanceof Error ? error.message : 'Failed to create chat.';
       onStatusMessage(message);
+    } finally {
+      createRequestRef.current = false;
     }
   };
 
@@ -1230,7 +1301,7 @@ export function useSessionRuntimeController({
           saveLastSessionId(browserSubject, nextSession);
         } else {
           const generation = beginConversationChange();
-          const created = await createConversation(generation);
+          const created = restrictedNow() ? { sessionId: null } : await createConversation(generation);
           if (!reconcileGuardRef.current.isCurrent(generation)) {
             return;
           }
@@ -1308,7 +1379,7 @@ export function useSessionRuntimeController({
     workflowVersionRef.current += 1;
     observeWorkflow('mode', snapshot.mode);
     setSessionMode(snapshot.mode);
-    if (snapshot.workspaceRoot) setWorkspaceRoot(snapshot.workspaceRoot);
+    if (snapshot.workspaceRoot && !restrictedNow()) setWorkspaceRoot(snapshot.workspaceRoot);
     observeWorkflow('activePlan', snapshot.activePlan);
     setActivePlan(snapshot.activePlan);
     observeWorkflow('activeTask', snapshot.activeTask);
@@ -1662,7 +1733,8 @@ export function useSessionRuntimeController({
     decisionBusy,
     decisionError,
     sessionSecuritySummary,
-    workspaceRoot,
+    workspaceRoot: connectedOnly ? '' : workspaceRoot,
+    connectedCatalog, connectedCatalogError, connectedPin, connectedOnly, connectedBusy, refreshConnectedCatalog,
     computerEvents,
     modeBusy,
     planCancelling,
@@ -1679,7 +1751,7 @@ export function useSessionRuntimeController({
     handlePlanCancel,
     handleDecisionRespond,
     applyWorkspaceRoot: (nextWorkspaceRoot: string) => {
-      setWorkspaceRoot(parseWorkspaceRoot(nextWorkspaceRoot));
+      if (!restrictedNow()) setWorkspaceRoot(parseWorkspaceRoot(nextWorkspaceRoot));
     },
     refreshSessionSecuritySummary,
     applyRuntimePayload,

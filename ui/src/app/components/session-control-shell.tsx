@@ -10,6 +10,8 @@ type SessionControlShellProps = {
   mode: SessionMode;
   modelLabel: string;
   selectedModelValue: string | null;
+  connectedOnly?: boolean;
+  connectedPinned?: boolean;
 };
 
 export function SessionControlShell({
@@ -20,7 +22,7 @@ export function SessionControlShell({
   sessionHeader,
   mode,
   modelLabel,
-  selectedModelValue,
+  selectedModelValue, connectedOnly, connectedPinned,
 }: SessionControlShellProps) {
   return (
     <SessionDrawer
@@ -32,6 +34,7 @@ export function SessionControlShell({
       mode={mode}
       modelLabel={modelLabel}
       selectedModelValue={selectedModelValue}
+      connectedOnly={connectedOnly} connectedPinned={connectedPinned}
     />
   );
 }
