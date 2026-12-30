@@ -1,9 +1,30 @@
 ---
 id: implement
-version: 1.0.0
+version: 1.0.1
 title: Implement approved work
 entrypoints: [workspace_list, workspace_read, workspace_write, workspace_patch, terminal_exec]
-patterns: ["implement spec", "реализуй spec", "выполни тикеты", "implement the ticket"]
+patterns:
+  - "implement"
+  - "реализуй"
+  - "implement spec"
+  - "реализуй spec"
+  - "выполни тикеты"
+  - "implement the ticket"
+  - "implement the feature"
+  - "implement the change"
+  - "implement this change"
+  - "fix the bug"
+  - "fix the defect"
+  - "fix the issue"
+  - "add regression tests"
+  - "реализуй изменение"
+  - "реализуй функцию"
+  - "исправь ошибку"
+  - "исправь баг"
+  - "устрани дефект"
+  - "устрани ошибку"
+  - "добавь тесты"
+  - "добавь регрессионные тесты"
 requires: []
 dependencies: [codebase-design]
 supporting: false

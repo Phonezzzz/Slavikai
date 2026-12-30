@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -57,6 +58,7 @@ class _PatternCandidate:
     entry: SkillEntry
     pattern: str
     score: int
+    position: int
 
 
 class SkillIndex:
@@ -158,6 +160,33 @@ class SkillIndex:
         # длинный deprecated pattern не перекрывает активный skill.
         active_pool = [item for item in ordered if not item.entry.deprecated]
         pool = active_pool or ordered
+        # Implementation already ends with a diff review. A later review
+        # phrase should not turn an explicit implementation workflow into
+        # a read-only review. Do not rank arbitrary workflows by position.
+        # If both appear in the reverse order, avoid selecting either as
+        # primary: the pattern matcher cannot resolve that compound intent.
+        if {item.entry.id for item in active_pool} == {"implement", "code-review"}:
+            first = {
+                name: min(
+                    candidate.position for candidate in candidates if candidate.entry.id == name
+                )
+                for name in ("implement", "code-review")
+            }
+            if first["implement"] < first["code-review"]:
+                implementation = best_by_entry["implement"]
+                return SkillMatchDecision(
+                    status="matched",
+                    match=SkillMatch(entry=implementation.entry, pattern=implementation.pattern),
+                    alternatives=[],
+                    reason="implementation_before_review",
+                )
+            if first["code-review"] < first["implement"]:
+                return SkillMatchDecision(
+                    status="no_match",
+                    match=None,
+                    alternatives=[],
+                    reason="compound_workflow_unclear",
+                )
         top_score = max(item.score for item in pool)
         top = [item for item in pool if item.score == top_score]
         active = [item for item in top if not item.entry.deprecated]
@@ -217,6 +246,24 @@ def _collect_candidates(
 ) -> list[_PatternCandidate]:
     candidates: list[_PatternCandidate] = []
     for pattern, entry in patterns:
-        if pattern in text:
-            candidates.append(_PatternCandidate(entry=entry, pattern=pattern, score=len(pattern)))
+        if entry.id == "implement":
+            # A high-risk implementation skill must have a direct imperative
+            # phrase, not just a mention inside a sentence (e.g. "do not
+            # implement spec" or a quoted instruction). This deliberately
+            # conservative hint is not a language parser or permission gate.
+            # Other manifest workflows retain their existing matcher.
+            direct = re.search(
+                r"(?:^|[.!?;,]\s*)(?:(?:please|first|then|пожалуйста|сначала|затем)\s+)?"
+                rf"(?P<phrase>{re.escape(pattern)})(?!\w)",
+                text,
+            )
+            position = direct.start("phrase") if direct is not None else -1
+        else:
+            position = text.find(pattern)
+        if position >= 0:
+            candidates.append(
+                _PatternCandidate(
+                    entry=entry, pattern=pattern, score=len(pattern), position=position
+                )
+            )
     return candidates

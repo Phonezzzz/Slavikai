@@ -79,7 +79,7 @@ def test_default_engineering_skill_resolves_body_and_supporting_skills() -> None
     instruction = resolution.system_instruction()
     assert "Instructions for" not in instruction
     assert "codebase-design@1.0.0" in instruction
-    assert "implement@1.0.0" in instruction
+    assert "implement@1.0.1" in instruction
     assert "do not grant tools" in instruction
 
 
@@ -138,3 +138,50 @@ def test_mwv_report_serializes_skill_runtime_observability(tmp_path) -> None:
         "version": "1.2.3",
         "supporting_skills": [{"skill_id": "codebase-design", "version": "1.2.3"}],
     }
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "Fix the bug in the parser, run the tests, then review the changes.",
+        "Please implement the feature and then review the changes.",
+        "Implement a parser for the format; review the changes.",
+        "Реализуй обработку файлов, запусти тесты, проверь diff.",
+        "Изучи модуль, устрани дефект; добавь тесты, проверь diff.",
+        "Исправь ошибку обработки, выполни проверки и проверь diff.",
+        "Реализуй изменение; затем проведи ревью кода.",
+    ],
+)
+def test_explicit_implementation_primary_over_later_review(goal: str) -> None:
+    decision = SkillIndex.load_default(dev_mode=False).match_decision(goal)
+    assert decision.status == "matched"
+    assert decision.match is not None
+    assert decision.match.entry.id == "implement"
+
+
+@pytest.mark.parametrize(
+    ("goal", "expected"),
+    [
+        ("Review the changes. Do not fix the bug.", "code-review"),
+        ("Проверь diff. Не реализуй spec.", "code-review"),
+        ('Review the changes, explain the phrase "implement spec".', "code-review"),
+        ("Не реализуй spec.", None),
+        ("Do not implement spec.", None),
+        ("Explain implementation details.", None),
+        ("Review the changes, but do not implement a parser.", "code-review"),
+        ('Explain the phrase "implement spec".', None),
+        ("Review the changes; then fix the bug.", None),
+    ],
+)
+def test_review_only_or_ambiguous_intent_never_selects_implementation(
+    goal: str, expected: str | None
+) -> None:
+    decision = SkillIndex.load_default(dev_mode=False).match_decision(goal)
+    if expected is None:
+        assert decision.status == "no_match"
+        assert decision.match is None
+    else:
+        assert decision.status == "matched"
+        assert decision.match is not None
+        assert decision.match.entry.id == expected
+        assert "Do not mutate" in decision.match.entry.instructions

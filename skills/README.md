@@ -27,7 +27,7 @@ Each `skills/<skill-id>/skill.md` must start with YAML front matter. Required fi
 - `version`: semver (`MAJOR.MINOR.PATCH`)
 - `title`: human readable title
 - `entrypoints`: tool or flow identifiers; non-empty for workflow skills
-- `patterns`: matching phrases (substring match); non-empty for workflow skills
+- `patterns`: matching phrases (normally substring match); non-empty for workflow skills
 - `requires`: list of dependencies (can be empty)
 - `dependencies`: supporting skill ids to inject before this skill (can be empty)
 - `supporting`: `true` for dependency-only skills, otherwise `false`
@@ -53,7 +53,13 @@ skill is resolved with its supporting dependencies and injected into that run's 
 Supporting skills cannot be matched directly. Skill instructions never add tools or bypass
 `ToolGateway`, approvals, sandbox policy, safe mode, or verifier. Front-matter `entrypoints` remain
 descriptive metadata; the active ToolRegistry and ToolGateway are the only execution authority.
-File system scanning is not allowed at runtime.
+File system scanning is not allowed at runtime. The implementation workflow's
+code-specific phrases are matched conservatively at a direct imperative clause;
+a negated or incidental mention is not sufficient. For an explicit implementation
+followed by code review, the implementation workflow already includes the later
+review, so it remains primary. A reverse-order compound match without another
+primary workflow is left neutral. These are selection hints, not semantic intent
+classification or authorization.
 
 Dev mode (optional): set `SKILLS_DEV_MODE=1` to rebuild the manifest before loading.
 

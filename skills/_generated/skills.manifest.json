@@ -192,7 +192,7 @@
       "version": "1.0.0"
     },
     {
-      "content_hash": "5f2b0884c28c788824a0b9741e35ee7125581f51725cbf938150c47752561a5f",
+      "content_hash": "04d2cfd809442616f564caa8d77f1ea57414971f152ffce6fafd1f426584586c",
       "dependencies": [
         "codebase-design"
       ],
@@ -208,10 +208,27 @@
       "instructions": "# Implement\n\nImplement the requested specification or ticket as the smallest coherent change. Establish the\nbaseline, follow the real execution path and state ownership, use vertical test-driven slices at\npublic seams, and run focused checks plus the canonical project gate. Finish with a full diff\nreview for accidental edits, pseudo-runtime paths, weakened policy controls, and scope creep.\n\nThis workflow never stages, commits, pushes, creates or switches branches, merges, rebases, or\npublishes a PR automatically. Those actions require explicit user authorization outside the skill\ninstructions. Do not weaken approvals, sandbox, ToolGateway, or verifier to make tests pass.",
       "path": "skills/engineering/implement/skill.md",
       "patterns": [
+        "implement",
+        "\u0440\u0435\u0430\u043b\u0438\u0437\u0443\u0439",
         "implement spec",
         "\u0440\u0435\u0430\u043b\u0438\u0437\u0443\u0439 spec",
         "\u0432\u044b\u043f\u043e\u043b\u043d\u0438 \u0442\u0438\u043a\u0435\u0442\u044b",
-        "implement the ticket"
+        "implement the ticket",
+        "implement the feature",
+        "implement the change",
+        "implement this change",
+        "fix the bug",
+        "fix the defect",
+        "fix the issue",
+        "add regression tests",
+        "\u0440\u0435\u0430\u043b\u0438\u0437\u0443\u0439 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435",
+        "\u0440\u0435\u0430\u043b\u0438\u0437\u0443\u0439 \u0444\u0443\u043d\u043a\u0446\u0438\u044e",
+        "\u0438\u0441\u043f\u0440\u0430\u0432\u044c \u043e\u0448\u0438\u0431\u043a\u0443",
+        "\u0438\u0441\u043f\u0440\u0430\u0432\u044c \u0431\u0430\u0433",
+        "\u0443\u0441\u0442\u0440\u0430\u043d\u0438 \u0434\u0435\u0444\u0435\u043a\u0442",
+        "\u0443\u0441\u0442\u0440\u0430\u043d\u0438 \u043e\u0448\u0438\u0431\u043a\u0443",
+        "\u0434\u043e\u0431\u0430\u0432\u044c \u0442\u0435\u0441\u0442\u044b",
+        "\u0434\u043e\u0431\u0430\u0432\u044c \u0440\u0435\u0433\u0440\u0435\u0441\u0441\u0438\u043e\u043d\u043d\u044b\u0435 \u0442\u0435\u0441\u0442\u044b"
       ],
       "requires": [],
       "risk": "high",
@@ -220,7 +237,7 @@
         "tests/test_engineering_skills_runtime.py"
       ],
       "title": "Implement approved work",
-      "version": "1.0.0"
+      "version": "1.0.1"
     },
     {
       "content_hash": "591307dac9030040a98ffeba0b6410b855ff12b854b9ec925a00a7ea2214d5c2",
