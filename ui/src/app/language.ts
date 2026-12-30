@@ -52,6 +52,7 @@ export function connectLanguage() {
 }
 
 const russian: Readonly<Record<string, string>> = {
+  "Refresh local model catalog": "Обновить каталог локальных моделей",
   "STOP applies only to the selected run:": "STOP применяется только к выбранному запуску:",
   "STOP selected run": "STOP выбранного запуска",
   "STOP requested; waiting for evidence.": "STOP запрошен; ожидание подтверждения.",

@@ -170,3 +170,23 @@ it('keeps companion account ordinals stable in the composer and picker after cat
   fireEvent.click(screen.getByRole('button', { name: 'gpt-5' }));
   expect(onSelectModel).toHaveBeenCalledWith(first.provider, 'gpt-5');
 });
+
+it('refreshes only the connected local catalog without starting a server-local service', async () => {
+  const load = vi.fn(async () => ({provider:'local', models:['qwen3:8b'],error:null,status:'ready'}));
+  const start = vi.fn(async () => null);
+  const select = vi.fn();
+  function Wrapper() {
+    const [providers, setProviders] = useState<ProviderModels[]>([{provider:'local',models:[],error:'Unavailable'}]);
+    return <SessionModelPicker sessionId="connected-session" connectedOnly modelLabel="Model not selected" providerModels={providers} selectedModelValue={null}
+      onLoadProviderModels={async (provider) => {const result=await load();expect(provider).toBe('local');setProviders([result]);return result;}}
+      onStartLocalOllama={start} onSelectModel={select} />;
+  }
+  render(<Wrapper />);
+  fireEvent.click(screen.getByRole('button',{name:'Select model'}));
+  expect(screen.queryByRole('button',{name:'Local Ollama'})).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'Refresh local model catalog'}));
+  fireEvent.click(await screen.findByRole('button',{name:'qwen3:8b'}));
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(start).not.toHaveBeenCalled();
+  expect(select).toHaveBeenCalledWith('local','qwen3:8b');
+});

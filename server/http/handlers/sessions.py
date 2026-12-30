@@ -18,14 +18,20 @@ from llm.chatgpt_plan import ChatGPTPlanError
 from llm.types import is_chatgpt_plan_provider
 from server import http_api as api
 from server.agent_provider import ScopedAgentProvider
+from server.connected_executor import ConnectedExecutorRouter
 from server.http.common import ui_settings
 from server.http.common.auth import (
+    _extract_ui_session_id,
     _key_access_for_request,
     _request_identity,
     _require_owner,
     _single_session_header,
 )
 from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.connected_model_catalog import (
+    discover_connected_model,
+    qualified_connected_model,
+)
 from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
@@ -39,6 +45,7 @@ from server.http.common.query_params import (
 from server.http.common.responses import download_response, error_response, json_response
 from server.http.common.route_options import (
     InvalidRouteOptionsError,
+    apply_route_options,
     config_for_route_identity,
     options_from_dict,
     options_to_dict,
@@ -225,6 +232,53 @@ async def handle_ui_models(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if request.app.get("connected_only") is True:
+        if provider_query and provider_query != "local":
+            return error_response(
+                status=409,
+                message="Only the qualified local model route is available in connected mode.",
+                error_type="configuration_error",
+                code="connected_model_route_unavailable",
+            )
+        router = request.app.get("connected_executor")
+        principal = _request_principal_id(request)
+        config = (
+            await cast(
+                RuntimeModelStateProtocol, request.app["runtime_model_state"]
+            ).get_global_main()
+            if isinstance(router, ConnectedExecutorRouter)
+            and principal
+            and router.projects(principal)
+            else None
+        )
+        # Unlike the legacy summary with dozens of provider rows, there is
+        # precisely one bounded local read-only route to discover. Do not list
+        # any unqualified default provider or fabricate its model availability.
+        catalog = await discover_connected_model(config)
+        if (
+            config is not None
+            and await cast(
+                RuntimeModelStateProtocol, request.app["runtime_model_state"]
+            ).get_global_main()
+            != config
+        ):
+            catalog = await discover_connected_model(None)
+        response = json_response(
+            {
+                "providers": [
+                    {
+                        "provider": "local",
+                        "display_name": "local",
+                        "models": list(catalog.models),
+                        "error": catalog.error,
+                        "status": catalog.status,
+                        "catalog_source": catalog.source,
+                    }
+                ]
+            }
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
     if is_chatgpt_plan_provider(provider_query):
         return await _chatgpt_plan_model_catalog(request, provider_query)
     providers: list[str]
@@ -547,6 +601,14 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    connected_route = request.app.get("connected_only") is True
+    if connected_route and provider != "local":
+        return error_response(
+            status=409,
+            message="Only the qualified local model route is available in connected mode.",
+            error_type="configuration_error",
+            code="connected_model_route_unavailable",
+        )
     instance = _load_provider_instance(provider)
     if instance is not None:
         owner_error = _require_owner(request)
@@ -562,9 +624,24 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             return chatgpt_plan_error(exc)
         if (origin_error := check_chatgpt_plan_origin(request)) is not None:
             return origin_error
-    session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
-    if session_error is not None or session_id is None:
-        return session_error or _session_not_found_response()
+    if connected_route:
+        # Unlike the legacy model endpoint, a connected selection may never
+        # mint a session or substitute a different project for the shown pin.
+        try:
+            session_id = _extract_ui_session_id(request)
+        except ValueError:
+            return error_response(
+                status=400,
+                message="Session binding is ambiguous.",
+                error_type="invalid_request_error",
+                code="session_scope_mismatch",
+            )
+        if session_id is None:
+            return _session_not_found_response()
+    else:
+        session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
+        if session_error is not None or session_id is None:
+            return session_error or _session_not_found_response()
     # Bind the switch to the incarnation whose ownership was just
     # verified. The catalog fetch below and the awaits inside the
     # agent lock are windows in which import replace/merge-
@@ -619,7 +696,37 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         )
     runtime_model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
     expected_revision = await runtime_model_state.get_session_revision(session_id)
-    if plan_context is not None:
+    connected_config = None
+    if connected_route:
+        router = request.app.get("connected_executor")
+        pin = hub.connected_project_pin_now(principal_id, session_id)
+        binding = (
+            router.binding(principal_id, pin.project_id)
+            if isinstance(router, ConnectedExecutorRouter) and pin
+            else None
+        )
+        connected_config = await runtime_model_state.get_global_main()
+        if (
+            pin is None
+            or binding is None
+            or pin.binding_id != binding.digest
+            or not qualified_connected_model(connected_config)
+            or connected_config is None
+            or model_raw != connected_config.model
+            or not qualified_connected_model(
+                apply_route_options(connected_config, effective_options)
+            )
+        ):
+            return error_response(
+                status=409,
+                message="The requested route or project binding is not qualified.",
+                error_type="configuration_error",
+                code="connected_model_route_unavailable",
+            )
+        connected_catalog = await discover_connected_model(connected_config)
+        models, fetch_error = list(connected_catalog.models), connected_catalog.error
+        catalog_status = connected_catalog.status
+    elif plan_context is not None:
         plan, principal = plan_context
         try:
             catalog = await asyncio.to_thread(plan.catalog, principal, provider)
@@ -698,7 +805,9 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
     model_config = config_for_route_identity(
         provider=provider,
         model=model_raw,
-        configured=await runtime_model_state.get_global_main(),
+        configured=connected_config
+        if connected_route
+        else await runtime_model_state.get_global_main(),
         build_config=api._build_model_config,
         options=effective_options,
     )
@@ -715,6 +824,13 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             return _session_not_found_response()
         if current_incarnation != incarnation:
             return _session_replaced_response()
+        if connected_route and await runtime_model_state.get_global_main() != connected_config:
+            return error_response(
+                status=409,
+                message="Qualified model route changed; refresh the catalog.",
+                error_type="conflict_error",
+                code="session_model_changed",
+            )
         if await runtime_model_state.get_session_revision(session_id) != expected_revision:
             return error_response(
                 status=409,
