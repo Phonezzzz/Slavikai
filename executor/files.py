@@ -47,6 +47,24 @@ ALLOWED_SUFFIXES = frozenset(
 )
 
 
+SAFE_HIDDEN_BUILD_FILES = frozenset(
+    {".gitignore", ".gitattributes", ".editorconfig", ".nvmrc", ".dockerignore", ".python-version"}
+)
+
+
+def protected_project_path(path: Path) -> bool:
+    return (
+        any(
+            (part.startswith(".") and part not in SAFE_HIDDEN_BUILD_FILES)
+            or part in {"node_modules", "venv", "__pycache__"}
+            for part in path.parts
+        )
+        or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
+        or path.name.casefold()
+        in {"credentials.json", "secrets.json", "secret.txt", "id_rsa", "id_ed25519"}
+    )
+
+
 def root_identity(path: Path) -> tuple[int, int]:
     if path.resolve(strict=True) != path.absolute() or path == Path.home() or path == Path("/"):
         raise ValueError("executor root must be a dedicated canonical directory")
@@ -80,10 +98,7 @@ class PinnedFiles(HostFsService):
         self, lexical: Path, *, mutation: bool, includes_descendants: bool = False
     ) -> str:
         rel = lexical.relative_to(self.path)
-        if any(
-            part.startswith(".") or part in {"node_modules", "venv", "__pycache__"}
-            for part in rel.parts
-        ):
+        if protected_project_path(rel):
             return "deny"
         return super()._classify(
             lexical, mutation=mutation, includes_descendants=includes_descendants

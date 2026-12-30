@@ -117,10 +117,10 @@ class DeviceExecutor:
         if operation.binding != self.binding:
             return refused("executor_binding_mismatch")
         if operation.name in {"workspace_write", "workspace_patch"} and not self.writable:
-            return refused("executor_root_read_only")
+            return self.ledger.reject(operation, "executor_root_read_only")
         with self._lock:
             if connection is not None and self._connection != connection:
-                return refused("executor_connection_lost")
+                return self.ledger.reject(operation, "executor_connection_lost")
             state, existing = self.ledger.reserve(
                 operation, max_changed_paths=self.max_changed_paths
             )

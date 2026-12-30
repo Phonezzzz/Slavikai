@@ -90,6 +90,35 @@ class OperationLedger:
         finally:
             con.close()
 
+    @staticmethod
+    def _record_refusal(
+        con: sqlite3.Connection, operation: Operation, code: str
+    ) -> tuple[str, ToolResult]:
+        result = refused(code)
+        con.execute(
+            "INSERT INTO operations VALUES(?,?,?,?,?)",
+            (
+                operation.operation_id,
+                operation.digest,
+                operation.binding.digest,
+                operation.run_id,
+                canonical(result_wire(result)).decode(),
+            ),
+        )
+        return "refused", result
+
+    def reject(self, operation: Operation, code: str) -> ToolResult:
+        """Record pre-admission refusal only if the operation has never been reserved."""
+        with self.transaction() as con:
+            found = con.execute(
+                "SELECT digest,result FROM operations WHERE id=?", (operation.operation_id,)
+            ).fetchone()
+            if found is not None:
+                if found[0] != operation.digest:
+                    return refused("executor_operation_mismatch")
+                return unknown() if found[1] is None else parse_result(json.loads(found[1]))
+            return self._record_refusal(con, operation, code)[1]
+
     def reserve(
         self, operation: Operation, *, max_changed_paths: int | None = None
     ) -> tuple[str, ToolResult | None]:
@@ -107,19 +136,19 @@ class OperationLedger:
                 "SELECT 1 FROM fences WHERE binding=? AND run=?",
                 (operation.binding.digest, operation.run_id),
             ).fetchone():
-                return "refused", refused("executor_run_stopped")
+                return self._record_refusal(con, operation, "executor_run_stopped")
             if con.execute(
                 "SELECT 1 FROM operations WHERE binding=? AND result IS NULL",
                 (operation.binding.digest,),
             ).fetchone():
-                return "refused", refused("executor_unresolved_operation")
+                return self._record_refusal(con, operation, "executor_unresolved_operation")
             if max_changed_paths is not None and operation.name in {
                 "workspace_write",
                 "workspace_patch",
             }:
                 path = operation.args.get("path")
                 if not isinstance(path, str) or not path or len(path) > 1024:
-                    return "refused", refused("invalid_executor_path")
+                    return self._record_refusal(con, operation, "invalid_executor_path")
                 pair = (operation.binding.digest, operation.run_id)
                 limit = min(max_changed_paths, operation.file_limit or max_changed_paths)
                 con.execute(
@@ -137,7 +166,7 @@ class OperationLedger:
                     "SELECT 1 FROM file_paths WHERE binding=? AND run=? AND path=?", (*pair, path)
                 ).fetchone()
                 if found_path is None and count >= limit:
-                    return "refused", refused("executor_file_budget_exhausted")
+                    return self._record_refusal(con, operation, "executor_file_budget_exhausted")
                 con.execute("INSERT OR IGNORE INTO file_paths VALUES(?,?,?)", (*pair, path))
             con.execute(
                 "INSERT INTO operations VALUES(?,?,?,?,NULL)",

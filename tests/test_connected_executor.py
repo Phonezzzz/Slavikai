@@ -416,3 +416,42 @@ def test_invalid_mutation_does_not_quarantine_project(tmp_path: Path) -> None:
         Operation(binding, "run", "good", "workspace_write", {"path": "ok.txt", "content": "good"})
     )
     assert valid.ok and (root / "ok.txt").read_text() == "good"
+
+
+def test_known_pre_effect_refusals_are_durable_exact_receipts(tmp_path: Path) -> None:
+    from executor.device import DeviceExecutor
+    from shared.executor_protocol import ExecutorBinding, Operation
+
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    binding = ExecutorBinding("owner", "project", "home", "generation", 1, "root-handle")
+    key = Ed25519PrivateKey.generate()
+    ledger_path = tmp_path / "device.db"
+    device = DeviceExecutor.create(ledger_path, key, binding, root, max_changed_paths=1)
+    missing = Operation(
+        binding, "missing", "missing", "workspace_patch", {"path": "missing.txt", "patch": "bad"}
+    )
+    assert device.execute(missing).meta["execution_started"] is False
+    assert device.lookup(missing).meta["reason_code"] == "executor_file_not_found"
+    assert device.execute(
+        Operation(binding, "run", "first", "workspace_write", {"path": "one.txt", "content": "1"})
+    ).ok
+    denied = Operation(
+        binding, "run", "denied", "workspace_write", {"path": "two.txt", "content": "2"}
+    )
+    assert device.execute(denied).meta["reason_code"] == "executor_file_budget_exhausted"
+    assert device.stop(binding, "run").ok
+    stopped = Operation(
+        binding, "run", "stopped", "workspace_write", {"path": "one.txt", "content": "3"}
+    )
+    assert device.execute(stopped).meta["reason_code"] == "executor_run_stopped"
+    restarted = DeviceExecutor(
+        ledger_path, key, binding, root, device.ledger_id, create=False, max_changed_paths=1
+    )
+    assert restarted.lookup(denied).meta["reason_code"] == "executor_file_budget_exhausted"
+    assert restarted.lookup(stopped).meta["reason_code"] == "executor_run_stopped"
+    mismatch = Operation(
+        binding, "run", "denied", "workspace_write", {"path": "one.txt", "content": "4"}
+    )
+    assert restarted.lookup(mismatch).meta["reason_code"] == "executor_operation_mismatch"
+    assert (root / "one.txt").read_text() == "1" and not (root / "two.txt").exists()

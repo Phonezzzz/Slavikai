@@ -9,12 +9,19 @@ stage/uncertain cleanup is not a successful receipt.
 from __future__ import annotations
 
 import hashlib
+import re
 import shlex
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from core.git_publication_guard import validate_git_snapshot
-from core.managed_workspace import ManagedWorkspace, WorkspaceLimits, WorkspaceSnapshot
+from core.managed_workspace import (
+    ManagedWorkspace,
+    WorkspaceLimits,
+    WorkspaceSnapshot,
+    WorkspaceStage,
+)
 from core.rootless_podman import (
     CANONICAL_CHECK_COMMAND,
     PreparedContainer,
@@ -23,7 +30,7 @@ from core.rootless_podman import (
 )
 from core.rootless_staging import BoundedStage, RootlessStagePool, StagingLimits
 from core.workspace_python_execution import WorkspacePythonOutcome, _IsolatedRunner
-from executor.files import root_identity
+from executor.files import protected_project_path, root_identity
 from host_bridge.fs import CancelToken
 from shared.executor_protocol import Operation, refused, unknown
 from shared.models import JSONValue, ToolResult
@@ -50,6 +57,64 @@ def classify_command(command: str) -> str | None:
         return None
 
 
+def _git_path(path: str) -> bool:
+    return path == ".git" or path.startswith(".git/")
+
+
+def validate_stage_snapshot(snapshot: WorkspaceSnapshot, *, for_git: bool) -> None:
+    """Never stage unqualified private names into code controlled by the model.
+
+    The no-publish test lane projects Git's private graph out entirely. Only
+    fixed observation code may receive it, and even there credential-bearing
+    config/unsupported Git state are refused before staging.
+    """
+    for path in (*snapshot.directories, *(item.path for item in snapshot.files)):
+        if _git_path(path):
+            continue
+        if protected_project_path(Path(path)):
+            raise WorkspaceUnavailable(
+                "project contains credential-like or unqualified local state"
+            )
+    if for_git:
+        validate_git_snapshot(snapshot)
+        for item in snapshot.files:
+            if _git_path(item.path) and Path(item.path).name.casefold() in {
+                "credentials",
+                "credentials.json",
+                "config.worktree",
+                ".npmrc",
+            }:
+                raise WorkspaceUnavailable("Git contains unqualified private state")
+            if item.path == ".git/config" and re.search(rb"://[^/\s]+@", item.content):
+                raise WorkspaceUnavailable("Git config contains URL credentials")
+
+
+class ProjectedWorkspace(ManagedWorkspace):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        principal_id: str,
+        identity: tuple[int, int],
+        parent_identity: tuple[int, int],
+        for_git: bool,
+    ) -> None:
+        super().__init__(
+            root, principal_id=principal_id, identity=identity, parent_identity=parent_identity
+        )
+        self.for_git = for_git
+
+    def stage(self, snapshot: WorkspaceSnapshot, *, storage: Path | None = None) -> WorkspaceStage:
+        validate_stage_snapshot(snapshot, for_git=self.for_git)
+        if not self.for_git:
+            snapshot = replace(
+                snapshot,
+                files=tuple(item for item in snapshot.files if not _git_path(item.path)),
+                directories=tuple(path for path in snapshot.directories if not _git_path(path)),
+            )
+        return super().stage(snapshot, storage=storage)
+
+
 class QualifiedRunner:
     def __init__(
         self,
@@ -68,16 +133,18 @@ class QualifiedRunner:
             raise ValueError("unsafe executor output limit")
         identity = root_identity(root)
         parent = root_identity(root.parent)
-        self.workspace = ManagedWorkspace(
-            root, principal_id=principal_id, identity=identity, parent_identity=parent
+        self.workspace = ProjectedWorkspace(
+            root,
+            principal_id=principal_id,
+            identity=identity,
+            parent_identity=parent,
+            for_git=False,
         )
-        self.runner = _IsolatedRunner(
-            profile=profile,
-            workspace=self.workspace,
-            limits=limits,
-            max_output_bytes=max_output_bytes,
-            staging_pool=staging_pool,
+        self.git_workspace = ProjectedWorkspace(
+            root, principal_id=principal_id, identity=identity, parent_identity=parent, for_git=True
         )
+        self.limits = limits
+        self.max_output_bytes = max_output_bytes
 
     @classmethod
     def open(
@@ -154,45 +221,23 @@ class QualifiedRunner:
                 return refused("executor_mount_topology_unavailable")
             from core.managed_workspace import WorkspaceAccess
 
+            for_git = kind == "git-observe"
+            workspace = self.git_workspace if for_git else self.workspace
             binding = WorkspaceAccess(
-                self.workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
+                workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
             ).bind()
+            runner = _IsolatedRunner(
+                profile=self.profile,
+                workspace=workspace,
+                limits=self.limits,
+                max_output_bytes=self.max_output_bytes,
+                staging_pool=self.staging_pool,
+            )
 
             def validate(snapshot: WorkspaceSnapshot) -> None:
                 if crosses_nested_mount(self.root, read_mount_bindings()):
                     raise WorkspaceUnavailable("nested mount in isolated project")
-                for item in snapshot.files:
-                    p = Path(item.path)
-                    # No obvious credential store can be staged into a model-authored test.
-                    if (
-                        any(
-                            part
-                            in {
-                                ".ssh",
-                                ".aws",
-                                ".gnupg",
-                                ".config",
-                                ".kube",
-                                ".venv",
-                                "node_modules",
-                            }
-                            for part in p.parts
-                        )
-                        or p.name == ".env"
-                        or p.name.startswith(".env.")
-                        and p.name != ".env.example"
-                        or p.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
-                        or (
-                            item.path == ".git/config"
-                            and b"://" in item.content
-                            and b"@" in item.content
-                        )
-                    ):
-                        raise WorkspaceUnavailable(
-                            "project contains credential-like or unqualified local state"
-                        )
-                if kind == "git-observe":
-                    validate_git_snapshot(snapshot)
+                validate_stage_snapshot(snapshot, for_git=for_git)
                 if criterion is not None:
                     makefile = next((f for f in snapshot.files if f.path == "Makefile"), None)
                     if (
@@ -216,7 +261,7 @@ class QualifiedRunner:
                     process_id=uuid.uuid4().hex,
                 )
 
-            outcome = self.runner._execute_isolated(
+            outcome = runner._execute_isolated(
                 binding,
                 timeout=20,
                 capture=None,
@@ -257,6 +302,24 @@ class QualifiedRunner:
             except (ValueError, TypeError):
                 return refused("executor_git_observation_invalid")
             # Limit rendered diffs without altering structured provenance.
+            # A removed tracked credential can appear in diff though absent on disk.
+            # Refuse the full Git projection (including raw encoded output) if so.
+            for key in ("staged", "unstaged", "untracked", "conflicted"):
+                entries = parsed.get(key)
+                if not isinstance(entries, list):
+                    return refused("executor_git_observation_invalid")
+                for entry in entries:
+                    if (
+                        not isinstance(entry, dict)
+                        or not isinstance(entry.get("path"), str)
+                        or protected_project_path(Path(str(entry["path"])))
+                    ):
+                        return ToolResult.failure(
+                            "executor_git_observation_private_path",
+                            meta={"execution_started": True},
+                        )
+            data["stdout"] = ""
+            data["stderr"] = ""
             diff = parsed.get("diff")
             if isinstance(diff, str) and len(diff) > 4096:
                 parsed["diff"] = diff[:4096]
