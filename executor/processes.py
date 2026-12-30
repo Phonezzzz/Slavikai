@@ -38,6 +38,8 @@ from shared.models import JSONValue, ToolResult
 from shared.sandbox import crosses_nested_mount, read_mount_bindings
 from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
 
+CONNECTED_ENGINE_TIMEOUT_SECONDS = 20
+
 COMMANDS = {
     ("python", "-m", "unittest", "discover"): "unittest",
     ("python", "-m", "compileall", "-q", "."): "compileall",
@@ -264,10 +266,14 @@ class QualifiedRunner:
 
             def admit(snapshot: WorkspaceSnapshot, bounded: BoundedStage) -> PreparedContainer:
                 if kind == "git-observe":
-                    return self.profile.create_git_observation_container(bounded)
+                    return self.profile.create_git_observation_container(
+                        bounded, engine_timeout_seconds=CONNECTED_ENGINE_TIMEOUT_SECONDS
+                    )
                 if kind == "verify":
                     return self.profile.create_command_container(
-                        bounded, list(CANONICAL_CHECK_COMMAND)
+                        bounded,
+                        list(CANONICAL_CHECK_COMMAND),
+                        engine_timeout_seconds=CONNECTED_ENGINE_TIMEOUT_SECONDS,
                     )
                 return self.profile.create_process_container(
                     bounded,
@@ -275,11 +281,12 @@ class QualifiedRunner:
                     cwd=".",
                     process_profile=PYTHON_COMMANDS,
                     process_id=uuid.uuid4().hex,
+                    engine_timeout_seconds=CONNECTED_ENGINE_TIMEOUT_SECONDS,
                 )
 
             outcome = runner._execute_isolated(
                 binding,
-                timeout=20,
+                timeout=CONNECTED_ENGINE_TIMEOUT_SECONDS,
                 capture=None,
                 admit=admit,
                 publish=False,
@@ -377,11 +384,15 @@ class QualifiedRunner:
                 prior.update(snapshot_git_metadata(snapshot))
 
             def admit(snapshot: WorkspaceSnapshot, bounded: BoundedStage) -> PreparedContainer:
-                return self.profile.create_git_mutation_container(bounded, intent.command())
+                return self.profile.create_git_mutation_container(
+                    bounded,
+                    intent.command(),
+                    engine_timeout_seconds=CONNECTED_ENGINE_TIMEOUT_SECONDS,
+                )
 
             outcome = runner._execute_isolated(
                 binding,
-                timeout=20,
+                timeout=CONNECTED_ENGINE_TIMEOUT_SECONDS,
                 capture=None,
                 admit=admit,
                 publish=True,

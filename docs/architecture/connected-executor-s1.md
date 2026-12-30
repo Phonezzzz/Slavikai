@@ -117,10 +117,16 @@ Remaining work before S1 acceptance: application/UI/Android route integration,
 real model-driven end-to-end trials, owner-approved provisioning on actual
 endpoint, long-running/background process handles, dynamic multi-project
 binding/migration and local Project Journal, comprehensive permission/grant
-revocation workflow. The process lane has bounded normal runtime/STOP while the
-worker is alive; an abrupt SIGKILL of the worker still requires an independent
-engine watchdog/lease qualification, and unknown receipts remain quarantined.
-The sample systemd unit is not proof of process death or production readiness.
+revocation workflow. All connected process containers opt into the pinned
+Podman 5.7.0/conmon engine's `--timeout=20` runtime cap, independent of the
+worker-side timeout and STOP. Other runtime profiles are not changed. The
+opt-in `SLAVIK_RUN_CONNECTED_DEADMAN_E2E=1` test kills the actual synthetic
+controller after observing its container and descendant, checks their
+PID/start identities independently (no engine stop during observation), and
+requires both to exit under the cap. A stopped orphan can retain exited
+container metadata, stage, and unknown durable ledger receipt; timing out
+does not settle STOP, authorize retry, or prove publication did not occur.
+The sample systemd unit is not proof of production readiness.
 
 ## Qualified Git stage/commit slice
 

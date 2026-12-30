@@ -328,6 +328,15 @@ PreparedContainer = (
 )
 
 
+def _engine_timeout_args(seconds: int | None) -> list[str]:
+    """Trusted opt-in connected runtime fence (Podman/conmon, not controller)."""
+    if seconds is None:
+        return []
+    if type(seconds) is not int or not 1 <= seconds <= 20:
+        raise WorkspaceUnavailable("invalid connected engine timeout")
+    return [f"--timeout={seconds}"]
+
+
 @dataclass(frozen=True)
 class RootlessPodmanProfile:
     """Конкретный проверенный local profile; ни socket, ни generic allow flag.
@@ -721,6 +730,7 @@ class RootlessPodmanProfile:
         cwd: str,
         process_profile: QualifiedProcessProfile,
         process_id: str,
+        engine_timeout_seconds: int | None = None,
     ) -> PreparedProcessContainer:
         """Generic process container: точный allowlisted argv, один контейнер.
 
@@ -772,6 +782,7 @@ class RootlessPodmanProfile:
                 "--label",
                 f"slavikai.process.id={process_id}",
                 "--pull=never",
+                *_engine_timeout_args(engine_timeout_seconds),
                 "--log-driver=none",
                 "--network=none",
                 "--pid=private",
@@ -972,7 +983,11 @@ class RootlessPodmanProfile:
             raise
 
     def create_command_container(
-        self, bounded: BoundedStage, argv: list[str]
+        self,
+        bounded: BoundedStage,
+        argv: list[str],
+        *,
+        engine_timeout_seconds: int | None = None,
     ) -> PreparedCommandContainer:
         """Контейнер штатного process verifier. Allowlist — ровно
         ["make", "-B", "-r", "-f", "Makefile", "check"].
@@ -990,20 +1005,36 @@ class RootlessPodmanProfile:
         """
         if tuple(argv) != CANONICAL_CHECK_COMMAND:
             raise WorkspaceUnavailable("isolated command is not allowlisted")
-        return self._create_fixed_command_container(bounded, CANONICAL_CHECK_COMMAND)
+        return self._create_fixed_command_container(
+            bounded, CANONICAL_CHECK_COMMAND, engine_timeout_seconds=engine_timeout_seconds
+        )
 
-    def create_git_observation_container(self, bounded: BoundedStage) -> PreparedCommandContainer:
-        return self._create_fixed_command_container(bounded, GIT_OBSERVATION_COMMAND)
+    def create_git_observation_container(
+        self, bounded: BoundedStage, *, engine_timeout_seconds: int | None = None
+    ) -> PreparedCommandContainer:
+        return self._create_fixed_command_container(
+            bounded, GIT_OBSERVATION_COMMAND, engine_timeout_seconds=engine_timeout_seconds
+        )
 
     def create_git_mutation_container(
-        self, bounded: BoundedStage, argv: tuple[str, ...]
+        self,
+        bounded: BoundedStage,
+        argv: tuple[str, ...],
+        *,
+        engine_timeout_seconds: int | None = None,
     ) -> PreparedCommandContainer:
         if not is_git_mutation_command(argv):
             raise WorkspaceUnavailable("isolated Git mutation command is not allowlisted")
-        return self._create_fixed_command_container(bounded, argv)
+        return self._create_fixed_command_container(
+            bounded, argv, engine_timeout_seconds=engine_timeout_seconds
+        )
 
     def _create_fixed_command_container(
-        self, bounded: BoundedStage, argv: tuple[str, ...]
+        self,
+        bounded: BoundedStage,
+        argv: tuple[str, ...],
+        *,
+        engine_timeout_seconds: int | None = None,
     ) -> PreparedCommandContainer:
         if argv not in (
             CANONICAL_CHECK_COMMAND,
@@ -1033,6 +1064,7 @@ class RootlessPodmanProfile:
                 "--label",
                 f"slavikai.workspace.operation={name}",
                 "--pull=never",
+                *_engine_timeout_args(engine_timeout_seconds),
                 "--log-driver=none",
                 "--network=none",
                 "--pid=private",
