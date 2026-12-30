@@ -368,7 +368,7 @@ def test_lost_ack_reconnect_queries_existing_receipt_without_repeat(tmp_path: Pa
                 assert await asyncio.to_thread(entered.wait, 5)
                 assert (root / "test.txt").read_text() == "committed"
                 # Drop the real WebSocket after actual file publication, before receipt.
-                await router._links["home"].ws.close()
+                await router._links[binding.digest].ws.close()
                 result = await call
                 assert not result.ok and result.meta["execution_started"] is None
                 released.set()
@@ -517,7 +517,7 @@ def test_lost_budget_denial_ack_is_reconciled_without_unresolved_project(tmp_pat
                     router.dispatch(binding, "run", "denied", "workspace_write", args)
                 )
                 assert await asyncio.to_thread(entered.wait, 5)
-                await router._links["home"].ws.close()
+                await router._links[binding.digest].ws.close()
                 assert (await task).meta["execution_started"] is None
                 released.set()
                 await asyncio.wait_for(first, 5)
@@ -613,7 +613,7 @@ def test_fresh_router_recovers_exact_receipt_without_original_arguments(tmp_path
                 )
                 assert await asyncio.to_thread(entered.wait, 5)
                 assert (root / "one.txt").read_text() == "original"
-                await router._links["home"].ws.close()
+                await router._links[binding.digest].ws.close()
                 assert (await call).meta["execution_started"] is None
                 released.set()
                 await asyncio.wait_for(first, 5)

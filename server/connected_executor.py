@@ -89,15 +89,22 @@ class ConnectedExecutorRouter:
         verifier_criteria: dict[str, str] | None = None,
     ) -> None:
         self._bindings = {(b.principal_id, b.project_id): b for b in bindings}
-        self._devices = {d.machine_id: d for d in devices}
-        if len(self._bindings) != len(bindings) or len(self._devices) != len(devices):
-            raise ValueError("duplicate executor assignment")
-        if any(
-            b.machine_id not in self._devices
-            or self._devices[b.machine_id].generation != b.generation
-            for b in bindings
+        # A physical machine may host multiple dedicated, independently
+        # provisioned project workers. A credential pair owns exactly one
+        # immutable project binding, never another root on that machine.
+        self._devices = {(d.machine_id, d.generation): d for d in devices}
+        self._device_bindings = {(b.machine_id, b.generation): b for b in bindings}
+        if (
+            len(self._bindings) != len(bindings)
+            or len(self._devices) != len(devices)
+            or len(self._device_bindings) != len(bindings)
+            or self._devices.keys() != self._device_bindings.keys()
         ):
-            raise ValueError("binding refers to unknown device generation")
+            raise ValueError("each executor credential pair requires exactly one binding")
+        if len({bytes.fromhex(d.public_key_hex) for d in devices}) != len(devices) or len(
+            {d.ledger_id for d in devices}
+        ) != len(devices):
+            raise ValueError("executor credential or ledger reused across registrations")
         if len({(b.machine_id, b.root_handle) for b in bindings}) != len(bindings):
             raise ValueError("executor root assigned more than once")
         self._verifier_criteria = dict(verifier_criteria or {})
@@ -137,7 +144,7 @@ class ConnectedExecutorRouter:
         return self.binding(b.principal_id, b.project_id) == b
 
     def available(self, binding: ExecutorBinding) -> bool:
-        link = self._links.get(binding.machine_id)
+        link = self._links.get(binding.digest)
         return (
             self._qualified(binding)
             and link is not None
@@ -151,14 +158,14 @@ class ConnectedExecutorRouter:
     def supports(self, binding: ExecutorBinding, name: str) -> bool:
         if name == "executor_verify" and self.criterion_sha256(binding) is None:
             return False
-        link = self._links.get(binding.machine_id)
+        link = self._links.get(binding.digest)
         return self.available(binding) and link is not None and name in link.capabilities
 
     def projects(self, principal_id: str) -> tuple[ExecutorBinding, ...]:
         return tuple(b for b in self._bindings.values() if b.principal_id == principal_id)
 
     def capabilities(self, binding: ExecutorBinding) -> frozenset[str]:
-        link = self._links.get(binding.machine_id)
+        link = self._links.get(binding.digest)
         return (
             frozenset(name for name in link.capabilities if self.supports(binding, name))
             if self.available(binding) and link is not None
@@ -175,7 +182,6 @@ class ConnectedExecutorRouter:
         self._unauthenticated += 1
         ws = web.WebSocketResponse(heartbeat=10, max_msg_size=MAX_FRAME)
         link: _Link | None = None
-        machine = ""
         auth_slot = True
         try:
             await ws.prepare(request)
@@ -200,19 +206,19 @@ class ConnectedExecutorRouter:
             ):
                 raise ValueError("invalid proof")
             machine = identifier(proof["machine_id"])
-            device = self._devices.get(machine)
+            generation = identifier(proof["generation"])
+            pair = (machine, generation)
+            device = self._devices.get(pair)
+            assigned = self._device_bindings.get(pair)
             if (
                 device is None
-                or device.generation != proof["generation"]
-                or device.ledger_id != proof["ledger_id"]
+                or assigned is None
+                or device.ledger_id != identifier(proof["ledger_id"])
             ):
                 raise ValueError("unknown device")
             binding_digest = proof["binding_digest"]
             caps = proof["capabilities"]
-            if not isinstance(binding_digest, str) or not any(
-                b.digest == binding_digest and b.machine_id == machine
-                for b in self._bindings.values()
-            ):
+            if not isinstance(binding_digest, str) or binding_digest != assigned.digest:
                 raise ValueError("unknown device project binding")
             if (
                 not isinstance(caps, list)
@@ -227,10 +233,10 @@ class ConnectedExecutorRouter:
                     nonce, machine, device.generation, device.ledger_id, binding_digest, tuple(caps)
                 ),
             )
-            if machine in self._links:
-                raise ValueError("device is already connected")
+            if binding_digest in self._links:
+                raise ValueError("device binding is already connected")
             link = _Link(ws, binding_digest, frozenset(caps))
-            self._links[machine] = link
+            self._links[binding_digest] = link
             self._unauthenticated -= 1
             auth_slot = False
             await ws.send_json({"type": "ready", "version": VERSION})
@@ -257,8 +263,8 @@ class ConnectedExecutorRouter:
                 self._unauthenticated -= 1
             if link is not None:
                 link.close_pending()
-                if self._links.get(machine) is link:
-                    del self._links[machine]
+                if self._links.get(link.binding_digest) is link:
+                    del self._links[link.binding_digest]
             await ws.close()
         return ws
 
@@ -283,7 +289,7 @@ class ConnectedExecutorRouter:
             operation = Operation(binding, run_id, operation_id, name, args, file_limit)
         except (TypeError, ValueError):
             return refused("executor_operation_unqualified")
-        link = self._links.get(binding.machine_id)
+        link = self._links.get(binding.digest)
         if link is None or link.ws.closed or link.binding_digest != binding.digest:
             try:
                 past = self.ledger.lookup(operation)
@@ -350,7 +356,7 @@ class ConnectedExecutorRouter:
                 return past
         except (ValueError, OSError, sqlite3.Error):
             return unknown()
-        link = self._links.get(binding.machine_id)
+        link = self._links.get(binding.digest)
         if link is None or link.ws.closed or link.binding_digest != binding.digest:
             return unknown()
         result = await link.request({"type": "lookup_receipt", "query": query.wire()})
@@ -375,7 +381,7 @@ class ConnectedExecutorRouter:
             self.ledger.stop(binding, run_id)
         except (ValueError, OSError, sqlite3.Error):
             return unknown()
-        link = self._links.get(binding.machine_id)
+        link = self._links.get(binding.digest)
         if link is None or link.ws.closed or link.binding_digest != binding.digest:
             return unknown()
         result = await link.request({"type": "stop", "binding": binding.wire(), "run_id": run_id})

@@ -217,7 +217,7 @@ def test_connected_git_real_auth_stage_commit_stop_and_lost_receipt(
                 )
                 assert await asyncio.to_thread(committed.wait, 25), "real commit did not settle"
                 assert _git(root, "rev-list", "--count", "HEAD") == "2"
-                await router._links["home"].ws.close()
+                await router._links[binding.digest].ws.close()
                 lost = await call
                 assert not lost.ok and lost.meta["execution_started"] is None
                 release_ack.set()

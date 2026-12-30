@@ -23,8 +23,16 @@ ledger incarnation, exact binding digest and qualified capability list with its
 Ed25519 private key; no model argument specifies a machine or grant. A reconnect
 with another binding, a replaced root inode, or an unrecognized ledger is
 refused. Capabilities are requalified locally before use and absence is not a
-server-side fallback. This initial worker connects one binding at a time; it does
-not implement migration, dynamic pairing, or multiple simultaneous project roots.
+server-side fallback. A physical machine ID can host multiple independently
+provisioned project workers, each with a distinct installation generation,
+Ed25519 key, ledger incarnation, root handle and actual root. Exactly one
+registered (machine ID, generation) pair maps to exactly one binding; keys and
+ledgers may not be reused, and root handles may not be duplicated on a physical
+machine. The server routes by binding digest, not by machine ID. Each worker
+remains scoped to its one root; disconnect/STOP/unknown receipts for one worker
+do not affect another. Distinct local roots and disjoint private state
+directories must be ensured by the operator; opaque handles alone do not prove
+physical path disjointness. No migration or dynamic pairing is implemented.
 
 ## Local operator setup (not a production install procedure)
 
