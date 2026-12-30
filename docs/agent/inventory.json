@@ -3119,7 +3119,7 @@
     "server/http/handlers/settings.py": "665a376168a4cd19423558312111bf93531afb9103712f364a59eb49d70abf59",
     "server/http/handlers/slavik.py": "fc8e85851aecd08db00560cd990806d0ed11bebafdb54b7a59ec130941915f90",
     "server/http/handlers/terminal.py": "5f748350d78bd1b6dfcf37e3036b968d8f70f4b3eaf5d5eeff66c621a8d03107",
-    "server/http/handlers/ui_chat.py": "4cc9bb8f9023ee0d7cba472dc885221ef9d8fa08cdd6c7b8663c078c4253fd90",
+    "server/http/handlers/ui_chat.py": "3e2f3be29ecf35ca9d7e7e66e90c775916c4181cfed564446dbdda56800afdbb",
     "server/http/handlers/workflow.py": "a0078bb8daf55196a8d80a14263025198da75b2ea3f86d9f39b8b7ce6a96edb4",
     "server/http/handlers/workspace.py": "71430b0d29a4de31d7d9171199762d87b57408c099d2b54e00abbed4ad7573bb",
     "server/http/query_gate.py": "a3ae80c3718988e5ba6462316e8cd3ae2c461b27bef5cd46670c8cc4798e0a2d",

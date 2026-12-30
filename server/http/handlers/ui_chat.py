@@ -3689,9 +3689,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         # for this exact generation. A connected terminal may be waiting
         # for device STOP before its generation can finish, so physical
         # cancellation must run concurrently, never after that wait.
-        close = registry.request_cancel(
-            resolved_session_id, expected_stream_id=outcome.stream_id
-        )
+        close = registry.request_cancel(resolved_session_id, expected_stream_id=outcome.stream_id)
         if request.app.get("connected_only") is True and outcome.run_binding.run_id:
             initial, closed = await asyncio.gather(
                 _cancel_run_stop(request, outcome),
