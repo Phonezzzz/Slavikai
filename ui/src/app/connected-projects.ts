@@ -141,3 +141,55 @@ export async function stopConnectedRun(sessionId: string, runId: string, session
     pendingDispatches: count(census?.pending_dispatches),
     pendingProviderAttempts: count(census?.pending_provider_attempts) };
 }
+
+export type ClarificationTarget = {
+  task_run_id: string;
+  task_id: string;
+  task_revision: number;
+  expected_run_version: number;
+  decision_id: string;
+};
+export type ClarificationResult = { task_run_id: string; task_id: string; task_revision: number };
+
+export function clarificationRun(decision: UiDecision | null): string | null {
+  const resume = record(decision?.context.resume_payload);
+  return decision?.status === 'pending' && decision.decision_type === 'tool_approval'
+    && !decision.unreadable && !decision.optionsUnreadable && decision.blocking
+    && (decision.context.source_endpoint === 'chat.tool_continue' || decision.context.source_endpoint === 'auto.run')
+    && resume?.execution_mode === 'auto' && nonempty(resume.durable_run_id)
+    ? resume.durable_run_id : null;
+}
+
+function clarificationPath(sessionId: string, runId: string): string {
+  return `/ui/api/connected/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/clarify`;
+}
+const positiveInteger = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+export async function readClarificationTarget(sessionId: string, runId: string, decisionId: string, signal?: AbortSignal): Promise<ClarificationTarget | null> {
+  const response = await fetch(clarificationPath(sessionId, runId), { headers: { 'X-Slavik-Session': sessionId }, cache: 'no-store', signal });
+  const body = record(await response.json().catch(() => null));
+  if (!response.ok) throw new Error(extractErrorMessage(body, 'Clarification eligibility unavailable.'));
+  if (body?.eligible === false) return null;
+  if (body?.eligible !== true || body.task_run_id !== runId || body.decision_id !== decisionId
+    || !nonempty(body.task_id) || body.task_revision !== 1 || !positiveInteger(body.expected_run_version)) {
+    throw new Error('Clarification scope or version unreadable.');
+  }
+  return { task_run_id: runId, task_id: body.task_id, task_revision: body.task_revision,
+    expected_run_version: body.expected_run_version, decision_id: decisionId };
+}
+export async function clarifyConnectedRun(sessionId: string, target: ClarificationTarget, content: string, idempotencyKey: string, signal?: AbortSignal): Promise<ClarificationResult> {
+  const response = await fetch(clarificationPath(sessionId, target.task_run_id), {
+    method: 'POST', headers: { 'X-Slavik-Session': sessionId, 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify({ content, decision_id: target.decision_id, expected_run_version: target.expected_run_version }), signal,
+  });
+  const payload: unknown = await response.json().catch(() => null);
+  const body = record(payload);
+  if (!response.ok) {
+    const code = record(body?.error)?.code;
+    throw new Error(`${nonempty(code) ? code + ': ' : ''}${extractErrorMessage(payload, 'Clarification not confirmed; inspect the run before taking another action.')}`);
+  }
+  if (!body || (body.session_id !== undefined && body.session_id !== sessionId) || !nonempty(body.task_run_id) || body.task_run_id === target.task_run_id || body.task_id !== target.task_id
+      || body.task_revision !== target.task_revision + 1) {
+    throw new Error('Clarification outcome unknown; the new task revision could not be confirmed.');
+  }
+  return { task_run_id: body.task_run_id, task_id: body.task_id, task_revision: body.task_revision };
+}

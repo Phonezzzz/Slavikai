@@ -871,6 +871,7 @@ export default function App() {
             decisionError={runtime.decisionError}
             runtimeMode={runtime.sessionMode}
             connectedOnly={runtime.connectedOnly}
+            clarificationQualified={runtime.connectedOnly && runtime.connectedPin.kind === 'pinned' && executionRefusal === null}
             sendDisabled={executionRefusal !== null}
             onSendMessage={async (payload) => {
               if (executionRefusal) { setStatusMessage(t(executionRefusal)); return false; }

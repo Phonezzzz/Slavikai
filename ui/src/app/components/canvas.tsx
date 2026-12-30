@@ -41,6 +41,7 @@ import type { DecisionRespondChoice, MessageRuntimeMeta, SessionMode, UiDecision
 import type { ToolActivity } from "../../features/messages/types";
 import { getDecisionDisplayState } from "../decision-display";
 import { DecisionPanel } from "./decision-panel";
+import { ConnectedClarification } from "./connected-clarification";
 import { SlavikAvatar, slavikAvatarStatusLabel, type SlavikAvatarState } from "./slavik-avatar";
 import {
   MAX_COMPOSER_ATTACHMENTS,
@@ -166,6 +167,7 @@ interface CanvasProps {
   // tab that did not send still shows Stop instead of Send.
   generationActive?: boolean;
   connectedOnly?: boolean;
+  clarificationQualified?: boolean;
   sendDisabled?: boolean;
   avatarState?: SlavikAvatarState;
   generationCancelling?: boolean;
@@ -373,7 +375,7 @@ export function Canvas({
   pendingMessage = null,
   streamingAssistantMessage = null,
   generationActive = false,
-  connectedOnly = false, sendDisabled = false,
+  connectedOnly = false, clarificationQualified = false, sendDisabled = false,
   avatarState = "idle",
   generationCancelling = false,
   canCancelGeneration = false,
@@ -399,6 +401,7 @@ export function Canvas({
   composerControls,
   workflowPanel,
 }: CanvasProps) {
+  const [clarificationBusy, setClarificationBusy] = useState(false);
   const [inputValue, setInputValue] = useState("");
   const [composerAttachments, setComposerAttachments] = useState<
     Array<CanvasComposerAttachment & { id: string }>
@@ -523,8 +526,8 @@ export function Canvas({
       : 12000;
     return Math.max(1000, Math.min(80000, normalized));
   }, [longPasteThresholdChars]);
-  const decisionState = getDecisionDisplayState(decision, decisionBusy, decisionError);
-  const composerBlocked = decisionState.isBlocking;
+  const decisionState = getDecisionDisplayState(decision, decisionBusy || clarificationBusy, decisionError);
+  const composerBlocked = decisionState.isBlocking || clarificationBusy;
   const webSearchAvailable = !connectedOnly && modelProvider !== null && modelProvider.trim().length > 0;
   const actionsDisabled = composerBlocked;
   const isCanvasStatus =
@@ -1274,6 +1277,9 @@ export function Canvas({
               <GenerationPlaceholder avatarState={avatarState} />
             </div>
           ) : null}
+          {connectedOnly && sessionId && <ConnectedClarification key={sessionId} sessionId={sessionId}
+            decision={decision} qualified={clarificationQualified} busy={decisionBusy || generationActive || generationCancelling}
+            onBusyChange={setClarificationBusy} />}
           {composerBlock}
         </div>
       ) : (
@@ -1378,7 +1384,7 @@ export function Canvas({
           busy={decisionState.busy}
           error={decisionState.error}
           onRespond={(choice, editedAction) => {
-            if (!onDecisionRespond) {
+            if (!onDecisionRespond || clarificationBusy) {
               return;
             }
             void onDecisionRespond(choice, editedAction);
@@ -1386,6 +1392,9 @@ export function Canvas({
         />
       ) : null}
 
+          {connectedOnly && sessionId && <ConnectedClarification key={sessionId} sessionId={sessionId}
+            decision={decision} qualified={clarificationQualified} busy={decisionBusy || generationActive || generationCancelling}
+            onBusyChange={setClarificationBusy} />}
           {composerBlock}
         </>
       )}
