@@ -153,6 +153,40 @@ def _git_fd(parent: int, fingerprint: tuple[int, ...]) -> int:
         raise
 
 
+def _verify_displaced_git(fd: int, snapshot: WorkspaceSnapshot, limits: WorkspaceLimits) -> None:
+    """Compare the exact displaced graph, not just its root inode.
+
+    RENAME_EXCHANGE changes the top directory's ctime. All child fingerprints
+    and bytes must remain exact, including modes/owners and unexpected entries.
+    The dedicated project must not have unrelated same-UID writers; this
+    detects observable concurrent changes, not a same-UID isolation boundary.
+    """
+    prefix = ".git/"
+    actual = _capture_tree(fd, binding=snapshot.binding, limits=limits)
+    expected_files = {
+        item.path.removeprefix(prefix): (item.content, item.executable)
+        for item in snapshot.files
+        if item.path.startswith(prefix)
+    }
+    expected_dirs = {
+        path.removeprefix(prefix) for path in snapshot.directories if path.startswith(prefix)
+    }
+    expected_fingerprints = {
+        path.removeprefix(prefix): value
+        for path, value in snapshot.fingerprints
+        if path.startswith(prefix)
+    }
+    actual_fingerprints = dict(actual.fingerprints)
+    actual_root = actual_fingerprints.pop("", ())
+    if (
+        {item.path: (item.content, item.executable) for item in actual.files} != expected_files
+        or set(actual.directories) != expected_dirs
+        or actual_fingerprints != expected_fingerprints
+        or actual_root[:-1] != _git_fp(snapshot)[:-1]
+    ):
+        raise WorkspaceUnavailable("displaced Git metadata differs; retain for review")
+
+
 def _sync_tree(fd: int, dev: int, *, limit: int) -> None:
     """Fsync every copied Git inode, bounded by the validated snapshot entry cap."""
     count = 0
@@ -218,7 +252,8 @@ class GitPublicationWorkspace(ManagedWorkspace):
             root, principal_id=principal_id, identity=identity, parent_identity=parent_identity
         )
         self.intent = intent
-        self._retained_sync_failure = False
+        self._retain_retired = False
+        self._retired_limits: WorkspaceLimits | None = None
 
     def stage(self, snapshot: WorkspaceSnapshot, *, storage: Path | None = None) -> WorkspaceStage:
         from executor.processes import validate_stage_snapshot
@@ -267,7 +302,7 @@ class GitPublicationWorkspace(ManagedWorkspace):
                     os.close(fd)
                 except OSError:
                     if swapped:
-                        self._retained_sync_failure = True
+                        self._retain_retired = True
                     else:
                         raise
 
@@ -366,11 +401,18 @@ class GitPublicationWorkspace(ManagedWorkspace):
                             # No exception after swap may make base cleanup discard
                             # the old Git graph or claim no effect. Retain on fsync failure.
                             self._revision = revision
+                            self._retired_limits = limits
+                            try:
+                                # The still-pinned source Git descriptor now names
+                                # the displaced tree. Never discard concurrent edits.
+                                _verify_displaced_git(source_git, snapshot, limits)
+                            except BaseException:
+                                self._retain_retired = True
                             try:
                                 os.fsync(source_fd)
                                 os.fsync(stage_fd)
                             except BaseException:
-                                self._retained_sync_failure = True
+                                self._retain_retired = True
                             return returned, changed, digest
                         finally:
                             close(stage_git)
@@ -385,7 +427,8 @@ class GitPublicationWorkspace(ManagedWorkspace):
         """Delete only our scratch copied tree, now holding the displaced old .git."""
         with self._lock, stage._lock:
             if (
-                self._retained_sync_failure
+                self._retain_retired
+                or self._retired_limits is None
                 or stage._state != "published"
                 or stage.binding != snapshot.binding
                 or stage.binding.workspace_id != self._workspace_id
@@ -406,7 +449,13 @@ class GitPublicationWorkspace(ManagedWorkspace):
                     if (st.st_dev, st.st_ino) != stage.identity:
                         raise WorkspaceConflict("Git retired stage identity changed")
                     old_git = _git_fd(fd, _git_fp(snapshot))
-                    os.close(old_git)
+                    try:
+                        mounts = read_mount_bindings()
+                        if not mounts or crosses_nested_mount(stage.root, mounts):
+                            raise WorkspaceUnavailable("retired Git mount topology changed")
+                        _verify_displaced_git(old_git, snapshot, self._retired_limits)
+                    finally:
+                        os.close(old_git)
                 finally:
                     os.close(fd)
                 shutil.rmtree(stage.root.name, dir_fd=parent)

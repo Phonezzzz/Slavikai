@@ -261,3 +261,49 @@ def test_git_post_swap_sync_fault_retains_displaced_metadata_for_review(
     assert root_identity(root) == identity
     assert (root / ".git/index").read_text() == "new index"
     assert (stage.root / ".git/index").read_text() == "synthetic original index"
+
+
+@pytest.mark.parametrize("when", ["swap", "before_discard"])
+def test_git_displaced_index_race_is_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    from core.managed_workspace import ManagedWorkspace
+    from executor import git_mutation
+    from executor.files import root_identity
+    from executor.git_mutation import GitMutationIntent, GitPublicationWorkspace
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    root = tmp_path / "project"
+    fixture(root)
+    identity = root_identity(root)
+    parent = root_identity(tmp_path)
+    limits = WorkspaceLimits(10000, 100000, 100, 8)
+    reader = ManagedWorkspace(root, principal_id="owner", identity=identity, parent_identity=parent)
+    before = reader.capture(reader.bind(principal_id="owner", session_id="run"), limits=limits)
+    intent = GitMutationIntent.parse(
+        "workspace_git_stage",
+        {"paths": ["source.py"], "expected_snapshot_sha256": _snapshot_sha256(before)},
+    )
+    workspace = GitPublicationWorkspace(
+        root, principal_id="owner", identity=identity, parent_identity=parent, intent=intent
+    )
+    snapshot = workspace.capture(
+        workspace.bind(principal_id="owner", session_id="run"), limits=limits
+    )
+    stage = workspace.stage(snapshot)
+    (stage.root / ".git/index").write_text("new index")
+    actual = git_mutation._exchange_git
+
+    def race(source_fd: int, stage_fd: int) -> None:
+        (root / ".git/index").write_text("external concurrent index")
+        actual(source_fd, stage_fd)
+
+    if when == "swap":
+        monkeypatch.setattr(git_mutation, "_exchange_git", race)
+    workspace._publish(snapshot, stage, limits=limits, pre_exchange_guard=lambda: None)
+    if when == "before_discard":
+        (stage.root / ".git/index").write_text("external concurrent index")
+    with pytest.raises(WorkspaceUnavailable):
+        workspace.discard_retired(snapshot, stage)
+    assert (root / ".git/index").read_text() == "new index"
+    assert (stage.root / ".git/index").read_text() == "external concurrent index"

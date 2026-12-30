@@ -30,6 +30,10 @@ not implement migration, dynamic pairing, or multiple simultaneous project roots
 
 Use a dedicated non-root Linux account and an isolated project copy without
 credentials, historical secret material, user state or unrelated files. The
+executor must be the exclusive writer to this dedicated project; no IDE,
+external Git process, or unrelated same-UID process may mutate that root while
+it is bound. The private root is not an OS isolation boundary against the
+account itself. The
 private project root and its parent must be canonical, owned, and mode 0700;
 executor state is disjoint from the project and has its own private directory.
 Install the pinned product dependencies in an isolated venv. No key is placed
@@ -151,8 +155,16 @@ subtree is exchanged atomically on the same filesystem using pinned dirfds.
 Ordinary file content and project root/file inodes are not replaced. Final STOP
 admission precedes the swap; no conditional copy fallback. A successful response
 with `publication=git_metadata_only` carries independently reread head/index/
-snapshot metadata and zero ordinary workspace changed paths. Uncertain
+snapshot metadata and zero ordinary workspace changed paths. The original Git
+graph is recaptured through the still-pinned displaced descriptor after
+exchange and again immediately before disposal; any different bytes, modes,
+inode fingerprints, added entries or unconfirmed capture retain the private
+retired stage for inspection and leave the operation unknown. This detects
+observable races at those checkpoints; exclusive account/project ownership is
+still mandatory, not a promise of hostile same-UID isolation. Uncertain
 publication/sync/cleanup remains a quarantined receipt, not a second commit.
+Never reset the ledger or manually retry an unknown Git mutation; inspect the
+actual project and retained sibling stage under the local operator account.
 
 Run the isolated, real authenticated Linux qualification explicitly with
 `SLAVIK_RUN_CONNECTED_GIT_E2E=1` and a dedicated `SLAVIK_VERIFIER_E2E_STATE` root.
