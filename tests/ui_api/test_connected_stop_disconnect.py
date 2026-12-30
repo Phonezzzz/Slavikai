@@ -223,3 +223,190 @@ def test_disconnect_preserves_pinned_stop_truth(tmp_path, monkeypatch, device_on
                     await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_active_remote_terminal_receives_stop_before_generation_cleanup(tmp_path, monkeypatch):
+    import time
+
+    from executor.files import root_identity
+    from shared.models import ToolResult
+
+    class BlockingProcess:
+        """Synthetic command runner; real device token and transport own STOP."""
+
+        def __init__(self, root):
+            self.root = root
+            self.principal_id = "local_unauth"
+            self.root_inode = root_identity(root)
+            self.started = Event()
+            self.stopped = Event()
+            self.release = Event()
+            self.calls = 0
+
+        def capabilities(self):
+            return frozenset({"workspace_terminal_run"})
+
+        def execute(self, operation, token):
+            self.calls += 1
+            assert operation.name == "workspace_terminal_run"
+            self.started.set()
+            deadline = time.monotonic() + 5
+            while not token.cancelled and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if not token.cancelled:
+                raise AssertionError("Device did not receive STOP promptly")
+            self.stopped.set()
+            assert self.release.wait(5), "Test never released process settlement"
+            return ToolResult.success({"exit_code": -15, "stdout": "", "stderr": ""})
+
+    async def run():
+        wires = []
+
+        async def completion(request):
+            wires.append(await request.json())
+            message = {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call-terminal",
+                        "type": "function",
+                        "function": {
+                            "name": "workspace_terminal_run",
+                            "arguments": json.dumps({"command": "python -m unittest discover"}),
+                        },
+                    }
+                ],
+            }
+            return web.json_response(
+                {
+                    "choices": [{"message": message, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 20, "total_tokens": 220},
+                }
+            )
+
+        provider = web.Application()
+        provider.router.add_post("/v1/chat/completions", completion)
+        async with TestServer(provider) as endpoint:
+            config = ModelConfig(
+                "local",
+                "qwen3:8b",
+                base_url=str(endpoint.make_url("/v1/chat/completions")),
+                max_tokens=512,
+                context_limit_tokens=8192,
+                context_limit_source="verified_capability",
+                input_budget_chars=25000,
+                thinking_enabled=False,
+                reasoning_effort="instant",
+            )
+            monkeypatch.setattr("server.http.app.load_model_configs", lambda: config)
+            root = tmp_path / "project"
+            root.mkdir(mode=0o700)
+            private = Ed25519PrivateKey.generate()
+            binding = ExecutorBinding("local_unauth", "work", "home", "gen", 1, "root")
+            process = BlockingProcess(root)
+            device = DeviceExecutor.create(
+                tmp_path / "device.db", private, binding, root, processes=process
+            )
+            observed_stops = []
+            original_stop = device.stop
+
+            def capture_stop(target, run_id):
+                observed_stops.append((target, run_id))
+                return original_stop(target, run_id)
+
+            monkeypatch.setattr(device, "stop", capture_stop)
+            router = ConnectedExecutorRouter(
+                (binding,),
+                (
+                    DeviceRegistration(
+                        "home",
+                        "gen",
+                        device.ledger_id,
+                        private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+                    ),
+                ),
+                tmp_path / "server.db",
+                initialize=True,
+            )
+            store = TaskRunStore(tmp_path / "runs.db")
+            app = create_app(
+                connected_executor=router,
+                ui_storage=InMemoryUISessionStorage(),
+                task_run_store=store,
+                auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+            )
+            async with TestClient(TestServer(app)) as client:
+                device_task = asyncio.create_task(
+                    device.connect_once(
+                        str(client.make_url("/executor/v1/connect")), allow_insecure_loopback=True
+                    )
+                )
+                approval = stop = None
+                try:
+                    for _ in range(100):
+                        if router.available(binding):
+                            break
+                        await asyncio.sleep(0.01)
+                    assert router.supports(binding, "workspace_terminal_run")
+                    sid = (
+                        await (await client.post("/ui/api/connected/projects/work/sessions")).json()
+                    )["session"]["session_id"]
+                    headers = {"X-Slavik-Session": sid, "Idempotency-Key": "active-terminal"}
+                    response = await client.post(
+                        "/ui/api/chat/send", headers=headers, json={"content": "Run the tests."}
+                    )
+                    assert response.status == 200, await response.text()
+                    decision = (await (await client.get("/ui/api/status", headers=headers)).json())[
+                        "decision"
+                    ]
+                    assert decision is not None, await response.text()
+                    approval = asyncio.create_task(
+                        client.post(
+                            "/ui/api/decision/respond",
+                            headers={"X-Slavik-Session": sid},
+                            json={
+                                "session_id": sid,
+                                "decision_id": decision["id"],
+                                "choice": "approve_once",
+                            },
+                        )
+                    )
+                    assert await asyncio.to_thread(process.started.wait, 3)
+                    lookup = await client.get(
+                        f"/ui/api/sessions/{sid}/runs/by-request", headers=headers
+                    )
+                    run_id = (await lookup.json())["task_run_id"]
+                    stop = asyncio.create_task(
+                        client.post("/ui/api/chat/cancel", headers={"X-Slavik-Session": sid})
+                    )
+                    # Wait less than the generation timeout. The command
+                    # cannot settle until it receives the actual device token.
+                    assert await asyncio.to_thread(process.stopped.wait, 2)
+                    assert store.run_stop_requested("local_unauth", run_id)
+                    assert not stop.done() and not approval.done()
+                    assert store.run_stop_status("local_unauth", run_id).pending_dispatches == 1
+                    process.release.set()
+                    result = await asyncio.wait_for(stop, 5)
+                    assert result.status == 200, await result.text()
+                    outcome = (await result.json())["run_stop"]
+                    assert outcome["run_id"] == run_id
+                    status = store.run_stop_status("local_unauth", run_id)
+                    assert outcome["settled"] == status.stopped
+                    assert outcome["unconfirmed"] == (not status.stopped)
+                    assert status.stopped and not status.pending_dispatches
+                    assert observed_stops == [(binding, run_id), (binding, run_id)]
+                    # First STOP interrupts the live token; the second queries
+                    # the same durable fence after the admitted effect settles.
+                    await asyncio.wait_for(approval, 5)
+                    assert process.calls == 1 and len(wires) == 1
+                finally:
+                    process.release.set()
+                    pending = [task for task in (approval, stop) if task is not None]
+                    for pending_task in pending:
+                        if not pending_task.done():
+                            pending_task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    device_task.cancel()
+                    await asyncio.gather(device_task, return_exceptions=True)
+
+    asyncio.run(run())

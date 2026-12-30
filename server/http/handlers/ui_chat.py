@@ -3685,13 +3685,34 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                     error_type="configuration_error",
                     code="connected_stop_fence_unconfirmed",
                 )
-        # Token already committed under the lock; this closes the
-        # generation's resources (idempotent via the retained
-        # entry, named by the stream this request just cancelled).
-        result = await registry.request_cancel(
-            resolved_session_id,
-            expected_stream_id=outcome.stream_id,
+        # Token already committed under the lock; close the resources
+        # for this exact generation. A connected terminal may be waiting
+        # for device STOP before its generation can finish, so physical
+        # cancellation must run concurrently, never after that wait.
+        close = registry.request_cancel(
+            resolved_session_id, expected_stream_id=outcome.stream_id
         )
+        if request.app.get("connected_only") is True and outcome.run_binding.run_id:
+            initial, closed = await asyncio.gather(
+                _cancel_run_stop(request, outcome),
+                asyncio.wait_for(close, timeout=10),
+                return_exceptions=True,
+            )
+            if isinstance(initial, BaseException):
+                raise initial
+            if isinstance(closed, TimeoutError):
+                return error_response(
+                    status=504,
+                    message="Генерация не подтвердила остановку вовремя.",
+                    error_type="timeout_error",
+                    code="chat_cancellation_timeout",
+                    details={"run_stop": initial.to_payload()},
+                )
+            if isinstance(closed, BaseException):
+                raise closed
+            result = closed
+        else:
+            result = await close
     else:
         result = outcome
     if isinstance(result, ChatCancellationMismatch):
