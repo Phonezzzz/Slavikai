@@ -12,6 +12,7 @@ from typing import Literal, Protocol
 
 from server.observability import log_event
 from shared.models import JSONValue
+from shared.project_pin import ProjectPin
 from shared.sanitize import safe_json_loads
 from shared.session_domain import normalize_policy_profile
 
@@ -25,8 +26,8 @@ MessageLane = Literal["chat", "workspace"]
 # v1 is the pre-existing ad-hoc schema, normalized additively; v2 adds the
 # global monotonic message sequence (DB-04/DB-05) and the meta table; v3
 # adds artifact_tombstones_json (bounded evicted-artifact identity);
-# v4 adds route_options_json (session route options, nullable).
-SCHEMA_VERSION_CURRENT = 4
+# v4 adds route_options_json; v5 adds the immutable connected project binding.
+SCHEMA_VERSION_CURRENT = 5
 _MESSAGE_SEQ_KEY = "message_seq"
 
 
@@ -110,6 +111,11 @@ _V3_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
 _V4_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     **_V3_TABLE_COLUMNS,
     "ui_sessions": (*_V3_TABLE_COLUMNS["ui_sessions"], "route_options_json"),
+}
+
+_V5_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V4_TABLE_COLUMNS,
+    "ui_sessions": (*_V4_TABLE_COLUMNS["ui_sessions"], "connected_pin_json"),
 }
 
 ROUTE_OPTION_EFFORTS = frozenset({"instant", "low", "medium", "high", "max"})
@@ -259,6 +265,7 @@ class PersistedSession:
     auto_state: dict[str, JSONValue] | None = None
     run_stop: dict[str, JSONValue] | None = None
     plan_cancel: dict[str, JSONValue] | None = None
+    connected_pin: ProjectPin | None = None
 
 
 @dataclass(frozen=True)
@@ -301,6 +308,7 @@ class PersistedWorkspaceSessionRecord:
     auto_state: dict[str, JSONValue] | None = None
     run_stop: dict[str, JSONValue] | None = None
     plan_cancel: dict[str, JSONValue] | None = None
+    connected_pin: ProjectPin | None = None
 
 
 @dataclass(frozen=True)
@@ -366,6 +374,7 @@ def split_persisted_session_domains(session: PersistedSession) -> PersistedSessi
             auto_state=(dict(session.auto_state) if session.auto_state is not None else None),
             run_stop=(dict(session.run_stop) if session.run_stop is not None else None),
             plan_cancel=(dict(session.plan_cancel) if session.plan_cancel is not None else None),
+            connected_pin=session.connected_pin,
         ),
     )
 
@@ -414,6 +423,7 @@ def legacy_session_from_domain_records(records: PersistedSessionDomainRecords) -
         auto_state=(dict(workspace.auto_state) if workspace.auto_state is not None else None),
         run_stop=(dict(workspace.run_stop) if workspace.run_stop is not None else None),
         plan_cancel=(dict(workspace.plan_cancel) if workspace.plan_cancel is not None else None),
+        connected_pin=workspace.connected_pin,
     )
 
 
@@ -534,6 +544,8 @@ class InMemoryUISessionStorage:
         restore_owner_principal_id: str | None = None,
     ) -> None:
         current = self._sessions.get(session.session_id)
+        if current is not None and current.connected_pin != session.connected_pin:
+            raise ValueError("Connected project binding is immutable")
         _check_security_revision(
             session,
             (
@@ -612,6 +624,7 @@ class InMemoryUISessionStorage:
             auto_state=(dict(session.auto_state) if session.auto_state is not None else None),
             run_stop=(dict(session.run_stop) if session.run_stop is not None else None),
             plan_cancel=(dict(session.plan_cancel) if session.plan_cancel is not None else None),
+            connected_pin=session.connected_pin,
         )
 
     def _clone_folder(self, folder: PersistedFolder) -> PersistedFolder:
@@ -679,6 +692,7 @@ class SQLiteUISessionStorage:
                     , tools_state_json, security_revision
                     , mode, active_plan_json, active_task_json, auto_state_json
                     , run_stop_json, plan_cancel_json, artifact_tombstones_json, route_options_json
+                    , connected_pin_json
                 FROM ui_sessions
                 """,
             ).fetchall()
@@ -720,6 +734,7 @@ class SQLiteUISessionStorage:
                         auto_state=self._decode_json_object(row["auto_state_json"]),
                         run_stop=self._decode_json_object(row["run_stop_json"]),
                         plan_cancel=self._decode_json_object(row["plan_cancel_json"]),
+                        connected_pin=ProjectPin.decode(row["connected_pin_json"]),
                     ),
                 )
         return sessions
@@ -734,10 +749,16 @@ class SQLiteUISessionStorage:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
-                "SELECT principal_id, security_revision, policy_profile, tools_state_json "
+                "SELECT principal_id, security_revision, policy_profile, tools_state_json, "
+                "connected_pin_json "
                 "FROM ui_sessions WHERE session_id = ?",
                 (session.session_id,),
             ).fetchone()
+            if (
+                current is not None
+                and ProjectPin.decode(current["connected_pin_json"]) != session.connected_pin
+            ):
+                raise ValueError("Connected project binding is immutable")
             _check_security_revision(
                 session,
                 (
@@ -781,11 +802,12 @@ class SQLiteUISessionStorage:
                     run_stop_json,
                     plan_cancel_json,
                     artifact_tombstones_json,
-                    route_options_json
+                    route_options_json,
+                    connected_pin_json
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id)
                 DO UPDATE SET
@@ -846,6 +868,7 @@ class SQLiteUISessionStorage:
                     self._encode_json_object(session.plan_cancel),
                     self._encode_artifacts(session.artifact_tombstones),
                     self._encode_route_options(session.route_options),
+                    session.connected_pin.encode() if session.connected_pin else None,
                 ),
             )
             # MEM-01: delta writes. Only removed messages are deleted, only
@@ -1205,6 +1228,13 @@ class SQLiteUISessionStorage:
         if version == 4:
             self._ensure_v4_schema(conn)
             self._validate_v4_schema(conn)
+            conn.execute("ALTER TABLE ui_sessions ADD COLUMN connected_pin_json TEXT")
+            conn.execute("PRAGMA user_version = 5")
+            version = 5
+        if version == 5:
+            # Missing binding data is not healable: never convert a pinned project to unbound.
+            self._ensure_v4_schema(conn)
+            self._validate_schema_sets(conn, _V5_TABLE_COLUMNS, "v5")
             return
         raise _UnsupportedSchemaError(f"Unsupported UI session storage schema version: {version}")
 

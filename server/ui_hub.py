@@ -40,6 +40,7 @@ from server.ui_session_storage import (
 )
 from shared.auto_models import AUTO_RUN_TERMINAL_STATUSES, normalize_auto_state
 from shared.models import ActiveGenerationSnapshot, JSONValue
+from shared.project_pin import ProjectPin
 from shared.session_domain import (
     ChatThread,
     WorkspaceSession,
@@ -819,6 +820,7 @@ class _SessionState:
     title_override: str | None = None
     folder_id: str | None = None
     workspace_root: str | None = None
+    connected_pin: ProjectPin | None = None
     workspace_selection_revision: str = field(default_factory=lambda: uuid.uuid4().hex)
     policy_profile: PolicyProfile = "sandbox"
     tools_state: dict[str, bool] | None = None
@@ -1680,9 +1682,13 @@ class UIHub:
             return
         raise SessionCapacityError("session capacity exceeded")
 
-    async def get_or_create_session(self, session_id: str | None, principal_id: str) -> str:
+    async def get_or_create_session(
+        self, session_id: str | None, principal_id: str, *, connected_pin: ProjectPin | None = None
+    ) -> str:
         normalized = session_id.strip() if session_id else ""
         normalized_principal = self._normalize_principal_id(principal_id)
+        if connected_pin is not None and normalized:
+            raise ValueError("A connected project requires a newly minted session")
         if self._read_only:
             # Read surfaces resolve through here; in the verification
             # boot they may only name an already-restored session.
@@ -1718,13 +1724,23 @@ class UIHub:
             while new_id in self._sessions:
                 new_id = uuid.uuid4().hex
             self._sessions[new_id] = self._new_session_state(normalized_principal)
+            self._sessions[new_id].connected_pin = connected_pin
             if await self._persist_session_locked(new_id):
                 raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=new_id)
             return new_id
 
-    async def create_session(self, principal_id: str) -> str:
-        return await self.get_or_create_session(None, principal_id)
+    async def create_session(
+        self, principal_id: str, *, connected_pin: ProjectPin | None = None
+    ) -> str:
+        return await self.get_or_create_session(None, principal_id, connected_pin=connected_pin)
+
+    def connected_project_pin_now(self, principal_id: str, session_id: str) -> ProjectPin | None:
+        """Event-loop-only snapshot used by the trusted Agent composition root."""
+        state = self._sessions.get(session_id)
+        if state is None or state.principal_id != self._normalize_principal_id(principal_id):
+            return None
+        return state.connected_pin
 
     async def get_session_access(self, session_id: str, principal_id: str) -> SessionAccess:
         normalized_session = session_id.strip()
@@ -2682,6 +2698,14 @@ class UIHub:
     ) -> int:
         normalized_principal = self._normalize_principal_id(principal_id)
         async with self._lock:
+            imported_ids = {item.session_id for item in sessions}
+            if any(
+                state.principal_id == normalized_principal
+                and state.connected_pin is not None
+                and (mode == "replace" or session_id in imported_ids)
+                for session_id, state in self._sessions.items()
+            ):
+                raise ValueError("Import cannot replace a connected project session")
             # An oversize imported id is refused whole before
             # capacity/replace, so a refused import leaves existing
             # sessions intact and never installs a truncated id
@@ -2896,6 +2920,9 @@ class UIHub:
                 "title_override": state.title_override,
                 "folder_id": state.folder_id,
                 "workspace_root": state.workspace_root,
+                "connected_project": state.connected_pin.to_payload()
+                if state.connected_pin
+                else None,
                 "policy": {"profile": state.policy_profile},
                 "tools_state": self._normalize_tools_state(state.tools_state),
                 "mode": state.mode,
@@ -6062,6 +6089,7 @@ class UIHub:
                 title_override=restored.title_override,
                 folder_id=restored.folder_id,
                 workspace_root=_bounded_workspace_root(restored.workspace_root),
+                connected_pin=restored.connected_pin,
                 policy_profile=self._normalize_policy_profile(restored.policy_profile),
                 tools_state=(self._normalize_tools_state(restored.tools_state)),
                 security_revision=restored.security_revision,
@@ -6190,6 +6218,7 @@ class UIHub:
             artifacts=[dict(item) for item in state.artifacts],
             artifact_tombstones=[dict(item) for item in state.artifact_tombstones],
             workspace_root=state.workspace_root,
+            connected_pin=state.connected_pin,
             policy_profile=state.policy_profile,
             tools_state=self._normalize_tools_state(state.tools_state),
             security_revision=state.security_revision,

@@ -326,14 +326,15 @@ def test_route_options_sqlite_round_trip_and_v3_migration(tmp_path) -> None:
     loaded = SQLiteUISessionStorage(path).load_sessions()
     assert loaded[0].route_options == OPTIONS
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         # Rewind to a v3-shaped database: no options column, stamp 3.
         conn.execute("ALTER TABLE ui_sessions DROP COLUMN route_options_json")
+        conn.execute("ALTER TABLE ui_sessions DROP COLUMN connected_pin_json")
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
     upgraded = SQLiteUISessionStorage(path)
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
     # Pre-v4 rows load with no options invented.
     assert upgraded.load_sessions()[0].route_options is None
 
