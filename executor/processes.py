@@ -348,6 +348,7 @@ class QualifiedRunner:
                 identity=self.root_inode,
                 parent_identity=self.parent_inode,
                 artifact=artifact,
+                mounts=read_mount_bindings,
             )
             binding = WorkspaceAccess(
                 workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision

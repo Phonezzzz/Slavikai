@@ -23,7 +23,13 @@ from core.rootless_podman import QualifiedProcessProfile
 from executor.files import protected_project_path, root_identity
 from shared.executor_protocol import canonical
 from shared.models import JSONValue
-from shared.workspace_binding import WorkspaceConflict, WorkspacePublicationScopeExceeded
+from shared.sandbox import crosses_nested_mount, read_mount_bindings
+from shared.workspace_binding import (
+    WorkspaceBinding,
+    WorkspaceConflict,
+    WorkspacePublicationScopeExceeded,
+    WorkspaceUnavailable,
+)
 
 
 def _digest(data: bytes) -> str:
@@ -139,11 +145,44 @@ class ArtifactScriptProfile:
 
 
 class ArtifactWorkspace(ManagedWorkspace):
-    def __init__(self, *args, artifact: ArtifactScriptProfile, **kwargs) -> None:  # type: ignore[no-untyped-def]
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        root: Path,
+        *,
+        principal_id: str,
+        identity: tuple[int, int],
+        parent_identity: tuple[int, int],
+        artifact: ArtifactScriptProfile,
+        mounts: Callable[[], list[tuple[Path, Path]]] = read_mount_bindings,
+    ) -> None:
+        super().__init__(
+            root, principal_id=principal_id, identity=identity, parent_identity=parent_identity
+        )
         self.artifact = artifact
+        self._mounts = mounts
+
+    def _check_topology(self, *additional: Path) -> None:
+        mounts = self._mounts()
+        if not mounts or any(
+            not any(path.is_relative_to(mount) for mount, _ in mounts)
+            or crosses_nested_mount(path, mounts)
+            for path in (self.root, *additional)
+        ):
+            raise WorkspaceUnavailable("artifact mount topology unavailable")
+        if (
+            root_identity(self.root) != self._identity
+            or root_identity(self.root.parent) != self._parent_identity
+        ):
+            raise WorkspaceConflict("artifact physical root changed")
+
+    def capture(self, binding: WorkspaceBinding, *, limits: WorkspaceLimits) -> WorkspaceSnapshot:
+        self._check_topology()
+        snapshot = super().capture(binding, limits=limits)
+        self._check_topology()
+        return snapshot
 
     def stage(self, snapshot: WorkspaceSnapshot, *, storage: Path | None = None) -> WorkspaceStage:
+        self._check_topology()
         return super().stage(self.artifact.projection(snapshot), storage=storage)
 
     def publish_bounded(
@@ -165,13 +204,16 @@ class ArtifactWorkspace(ManagedWorkspace):
             self._validate(snapshot.binding)
             if stage.binding != snapshot.binding or stage._state != "settled":
                 raise WorkspaceConflict("artifact stage mismatch")
+            self._check_topology(stage.root)
             fd = _directory(stage.root)
             try:
                 if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != stage.identity:
                     raise WorkspaceConflict("artifact stage identity changed")
                 after = _capture_tree(fd, binding=stage.binding, limits=limits)
+                self._check_topology(stage.root)
                 if _capture_tree(fd, binding=stage.binding, limits=limits) != after:
                     raise WorkspaceConflict("artifact stage changed")
+                self._check_topology(stage.root)
             finally:
                 os.close(fd)
             before = p.projection(snapshot)
@@ -187,6 +229,7 @@ class ArtifactWorkspace(ManagedWorkspace):
             output.content.decode("utf-8")
             if p.observe(snapshot)["output_sha256"] is not None:
                 raise WorkspaceConflict("artifact already exists")
+            self._check_topology()
             root_fd = self._open_root()
             published = False
             temporary = ".artifact-stage-" + uuid.uuid4().hex
@@ -206,7 +249,9 @@ class ArtifactWorkspace(ManagedWorkspace):
                     raise
                 # Ignore only our freshly created private temp entry; compare
                 # every pre-existing inode, path and byte against admitted snapshot.
+                self._check_topology()
                 current = _capture_tree(root_fd, binding=snapshot.binding, limits=limits)
+                self._check_topology()
                 current = replace(
                     current,
                     files=tuple(f for f in current.files if f.path != temporary),
@@ -225,6 +270,7 @@ class ArtifactWorkspace(ManagedWorkspace):
                 if root_identity(self.root) != (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino):
                     raise WorkspaceConflict("artifact physical root changed")
                 pre_exchange_guard()
+                self._check_topology()
                 os.link(
                     temporary,
                     p.output_path,
@@ -237,7 +283,9 @@ class ArtifactWorkspace(ManagedWorkspace):
                 os.fsync(root_fd)
                 if root_identity(self.root) != (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino):
                     raise WorkspaceConflict("artifact physical root changed after publication")
+                self._check_topology()
                 settled = _capture_tree(root_fd, binding=snapshot.binding, limits=limits)
+                self._check_topology()
                 observed = next((f for f in settled.files if f.path == p.output_path), None)
                 remaining = replace(
                     settled,
