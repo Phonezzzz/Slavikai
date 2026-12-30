@@ -113,9 +113,9 @@ matches. File writes/patches are bounded single-file operations; static hidden
 and obvious credential paths are denied. A safe project is a provisioning
 requirement, not a claim that filenames identify all possible secrets.
 
-Process commands are exact closed forms: `python -m unittest discover`,
+Process commands include the fixed forms `python -m unittest discover`,
 `python -m compileall -q .`, `git status`, `git diff`. The latter two use the
-existing fixed Git observation image. `executor_verify` is an internal server
+existing fixed Git observation image. A diagnostic command may also run a canonical project-owned Python module or `.py` script with bounded validated argv and a snapshot-qualified exact entrypoint. This remains a 20-second, isolated no-publication operation; installed-only modules, interpreter options, reserved artifact entries and arbitrary shell are refused. `executor_verify` is an internal server
 operation with the exact admitted Makefile SHA256, not a model tool. All process
 work uses the prequalified rootless engine, immutable image, bounded staged
 snapshot, no network/host shell, read-only container root, and no publication for ordinary test/observation commands.

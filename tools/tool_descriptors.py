@@ -531,7 +531,11 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "workspace_terminal_run": ToolMetadata(
-        description="Run one approved terminal command in the selected workspace.",
+        description=(
+            "Approved connected diagnostics: git status/diff, Python unittest/compileall, "
+            "python -m project.module [args], python relative.py [args]. "
+            "No shell, network or publication."
+        ),
         parameters_schema=_schema(
             {
                 "command": {"type": "string", "description": "Approved command to run."},
