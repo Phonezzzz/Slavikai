@@ -5,10 +5,10 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Literal, TypeVar, cast
+from typing import Literal, ParamSpec, TypeVar, cast
 
 from aiohttp import web
 
@@ -165,6 +165,42 @@ logger = logging.getLogger("SlavikAI.HttpAPI")
 MessageLane = Literal["chat", "workspace"]
 
 _BoundResult = TypeVar("_BoundResult")
+_ApprovalParams = ParamSpec("_ApprovalParams")
+
+
+async def _approval_agent_call(
+    request: web.Request,
+    call: Callable[_ApprovalParams, _BoundResult],
+    *args: _ApprovalParams.args,
+    **kwargs: _ApprovalParams.kwargs,
+) -> _BoundResult:
+    # Connected durable approval validation can make query-only requests on
+    # the app-owned WSS loop. Never run its synchronous bridge on that loop.
+    if request.app.get("connected_only") is True:
+        return await asyncio.to_thread(call, *args, **kwargs)
+    return call(*args, **kwargs)
+
+
+def _recover_failed_ui_run(store: TaskRunStore, run: TaskRun) -> bool:
+    """Preserve admitted work for explicit recovery, never manufacture success."""
+    current = store.get(run.scope, run.task_run_id)
+    if current.state == RunState.RECOVERY_REQUIRED:
+        return True
+    if current.state not in {RunState.ADMITTED, RunState.RUNNING, RunState.RESULT_SUBMITTED}:
+        return False
+    try:
+        store.transition(
+            current.scope,
+            current.task_run_id,
+            expected_version=current.version,
+            state=RunState.RECOVERY_REQUIRED,
+            authority=TransitionAuthority.RECOVERY,
+            reason_code="ui_result_publication_failed",
+        )
+        return True
+    except RunConflictError:
+        return store.get(current.scope, current.task_run_id).state == RunState.RECOVERY_REQUIRED
+
 
 _STREAM_EXHAUSTED = object()
 
@@ -2393,7 +2429,9 @@ async def _handle_ui_send_impl(
                 if isinstance(pending_payload, dict):
                     identity = pending_payload.get("continuation_id")
                     if isinstance(identity, str):
-                        agent.bind_chat_approval_run(
+                        await _approval_agent_call(
+                            request,
+                            agent.bind_chat_approval_run,
                             identity,
                             admitted_run,
                             approved_categories=approved_categories,
@@ -3197,6 +3235,30 @@ async def _handle_ui_send_impl(
             exc_info=True,
             **correlation_fields(session_id=session_id),
         )
+        if admitted_run is not None and request.app.get("connected_only") is True:
+            try:
+                recovered = await asyncio.to_thread(
+                    _recover_failed_ui_run, request.app["task_run_store"], admitted_run
+                )
+                if recovered and session_id is not None:
+                    await _bound_committed(
+                        hub.set_session_workflow(
+                            session_id,
+                            auto_state=None,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
+                        )
+                    )
+            except Exception:  # noqa: BLE001 - original failure remains visible
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "chat.run_recovery_unconfirmed",
+                    "Run recovery transition not confirmed",
+                    component="ui_chat",
+                    state="failed",
+                    reason_code="run_recovery_unconfirmed",
+                )
         if status_opened and session_id is not None:
             await _activity("error", f"{lane}: internal_error")
             await _bound_committed(
@@ -4312,7 +4374,9 @@ async def _handle_ui_approval_continue_impl(
                 await _validate_chatgpt_plan_grant(request, selected_config.provider)
                 await _recheck()
                 if restart_run_id is None:
-                    agent.validate_chat_approval_model(
+                    await _approval_agent_call(
+                        request,
+                        agent.validate_chat_approval_model,
                         identity,
                         expected_config,
                         _resolve_provider_api_key(
@@ -4336,7 +4400,9 @@ async def _handle_ui_approval_continue_impl(
                 )
                 try:
                     if restart_run_id is None:
-                        agent.validate_chat_approval_security(
+                        await _approval_agent_call(
+                            request,
+                            agent.validate_chat_approval_security,
                             identity,
                             fingerprint_json_payload(
                                 {"tools": resume_security[0], "policy": resume_security[1]}
@@ -4382,8 +4448,10 @@ async def _handle_ui_approval_continue_impl(
                     return not_started("approval_continuation_unavailable")
             elif mode in {"ask", "auto"}:
                 try:
-                    agent.validate_chat_approval(identity)
-                    accepted_run = agent.chat_approval_run(
+                    await _approval_agent_call(request, agent.validate_chat_approval, identity)
+                    accepted_run = await _approval_agent_call(
+                        request,
+                        agent.chat_approval_run,
                         identity,
                         expected_incarnation=expected_incarnation if mode == "ask" else None,
                     )
@@ -4420,14 +4488,18 @@ async def _handle_ui_approval_continue_impl(
                     return not_started("approval_continuation_unavailable")
             else:
                 try:
-                    agent.validate_chat_approval(identity)
+                    await _approval_agent_call(request, agent.validate_chat_approval, identity)
                 except ChatApprovalUnavailable as exc:
                     return not_started(str(exc))
             user_auth_pause = None
             if restart_run_id is None:
                 pause_reader = getattr(agent, "chat_user_auth_request", None)
                 try:
-                    user_auth_pause = pause_reader(identity) if callable(pause_reader) else None
+                    user_auth_pause = (
+                        await _approval_agent_call(request, pause_reader, identity)
+                        if callable(pause_reader)
+                        else None
+                    )
                 except ChatApprovalUnavailable as exc:
                     return not_started(str(exc))
             if (user_auth_pause is not None) != (user_auth_choice is not None):
@@ -4651,6 +4723,7 @@ async def _handle_ui_approval_continue_impl(
                         expected_incarnation=expected_incarnation,
                     )
                 result_recorded = True
+                pause_recovery_required = False
                 submit_run = (
                     response.task_run
                     if restart_run_id is not None and response.task_run is not None
@@ -4717,7 +4790,9 @@ async def _handle_ui_approval_continue_impl(
                         # The pause wrote its own row: bind that current version.
                         bind_run = run_store.get(run_scope, bind_run.task_run_id)
                         try:
-                            agent.bind_chat_approval_run(
+                            await _approval_agent_call(
+                                request,
+                                agent.bind_chat_approval_run,
                                 next_identity,
                                 bind_run,
                                 # The pause is created after this resume applied
@@ -4736,8 +4811,26 @@ async def _handle_ui_approval_continue_impl(
                                     next_payload, agent, run_store, bind_run, expected_incarnation
                                 )
                         except ChatApprovalUnavailable as exc:
-                            # The pause stays usable for this answer; a later
-                            # approval of it will be refused, as before.
+                            if request.app.get("connected_only") is True:
+                                # The prior approval was consumed. Do not publish
+                                # an actionable second decision without proof; the
+                                # exact run remains available only for recovery.
+                                pause_recovery_required = True
+                                result_recorded = False
+                                next_decision = None
+                                text = (
+                                    "Следующее подтверждение не удалось проверить. "
+                                    "Открой восстановление задачи; не повторяй операцию."
+                                )
+                                await asyncio.to_thread(_recover_failed_ui_run, run_store, bind_run)
+                                await _bound_committed(
+                                    hub.set_session_workflow(
+                                        session_id,
+                                        auto_state=None,
+                                        principal_id=bound_principal_id,
+                                        expected_incarnation=expected_incarnation,
+                                    )
+                                )
                             log_event(
                                 logger,
                                 logging.WARNING,
@@ -4752,7 +4845,7 @@ async def _handle_ui_approval_continue_impl(
                 user_auth = _serialize_user_auth_request(
                     getattr(agent, "last_user_auth_request", None)
                 )
-                if next_decision is None and user_auth is not None:
+                if next_decision is None and user_auth is not None and not pause_recovery_required:
                     # Явный retry открыл новую попытку входа: снова NEEDS_USER_AUTH.
                     retry_payload = dict(agent.last_approval_resume_payload or {})
                     retry_payload["workspace_root_snapshot"] = str(session_root)
@@ -4834,7 +4927,11 @@ async def _handle_ui_approval_continue_impl(
                     # The action ran; only its result is missing. The decision was
                     # already resolved above, so the UI must not ask to approve the
                     # same operation again.
-                    result["error"] = "run_result_unrecorded"
+                    result["error"] = (
+                        "connected_pause_recovery_required"
+                        if pause_recovery_required
+                        else "run_result_unrecorded"
+                    )
                     result["result_recorded"] = False
                 return result
             finally:

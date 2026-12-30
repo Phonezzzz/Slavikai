@@ -611,9 +611,9 @@ def _prove_connected_anchor(
 def _read_all_connected_resume_receipts(
     store: object,
     run: TaskRun,
-    restored: RestoredPause,
+    restored: RestoredPause | None = None,
 ) -> tuple[dict[str, JSONValue], ...]:
-    """Connected restart requires a complete settled ledger, not the latest 12 hint."""
+    """Connected continuation requires a complete settled ledger, not a bounded hint."""
     reader = getattr(store, "run_dispatch_evidence", None)
     usage_reader = getattr(store, "run_provider_budget_status", None)
     if not callable(reader) or not callable(usage_reader):
@@ -633,9 +633,14 @@ def _read_all_connected_resume_receipts(
             or not isinstance(usage, dict)
             or usage.get("status") != "observed"
             or usage.get("pending_attempts") != 0
-            or restored.model_usage is None
-            or restored.model_usage[2] != 0
-            or not restored.file_effects_complete
+            or (
+                restored is not None
+                and (
+                    restored.model_usage is None
+                    or restored.model_usage[2] != 0
+                    or not restored.file_effects_complete
+                )
+            )
         ):
             raise ValueError
         return receipts
@@ -2093,11 +2098,13 @@ class AutoPresetRunner:
                 if capsule != frame.task_context:
                     raise DurablePauseRefused("task_context_unavailable")
                 if capsule.connected_anchor is not None:
+                    receipts = _read_all_connected_resume_receipts(binding.store, binding.run)
                     proved = _prove_connected_anchor(
                         self.parent,
                         binding.run,
                         capsule,
                         frame.verifier_criterion_sha256,
+                        receipts,
                     )
                     if proved != frame.connected_binding:
                         raise DurablePauseRefused("connected_resume_unavailable")
