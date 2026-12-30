@@ -7,6 +7,7 @@ import ssl
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator
 from contextlib import asynccontextmanager
+from time import monotonic
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -295,6 +296,29 @@ def post_stream_lines(
                 runner.run(stream.aclose())
 
 
+async def _post_until_deadline(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, JSONValue],
+    timeout: int,
+    attempt_deadline: float | None,
+) -> requests.Response:
+    if attempt_deadline is None:
+        return await _post(url, headers, payload, timeout)
+    remaining = attempt_deadline - monotonic()
+    if remaining <= 0:
+        # Coroutine entered only after deadline; no transport dispatched.
+        raise requests.ConnectTimeout("Run deadline elapsed before transport")
+    try:
+        # In addition to aiohttp's rounded timeout, bound the whole coroutine
+        # by the remaining original wall deadline. Cancellation after dispatch
+        # leaves an unknown outcome, not a safe automatic retry.
+        async with asyncio.timeout(remaining):
+            return await _post(url, headers, payload, timeout)
+    except TimeoutError as exc:
+        raise requests.ReadTimeout("Run deadline elapsed during transport") from exc
+
+
 def post_plain_completion(
     *,
     url: str,
@@ -304,8 +328,9 @@ def post_plain_completion(
     timeout: int,
     cancellation_token: asyncio.Event,
     max_attempts: int = 3,
-    before_attempt: Callable[[], None] | None = None,
+    before_attempt: Callable[[], int | None] | None = None,
     attempt_failed: Callable[[requests.RequestException], None] | None = None,
+    attempt_deadline: float | None = None,
 ) -> requests.Response:
     # Вызов выполняется в существующем generation worker, новый worker не нужен.
     with asyncio.Runner() as runner:
@@ -318,10 +343,21 @@ def post_plain_completion(
                 # Headers built per attempt so a bounded credential
                 # handle re-gates delegation before every retry.
                 headers = headers_provider()
+                attempt_timeout = timeout
                 if before_attempt is not None:
-                    before_attempt()
+                    # Optional shorter/qualified bound from the trusted
+                    # admission callback; defaults and retry semantics stay.
+                    override = before_attempt()
+                    if override is not None:
+                        if type(override) is not int or override <= 0:
+                            raise ValueError("provider attempt timeout must be a positive int")
+                        attempt_timeout = override
                 try:
-                    return operation.run(_post(url, headers, payload, timeout))
+                    return operation.run(
+                        _post_until_deadline(
+                            url, headers, payload, attempt_timeout, attempt_deadline
+                        )
+                    )
                 except requests.RequestException as exc:
                     if attempt_failed is not None:
                         attempt_failed(exc)

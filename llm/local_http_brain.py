@@ -6,6 +6,7 @@ import json
 import os
 from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
+from time import monotonic
 from typing import Final
 
 import requests
@@ -27,7 +28,7 @@ from llm.retry import (
     response_json_or_unknown,
 )
 from llm.route_contract import local_wire_instant
-from llm.run_budget_guard import current_provider_budget
+from llm.run_budget_guard import ModelBudgetRefused, current_provider_budget
 from llm.stream_model import (
     MAX_PENDING_TOOL_CALLS,
     Done,
@@ -44,6 +45,9 @@ from shared.models import JSONValue, LLMMessage
 
 DEFAULT_LOCAL_ENDPOINT: Final[str] = "http://localhost:11434/v1/chat/completions"
 DEFAULT_TIMEOUT: Final[int] = 30
+# Measured coding-size local generation may exceed the old default. Only
+# the explicitly qualified connected instant route may borrow this extra time.
+QUALIFIED_CONNECTED_TIMEOUT: Final[int] = 90
 
 
 class ChatResponseError(RuntimeError):
@@ -453,11 +457,37 @@ class LocalHttpBrain(Brain):
         payload = self._build_chat_payload(cfg, messages, tools)
         budget = current_provider_budget()
         attempt: str | None = None
+        qualified_deadline = (
+            budget.expires_at_monotonic
+            if budget is not None and local_wire_instant(cfg, endpoint=self.base_url) is not None
+            else None
+        )
 
-        def reserve() -> None:
+        def bounded_timeout() -> int | None:
+            if qualified_deadline is None:
+                return None
+            # aiohttp may round total timeout up to the next second. Leave a
+            # whole second of margin within the original monotonic deadline.
+            remaining = int(qualified_deadline - monotonic()) - 1
+            if remaining < 1:
+                raise ModelBudgetRefused("runtime_budget_exhausted")
+            return min(QUALIFIED_CONNECTED_TIMEOUT, remaining)
+
+        def reserve() -> int | None:
             nonlocal attempt
-            if budget is not None:
-                attempt = budget.reserve_local(cfg, self.base_url, payload)
+            if budget is None:
+                return None
+            bounded_timeout()  # refuse too-short deadline before admission
+            attempt = budget.reserve_local(cfg, self.base_url, payload)
+            try:
+                # The durable DB reservation can take time. Recompute just
+                # before each wire attempt, including a known-safe retry.
+                return bounded_timeout()
+            except ModelBudgetRefused:
+                # No transport invoked yet; conservatively charge and settle
+                # the unused reservation, rather than invent unknown work.
+                budget.finish_refused(attempt)
+                raise
 
         def failed(exc: requests.RequestException) -> None:
             if budget is not None and attempt is not None:
@@ -475,6 +505,7 @@ class LocalHttpBrain(Brain):
             max_attempts=max_attempts,
             before_attempt=reserve if budget is not None else None,
             attempt_failed=failed if budget is not None else None,
+            attempt_deadline=qualified_deadline,
         )
         result = _parse_chat_result(response_json_strict(response))
         if budget is not None and attempt is not None:
