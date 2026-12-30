@@ -87,6 +87,7 @@ BODYLESS_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/ui/api/connected/projects"),
         ("POST", "/ui/api/connected/projects/{project_id}/sessions"),
         ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile"),
+        ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/stop"),
         ("GET", "/ui/api/sessions"),
         ("POST", "/ui/api/sessions"),
         ("GET", "/ui/api/sessions/{session_id}/runs/recovery"),

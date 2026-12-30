@@ -197,6 +197,7 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
     ("GET", "/ui/api/connected/projects"): frozenset({}),
     ("POST", "/ui/api/connected/projects/{project_id}/sessions"): frozenset({}),
     ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile"): frozenset({}),
+    ("POST", "/ui/api/connected/sessions/{session_id}/runs/{run_id}/stop"): frozenset({}),
     ("GET", "/ui/api/sessions"): frozenset({}),
     ("POST", "/ui/api/sessions"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/runs/by-request"): frozenset({}),

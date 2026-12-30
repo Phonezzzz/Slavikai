@@ -16,6 +16,20 @@ from shared.task_run import RunScope
 _TARGET = "connected_executor"
 
 
+async def fence_connected_run(
+    store: TaskRunStore,
+    *,
+    principal_id: str,
+    session_id: str,
+    run_id: str,
+) -> None:
+    """Commit the exact scoped STOP admission without waiting for any device/model."""
+    await asyncio.to_thread(store.get, RunScope(principal_id, session_id), run_id)
+    await asyncio.to_thread(
+        UnifiedStop(store).stop, principal_id, run_id, expected_targets=(_TARGET,)
+    )
+
+
 async def stop_connected_run(
     store: TaskRunStore,
     hub: UIHub,
@@ -35,7 +49,9 @@ async def stop_connected_run(
     fence = UnifiedStop(store)
     try:
         # Permanently stop new admission even when the device is offline.
-        await asyncio.to_thread(fence.stop, principal_id, run_id, expected_targets=(_TARGET,))
+        await fence_connected_run(
+            store, principal_id=principal_id, session_id=session_id, run_id=run_id
+        )
         pin = hub.connected_project_pin_now(principal_id, session_id)
         binding = (
             router.binding(principal_id, pin.project_id) if router is not None and pin else None

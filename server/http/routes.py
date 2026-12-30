@@ -123,6 +123,9 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post(
         "/ui/api/connected/sessions/{session_id}/runs/{run_id}/reconcile", connected.reconcile_run
     )
+    app.router.add_post(
+        "/ui/api/connected/sessions/{session_id}/runs/{run_id}/stop", connected.stop_run
+    )
     app.router.add_get("/ui/api/sessions", sessions.handle_ui_sessions_list)
     app.router.add_post("/ui/api/sessions", sessions.handle_ui_sessions_create)
     app.router.add_get("/ui/api/sessions/{session_id}/runs/recovery", recovery.handle_recovery_runs)

@@ -3665,6 +3665,26 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     except KeyError:
         return _session_forbidden_response()
     if isinstance(outcome, ActiveChatGeneration):
+        if request.app.get("connected_only") is True and outcome.run_binding.run_id:
+            from server.connected_run_stop import fence_connected_run
+
+            # The token is already committed to this exact generation. Persist
+            # the admission ban before waiting for a provider/resource closure.
+            # SQLite runs off the event loop; remote settlement is separate.
+            try:
+                await fence_connected_run(
+                    request.app["task_run_store"],
+                    principal_id=principal_id,
+                    session_id=resolved_session_id,
+                    run_id=outcome.run_binding.run_id,
+                )
+            except Exception:
+                return error_response(
+                    status=503,
+                    message="Durable connected STOP admission not confirmed.",
+                    error_type="configuration_error",
+                    code="connected_stop_fence_unconfirmed",
+                )
         # Token already committed under the lock; this closes the
         # generation's resources (idempotent via the retained
         # entry, named by the stream this request just cancelled).
@@ -3886,11 +3906,19 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     try:
         await asyncio.wait_for(result.generation.finished.wait(), timeout=10)
     except TimeoutError:
+        details: dict[str, JSONValue] | None = None
+        if request.app.get("connected_only") is True:
+            # A hung provider cannot postpone the durable admission fence.
+            # Obtain device settlement independently; the aggregate remains
+            # unconfirmed whenever provider/dispatch evidence is pending.
+            stopped = await _cancel_run_stop(request, result.generation)
+            details = {"run_stop": stopped.to_payload()}
         return error_response(
             status=504,
             message="Генерация не подтвердила остановку вовремя.",
             error_type="timeout_error",
             code="chat_cancellation_timeout",
+            details=details,
         )
 
     # The generation is settled; the run's host processes are a separate

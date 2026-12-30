@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from threading import Event
 
 import pytest
 from aiohttp import web
@@ -27,6 +28,18 @@ def test_disconnect_preserves_pinned_stop_truth(tmp_path, monkeypatch, device_on
         wires = []
         provider_started = asyncio.Event()
         provider_release = asyncio.Event()
+        close_entered = Event()
+        close_release = Event()
+        from server.http.common import chat_cancellation
+
+        original_close = chat_cancellation.cancel_generation
+
+        def delayed_close(token):
+            close_entered.set()
+            assert close_release.wait(5), "Test never released stuck provider cleanup"
+            return original_close(token)
+
+        monkeypatch.setattr(chat_cancellation, "cancel_generation", delayed_close)
 
         async def completion(request):
             body = await request.json()
@@ -157,6 +170,14 @@ def test_disconnect_preserves_pinned_stop_truth(tmp_path, monkeypatch, device_on
                     cancel = asyncio.create_task(
                         client.post("/ui/api/chat/cancel", headers={"X-Slavik-Session": sid})
                     )
+                    assert await asyncio.to_thread(close_entered.wait, 3)
+                    # Even uncooperative provider cleanup cannot prevent admission fencing.
+                    assert store.run_stop_requested("local_unauth", run_id)
+                    assert (
+                        store.run_stop_status("local_unauth", run_id).pending_provider_attempts == 1
+                    )
+                    assert not cancel.done()
+                    close_release.set()
                     for _ in range(100):
                         snapshot = (await (await client.get(f"/ui/api/sessions/{sid}")).json())[
                             "session"
@@ -196,6 +217,7 @@ def test_disconnect_preserves_pinned_stop_truth(tmp_path, monkeypatch, device_on
                     assert (root / "source.txt").read_text() == "UNIQUE_REMOTE_SOURCE_CONTENT"
                     assert len(wires) == 1
                 finally:
+                    close_release.set()
                     provider_release.set()
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
