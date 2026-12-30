@@ -43,8 +43,10 @@ from config.system_prompts import THINKING_PROMPT
 from llm.context_checkpoint import MemoryProvenanceRef
 from llm.context_transform import ContextTransform
 from llm.generation_observer import GenerationObserver, GenerationRequestViewLike
+from llm.local_http_brain import DEFAULT_LOCAL_ENDPOINT, build_local_request_payload
 from llm.preserved_manifest import PreservedManifest
 from llm.preserved_selection import PreservedSelection
+from llm.prompt_budget import measure_provider_payload
 from llm.route_limits import RouteContextBudget, route_context_budget
 from llm.types import ModelConfig, is_custom_provider_id
 from shared.models import JSONValue, LLMMessage
@@ -142,6 +144,20 @@ class ProductionContext[TransformResultT]:
         # initial/current task indices compaction must keep, even
         # when a saved-preferences message precedes the real task.
         selection = PreservedSelection.select(initial_messages)
+
+        # Pure projection of the native local request. The transport guard
+        # repeats measurement on the actual payload immediately before send.
+        def measure_wire(messages: Sequence[LLMMessage], view: GenerationRequestViewLike) -> int:
+            assert config is not None
+            payload = build_local_request_payload(
+                config,
+                list(messages),
+                list(view.tools or ()),
+                endpoint=config.base_url or DEFAULT_LOCAL_ENDPOINT,
+                stream=view.stream,
+            )
+            return measure_provider_payload(payload).payload_chars
+
         self._transform: ContextTransform[TransformResultT] = ContextTransform(
             result_factory=result_factory,
             route_budget=self.route_budget,
@@ -155,6 +171,13 @@ class ProductionContext[TransformResultT]:
             ),
             memory_refs=memory_refs,
             fixed_chars=self.fixed_chars,
+            measure_wire=(
+                measure_wire
+                if config is not None
+                and config.provider == "local"
+                and config.context_limit_source == "verified_capability"
+                else None
+            ),
         )
         self._observer = GenerationObserver(
             route_budget=self.route_budget,

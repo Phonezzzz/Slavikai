@@ -16,6 +16,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from llm.cancellation import GenerationCancelled
+from llm.prompt_budget import measure_provider_payload
 from llm.types import LLMUsage, ModelConfig
 from shared.models import JSONValue
 from shared.task_run import RunScope, canonical_json, sha256_hex
@@ -99,6 +100,14 @@ class RunProviderBudget:
                 or payload.get("max_tokens") != config.max_tokens
             ):
                 raise ModelBudgetRefused("model_budget_route_unqualified")
+            # Exact ASCII-escaped JSON body size, equal to bytes sent by
+            # the default requests/aiohttp JSON serializers. Not a token count.
+            if type(config.input_budget_chars) is not int or config.input_budget_chars <= 0:
+                raise ModelBudgetRefused("model_input_budget_unknown")
+            if measure_provider_payload(
+                payload, budget_chars=config.input_budget_chars
+            ).over_budget:
+                raise ModelBudgetRefused("model_input_budget_exhausted")
             bound = config.context_limit_tokens
             route = sha256_hex(
                 canonical_json(
@@ -108,6 +117,7 @@ class RunProviderBudget:
                         "endpoint": url,
                         "context_limit": bound,
                         "max_output_tokens": config.max_tokens,
+                        "input_budget_chars": config.input_budget_chars,
                     }
                 )
             )

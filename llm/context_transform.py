@@ -54,13 +54,13 @@ Boundaries:
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal, NoReturn, Protocol, TypeVar
 
 from llm.context_checkpoint import MemoryProvenanceRef
-from llm.context_pipeline import run_context_pipeline
+from llm.context_pipeline import ContextPipelineResult, run_context_pipeline
 from llm.generation_observer import GenerationRequestViewLike
 from llm.prefix_stability import PrefixSnapshot
 from llm.preserved_manifest import PreservedManifest
@@ -151,6 +151,8 @@ class ContextTransform[TransformResultT]:
         memory_refs: Sequence[MemoryProvenanceRef] = (),
         fixed_chars: int = 0,
         min_stub_chars: int = DEFAULT_MIN_STUB_CHARS,
+        measure_wire: Callable[[Sequence[LLMMessage], GenerationRequestViewLike], int]
+        | None = None,
     ) -> None:
         if isinstance(fixed_chars, bool) or not isinstance(fixed_chars, int) or fixed_chars < 0:
             raise ValueError("fixed_chars must be a non-negative int")
@@ -171,6 +173,7 @@ class ContextTransform[TransformResultT]:
         self._memory_refs = tuple(memory_refs)
         self._fixed_chars = fixed_chars
         self._min_stub_chars = min_stub_chars
+        self._measure_wire = measure_wire
         self._previous_snapshot: PrefixSnapshot | None = None
         self._last_checkpoint_payload: dict[str, JSONValue] | None = None
         self._decisions = 0
@@ -197,6 +200,40 @@ class ContextTransform[TransformResultT]:
             failed=self._failed,
             last=self._last,
         )
+
+    def _fit_pipeline(
+        self,
+        messages: Sequence[LLMMessage],
+        view: GenerationRequestViewLike,
+        history_budget: int,
+        input_budget: int,
+    ) -> ContextPipelineResult:
+        # Pure bounded refitting of the same original history. No provider
+        # calls, checkpoint writes, or replay during the fit. Preserve all
+        # manifest entries. The final transport guard measures again.
+        target = history_budget
+        for _ in range(4):
+            result = run_context_pipeline(
+                messages,
+                budget_chars=target,
+                preserve_indices=self._preserve_indices,
+                memory_refs=self._memory_refs,
+                previous_prefix_snapshot=self._previous_snapshot,
+                min_stub_chars=self._min_stub_chars,
+                retain_observations=True,
+                preserved_manifest=self._preserved_manifest,
+            )
+            if self._measure_wire is None:
+                return result
+            measured = self._measure_wire(result.messages, view)
+            if measured <= input_budget or target <= 1 or result.over_budget:
+                return result
+            # Raw history length and escaped wire size differ by more
+            # than a constant; reduce the raw target proportionally,
+            # then measure the actual result again (never infer tokens).
+            raw = sum(message_chars(m) for m in result.messages)
+            target = max(1, min(target - 1, raw * input_budget // measured))
+        return result
 
     def __call__(self, view: GenerationRequestViewLike) -> TransformResultT | None:
         messages = tuple(view.messages)
@@ -332,16 +369,7 @@ class ContextTransform[TransformResultT]:
             )
 
         try:
-            result = run_context_pipeline(
-                messages,
-                budget_chars=history_budget,
-                preserve_indices=self._preserve_indices,
-                memory_refs=self._memory_refs,
-                previous_prefix_snapshot=self._previous_snapshot,
-                min_stub_chars=self._min_stub_chars,
-                retain_observations=True,
-                preserved_manifest=self._preserved_manifest,
-            )
+            result = self._fit_pipeline(messages, view, history_budget, input_budget)
         except Exception:
             self._record(
                 view,
@@ -359,6 +387,11 @@ class ContextTransform[TransformResultT]:
             raise
         self._previous_snapshot = result.prefix_snapshot
         final_chars = sum(message_chars(message) for message in result.messages)
+        wire_over = (
+            self._measure_wire(result.messages, view) > input_budget
+            if self._measure_wire is not None
+            else False
+        )
         missing = (
             result.preserved_verification.missing
             if result.preserved_verification is not None
@@ -378,7 +411,7 @@ class ContextTransform[TransformResultT]:
                 preserved_missing=missing,
                 message=("context transform lost preserved entries: " + ", ".join(missing)),
             )
-        if result.over_budget:
+        if result.over_budget if self._measure_wire is None else wire_over:
             self._fail(
                 view,
                 state="over_budget",
@@ -392,7 +425,7 @@ class ContextTransform[TransformResultT]:
                 message=(
                     "context transform cannot fit preserved history "
                     f"({final_chars} chars) within the known history "
-                    f"budget ({history_budget} chars)"
+                    f"budget ({history_budget} chars) or exact wire cap ({input_budget} chars)"
                 ),
             )
 

@@ -955,3 +955,40 @@ def test_plan_compiler_logs_context_summary() -> None:
         )
     assert records and records[0]["route"] == "plan_compiler"
     assert records[0]["transform_failed"] >= 1
+
+
+def test_verified_local_compaction_fits_escaped_body_and_preserves_task() -> None:
+    from llm.local_http_brain import LocalHttpBrain
+    from llm.prompt_budget import measure_provider_payload
+
+    config = ModelConfig(
+        provider="local",
+        model="qwen3:8b",
+        context_limit_source="verified_capability",
+        context_limit_tokens=8192,
+        max_tokens=1024,
+        input_budget_chars=9000,
+        thinking_enabled=False,
+        reasoning_effort="instant",
+    )
+    messages = [
+        LLMMessage(role="system", content="Ограничение: без внешней сети"),
+        LLMMessage(role="user", content="Цель: исправить дефект, не менять тесты"),
+    ]
+    for index in range(10):
+        messages.extend(
+            [
+                LLMMessage(role="assistant", content=f"старое {index} " + "ш" * 400),
+                LLMMessage(role="user", content=f"старое {index} " + "щ" * 400),
+            ]
+        )
+    messages.append(LLMMessage(role="user", content="Уточнение: не публиковать"))
+    tools = [ToolSpec(name="read", description="Прочитать файл")]
+    context = _context(config, messages)
+    result = context.transform(_view(messages, tools=tools))
+    assert result is not None
+    payload = LocalHttpBrain(config).prepare_provider_payload(list(result.messages), config, tools)
+    assert payload is not None
+    assert measure_provider_payload(payload, budget_chars=9000).over_budget is False
+    for protected in (messages[0], messages[1], messages[-1]):
+        assert protected in result.messages

@@ -31,6 +31,7 @@ CONFIG = ModelConfig(
     max_tokens=128,
     context_limit_tokens=8192,
     context_limit_source="verified_capability",
+    input_budget_chars=40000,
 )
 SCOPE = RunScope("owner", "session")
 GOAL = "Inspect the project source without changing files."

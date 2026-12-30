@@ -69,6 +69,48 @@ def _tool_spec_to_provider_dict(tool: ToolSpec) -> dict[str, JSONValue]:
     }
 
 
+def _inject_local_system(messages: list[LLMMessage], config: ModelConfig) -> list[LLMMessage]:
+    system_messages: list[LLMMessage] = []
+    if config.thinking_enabled:
+        system_messages.append(LLMMessage(role="system", content=THINKING_PROMPT))
+    if config.system_prompt:
+        system_messages.append(LLMMessage(role="system", content=config.system_prompt))
+    if not system_messages:
+        return messages
+    return [*system_messages, *messages]
+
+
+def build_local_request_payload(
+    cfg: ModelConfig,
+    messages: list[LLMMessage],
+    tools: list[ToolSpec] | None,
+    *,
+    endpoint: str,
+    stream: bool = False,
+) -> dict[str, JSONValue]:
+    """Pure chat JSON builder shared by transport and context admission."""
+    payload: dict[str, JSONValue] = {
+        "model": cfg.model,
+        "messages": [message.to_provider_dict() for message in _inject_local_system(messages, cfg)],
+        "temperature": cfg.temperature,
+    }
+    if tools:
+        payload["tools"] = [_tool_spec_to_provider_dict(tool) for tool in tools]
+        payload["tool_choice"] = "auto"
+    if cfg.max_tokens is not None:
+        payload["max_tokens"] = cfg.max_tokens
+    if cfg.top_p is not None:
+        payload["top_p"] = cfg.top_p
+    wire_instant = local_wire_instant(cfg, endpoint=endpoint)
+    if wire_instant is not None:
+        payload["reasoning_effort"] = wire_instant
+    if stream:
+        payload["stream"] = True
+        if wire_instant is not None:
+            payload["stream_options"] = {"include_usage": True}
+    return payload
+
+
 def _parse_tool_calls(message: dict[str, JSONValue]) -> list[ToolCall]:
     calls_raw = message.get("tool_calls")
     if calls_raw is None:
@@ -304,28 +346,9 @@ class LocalHttpBrain(Brain):
         Используется и отправкой, и ``prepare_provider_payload`` для замера
         бюджета, поэтому замер не расходится с отправленным JSON.
         """
-        payload: dict[str, JSONValue] = {
-            "model": cfg.model,
-            "messages": [
-                message.to_provider_dict() for message in self._inject_system(messages, cfg)
-            ],
-            "temperature": cfg.temperature,
-        }
-        if tools:
-            payload["tools"] = [_tool_spec_to_provider_dict(tool) for tool in tools]
-            payload["tool_choice"] = "auto"
-        if cfg.max_tokens is not None:
-            payload["max_tokens"] = cfg.max_tokens
-        if cfg.top_p is not None:
-            payload["top_p"] = cfg.top_p
-        wire_instant = local_wire_instant(cfg, endpoint=self.base_url)
-        if wire_instant is not None:
-            payload["reasoning_effort"] = wire_instant
-        if stream:
-            payload["stream"] = True
-            if wire_instant is not None:
-                payload["stream_options"] = {"include_usage": True}
-        return payload
+        return build_local_request_payload(
+            cfg, messages, tools, endpoint=self.base_url, stream=stream
+        )
 
     def _uses_sse_stream(self, config: ModelConfig | None) -> bool:
         """Единственное решение о SSE: только квалифицированный endpoint.
@@ -513,11 +536,4 @@ class LocalHttpBrain(Brain):
         return result
 
     def _inject_system(self, messages: list[LLMMessage], config: ModelConfig) -> list[LLMMessage]:
-        system_messages: list[LLMMessage] = []
-        if config.thinking_enabled:
-            system_messages.append(LLMMessage(role="system", content=THINKING_PROMPT))
-        if config.system_prompt:
-            system_messages.append(LLMMessage(role="system", content=config.system_prompt))
-        if not system_messages:
-            return messages
-        return [*system_messages, *messages]
+        return _inject_local_system(messages, config)

@@ -28,6 +28,7 @@ CONFIG = ModelConfig(
     max_tokens=128,
     context_limit_tokens=2048,
     context_limit_source="verified_capability",
+    input_budget_chars=40000,
 )
 
 
@@ -405,3 +406,37 @@ def test_connected_cancellable_cancel_after_admission_keeps_unknown(tmp_path, mo
         == "model_usage_unknown"
     )
     assert len(calls) == 1
+
+
+def test_exact_ascii_wire_boundary_and_unknown_refuse_before_reservation(tmp_path, monkeypatch):
+    from llm.prompt_budget import measure_provider_payload
+    from llm.run_budget_guard import ModelBudgetRefused, RunProviderBudget
+    from llm.types import ToolSpec
+
+    store, run_id = _setup(tmp_path)
+    config = replace(CONFIG, system_prompt="Ограничение: без сети")
+    brain = LocalHttpBrain(config)
+    payload = brain.prepare_provider_payload(
+        [LLMMessage(role="user", content="Цель: не терять данные 🧪")],
+        config,
+        [ToolSpec(name="read", description="Прочитай текст")],
+    )
+    assert payload is not None
+    limit = measure_provider_payload(payload).payload_chars
+    import json
+
+    assert limit == len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+    guard = RunProviderBudget(store, SCOPE, run_id, 4096)
+    for cap, code in [
+        (None, "model_input_budget_unknown"),
+        (limit - 1, "model_input_budget_exhausted"),
+    ]:
+        with pytest.raises(ModelBudgetRefused, match=code):
+            guard.reserve_local(replace(config, input_budget_chars=cap), brain.base_url, payload)
+        assert guard.wire_attempts == 0
+    accepted = guard.reserve_local(
+        replace(config, input_budget_chars=limit), brain.base_url, payload
+    )
+    assert accepted
+    assert guard.wire_attempts == 1
+    assert store.run_provider_budget_status(SCOPE, run_id)["reserved_tokens"] == 2048
