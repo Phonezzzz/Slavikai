@@ -53,8 +53,12 @@ _WORKSPACE_WRITERS = frozenset(
     }
 )
 _WORKSPACE_READERS = frozenset({"workspace_read", "workspace_list", "workspace_search"})
+_CONNECTED_GIT = frozenset({"workspace_git_stage", "workspace_git_commit"})
 _WORKSPACE_OPERATIONS = (
-    _WORKSPACE_WRITERS | _WORKSPACE_READERS | {"workspace_run", "workspace_terminal_run"}
+    _WORKSPACE_WRITERS
+    | _WORKSPACE_READERS
+    | _CONNECTED_GIT
+    | {"workspace_run", "workspace_terminal_run"}
 )
 
 
@@ -88,8 +92,14 @@ class AutoFileEffects:
         publication = result.data.get("publication")
         if (
             connected_receipt
-            and name in {"workspace_terminal_run", "executor_verify"}
-            and publication == "none"
+            and (
+                (name in {"workspace_terminal_run", "executor_verify"} and publication == "none")
+                or (
+                    name in _CONNECTED_GIT
+                    and result.ok
+                    and publication in {"none", "git_metadata_only"}
+                )
+            )
             and meta.get("execution_started") is True
             and meta.get("execution_review_required") is not True
             and meta.get("workspace_changed_paths") == []
@@ -163,6 +173,7 @@ class ToolGateway:
     # Trusted pinned project adapter; selected by server composition only.
     connected_dispatch: ConnectedGatewayDispatch | None = None
     connected_verifier_authorized: bool = False
+    connected_git_approved: bool = False
 
     def _stop_fence_refusal(self) -> ToolResult | None:
         if self.stop_fence is None:
@@ -401,6 +412,15 @@ class ToolGateway:
             except (OSError, WorkspaceUnavailable) as exc:
                 return _workspace_failure(exc)
         bound_gateway = replace(self, approved_workspace_binding=approval.workspace_binding)
+        if request.name in _CONNECTED_GIT:
+            if (
+                self.connected_dispatch is None
+                or approval.workspace_binding is None
+                or context.execution_target != "sandbox"
+                or set(approval.required_categories) != {"FS_DELETE_OVERWRITE"}
+            ):
+                raise ValueError("connected_git_approval_scope_mismatch")
+            return replace(bound_gateway, connected_git_approved=True).call(request)
         if context.execution_target == "desktop":
             # Scoped Desktop rules remain authoritative; never inject categories.
             return bound_gateway.call(request)
@@ -458,6 +478,16 @@ class ToolGateway:
         )
 
     def call(self, request: ToolRequest) -> ToolResult:
+        git_operation = request.name in _CONNECTED_GIT
+        if git_operation:
+            if self.connected_dispatch is None or self.approval_context is None:
+                return _workspace_failure(WorkspaceUnavailable("Connected Git route required."))
+            from executor.git_mutation import GitMutationIntent
+
+            try:
+                GitMutationIntent.parse(request.name, request.args)
+            except ValueError:
+                return _workspace_failure(WorkspaceUnavailable("Invalid exact Git intent."))
         if request.name == "executor_verify" and not self.connected_verifier_authorized:
             return ToolResult.failure(
                 "Connected verifier is reserved for the trusted Auto runtime.",
@@ -502,14 +532,24 @@ class ToolGateway:
                 descriptor is not None and descriptor.confirmed_decision_only
             )
         if self.approval_context is not None and not confirmed_server_tool:
+            decision_context = self.approval_context
+            if git_operation:
+                # Session-wide grants and YOLO never authorize a new Git mutation.
+                decision_context = replace(
+                    decision_context,
+                    safe_mode=True,
+                    approved_categories={"FS_DELETE_OVERWRITE"}
+                    if self.connected_git_approved
+                    else set(),
+                )
             decision, scope = decide_request(
-                context=self.approval_context,
+                context=decision_context,
                 request=request,
                 risk_classes=self.registry.get_risk_classes(request.name),
             )
             if decision.status == "require_approval":
                 approval_request = build_approval_request(
-                    context=self.approval_context,
+                    context=decision_context,
                     decision=decision,
                     scope=scope,
                 )
@@ -587,7 +627,9 @@ class ToolGateway:
                     )
         effects = self.auto_file_effects
         if effects is not None and (
-            request.name == "workspace_run" or request.name in _WORKSPACE_WRITERS
+            request.name == "workspace_run"
+            or request.name in _WORKSPACE_WRITERS
+            or request.name in _CONNECTED_GIT
         ):
             if request.name in _WORKSPACE_WRITERS and binding is None:
                 return _workspace_failure(

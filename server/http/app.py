@@ -83,6 +83,12 @@ from server.http.common.auth import _legacy_owner_principal_aliases, _owner_prin
 from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.desktop_health import DesktopHealthReader
+from server.http.common.durable_chat_tasks import (
+    DURABLE_CHAT_TASKS_KEY,
+    DurableChatTasks,
+    begin_durable_chat_shutdown,
+    close_durable_chat_tasks,
+)
 from server.http.common.effective_https import (
     headers_are_effectively_https,
     request_is_effectively_https,
@@ -1122,6 +1128,8 @@ def create_app(
             _static_agent_refusal_middleware,
         ],
     )
+    app[DURABLE_CHAT_TASKS_KEY] = DurableChatTasks()
+    app.on_shutdown.append(begin_durable_chat_shutdown)
     app["effects_disabled"] = resolved_effects_disabled
     if connected_executor is not None and agent is not None:
         raise ValueError("Connected executor requires scoped Agent composition")
@@ -1981,6 +1989,7 @@ def create_app(
     )
     app.on_cleanup.append(_close_plan_executions)
     app.on_cleanup.append(_close_chat_generations)
+    app.on_cleanup.append(close_durable_chat_tasks)
     app.on_cleanup.append(_close_terminal_manager)
     app.on_cleanup.append(_close_embedding_downloads)
     app.on_cleanup.append(_close_agent_provider)

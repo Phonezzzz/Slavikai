@@ -40,6 +40,7 @@ async def connected_only_gate(
                 "/ui/api/settings/chats/import",
                 "/ui/api/local/ollama/start",
                 "/ui/api/runtime/init",
+                "/v1/chat/completions",
             }
         ):
             return _refused(

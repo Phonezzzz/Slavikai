@@ -486,6 +486,46 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
             required=["process_id"],
         ),
     ),
+    "workspace_git_stage": ToolMetadata(
+        capability="write",
+        description=(
+            "Stage exact existing source files on the pinned executor. "
+            "First observe git status/diff via workspace_terminal_run and use its "
+            "git.snapshot_sha256. Requires one-time approval. No push."
+        ),
+        parameters_schema=_schema(
+            {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 100,
+                },
+                "expected_snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+            required=["paths", "expected_snapshot_sha256"],
+        ),
+    ),
+    "workspace_git_commit": ToolMetadata(
+        capability="write",
+        description=(
+            "Commit only the exact currently staged files in the pinned executor, "
+            "using a fresh observed git.snapshot_sha256. Requires one-time approval. No push."
+        ),
+        parameters_schema=_schema(
+            {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 100,
+                },
+                "expected_snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "message": {"type": "string", "minLength": 1, "maxLength": 4096},
+            },
+            required=["paths", "expected_snapshot_sha256", "message"],
+        ),
+    ),
     "workspace_terminal_run": ToolMetadata(
         description="Run one approved terminal command in the selected workspace.",
         parameters_schema=_schema(

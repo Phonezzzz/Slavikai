@@ -501,6 +501,9 @@ def detect_action_intents(
     risk_intents = _risk_class_intents(tool, risk_classes or [])
     intents: list[ActionIntent] = []
 
+    if tool in {"workspace_git_stage", "workspace_git_commit"}:
+        return [_intent(tool, "FS_DELETE_OVERWRITE", dict(args))]
+
     if tool in {"shell", "workspace_run", "workspace_terminal_run"}:
         command = str(args.get("command") or args.get("path") or "")
         if command.strip():
@@ -691,6 +694,22 @@ def _build_prompt(
     tool: str,
     details: dict[str, JSONValue],
 ) -> ApprovalPrompt:
+    if tool in {"workspace_git_stage", "workspace_git_commit"}:
+        paths = details.get("paths")
+        changes = [
+            f"Точные пути: {paths}",
+            f"Снимок Git: {details.get('expected_snapshot_sha256')}",
+        ]
+        if tool == "workspace_git_commit":
+            changes.append(f"Сообщение коммита: {details.get('message')}")
+        return ApprovalPrompt(
+            what="Создать локальный Git-коммит"
+            if tool == "workspace_git_commit"
+            else "Добавить указанные файлы в локальный индекс Git",
+            why="Для выполнения запроса пользователя, только один раз и для указанного снимка.",
+            risk="Изменится локальная история или индекс Git; отправка на GitHub не выполняется.",
+            changes=changes,
+        )
     if tool == "desktop_browser" and details.get("action") in {"input", "select"}:
         # E02-T09: approval на ввод в поля — это editing-грант на сайт,
         # а не разрешение на одно поле. Текст обязан честно показывать

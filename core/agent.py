@@ -924,6 +924,20 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             model_exposed=False,
         )
         register_tool(
+            "workspace_git_stage",
+            lambda _request: ToolResult.failure("Connected Git requires trusted gateway"),
+            enabled=self._connected_dispatch is not None,
+            capability="write",
+            risk_classes=["destructive"],
+        )
+        register_tool(
+            "workspace_git_commit",
+            lambda _request: ToolResult.failure("Connected Git requires trusted gateway"),
+            enabled=self._connected_dispatch is not None,
+            capability="write",
+            risk_classes=["destructive"],
+        )
+        register_tool(
             "workspace_poll",
             WorkspaceProcessPollTool(process_service),
             enabled=self.tools_enabled.get("workspace_run", True),
