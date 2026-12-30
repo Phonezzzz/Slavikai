@@ -112,12 +112,18 @@ class DeviceExecutor:
             names.update({"workspace_write", "workspace_patch"})
         if self.processes is not None:
             names.update(self.processes.capabilities())
+        if not self.writable:
+            names.difference_update({"workspace_git_stage", "workspace_git_commit"})
         return frozenset(names)
 
     def execute(self, operation: Operation, connection: str | None = None) -> ToolResult:
         if operation.binding != self.binding:
             return refused("executor_binding_mismatch")
-        if operation.name in {"workspace_write", "workspace_patch"} and not self.writable:
+        if (
+            operation.name
+            in {"workspace_write", "workspace_patch", "workspace_git_stage", "workspace_git_commit"}
+            and not self.writable
+        ):
             return self.ledger.reject(operation, "executor_root_read_only")
         with self._lock:
             if connection is not None and self._connection != connection:
@@ -131,7 +137,16 @@ class DeviceExecutor:
             token = CancelToken(deadline=time.monotonic() + 25, request_id=operation.operation_id)
             self._active[operation.run_id] = token
         try:
-            if operation.name in {"workspace_terminal_run", "executor_verify"}:
+            if operation.name in {"workspace_git_stage", "workspace_git_commit"}:
+                paths = operation.args.get("paths")
+                limit = min(self.max_changed_paths, operation.file_limit or self.max_changed_paths)
+                if isinstance(paths, list) and len(paths) > limit:
+                    result = refused("executor_git_path_budget_exhausted")
+                elif self.processes is None:
+                    result = refused("executor_process_unavailable")
+                else:
+                    result = self.processes.execute(operation, token)
+            elif operation.name in {"workspace_terminal_run", "executor_verify"}:
                 result = (
                     self.processes.execute(operation, token)
                     if self.processes is not None

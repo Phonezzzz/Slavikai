@@ -22,6 +22,8 @@ OPERATIONS = frozenset(
         "workspace_patch",
         "workspace_search",
         "workspace_terminal_run",
+        "workspace_git_stage",
+        "workspace_git_commit",
         "executor_verify",
     }
 )

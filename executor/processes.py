@@ -31,6 +31,7 @@ from core.rootless_podman import (
 from core.rootless_staging import BoundedStage, RootlessStagePool, StagingLimits
 from core.workspace_python_execution import WorkspacePythonOutcome, _IsolatedRunner
 from executor.files import protected_project_path, root_identity
+from executor.git_mutation import GitMutationIntent, GitPublicationWorkspace, snapshot_git_metadata
 from host_bridge.fs import CancelToken
 from shared.executor_protocol import Operation, refused, unknown
 from shared.models import JSONValue, ToolResult
@@ -180,12 +181,14 @@ class QualifiedRunner:
             return frozenset()
         caps = {"workspace_terminal_run"}
         if self.profile.command_revision is not None:
-            caps.add("executor_verify")
+            caps.update({"executor_verify", "workspace_git_stage", "workspace_git_commit"})
         return frozenset(caps)
 
     def execute(self, op: Operation, token: CancelToken) -> ToolResult:
         if op.binding.principal_id != self.principal_id or not self.available():
             return refused("executor_process_unavailable")
+        if op.name in {"workspace_git_stage", "workspace_git_commit"}:
+            return self._execute_git_mutation(op, token)
         command = op.args.get("command")
         kind: str | None = None
         criterion: str | None = None
@@ -222,6 +225,7 @@ class QualifiedRunner:
             from core.managed_workspace import WorkspaceAccess
 
             for_git = kind == "git-observe"
+            observed_metadata: dict[str, JSONValue] = {}
             workspace = self.git_workspace if for_git else self.workspace
             binding = WorkspaceAccess(
                 workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
@@ -238,6 +242,8 @@ class QualifiedRunner:
                 if crosses_nested_mount(self.root, read_mount_bindings()):
                     raise WorkspaceUnavailable("nested mount in isolated project")
                 validate_stage_snapshot(snapshot, for_git=for_git)
+                if for_git:
+                    observed_metadata.update(snapshot_git_metadata(snapshot))
                 if criterion is not None:
                     makefile = next((f for f in snapshot.files if f.path == "Makefile"), None)
                     if (
@@ -273,7 +279,157 @@ class QualifiedRunner:
         except (ValueError, OSError):
             # Never misreport an exception outside the runner as a successful execution.
             return unknown()
-        return self._result(outcome, kind)
+        result = self._result(outcome, kind)
+        if kind == "git-observe" and result.ok:
+            observation = result.data.get("git")
+            if not isinstance(observation, dict) or not observed_metadata:
+                return ToolResult.failure(
+                    "executor_git_observation_invalid", meta={"execution_started": True}
+                )
+            observation.update(observed_metadata)
+        return result
+
+    def _execute_git_mutation(self, op: Operation, token: CancelToken) -> ToolResult:
+        if self.profile.command_revision is None:
+            return refused("executor_command_profile_unavailable")
+        try:
+            intent = GitMutationIntent.parse(op.name, op.args)
+        except (ValueError, TypeError):
+            return refused("executor_git_intent_invalid")
+        if token.cancelled:
+            return refused("executor_run_stopped")
+        # Commit all staged paths only when the exact captured staged set equals
+        # the approved set. This independent fixed observation cannot execute a
+        # model command, and the digest is checked again by the mutation itself.
+        if intent.operation == "commit":
+            previous = self.execute(
+                Operation(
+                    op.binding,
+                    op.run_id,
+                    op.operation_id,
+                    "workspace_terminal_run",
+                    {"command": "git status"},
+                ),
+                token,
+            )
+            observation = previous.data.get("git")
+            if not previous.ok or not isinstance(observation, dict):
+                if (previous.meta or {}).get("execution_started", True) is None:
+                    return unknown()
+                return refused("executor_git_observation_required")
+            if observation.get("snapshot_sha256") != intent.expected_snapshot_sha256:
+                return refused("workspace_conflict")
+            staged = observation.get("staged")
+            if (
+                not isinstance(staged, list)
+                or observation.get("staged_truncated")
+                or observation.get("conflicted")
+                or observation.get("conflicted_truncated")
+                or not all(
+                    isinstance(item, dict) and isinstance(item.get("path"), str) for item in staged
+                )
+                or {str(item["path"]) for item in staged if isinstance(item, dict)}
+                != set(intent.paths)
+                or len(staged) != len(intent.paths)
+            ):
+                return refused("executor_git_staged_set_mismatch")
+        try:
+            mounts = read_mount_bindings()
+            if not mounts or crosses_nested_mount(self.root, mounts):
+                return refused("executor_mount_topology_unavailable")
+            from core.managed_workspace import WorkspaceAccess, _snapshot_sha256
+
+            workspace = GitPublicationWorkspace(
+                self.root,
+                principal_id=self.principal_id,
+                identity=root_identity(self.root),
+                parent_identity=root_identity(self.root.parent),
+                intent=intent,
+            )
+            binding = WorkspaceAccess(
+                workspace, self.principal_id, op.run_id, self.staging_pool.execution_revision
+            ).bind()
+            runner = _IsolatedRunner(
+                profile=self.profile,
+                workspace=workspace,
+                limits=self.limits,
+                max_output_bytes=self.max_output_bytes,
+                staging_pool=self.staging_pool,
+            )
+            prior: dict[str, JSONValue] = {}
+
+            def validate(snapshot: WorkspaceSnapshot) -> None:
+                validate_stage_snapshot(snapshot, for_git=True)
+                if _snapshot_sha256(snapshot) != intent.expected_snapshot_sha256:
+                    raise WorkspaceConflict("approved Git snapshot changed")
+                if not set(intent.paths).issubset({item.path for item in snapshot.files}):
+                    raise WorkspaceUnavailable("approved Git paths must be existing exact files")
+                prior.update(snapshot_git_metadata(snapshot))
+
+            def admit(snapshot: WorkspaceSnapshot, bounded: BoundedStage) -> PreparedContainer:
+                return self.profile.create_git_mutation_container(bounded, intent.command())
+
+            outcome = runner._execute_isolated(
+                binding,
+                timeout=20,
+                capture=None,
+                admit=admit,
+                publish=True,
+                validate=validate,
+                cancelled=lambda: token.cancelled,
+                publish_on_success_only=True,
+            )
+            if (
+                outcome.state == "unknown"
+                or outcome.publication == "retained"
+                or outcome.cleanup_warning
+                or outcome.execution_started is None
+            ):
+                return unknown()
+            if outcome.execution_started is False:
+                return refused(outcome.reason_code or "executor_git_mutation_unavailable")
+            if outcome.exit_code != 0 or outcome.reason_code is not None:
+                if outcome.publication != "none":
+                    return unknown()
+                return ToolResult.failure(
+                    outcome.reason_code or "executor_git_mutation_failed",
+                    meta={"execution_started": True, "workspace_changed_paths": []},
+                )
+            # Independently re-read the actual pinned project after the metadata
+            # swap. Never return stdout of the staged Git command as proof.
+            current = workspace.capture(
+                workspace.bind(principal_id=self.principal_id, session_id=op.run_id),
+                limits=self.limits,
+            )
+            after = snapshot_git_metadata(current)
+            if outcome.publication == "published":
+                if (
+                    not outcome.changed_paths
+                    or any(not path.startswith(".git/") for path in outcome.changed_paths)
+                    or outcome.snapshot_sha256 != after["snapshot_sha256"]
+                ):
+                    return unknown()
+                publication = "git_metadata_only"
+            elif outcome.publication == "none" and intent.operation == "stage" and after == prior:
+                publication = "none"
+            else:
+                return unknown()
+            if (intent.operation == "stage" and after["head_oid"] != prior.get("head_oid")) or (
+                intent.operation == "commit" and after["head_oid"] == prior.get("head_oid")
+            ):
+                return unknown()
+            return ToolResult.success(
+                {
+                    "operation": intent.operation,
+                    "paths": list(intent.paths),
+                    "publication": publication,
+                    "git": after,
+                    "output": "Git metadata verified",
+                },
+                meta={"execution_started": True, "workspace_changed_paths": []},
+            )
+        except (OSError, ValueError):
+            return unknown()
 
     @staticmethod
     def _result(outcome: WorkspacePythonOutcome, kind: str) -> ToolResult:
