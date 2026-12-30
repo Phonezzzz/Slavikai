@@ -450,7 +450,7 @@ class AgentToolLoop:
                         messages=transformed_messages,
                         tools=tools,
                     )
-                    if gateway.connected_dispatch is not None:
+                    if getattr(gateway, "connected_dispatch", None) is not None:
                         # Strict S1 route: no fallback to another/paid adapter.
                         context = gateway.approval_context
                         if (
@@ -814,7 +814,7 @@ class AgentToolLoop:
         on_generation_request: Callable[[GenerationRequestView], None] | None = None,
         transform_generation_request: GenerationTransform | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
-        if gateway.connected_dispatch is not None:
+        if getattr(gateway, "connected_dispatch", None) is not None:
             # Native streaming adapters do not yet share the strict wire
             # reservation. Never silently substitute an unbudgeted route.
             yield Error(

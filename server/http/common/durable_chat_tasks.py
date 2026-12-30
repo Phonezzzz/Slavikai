@@ -29,11 +29,20 @@ class DurableChatTasks:
         self._closing = False
         self._tasks: set[asyncio.Task[web.Response]] = set()
 
+    def begin_serving(self) -> None:
+        # aiohttp can restart a clean Application in the same process. Never
+        # reopen admission while a previous serving lifetime owns work.
+        if self._tasks:
+            raise RuntimeError("Previous durable chat tasks are not settled")
+        self._closing = False
+
     def begin_shutdown(self) -> None:
         self._closing = True
 
     def _finished(self, task: asyncio.Task[web.Response]) -> None:
-        self._tasks.discard(task)
+        if task not in self._tasks:
+            return
+        self._tasks.remove(task)
         if not task.cancelled() and task.exception() is not None:
             # Even a detached task's exception is observed. No request/body,
             # traceback, provider error text or credentials in this log.
@@ -65,6 +74,14 @@ class DurableChatTasks:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+            # Completion callbacks can still be queued on the loop even if
+            # gather has returned. Settle the ownership registry explicitly.
+            for task in pending:
+                self._finished(task)
+
+
+async def begin_durable_chat_serving(app: web.Application) -> None:
+    cast(DurableChatTasks, app[DURABLE_CHAT_TASKS_KEY]).begin_serving()
 
 
 async def begin_durable_chat_shutdown(app: web.Application) -> None:

@@ -86,6 +86,7 @@ from server.http.common.desktop_health import DesktopHealthReader
 from server.http.common.durable_chat_tasks import (
     DURABLE_CHAT_TASKS_KEY,
     DurableChatTasks,
+    begin_durable_chat_serving,
     begin_durable_chat_shutdown,
     close_durable_chat_tasks,
 )
@@ -1129,6 +1130,7 @@ def create_app(
         ],
     )
     app[DURABLE_CHAT_TASKS_KEY] = DurableChatTasks()
+    app.on_startup.append(begin_durable_chat_serving)
     app.on_shutdown.append(begin_durable_chat_shutdown)
     app["effects_disabled"] = resolved_effects_disabled
     if connected_executor is not None and agent is not None:

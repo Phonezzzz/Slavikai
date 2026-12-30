@@ -5,7 +5,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import Callable, Generator, Iterator
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from config.system_prompts import THINKING_PROMPT
 from core.agent_response import (
@@ -84,6 +84,24 @@ def _text_response_events(
         yield TextDelta(text=text)
     yield ResponseProduced(AgentResponse(text, runtime_result=runtime_result))
     yield Done()
+
+
+class _AutoRunArguments(TypedDict, total=False):
+    capture_binding: CaptureBinding
+    cancellation_token: asyncio.Event
+
+
+def _auto_run_arguments(
+    capture: CaptureBinding | None, cancellation: asyncio.Event | None = None
+) -> _AutoRunArguments:
+    # Preserve the legacy optional call shape where no durable Run/token
+    # exists; never omit actual accepted authority or cancellation state.
+    result: _AutoRunArguments = {}
+    if capture is not None:
+        result["capture_binding"] = capture
+    if cancellation is not None:
+        result["cancellation_token"] = cancellation
+    return result
 
 
 def _connected_route_refusal(agent: object, text: str) -> AgentResponse | None:
@@ -407,7 +425,7 @@ class AgentRoutingMixin:
                 outcome = self.handle_auto_command(
                     last_content,
                     skill_resolution=skill_resolution,
-                    capture_binding=auto_capture,
+                    **_auto_run_arguments(auto_capture),
                 )
                 result = outcome.text
                 self._log_chat_interaction(raw_input=last_content, response_text=result)
@@ -606,8 +624,7 @@ class AgentRoutingMixin:
                 outcome = self.handle_auto_command(
                     last_content,
                     skill_resolution=skill_resolution,
-                    capture_binding=auto_capture,
-                    cancellation_token=cancellation_token,
+                    **_auto_run_arguments(auto_capture, cancellation_token),
                 )
                 response = outcome.text
                 self.last_stream_response_raw = response
