@@ -121,6 +121,7 @@ RUN_STATE_KINDS = (
     "approvals",
     "processes",
     "outcome",
+    "task_state",
 )
 
 
@@ -133,6 +134,7 @@ class RunStateKind(StrEnum):
     APPROVALS = "approvals"
     PROCESSES = "processes"
     OUTCOME = "outcome"
+    TASK_STATE = "task_state"
 
 
 class RunStateCorruptError(ValueError):
@@ -1029,6 +1031,251 @@ class RunOutcomeState:
         )
 
 
+TASK_STATE_SCHEMA_VERSION = 1
+MAX_TASK_STATE_GOAL_CHARS = 2048
+MAX_TASK_STATE_ITEM_CHARS = 512
+MAX_TASK_STATE_STAGES = 64
+
+
+class TaskStageStatus(StrEnum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (TaskStageStatus.COMPLETED, TaskStageStatus.CANCELLED)
+
+
+class TaskGoalSource(StrEnum):
+    """What kind of revision the projected short goal describes.
+
+    ``TASK_REVISION`` points to the canonical admitted task revision.
+    ``CONFIRMED_REVISION`` means the projection describes a later confirmed
+    contract revision and must carry a ``confirmed_ref`` to a real task
+    revision row. Storing this value grants no rights by itself.
+    """
+
+    TASK_REVISION = "task_revision"
+    CONFIRMED_REVISION = "confirmed_revision"
+
+
+class TaskUpdateSource(StrEnum):
+    """Who produced a plan/runtime task-state update.
+
+    Plan and runtime updates may change only stages. The task contract fields
+    (goal summary, criteria, constraints, source, original and confirmed
+    references) stay unchanged; a confirmed change is a separate new revision.
+    """
+
+    RUNTIME = "runtime"
+    PLAN = "plan"
+
+
+def task_original_ref(task_id: str, task_revision: int) -> str:
+    """Canonical reference to the source task revision that owns the original."""
+
+    if not isinstance(task_id, str) or not task_id or task_id != task_id.strip():
+        raise ValueError("task_original_ref: invalid task_id")
+    if type(task_revision) is not int or task_revision < 1:
+        raise ValueError("task_original_ref: invalid task_revision")
+    return f"task:{task_id}@{task_revision}"
+
+
+def parse_task_ref(ref: str) -> tuple[str, int]:
+    """Parse a canonical ``task:<task_id>@<revision>`` reference."""
+
+    if not isinstance(ref, str) or not ref or ref != ref.strip():
+        raise ValueError("parse_task_ref: invalid reference")
+    prefix, separator, rest = ref.partition(":")
+    if separator != ":" or prefix != "task":
+        raise ValueError("parse_task_ref: expected task:<task_id>@<revision>")
+    task_id, at, revision_text = rest.rpartition("@")
+    if at != "@" or not task_id or not revision_text.isascii() or not revision_text.isdigit():
+        raise ValueError("parse_task_ref: expected task:<task_id>@<revision>")
+    revision = int(revision_text)
+    if revision < 1 or task_original_ref(task_id, revision) != ref:
+        raise ValueError("parse_task_ref: non-canonical reference")
+    return task_id, revision
+
+
+@dataclass(frozen=True)
+class TaskStage:
+    """One current stage of the projected task plan."""
+
+    stage_id: str
+    title: str
+    status: TaskStageStatus
+
+    def __post_init__(self) -> None:
+        _record_text(self.stage_id, "task_state.stage.stage_id", limit=128)
+        _record_text(self.title, "task_state.stage.title", limit=MAX_TASK_STATE_ITEM_CHARS)
+        if not isinstance(self.status, TaskStageStatus):
+            raise RunStateCorruptError("task_state.stage.status: неизвестный статус")
+
+    def to_payload(self) -> dict[str, object]:
+        return {"stage_id": self.stage_id, "title": self.title, "status": self.status.value}
+
+    @classmethod
+    def from_payload(cls, payload: object) -> TaskStage:
+        data = _record_mapping(payload, "task_state.stage", {"stage_id", "title", "status"})
+        status = _record_text(data["status"], "task_state.stage.status", limit=32)
+        try:
+            parsed_status = TaskStageStatus(status)
+        except ValueError as exc:
+            raise RunStateCorruptError("task_state.stage.status: неизвестный статус") from exc
+        return cls(
+            stage_id=_record_text(data["stage_id"], "task_state.stage.stage_id", limit=128),
+            title=_record_text(
+                data["title"], "task_state.stage.title", limit=MAX_TASK_STATE_ITEM_CHARS
+            ),
+            status=parsed_status,
+        )
+
+
+def _record_task_state_items(value: object, where: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or len(value) > MAX_RUN_STATE_REFS:
+        raise RunStateCorruptError(f"{where}: ожидался список не длиннее {MAX_RUN_STATE_REFS}")
+    return tuple(
+        _record_text(item, where, limit=MAX_TASK_STATE_ITEM_CHARS) for item in value
+    )
+
+
+def _record_task_ref(value: object, where: str) -> str:
+    text = _record_text(value, where, limit=MAX_TASK_STATE_ITEM_CHARS)
+    try:
+        parse_task_ref(text)
+    except ValueError as exc:
+        raise RunStateCorruptError(
+            f"{where}: ожидалась каноническая ссылка task:<id>@<revision>"
+        ) from exc
+    return text
+
+
+@dataclass(frozen=True)
+class TaskStateProjection:
+    """Durable compact projection of a TaskRun: goal, bounds, stages and origin.
+
+    It lives in the existing append-only ``run_state_records`` as kind
+    ``task_state``. ``revision`` is monotone: each accepted update is exactly
+    ``expected_revision + 1``. The admitted task revision is never rewritten;
+    ``original_ref`` must equal ``task_original_ref(task_id, task_revision)``.
+    ``goal`` is a bounded short summary, not a copy of the original: the full
+    original stays in the canonical task revision and keeps its authority.
+    A confirmed contract change also names ``confirmed_ref``, a real task
+    revision row; the enum alone is not proof of a decision.
+    """
+
+    revision: int
+    goal: str
+    goal_source: TaskGoalSource
+    criteria: tuple[str, ...]
+    constraints: tuple[str, ...]
+    stages: tuple[TaskStage, ...]
+    original_ref: str
+    confirmed_ref: str | None = None
+    schema_version: int = TASK_STATE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if type(self.schema_version) is not int or self.schema_version != TASK_STATE_SCHEMA_VERSION:
+            raise RunStateCorruptError("task_state.schema_version: неизвестная версия")
+        if type(self.revision) is not int or self.revision < 1:
+            raise RunStateCorruptError("task_state.revision: ожидалось целое >= 1")
+        if not isinstance(self.goal_source, TaskGoalSource):
+            raise RunStateCorruptError("task_state.goal_source: неизвестный источник")
+        _record_text(self.goal, "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS)
+        _record_task_ref(self.original_ref, "task_state.original_ref")
+        if self.goal_source is TaskGoalSource.CONFIRMED_REVISION:
+            if self.confirmed_ref is None:
+                raise RunStateCorruptError(
+                    "task_state.confirmed_ref: требуется каноническая ревизия"
+                )
+            _record_task_ref(self.confirmed_ref, "task_state.confirmed_ref")
+        elif self.confirmed_ref is not None:
+            raise RunStateCorruptError(
+                "task_state.confirmed_ref: недопустим для исходной ревизии"
+            )
+        if not isinstance(self.criteria, tuple):
+            raise RunStateCorruptError("task_state.criteria: ожидался tuple")
+        if not isinstance(self.constraints, tuple):
+            raise RunStateCorruptError("task_state.constraints: ожидался tuple")
+        _record_task_state_items(self.criteria, "task_state.criteria")
+        _record_task_state_items(self.constraints, "task_state.constraints")
+        if not isinstance(self.stages, tuple):
+            raise RunStateCorruptError("task_state.stages: ожидался tuple")
+        if len(self.stages) > MAX_TASK_STATE_STAGES:
+            raise RunStateCorruptError(
+                f"task_state.stages: больше {MAX_TASK_STATE_STAGES} этапов"
+            )
+        seen: set[str] = set()
+        for stage in self.stages:
+            if not isinstance(stage, TaskStage):
+                raise RunStateCorruptError("task_state.stages: ожидался TaskStage")
+            if stage.stage_id in seen:
+                raise RunStateCorruptError("task_state.stages: повторяющийся stage_id")
+            seen.add(stage.stage_id)
+        _record_bounded(self.to_payload())
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "revision": self.revision,
+            "goal": self.goal,
+            "goal_source": self.goal_source.value,
+            "criteria": list(self.criteria),
+            "constraints": list(self.constraints),
+            "stages": [stage.to_payload() for stage in self.stages],
+            "original_ref": self.original_ref,
+            "confirmed_ref": self.confirmed_ref,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: object) -> TaskStateProjection:
+        data = _record_mapping(
+            payload,
+            "task_state",
+            {
+                "schema_version",
+                "revision",
+                "goal",
+                "goal_source",
+                "criteria",
+                "constraints",
+                "stages",
+                "original_ref",
+                "confirmed_ref",
+            },
+        )
+        if type(data["schema_version"]) is not int:
+            raise RunStateCorruptError("task_state.schema_version: ожидалось целое")
+        source = _record_text(data["goal_source"], "task_state.goal_source", limit=32)
+        try:
+            goal_source = TaskGoalSource(source)
+        except ValueError as exc:
+            raise RunStateCorruptError("task_state.goal_source: неизвестный источник") from exc
+        raw_stages = data["stages"]
+        if not isinstance(raw_stages, list):
+            raise RunStateCorruptError("task_state.stages: ожидался список")
+        raw_confirmed = data["confirmed_ref"]
+        confirmed_ref = (
+            None
+            if raw_confirmed is None
+            else _record_task_ref(raw_confirmed, "task_state.confirmed_ref")
+        )
+        return cls(
+            schema_version=data["schema_version"],
+            revision=data["revision"],  # type: ignore[arg-type]
+            goal=_record_text(data["goal"], "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS),
+            goal_source=goal_source,
+            criteria=_record_task_state_items(data["criteria"], "task_state.criteria"),
+            constraints=_record_task_state_items(data["constraints"], "task_state.constraints"),
+            stages=tuple(TaskStage.from_payload(item) for item in raw_stages),
+            original_ref=_record_task_ref(data["original_ref"], "task_state.original_ref"),
+            confirmed_ref=confirmed_ref,
+        )
+
+
 @dataclass(frozen=True)
 class RunOperatingState:
     """Operating state of one run as read after a restart."""
@@ -1042,3 +1289,4 @@ class RunOperatingState:
     approvals: tuple[RunApprovalState, ...] = ()
     processes: tuple[RunProcessRef, ...] = ()
     outcome: RunOutcomeState | None = None
+    task_state: TaskStateProjection | None = None

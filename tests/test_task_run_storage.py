@@ -695,7 +695,7 @@ def test_v14_revision_constraint_migration_preserves_existing_run(tmp_path):
     assert reopened.task_context(scope, original.task_run_id) == capsule
     assert len(reopened.events(scope, original.task_run_id)) == 1
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert (
             "CHECK (revision >= 1)"
