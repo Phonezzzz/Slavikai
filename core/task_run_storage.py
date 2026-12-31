@@ -3710,6 +3710,7 @@ class TaskRunStore:
         scope: RunScope,
         run: TaskRun,
         state: TaskStateProjection,
+        latest: TaskStateProjection | None,
     ) -> None:
         if state.confirmed_ref is None:
             raise TaskStateContractChangeRefusedError(
@@ -3733,6 +3734,33 @@ class TaskRunStore:
         if row is None:
             raise TaskStateContractChangeRefusedError(
                 "task_state: confirmed_ref does not name a canonical task revision"
+            )
+        if confirmed_revision <= run.task_revision:
+            raise TaskStateContractChangeRefusedError(
+                "task_state: confirmed revision must be newer than the source task revision"
+            )
+        if latest is None or latest.confirmed_ref is None:
+            return
+        try:
+            previous_task_id, previous_revision = parse_task_ref(latest.confirmed_ref)
+        except ValueError as exc:
+            raise RunStateCorruptError(
+                "task_state: stored confirmed_ref is not a canonical task revision"
+            ) from exc
+        if previous_task_id != run.task_id:
+            raise RunStateCorruptError("task_state: stored confirmed_ref names another task")
+        if confirmed_revision < previous_revision:
+            raise TaskStateContractChangeRefusedError(
+                "task_state: confirmed revision is older than the previous confirmed revision"
+            )
+        if confirmed_revision == previous_revision and (
+            state.goal != latest.goal
+            or state.goal_source != latest.goal_source
+            or state.criteria != latest.criteria
+            or state.constraints != latest.constraints
+        ):
+            raise TaskStateContractChangeRefusedError(
+                "task_state: repeated confirmed revision cannot change the contract again"
             )
 
     def record_task_state(
@@ -3798,9 +3826,11 @@ class TaskRunStore:
         The caller must already have a confirmed canonical task revision. This
         storage method records the new revision, checks the compare-and-swap,
         binds ``original_ref`` to the source task revision, verifies that
-        ``confirmed_ref`` names a real ``task_revisions`` row in this scope,
-        and keeps terminal stages closed. It grants no permission and does not
-        verify who confirmed the change.
+        ``confirmed_ref`` names a real ``task_revisions`` row in this scope and
+        is strictly newer than both the source and the previous confirmed
+        revision, and keeps terminal stages closed. A repeated ``confirmed_ref``
+        is idempotent only while the contract fields stay the same. It grants
+        no permission and does not verify who confirmed the change.
         """
         if not isinstance(state, TaskStateProjection):
             raise RunStateCorruptError("task_state: ожидалась TaskStateProjection")
@@ -3813,7 +3843,7 @@ class TaskRunStore:
             run, latest = self._check_task_state_write(
                 conn, scope, task_run_id, state, expected_revision=expected_revision
             )
-            self._check_confirmed_ref(conn, scope, run, state)
+            self._check_confirmed_ref(conn, scope, run, state, latest)
             self._check_terminal_stages(latest, state)
             return self._append_run_state_in_transaction(
                 conn,

@@ -496,6 +496,168 @@ def test_confirmed_ref_must_name_a_real_task_revision_in_scope(tmp_path: Path) -
         assert conn.execute("SELECT count(*) FROM run_state_records").fetchone()[0] == 1
 
 
+def test_confirmed_ref_must_be_strictly_newer_than_source_and_previous(tmp_path: Path) -> None:
+    path = tmp_path / "task_runs.db"
+    store = _store(path)
+    run = _admit(store)
+    ref = _ref(run)
+    _record(store, run.task_run_id, _projection(1, original_ref=ref), expected_revision=0)
+    revs = {n: _insert_revision(path, run, revision=n, goal=f"Goal {n}") for n in (2, 3, 4)}
+
+    def confirmed(projection_revision: int, confirmed_ref: str, goal: str) -> TaskStateProjection:
+        return TaskStateProjection(
+            revision=projection_revision,
+            goal=goal,
+            goal_source=TaskGoalSource.CONFIRMED_REVISION,
+            criteria=("confirmed criterion",),
+            constraints=("confirmed constraint",),
+            stages=_projection(projection_revision, original_ref=ref).stages,
+            original_ref=ref,
+            confirmed_ref=confirmed_ref,
+        )
+
+    # The source revision itself is not a new confirmation.
+    with pytest.raises(TaskStateContractChangeRefusedError, match="source"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(2, ref, "Goal 1"), expected_revision=1
+        )
+
+    # A strictly newer canonical revision is accepted.
+    assert (
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(2, revs[2], "Goal 2"), expected_revision=1
+        )
+        == 2
+    )
+
+    # The previous confirmed revision cannot be reused to change the contract again.
+    with pytest.raises(TaskStateContractChangeRefusedError, match="again"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(3, revs[2], "Goal 2 changed"), expected_revision=2
+        )
+
+    # A revision strictly newer than both source and previous confirmation is accepted.
+    assert (
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(3, revs[3], "Goal 3"), expected_revision=2
+        )
+        == 3
+    )
+
+    # A revision older than the previous confirmed revision is stale.
+    with pytest.raises(TaskStateContractChangeRefusedError, match="older"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(4, revs[2], "Goal 2 again"), expected_revision=3
+        )
+
+    # The previous confirmed revision cannot be reused for another contract change.
+    with pytest.raises(TaskStateContractChangeRefusedError, match="again"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(4, revs[3], "Goal 3 changed"), expected_revision=3
+        )
+
+    # The source revision stays refused even after a previous confirmation exists.
+    with pytest.raises(TaskStateContractChangeRefusedError, match="source"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(4, ref, "Goal 1 again"), expected_revision=3
+        )
+
+    # The next strictly newer revision is accepted again.
+    assert (
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, confirmed(4, revs[4], "Goal 4"), expected_revision=3
+        )
+        == 4
+    )
+    stored = _store(path).run_state(SCOPE, run.task_run_id).task_state
+    assert stored is not None
+    assert stored.confirmed_ref == revs[4]
+    assert stored.goal == "Goal 4"
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT count(*) FROM run_state_records").fetchone()[0] == 4
+
+
+def test_repeated_confirmed_ref_is_idempotent_for_the_same_contract(tmp_path: Path) -> None:
+    path = tmp_path / "task_runs.db"
+    store = _store(path)
+    run = _admit(store)
+    ref = _ref(run)
+    _record(store, run.task_run_id, _projection(1, original_ref=ref), expected_revision=0)
+    confirmed_ref = _insert_revision(path, run, revision=2, goal="Confirmed goal")
+
+    accepted = _projection(
+        2,
+        goal="Confirmed goal",
+        goal_source=TaskGoalSource.CONFIRMED_REVISION,
+        criteria=("confirmed criterion",),
+        constraints=("confirmed constraint",),
+        original_ref=ref,
+        confirmed_ref=confirmed_ref,
+    )
+    assert (
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, accepted, expected_revision=1
+        )
+        == 2
+    )
+
+    # Re-processing the same confirmed revision with the same contract changes no
+    # contract field and is accepted as an idempotent repeat.
+    repeat = _projection(
+        3,
+        goal="Confirmed goal",
+        goal_source=TaskGoalSource.CONFIRMED_REVISION,
+        criteria=("confirmed criterion",),
+        constraints=("confirmed constraint",),
+        stages=(TaskStage("s1", "Persist projection", TaskStageStatus.COMPLETED),),
+        original_ref=ref,
+        confirmed_ref=confirmed_ref,
+    )
+    assert (
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, repeat, expected_revision=2
+        )
+        == 3
+    )
+    stored = _store(path).run_state(SCOPE, run.task_run_id).task_state
+    assert stored == repeat
+    assert stored.goal == accepted.goal
+    assert stored.criteria == accepted.criteria
+    assert stored.constraints == accepted.constraints
+
+    # Reusing the same confirmed revision to change the contract again is refused.
+    changed_goal = _projection(
+        4,
+        goal="Another confirmed goal",
+        goal_source=TaskGoalSource.CONFIRMED_REVISION,
+        criteria=("confirmed criterion",),
+        constraints=("confirmed constraint",),
+        stages=repeat.stages,
+        original_ref=ref,
+        confirmed_ref=confirmed_ref,
+    )
+    with pytest.raises(TaskStateContractChangeRefusedError, match="again"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, changed_goal, expected_revision=3
+        )
+    changed_criteria = _projection(
+        4,
+        goal="Confirmed goal",
+        goal_source=TaskGoalSource.CONFIRMED_REVISION,
+        criteria=("another criterion",),
+        constraints=("confirmed constraint",),
+        stages=repeat.stages,
+        original_ref=ref,
+        confirmed_ref=confirmed_ref,
+    )
+    with pytest.raises(TaskStateContractChangeRefusedError, match="again"):
+        store.record_confirmed_task_state(
+            SCOPE, run.task_run_id, changed_criteria, expected_revision=3
+        )
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT count(*) FROM run_state_records").fetchone()[0] == 3
+
+
 def test_plan_data_is_not_a_new_user_task(tmp_path: Path) -> None:
     path = tmp_path / "task_runs.db"
     store = _store(path)
