@@ -727,14 +727,49 @@ def test_task_state_projection_reaches_model_context_before_and_after_compaction
     assert state.task_state.original_ref == task_original_ref(binding.run.task_id, 1)
 
 
+def test_same_ref_mismatched_goal_projection_is_typed_unavailable_and_keeps_canonical_goal(
+    tmp_path: Path,
+) -> None:
+    brain = _ContextRecordingBrain()
+    agent = _agent(tmp_path, brain)
+    store, binding, scope = _durable_run(tmp_path)
+    run = binding.run
+    ref = task_original_ref(run.task_id, run.task_revision)
+    _insert_pre_writer_v1_row(store.path, run.task_run_id, ref)
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "write a note", capture_binding=binding
+    )
+    assert outcome is not None
+    observed = brain.observed[0]
+    prompt = observed[0].content
+    block = _task_state_block(prompt)
+    assert block == {
+        "status": "unavailable",
+        "reason_code": "task_state_goal_mismatch",
+    }
+    # The invalid projection never reaches the wire, and the canonical goal
+    # stays the user request.
+    wire = " ".join(message.content for message in observed)
+    assert "Legacy goal" not in wire
+    assert "legacy criterion" not in wire
+    assert "Legacy stage" not in wire
+    assert observed[-1].content == "write a note"
+    restarted = TaskRunStore(store.path)
+    assert restarted.task_revision_goal(scope, run.task_id, run.task_revision) == "write a note"
+    stored = restarted.run_state(scope, run.task_run_id).task_state
+    assert stored is not None
+    assert stored.goal == "Legacy goal"
+    assert stored.original_ref == ref
+
+
 def test_legacy_v1_full_goal_projection_is_marked_full_in_model_context(tmp_path: Path) -> None:
     brain = _ContextRecordingBrain()
     agent = _agent(tmp_path, brain)
-    store, binding, _scope = _durable_run(tmp_path)
+    store, binding, _scope = _admitted_auto(tmp_path / "legacy-full.db", "Legacy goal")
     ref = task_original_ref(binding.run.task_id, binding.run.task_revision)
     _insert_pre_writer_v1_row(store.path, binding.run.task_run_id, ref)
     outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
-        "write a note", capture_binding=binding
+        "Legacy goal", capture_binding=binding
     )
     assert outcome is not None
     block = _task_state_block(brain.observed[0][0].content)
@@ -746,6 +781,45 @@ def test_legacy_v1_full_goal_projection_is_marked_full_in_model_context(tmp_path
     assert block["criteria"] == ["legacy criterion"]
     assert block["criteria_status"] == "extracted"
     assert block["stages"] == [{"stage_id": "s1", "title": "Legacy stage", "status": "pending"}]
+
+
+def test_confirmed_ref_not_matching_admitted_revision_does_not_switch_task(
+    tmp_path: Path,
+) -> None:
+    brain = _ContextRecordingBrain()
+    agent = _agent(tmp_path, brain)
+    store, binding, scope = _durable_run(tmp_path)
+    run = binding.run
+    source_ref = task_original_ref(run.task_id, run.task_revision)
+    _insert_revision(store.path, run.task_id, revision=2, goal="Clarified goal")
+    confirmed_ref = task_original_ref(run.task_id, 2)
+    projection = TaskStateProjection(
+        revision=1,
+        goal="Clarified goal",
+        goal_source=TaskGoalSource.CONFIRMED_REVISION,
+        criteria=(),
+        constraints=(),
+        stages=(),
+        original_ref=source_ref,
+        confirmed_ref=confirmed_ref,
+        goal_is_excerpt=False,
+    )
+    store.record_confirmed_task_state(scope, run.task_run_id, projection, expected_revision=0)
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "write a note", capture_binding=binding
+    )
+    assert outcome is not None
+    observed = brain.observed[0]
+    block = _task_state_block(observed[0].content)
+    assert block == {
+        "status": "unavailable",
+        "reason_code": "task_state_confirmed_ref_mismatch",
+    }
+    wire = " ".join(message.content for message in observed)
+    assert "Clarified goal" not in wire
+    assert observed[-1].content == "write a note"
+    restarted = TaskRunStore(store.path)
+    assert restarted.task_revision_goal(scope, run.task_id, run.task_revision) == "write a note"
 
 
 def test_task_revision_change_is_a_typed_refusal_not_a_goal_substitution(tmp_path: Path) -> None:

@@ -930,7 +930,15 @@ digest не переписываются, stage CAS append добавляет н
 tools он не создаёт. Если проекция отсутствует или невалидна, блок имеет
 typed `status: unavailable` и `reason_code` без чужой задачи и без
 выдуманной цели. При чтении проекция сверяется с canonical `task_revisions`
-через scoped API; проекция, называющая другую ревизию того же `task_id`,
-даёт typed отказ (`task_state_revision_mismatch`) на resume и на Auto-пути
-вместо подмены goal. Non-Auto пути writer не вызывают.
+через scoped API: совпадение `original_ref` не доказывает совпадение
+содержимого, поэтому `goal` проекции сравнивается с каноническим goal той же
+ревизии (excerpt должен точно равняться детерминированному bounded срезу,
+full — точной канонической строке). Расхождение при том же `original_ref`
+(например, legacy v1) даёт typed `unavailable` с `reason_code`
+`task_state_goal_mismatch`, невалидная проекция в контекст не попадает, а
+канонический goal остаётся в запросе пользователя. `confirmed_ref`, не
+совпадающий с допущенной ревизией, даёт typed `task_state_confirmed_ref_mismatch`
+и не переключает задачу молча. Проекция, называющая другую ревизию того же
+`task_id`, даёт typed отказ (`task_state_revision_mismatch`) на resume и на
+Auto-пути вместо подмены goal. Non-Auto пути writer не вызывают.
 Проверка: `tests/test_task_state_writer.py` и `tests/test_task_state_projection.py`.

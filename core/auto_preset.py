@@ -127,6 +127,7 @@ from shared.auto_models import (
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
 from shared.task_context import TaskContextCapsule
 from shared.task_run import (
+    MAX_TASK_STATE_GOAL_CHARS,
     RunApprovalState,
     RunOperatingState,
     RunScope,
@@ -371,7 +372,35 @@ def _task_state_model_context(store: object, run: TaskRun) -> dict[str, JSONValu
     task_id, revision = parse_task_ref(projection.original_ref)
     # Prove the named canonical revision still exists in this scope; a stale
     # or foreign revision raises typed TaskRevisionStaleError.
-    goal_reader(run.scope, task_id, revision)
+    canonical_goal = cast(str, goal_reader(run.scope, task_id, revision))
+    # A confirmed revision that does not match the admitted revision must not
+    # silently switch the task or its goal in the model context.
+    if projection.confirmed_ref is not None:
+        try:
+            confirmed_task_id, _ = parse_task_ref(projection.confirmed_ref)
+        except ValueError:
+            return {
+                "status": "unavailable",
+                "reason_code": "task_state_confirmed_ref_mismatch",
+            }
+        if confirmed_task_id != run.task_id or projection.confirmed_ref != expected_ref:
+            return {
+                "status": "unavailable",
+                "reason_code": "task_state_confirmed_ref_mismatch",
+            }
+    # Same original_ref does not prove the projected goal matches the canonical
+    # revision: compare exact content. An excerpt must equal the deterministic
+    # bounded slice; a full goal must equal the canonical goal exactly.
+    expected_goal = (
+        canonical_goal.strip()[:MAX_TASK_STATE_GOAL_CHARS].rstrip()
+        if projection.goal_is_excerpt
+        else canonical_goal
+    )
+    if projection.goal != expected_goal:
+        return {
+            "status": "unavailable",
+            "reason_code": "task_state_goal_mismatch",
+        }
     stages: list[JSONValue] = [
         {
             "stage_id": stage.stage_id,
