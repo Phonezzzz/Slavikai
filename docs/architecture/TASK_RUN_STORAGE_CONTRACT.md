@@ -912,6 +912,14 @@ model summary. Отсутствующая или чужая каноническ
 postconditions в текст не превращаются. Повторный вызов для той же ревизии
 строку не добавляет. `record_task_stages(stages)` меняет только этапы через
 существующий `record_task_state` с CAS и сохраняет контрактные поля;
-завершённые/отменённые этапы остаются закрытыми. Context restore в этом срезе
-не выполняется. Non-Auto пути writer не вызывают. Проверка:
-`tests/test_task_state_writer.py` и `tests/test_task_state_projection.py`.
+завершённые/отменённые этапы остаются закрытыми. Записи `task_state`
+сериализованной схемы v1, созданные до появления `goal_is_excerpt`, читаются
+как валидные v1: отсутствие поля означает «не excerpt», исходный payload и
+digest не переписываются, stage CAS append добавляет новую валидную строку.
+Битые payload'ы (пропущенное или лишнее поле, неизвестная версия) по-прежнему
+отклоняются fail-closed. Если запись проекции не удалась, recorder не выдаёт
+активную проекцию: статус `task_projection_status` и поле `task_state`
+в Auto state имеют typed значение `unavailable` (с `reason_code`), каноническая
+`task_revisions` остаётся нетронутой, а run продолжает несвязанную работу.
+Context restore в этом срезе не выполняется. Non-Auto пути writer не вызывают.
+Проверка: `tests/test_task_state_writer.py` и `tests/test_task_state_projection.py`.

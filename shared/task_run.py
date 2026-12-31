@@ -1073,6 +1073,18 @@ class TaskUpdateSource(StrEnum):
     PLAN = "plan"
 
 
+class TaskStateProjectionStatus(StrEnum):
+    """Whether the run has an active durable goal projection.
+
+    ``UNAVAILABLE`` covers a refused or failed projection write: the projection
+    is not active and the canonical task revision stays authoritative and
+    unchanged. It never carries invented criteria, constraints or goal text.
+    """
+
+    AVAILABLE = "available"
+    UNAVAILABLE = "unavailable"
+
+
 def task_original_ref(task_id: str, task_revision: int) -> str:
     """Canonical reference to the source task revision that owns the original."""
 
@@ -1153,6 +1165,22 @@ def _record_task_ref(value: object, where: str) -> str:
     return text
 
 
+_TASK_STATE_V1_KEYS = frozenset(
+    {
+        "schema_version",
+        "revision",
+        "goal",
+        "goal_source",
+        "criteria",
+        "constraints",
+        "stages",
+        "original_ref",
+        "confirmed_ref",
+    }
+)
+_TASK_STATE_V2_KEYS = _TASK_STATE_V1_KEYS | {"goal_is_excerpt"}
+
+
 @dataclass(frozen=True)
 class TaskStateProjection:
     """Durable compact projection of a TaskRun: goal, bounds, stages and origin.
@@ -1183,7 +1211,10 @@ class TaskStateProjection:
     schema_version: int = TASK_STATE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if type(self.schema_version) is not int or self.schema_version != TASK_STATE_SCHEMA_VERSION:
+        if type(self.schema_version) is not int or self.schema_version not in (
+            1,
+            TASK_STATE_SCHEMA_VERSION,
+        ):
             raise RunStateCorruptError("task_state.schema_version: неизвестная версия")
         if type(self.revision) is not int or self.revision < 1:
             raise RunStateCorruptError("task_state.revision: ожидалось целое >= 1")
@@ -1192,6 +1223,8 @@ class TaskStateProjection:
         _record_text(self.goal, "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS)
         if type(self.goal_is_excerpt) is not bool:
             raise RunStateCorruptError("task_state.goal_is_excerpt: ожидался bool")
+        if self.schema_version == 1 and self.goal_is_excerpt:
+            raise RunStateCorruptError("task_state.goal_is_excerpt: недопустим для схемы v1")
         _record_task_ref(self.original_ref, "task_state.original_ref")
         if self.goal_source is TaskGoalSource.CONFIRMED_REVISION:
             if self.confirmed_ref is None:
@@ -1225,7 +1258,7 @@ class TaskStateProjection:
         _record_bounded(self.to_payload())
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "revision": self.revision,
             "goal": self.goal,
@@ -1235,29 +1268,32 @@ class TaskStateProjection:
             "stages": [stage.to_payload() for stage in self.stages],
             "original_ref": self.original_ref,
             "confirmed_ref": self.confirmed_ref,
-            "goal_is_excerpt": self.goal_is_excerpt,
         }
+        # A v1 projection was written before the excerpt flag existed: keep its
+        # exact payload shape so a stage append stays a valid v1 record.
+        if self.schema_version != 1:
+            payload["goal_is_excerpt"] = self.goal_is_excerpt
+        return payload
 
     @classmethod
     def from_payload(cls, payload: object) -> TaskStateProjection:
-        data = _record_mapping(
-            payload,
-            "task_state",
-            {
-                "schema_version",
-                "revision",
-                "goal",
-                "goal_source",
-                "criteria",
-                "constraints",
-                "stages",
-                "original_ref",
-                "confirmed_ref",
-                "goal_is_excerpt",
-            },
-        )
-        if type(data["schema_version"]) is not int:
+        if not isinstance(payload, dict):
+            raise RunStateCorruptError("task_state: ожидался объект")
+        raw_schema = payload.get("schema_version")
+        if type(raw_schema) is not int:
             raise RunStateCorruptError("task_state.schema_version: ожидалось целое")
+        if raw_schema == 1:
+            # Pre-writer v1 rows have no goal_is_excerpt field. They stay valid
+            # v1 reads: absent means "not an excerpt", never an error or rewrite.
+            data = _record_mapping(payload, "task_state", set(_TASK_STATE_V1_KEYS))
+            goal_is_excerpt = False
+        elif raw_schema == TASK_STATE_SCHEMA_VERSION:
+            data = _record_mapping(payload, "task_state", set(_TASK_STATE_V2_KEYS))
+            if type(data["goal_is_excerpt"]) is not bool:
+                raise RunStateCorruptError("task_state.goal_is_excerpt: ожидался bool")
+            goal_is_excerpt = data["goal_is_excerpt"]
+        else:
+            raise RunStateCorruptError("task_state.schema_version: неизвестная версия")
         source = _record_text(data["goal_source"], "task_state.goal_source", limit=32)
         try:
             goal_source = TaskGoalSource(source)
@@ -1272,10 +1308,8 @@ class TaskStateProjection:
             if raw_confirmed is None
             else _record_task_ref(raw_confirmed, "task_state.confirmed_ref")
         )
-        if type(data["goal_is_excerpt"]) is not bool:
-            raise RunStateCorruptError("task_state.goal_is_excerpt: ожидался bool")
         return cls(
-            schema_version=data["schema_version"],
+            schema_version=raw_schema,
             revision=data["revision"],  # type: ignore[arg-type]
             goal=_record_text(data["goal"], "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS),
             goal_source=goal_source,
@@ -1284,9 +1318,8 @@ class TaskStateProjection:
             stages=tuple(TaskStage.from_payload(item) for item in raw_stages),
             original_ref=_record_task_ref(data["original_ref"], "task_state.original_ref"),
             confirmed_ref=confirmed_ref,
-            goal_is_excerpt=data["goal_is_excerpt"],
+            goal_is_excerpt=goal_is_excerpt,
         )
-
 
 @dataclass(frozen=True)
 class RunOperatingState:

@@ -45,6 +45,7 @@ from shared.task_run import (
     TaskGoalSource,
     TaskStage,
     TaskStateProjection,
+    TaskStateProjectionStatus,
     TaskUpdateSource,
     canonical_json,
     sha256_hex,
@@ -341,6 +342,7 @@ class RunOperatingStateRecorder:
         self._policy_recorded = False
         self._policy_sha256: str | None = None
         self._outcome_recorded = False
+        self._task_projection_status: TaskStateProjectionStatus | None = None
 
     @classmethod
     def from_binding(cls, binding: CaptureBinding | None) -> RunOperatingStateRecorder | None:
@@ -406,6 +408,16 @@ class RunOperatingStateRecorder:
             lambda: self._store.record_postconditions(self._scope, self._run_id, tuple(records)),
         )
 
+    @property
+    def task_projection_status(self) -> TaskStateProjectionStatus | None:
+        """Availability of the durable goal projection after the last attempt.
+
+        ``None`` means no attempt was made. A failed or refused write is never
+        reported as an active projection; the canonical task revision stays
+        authoritative and unchanged.
+        """
+        return self._task_projection_status
+
     def _task_state_identity(self) -> tuple[str, int] | None:
         if self._task_id is None or self._task_revision is None:
             return None
@@ -427,47 +439,57 @@ class RunOperatingStateRecorder:
         empty because they are not extracted yet. A stored projection from a
         different canonical revision is refused with a typed error instead of
         substituting a stale goal. Returns ``True`` only when a row was written.
+        A failed or refused write is reported through ``task_projection_status``
+        as unavailable; the canonical task revision is only read, never changed.
         """
         writer = getattr(self._store, "record_task_state", None)
         goal_reader = getattr(self._store, "task_revision_goal", None)
         state_reader = getattr(self._store, "run_state", None)
         if not callable(writer) or not callable(goal_reader) or not callable(state_reader):
+            self._task_projection_status = TaskStateProjectionStatus.UNAVAILABLE
             self._log.warning(
                 "task state projection not recorded: store has no task_state reader/writer"
             )
             return False
         identity = self._task_state_identity()
         if identity is None:
+            self._task_projection_status = TaskStateProjectionStatus.UNAVAILABLE
             raise TaskStateContractChangeRefusedError(
                 "task_state: task identity is required to record the projection"
             )
         task_id, task_revision = identity
-        goal = goal_reader(self._scope, task_id, task_revision)
-        original_ref = task_original_ref(task_id, task_revision)
-        existing = state_reader(self._scope, self._run_id).task_state
-        if existing is not None:
-            if existing.original_ref != original_ref:
-                raise TaskStateContractChangeRefusedError(
-                    "task_state: stored projection belongs to another task revision"
-                )
-            return False
-        projection = TaskStateProjection(
-            revision=1,
-            goal=self._goal_excerpt(goal),
-            goal_source=TaskGoalSource.TASK_REVISION,
-            criteria=(),
-            constraints=(),
-            stages=(),
-            original_ref=original_ref,
-            goal_is_excerpt=True,
-        )
-        writer(
-            self._scope,
-            self._run_id,
-            projection,
-            expected_revision=0,
-            update_source=TaskUpdateSource.RUNTIME,
-        )
+        try:
+            goal = goal_reader(self._scope, task_id, task_revision)
+            original_ref = task_original_ref(task_id, task_revision)
+            existing = state_reader(self._scope, self._run_id).task_state
+            if existing is not None:
+                if existing.original_ref != original_ref:
+                    raise TaskStateContractChangeRefusedError(
+                        "task_state: stored projection belongs to another task revision"
+                    )
+                self._task_projection_status = TaskStateProjectionStatus.AVAILABLE
+                return False
+            projection = TaskStateProjection(
+                revision=1,
+                goal=self._goal_excerpt(goal),
+                goal_source=TaskGoalSource.TASK_REVISION,
+                criteria=(),
+                constraints=(),
+                stages=(),
+                original_ref=original_ref,
+                goal_is_excerpt=True,
+            )
+            writer(
+                self._scope,
+                self._run_id,
+                projection,
+                expected_revision=0,
+                update_source=TaskUpdateSource.RUNTIME,
+            )
+        except Exception:
+            self._task_projection_status = TaskStateProjectionStatus.UNAVAILABLE
+            raise
+        self._task_projection_status = TaskStateProjectionStatus.AVAILABLE
         return True
 
     def record_task_stages(self, stages: Sequence[TaskStage]) -> int:

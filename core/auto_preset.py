@@ -131,6 +131,7 @@ from shared.task_run import (
     RunScope,
     RunState,
     TaskRun,
+    TaskStateProjectionStatus,
     canonical_json,
     sha256_hex,
 )
@@ -1041,6 +1042,13 @@ class AutoPresetRunner:
                 recorder.record_task_projection()
             except Exception as exc:  # noqa: BLE001 - recording never stops a run
                 _log.warning("task state projection not recorded: %s", exc)
+            if recorder.task_projection_status is TaskStateProjectionStatus.AVAILABLE:
+                state["task_state"] = {"status": TaskStateProjectionStatus.AVAILABLE.value}
+            else:
+                state["task_state"] = {
+                    "status": TaskStateProjectionStatus.UNAVAILABLE.value,
+                    "reason_code": "task_state_projection_unavailable",
+                }
 
         # A resumed frame may already have executed tools before the pause; the
         # whole run, not just this loop, decides whether state changed.

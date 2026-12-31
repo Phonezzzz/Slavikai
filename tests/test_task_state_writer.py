@@ -28,11 +28,16 @@ from shared.task_run import (
     TASK_STATE_SCHEMA_VERSION,
     RunScope,
     RunState,
+    RunStateCorruptError,
     TaskGoalSource,
     TaskStage,
     TaskStageStatus,
+    TaskStateProjection,
+    TaskStateProjectionStatus,
     TaskUpdateSource,
     TransitionAuthority,
+    canonical_json,
+    sha256_hex,
     task_original_ref,
 )
 from tests.test_run_state_product_path import WriteBrain, _agent, _durable_run
@@ -364,3 +369,187 @@ def test_non_auto_admission_and_bare_recorder_do_not_write_task_state(
         # Constructing the recorder alone records nothing.
         assert store.run_state(SCOPE, running.task_run_id).task_state is None
         assert _task_state_rows(path) == 0
+
+
+def _insert_pre_writer_v1_row(path: Path, task_run_id: str, original_ref: str) -> tuple[str, str]:
+    payload = canonical_json(
+        {
+            "schema_version": 1,
+            "revision": 1,
+            "goal": "Legacy goal",
+            "goal_source": "task_revision",
+            "criteria": ["legacy criterion"],
+            "constraints": [],
+            "stages": [{"stage_id": "s1", "title": "Legacy stage", "status": "pending"}],
+            "original_ref": original_ref,
+            "confirmed_ref": None,
+        }
+    )
+    digest = sha256_hex(payload)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO run_state_records "
+            "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+            "VALUES (?, 'task_state', 1, 1, ?, ?, '2026-12-01T00:00:00+00:00')",
+            (task_run_id, payload, digest),
+        )
+    return payload, digest
+
+
+def test_pre_writer_v1_row_reads_back_and_accepts_stage_cas_append(tmp_path: Path) -> None:
+    path = tmp_path / "v1.db"
+    store, binding, scope = _admitted_auto(path, "Legacy goal")
+    original_ref = task_original_ref(binding.run.task_id, 1)
+    raw_payload, digest = _insert_pre_writer_v1_row(path, binding.run.task_run_id, original_ref)
+
+    read = TaskRunStore(path).run_state(scope, binding.run.task_run_id).task_state
+    assert read is not None
+    assert read.schema_version == 1
+    assert read.goal_is_excerpt is False
+    assert read.goal == "Legacy goal"
+    assert read.criteria == ("legacy criterion",)
+    assert read.revision == 1
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT payload, payload_sha256 FROM run_state_records WHERE kind='task_state'"
+        ).fetchone() == (raw_payload, digest)
+
+    recorder = _recorder(store, binding)
+    # The existing projection matches the canonical revision and is not rewritten.
+    assert recorder.record_task_projection() is False
+    assert recorder.task_projection_status is TaskStateProjectionStatus.AVAILABLE
+    assert (
+        recorder.record_task_stages((TaskStage("s1", "Legacy stage", TaskStageStatus.COMPLETED),))
+        == 2
+    )
+
+    after = TaskRunStore(path).run_state(scope, binding.run.task_run_id).task_state
+    assert after is not None
+    assert after.revision == 2
+    assert after.schema_version == 1
+    assert after.goal == "Legacy goal"
+    assert after.goal_is_excerpt is False
+    assert after.stages == (TaskStage("s1", "Legacy stage", TaskStageStatus.COMPLETED),)
+    with sqlite3.connect(path) as conn:
+        rows = conn.execute(
+            "SELECT version, payload, payload_sha256 FROM run_state_records "
+            "WHERE kind='task_state' ORDER BY version"
+        ).fetchall()
+    # The original v1 row and its digest stay untouched; the append is a new row.
+    assert rows[0] == (1, raw_payload, digest)
+    assert rows[1][0] == 2
+
+
+def test_exact_task_state_parser_refuses_broken_payloads(tmp_path: Path) -> None:
+    base: dict[str, object] = {
+        "schema_version": 2,
+        "revision": 1,
+        "goal": "Goal",
+        "goal_source": "task_revision",
+        "criteria": [],
+        "constraints": [],
+        "stages": [],
+        "original_ref": "task:t@1",
+        "confirmed_ref": None,
+        "goal_is_excerpt": False,
+    }
+    missing_flag = {key: value for key, value in base.items() if key != "goal_is_excerpt"}
+    with pytest.raises(RunStateCorruptError):
+        TaskStateProjection.from_payload(missing_flag)
+    v1_extra = {**missing_flag, "schema_version": 1, "goal_is_excerpt": False}
+    with pytest.raises(RunStateCorruptError):
+        TaskStateProjection.from_payload(v1_extra)
+    with pytest.raises(RunStateCorruptError):
+        TaskStateProjection.from_payload({**base, "schema_version": 3})
+    with pytest.raises(RunStateCorruptError):
+        TaskStateProjection.from_payload({**base, "goal_is_excerpt": "yes"})
+    with pytest.raises(RunStateCorruptError):
+        TaskStateProjection.from_payload([])
+    v1_missing = {
+        key: value
+        for key, value in missing_flag.items()
+        if key not in {"schema_version", "original_ref"}
+    }
+    v1_missing["schema_version"] = 1
+    with pytest.raises(RunStateCorruptError):
+        TaskStateProjection.from_payload(v1_missing)
+
+    # A v2 row missing the flag fails closed through the store even with a
+    # self-consistent digest.
+    path = tmp_path / "broken.db"
+    store, binding, scope = _admitted_auto(path, "Goal")
+    payload = canonical_json(missing_flag)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO run_state_records "
+            "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+            "VALUES (?, 'task_state', 1, 1, ?, ?, '2026-12-01T00:00:00+00:00')",
+            (binding.run.task_run_id, payload, sha256_hex(payload)),
+        )
+    with pytest.raises(RunStateCorruptError):
+        TaskRunStore(path).run_state(scope, binding.run.task_run_id)
+
+
+def test_projection_write_failure_is_typed_unavailable_and_keeps_task_revision(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "fail.db"
+    store, binding, scope = _admitted_auto(path, "Authoritative goal")
+
+    class FailingStore:
+        def __getattr__(self, name: str) -> object:
+            return getattr(store, name)
+
+        def record_task_state(self, *args: object, **kwargs: object) -> int:
+            raise RunConflictError("simulated write failure")
+
+    recorder = RunOperatingStateRecorder(
+        FailingStore(),  # type: ignore[arg-type]
+        scope,
+        binding.run.task_run_id,
+        task_id=binding.run.task_id,
+        task_revision=binding.run.task_revision,
+    )
+    with pytest.raises(RunConflictError):
+        recorder.record_task_projection()
+    assert recorder.task_projection_status is TaskStateProjectionStatus.UNAVAILABLE
+    restarted = TaskRunStore(path)
+    state = restarted.run_state(scope, binding.run.task_run_id)
+    assert state.task_state is None
+    assert (
+        restarted.task_revision_goal(scope, binding.run.task_id, binding.run.task_revision)
+        == "Authoritative goal"
+    )
+
+
+def test_auto_path_continues_when_projection_write_fails_and_reports_unavailable(
+    tmp_path: Path,
+) -> None:
+    from shared.tool_capture import CaptureBinding
+
+    agent = _agent(tmp_path, WriteBrain(), makefile=False)
+    store, binding, scope = _durable_run(tmp_path)
+    run = binding.run
+
+    class FailingStore:
+        def __getattr__(self, name: str) -> object:
+            return getattr(store, name)
+
+        def record_task_state(self, *args: object, **kwargs: object) -> int:
+            raise RunConflictError("simulated write failure")
+
+    failing_binding = CaptureBinding(FailingStore(), run)  # type: ignore[arg-type]
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "write a note", capture_binding=failing_binding
+    )
+    assert outcome is not None
+    assert outcome.canonical_outcome is not None
+    assert agent.last_auto_state["task_state"] == {
+        "status": "unavailable",
+        "reason_code": "task_state_projection_unavailable",
+    }
+    restarted = TaskRunStore(store.path)
+    state = restarted.run_state(scope, run.task_run_id)
+    assert state.task_state is None
+    assert state.outcome is not None
+    assert restarted.task_revision_goal(scope, run.task_id, run.task_revision) == "write a note"

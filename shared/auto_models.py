@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Final
 
 from shared.models import JSONValue
+from shared.task_run import TaskStateProjectionStatus
 
 
 class AutoRunStatus(StrEnum):
@@ -197,6 +198,9 @@ def normalize_auto_state(value: object) -> dict[str, JSONValue] | None:
     metrics = _normalize_execution_metrics(value.get("execution_metrics"))
     if metrics is not None:
         normalized["execution_metrics"] = metrics
+    task_state = _normalize_task_state(value.get("task_state"))
+    if task_state is not None:
+        normalized["task_state"] = task_state
     context_transform = _normalize_object(value.get("context_transform"))
     if context_transform is not None:
         # Bounded allowlist: summary is producer-shaped scalars only.
@@ -215,6 +219,21 @@ def normalize_auto_state(value: object) -> dict[str, JSONValue] | None:
             )
         }
     return normalized
+
+
+def _normalize_task_state(value: object) -> dict[str, JSONValue] | None:
+    if not isinstance(value, dict):
+        return None
+    status = value.get("status")
+    if not isinstance(status, str) or status not in {
+        item.value for item in TaskStateProjectionStatus
+    }:
+        return None
+    payload: dict[str, JSONValue] = {"status": status}
+    reason_code = value.get("reason_code")
+    if isinstance(reason_code, str) and reason_code:
+        payload["reason_code"] = reason_code
+    return payload
 
 
 def _normalize_execution_metrics(value: object) -> dict[str, JSONValue] | None:
