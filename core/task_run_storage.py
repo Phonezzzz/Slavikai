@@ -3749,18 +3749,9 @@ class TaskRunStore:
             ) from exc
         if previous_task_id != run.task_id:
             raise RunStateCorruptError("task_state: stored confirmed_ref names another task")
-        if confirmed_revision < previous_revision:
+        if confirmed_revision <= previous_revision:
             raise TaskStateContractChangeRefusedError(
-                "task_state: confirmed revision is older than the previous confirmed revision"
-            )
-        if confirmed_revision == previous_revision and (
-            state.goal != latest.goal
-            or state.goal_source != latest.goal_source
-            or state.criteria != latest.criteria
-            or state.constraints != latest.constraints
-        ):
-            raise TaskStateContractChangeRefusedError(
-                "task_state: repeated confirmed revision cannot change the contract again"
+                "task_state: confirmed revision must be newer than the previous confirmed revision"
             )
 
     def record_task_state(
@@ -3829,8 +3820,9 @@ class TaskRunStore:
         ``confirmed_ref`` names a real ``task_revisions`` row in this scope and
         is strictly newer than both the source and the previous confirmed
         revision, and keeps terminal stages closed. A repeated ``confirmed_ref``
-        is idempotent only while the contract fields stay the same. It grants
-        no permission and does not verify who confirmed the change.
+        is always refused; stage-only updates for the same contract go through
+        :meth:`record_task_state`. It grants no permission and does not verify
+        who confirmed the change.
         """
         if not isinstance(state, TaskStateProjection):
             raise RunStateCorruptError("task_state: ожидалась TaskStateProjection")
