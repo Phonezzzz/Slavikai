@@ -121,6 +121,7 @@ RUN_STATE_KINDS = (
     "approvals",
     "processes",
     "outcome",
+    "task_state",
 )
 
 
@@ -133,6 +134,7 @@ class RunStateKind(StrEnum):
     APPROVALS = "approvals"
     PROCESSES = "processes"
     OUTCOME = "outcome"
+    TASK_STATE = "task_state"
 
 
 class RunStateCorruptError(ValueError):
@@ -1029,6 +1031,186 @@ class RunOutcomeState:
         )
 
 
+TASK_STATE_SCHEMA_VERSION = 1
+MAX_TASK_STATE_GOAL_CHARS = 2048
+MAX_TASK_STATE_ITEM_CHARS = 512
+MAX_TASK_STATE_STAGES = 64
+
+
+class TaskStageStatus(StrEnum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (TaskStageStatus.COMPLETED, TaskStageStatus.CANCELLED)
+
+
+class TaskGoalSource(StrEnum):
+    """Where the current short goal came from: admission or an explicit owner change."""
+
+    ADMISSION = "admission"
+    OWNER = "owner"
+
+
+class TaskUpdateSource(StrEnum):
+    """Who produced a task-state update.
+
+    Only an explicit owner update may change the goal. Plan and runtime data
+    can advance stages and criteria, but they are not a new user instruction.
+    """
+
+    OWNER = "owner"
+    RUNTIME = "runtime"
+    PLAN = "plan"
+
+
+@dataclass(frozen=True)
+class TaskStage:
+    """One current stage of the projected task plan."""
+
+    stage_id: str
+    title: str
+    status: TaskStageStatus
+
+    def __post_init__(self) -> None:
+        _record_text(self.stage_id, "task_state.stage.stage_id", limit=128)
+        _record_text(self.title, "task_state.stage.title", limit=MAX_TASK_STATE_ITEM_CHARS)
+        if not isinstance(self.status, TaskStageStatus):
+            raise RunStateCorruptError("task_state.stage.status: неизвестный статус")
+
+    def to_payload(self) -> dict[str, object]:
+        return {"stage_id": self.stage_id, "title": self.title, "status": self.status.value}
+
+    @classmethod
+    def from_payload(cls, payload: object) -> TaskStage:
+        data = _record_mapping(payload, "task_state.stage", {"stage_id", "title", "status"})
+        status = _record_text(data["status"], "task_state.stage.status", limit=32)
+        try:
+            parsed_status = TaskStageStatus(status)
+        except ValueError as exc:
+            raise RunStateCorruptError("task_state.stage.status: неизвестный статус") from exc
+        return cls(
+            stage_id=_record_text(data["stage_id"], "task_state.stage.stage_id", limit=128),
+            title=_record_text(
+                data["title"], "task_state.stage.title", limit=MAX_TASK_STATE_ITEM_CHARS
+            ),
+            status=parsed_status,
+        )
+
+
+def _record_task_state_items(value: object, where: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or len(value) > MAX_RUN_STATE_REFS:
+        raise RunStateCorruptError(f"{where}: ожидался список не длиннее {MAX_RUN_STATE_REFS}")
+    return tuple(
+        _record_text(item, where, limit=MAX_TASK_STATE_ITEM_CHARS) for item in value
+    )
+
+
+@dataclass(frozen=True)
+class TaskStateProjection:
+    """Durable compact projection of a TaskRun: goal, bounds, stages and origin.
+
+    It lives in the existing append-only ``run_state_records`` as kind
+    ``task_state``. ``revision`` is monotone: each accepted update is exactly
+    ``expected_revision + 1``. The admitted task revision is never rewritten;
+    ``original_ref`` points back to it and ``goal_source`` says whether the
+    short goal is the admitted one or an explicit owner change.
+    """
+
+    revision: int
+    goal: str
+    goal_source: TaskGoalSource
+    criteria: tuple[str, ...]
+    constraints: tuple[str, ...]
+    stages: tuple[TaskStage, ...]
+    original_ref: str
+    schema_version: int = TASK_STATE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if type(self.schema_version) is not int or self.schema_version != TASK_STATE_SCHEMA_VERSION:
+            raise RunStateCorruptError("task_state.schema_version: неизвестная версия")
+        if type(self.revision) is not int or self.revision < 1:
+            raise RunStateCorruptError("task_state.revision: ожидалось целое >= 1")
+        if not isinstance(self.goal_source, TaskGoalSource):
+            raise RunStateCorruptError("task_state.goal_source: неизвестный источник")
+        _record_text(self.goal, "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS)
+        _record_text(self.original_ref, "task_state.original_ref", limit=MAX_TASK_STATE_ITEM_CHARS)
+        if not isinstance(self.criteria, tuple):
+            raise RunStateCorruptError("task_state.criteria: ожидался tuple")
+        if not isinstance(self.constraints, tuple):
+            raise RunStateCorruptError("task_state.constraints: ожидался tuple")
+        _record_task_state_items(self.criteria, "task_state.criteria")
+        _record_task_state_items(self.constraints, "task_state.constraints")
+        if not isinstance(self.stages, tuple):
+            raise RunStateCorruptError("task_state.stages: ожидался tuple")
+        if len(self.stages) > MAX_TASK_STATE_STAGES:
+            raise RunStateCorruptError(
+                f"task_state.stages: больше {MAX_TASK_STATE_STAGES} этапов"
+            )
+        seen: set[str] = set()
+        for stage in self.stages:
+            if not isinstance(stage, TaskStage):
+                raise RunStateCorruptError("task_state.stages: ожидался TaskStage")
+            if stage.stage_id in seen:
+                raise RunStateCorruptError("task_state.stages: повторяющийся stage_id")
+            seen.add(stage.stage_id)
+        _record_bounded(self.to_payload())
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "revision": self.revision,
+            "goal": self.goal,
+            "goal_source": self.goal_source.value,
+            "criteria": list(self.criteria),
+            "constraints": list(self.constraints),
+            "stages": [stage.to_payload() for stage in self.stages],
+            "original_ref": self.original_ref,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: object) -> TaskStateProjection:
+        data = _record_mapping(
+            payload,
+            "task_state",
+            {
+                "schema_version",
+                "revision",
+                "goal",
+                "goal_source",
+                "criteria",
+                "constraints",
+                "stages",
+                "original_ref",
+            },
+        )
+        if type(data["schema_version"]) is not int:
+            raise RunStateCorruptError("task_state.schema_version: ожидалось целое")
+        source = _record_text(data["goal_source"], "task_state.goal_source", limit=16)
+        try:
+            goal_source = TaskGoalSource(source)
+        except ValueError as exc:
+            raise RunStateCorruptError("task_state.goal_source: неизвестный источник") from exc
+        raw_stages = data["stages"]
+        if not isinstance(raw_stages, list):
+            raise RunStateCorruptError("task_state.stages: ожидался список")
+        return cls(
+            schema_version=data["schema_version"],
+            revision=data["revision"],  # type: ignore[arg-type]
+            goal=_record_text(data["goal"], "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS),
+            goal_source=goal_source,
+            criteria=_record_task_state_items(data["criteria"], "task_state.criteria"),
+            constraints=_record_task_state_items(data["constraints"], "task_state.constraints"),
+            stages=tuple(TaskStage.from_payload(item) for item in raw_stages),
+            original_ref=_record_text(
+                data["original_ref"], "task_state.original_ref", limit=MAX_TASK_STATE_ITEM_CHARS
+            ),
+        )
+
+
 @dataclass(frozen=True)
 class RunOperatingState:
     """Operating state of one run as read after a restart."""
@@ -1042,3 +1224,4 @@ class RunOperatingState:
     approvals: tuple[RunApprovalState, ...] = ()
     processes: tuple[RunProcessRef, ...] = ()
     outcome: RunOutcomeState | None = None
+    task_state: TaskStateProjection | None = None

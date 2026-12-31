@@ -68,7 +68,10 @@ from shared.task_run import (
     RunStateCorruptError,
     RunSubmission,
     RunTransition,
+    TaskGoalSource,
     TaskRun,
+    TaskStateProjection,
+    TaskUpdateSource,
     TransitionAuthority,
     canonical_json,
     sha256_hex,
@@ -257,7 +260,10 @@ _RUN_STATE_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_state_records (
         task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
         kind TEXT NOT NULL CHECK (
-            kind IN ('policy','continuation','postconditions','approvals','processes','outcome')
+            kind IN (
+                'policy','continuation','postconditions','approvals',
+                'processes','outcome','task_state'
+            )
         ),
         version INTEGER NOT NULL CHECK (version >= 1),
         schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
@@ -277,6 +283,14 @@ _RUN_STATE_SCHEMA = (
 
 class RunConflictError(ValueError):
     pass
+
+
+class TaskStateStaleRevisionError(RunConflictError):
+    """A task-state update was built from a stale projection revision."""
+
+
+class TaskStateGoalChangeRefusedError(RunConflictError):
+    """Only an explicit owner update may change the task goal or its source."""
 
 
 class RunAlreadyAdmittedError(RunConflictError):
@@ -387,7 +401,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -398,6 +412,7 @@ class TaskRunStore:
                     approval_grants=version >= 9,
                     target_settlements=version >= 10,
                     target_reconciliations=version >= 11,
+                    task_state=version >= 12,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -415,6 +430,8 @@ class TaskRunStore:
                     self._upgrade_target_settlements(conn)
                 if version < 11:
                     self._upgrade_target_reconciliations(conn)
+                if version < 12:
+                    self._upgrade_task_state(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -427,6 +444,7 @@ class TaskRunStore:
                 self._upgrade_approval_grants(conn)
                 self._upgrade_target_settlements(conn)
                 self._upgrade_target_reconciliations(conn)
+                self._upgrade_task_state(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -445,6 +463,7 @@ class TaskRunStore:
             self._upgrade_approval_grants(conn)
             self._upgrade_target_settlements(conn)
             self._upgrade_target_reconciliations(conn)
+            self._upgrade_task_state(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -488,6 +507,7 @@ class TaskRunStore:
         approval_grants: bool = False,
         target_settlements: bool = False,
         target_reconciliations: bool = False,
+        task_state: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -686,6 +706,12 @@ class TaskRunStore:
         for table, names in columns.items():
             if tuple(row[1] for row in conn.execute(f"PRAGMA table_info({table})")) != names:
                 raise RuntimeError("Unsupported task/run current schema")
+        if task_state:
+            sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_state_records'"
+            ).fetchone()
+            if sql_row is None or "task_state" not in sql_row[0]:
+                raise RuntimeError("Unsupported task/run current schema")
 
     @staticmethod
     def _validate_v2_schema(conn: sqlite3.Connection) -> None:
@@ -844,6 +870,29 @@ class TaskRunStore:
             "ORDER BY recorded_at, handle_id, generation"
         )
         conn.execute("PRAGMA user_version = 11")
+
+    @staticmethod
+    def _upgrade_task_state(conn: sqlite3.Connection) -> None:
+        # SQLite cannot widen a CHECK constraint in place. Rebuild the table
+        # with the same columns and triggers so existing records stay readable
+        # and the new ``task_state`` kind becomes admissible.
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_state_records'"
+        ).fetchone()
+        if row is not None and "task_state" not in row[0]:
+            conn.execute("DROP TRIGGER IF EXISTS immutable_run_state_update")
+            conn.execute("DROP TRIGGER IF EXISTS immutable_run_state_delete")
+            conn.execute("ALTER TABLE run_state_records RENAME TO run_state_records_v11")
+            for statement in _RUN_STATE_SCHEMA:
+                conn.execute(statement)
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "SELECT task_run_id, kind, version, schema_version, payload, payload_sha256, "
+                "created_at FROM run_state_records_v11"
+            )
+            conn.execute("DROP TABLE run_state_records_v11")
+        conn.execute("PRAGMA user_version = 12")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -2745,6 +2794,92 @@ class TaskRunStore:
             )
             return settled
 
+    def record_task_state(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        state: TaskStateProjection,
+        *,
+        expected_revision: int,
+        update_source: TaskUpdateSource,
+    ) -> int:
+        """Append the next task-state revision only if it is still current.
+
+        The write is a compare-and-swap on the projection revision inside one
+        transaction. Only ``update_source=owner`` may change the goal or its
+        source; plan and runtime updates keep the goal intact, so plan data is
+        never read as a new user instruction. Completed and cancelled stages
+        are terminal and cannot be removed or reopened.
+        """
+        if not isinstance(state, TaskStateProjection):
+            raise RunStateCorruptError("task_state: ожидалась TaskStateProjection")
+        if not isinstance(update_source, TaskUpdateSource):
+            raise RunStateCorruptError("task_state.update_source: неизвестный источник")
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise RunStateCorruptError("task_state.expected_revision: ожидалось целое >= 0")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            row = conn.execute(
+                "SELECT version, kind, schema_version, payload, payload_sha256 "
+                "FROM run_state_records WHERE task_run_id = ? AND kind = 'task_state' "
+                "ORDER BY version DESC LIMIT 1",
+                (task_run_id,),
+            ).fetchone()
+            latest: TaskStateProjection | None = None
+            if row is not None:
+                latest = TaskStateProjection.from_payload(self._verified_payload(row))
+            current_revision = 0 if latest is None else latest.revision
+            if current_revision != expected_revision:
+                raise TaskStateStaleRevisionError("task_state: stale expected_revision")
+            if state.revision != expected_revision + 1:
+                raise RunConflictError("task_state: revision must equal expected_revision + 1")
+            if latest is None:
+                admitted_goal = conn.execute(
+                    "SELECT goal FROM task_revisions WHERE task_id=? AND revision=?",
+                    (run.task_id, run.task_revision),
+                ).fetchone()[0]
+                if update_source is TaskUpdateSource.OWNER:
+                    if state.goal_source is not TaskGoalSource.OWNER:
+                        raise TaskStateGoalChangeRefusedError(
+                            "task_state: owner goal requires goal_source=owner"
+                        )
+                elif (
+                    state.goal_source is not TaskGoalSource.ADMISSION
+                    or state.goal != admitted_goal
+                ):
+                    raise TaskStateGoalChangeRefusedError(
+                        "task_state: initial projection must keep the admitted goal"
+                    )
+            else:
+                if update_source is TaskUpdateSource.OWNER:
+                    if (
+                        state.goal != latest.goal
+                        and state.goal_source is not TaskGoalSource.OWNER
+                    ):
+                        raise TaskStateGoalChangeRefusedError(
+                            "task_state: owner goal change requires goal_source=owner"
+                        )
+                elif state.goal != latest.goal or state.goal_source != latest.goal_source:
+                    raise TaskStateGoalChangeRefusedError(
+                        "task_state: only owner may change the goal"
+                    )
+                new_stages = {stage.stage_id: stage for stage in state.stages}
+                for previous in latest.stages:
+                    if previous.status.terminal:
+                        replacement = new_stages.get(previous.stage_id)
+                        if replacement != previous:
+                            raise RunConflictError(
+                                "task_state: terminal stage cannot be removed or reopened"
+                            )
+            return self._append_run_state_in_transaction(
+                conn,
+                task_run_id,
+                "task_state",
+                state.to_payload(),
+                now=datetime.now(UTC).isoformat(),
+            )
+
     def record_outcome(self, scope: RunScope, task_run_id: str, outcome: RunOutcomeState) -> int:
         # ADR-0002 combinations are validated by the canonical structure, not by a
         # second copy of the rules: a record that RunOutcome cannot represent is
@@ -2887,6 +3022,8 @@ class TaskRunStore:
                         for item in self._record_items(payload, "refs", "processes")
                     ),
                 )
+            elif kind == "task_state":
+                state = replace(state, task_state=TaskStateProjection.from_payload(payload))
             else:
                 state = replace(state, outcome=RunOutcomeState.from_payload(payload))
         return state
