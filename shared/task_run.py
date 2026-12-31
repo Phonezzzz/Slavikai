@@ -1049,22 +1049,37 @@ class TaskStageStatus(StrEnum):
 
 
 class TaskGoalSource(StrEnum):
-    """Where the current short goal came from: admission or an explicit owner change."""
+    """What kind of revision the projected short goal describes.
 
-    ADMISSION = "admission"
-    OWNER = "owner"
+    ``TASK_REVISION`` points to the canonical admitted task revision.
+    ``CONFIRMED_REVISION`` marks a later projection revision that a confirmed
+    source produced; storing it here grants no rights by itself.
+    """
+
+    TASK_REVISION = "task_revision"
+    CONFIRMED_REVISION = "confirmed_revision"
 
 
 class TaskUpdateSource(StrEnum):
-    """Who produced a task-state update.
+    """Who produced a plan/runtime task-state update.
 
-    Only an explicit owner update may change the goal. Plan and runtime data
-    can advance stages and criteria, but they are not a new user instruction.
+    Plan and runtime updates may change only stages. The task contract fields
+    (goal summary, criteria, constraints, source and original reference) stay
+    unchanged; a confirmed change is a separate new revision.
     """
 
-    OWNER = "owner"
     RUNTIME = "runtime"
     PLAN = "plan"
+
+
+def task_original_ref(task_id: str, task_revision: int) -> str:
+    """Canonical reference to the source task revision that owns the original."""
+
+    if not isinstance(task_id, str) or not task_id or task_id != task_id.strip():
+        raise ValueError("task_original_ref: invalid task_id")
+    if type(task_revision) is not int or task_revision < 1:
+        raise ValueError("task_original_ref: invalid task_revision")
+    return f"task:{task_id}@{task_revision}"
 
 
 @dataclass(frozen=True)
@@ -1116,8 +1131,9 @@ class TaskStateProjection:
     It lives in the existing append-only ``run_state_records`` as kind
     ``task_state``. ``revision`` is monotone: each accepted update is exactly
     ``expected_revision + 1``. The admitted task revision is never rewritten;
-    ``original_ref`` points back to it and ``goal_source`` says whether the
-    short goal is the admitted one or an explicit owner change.
+    ``original_ref`` must equal ``task_original_ref(task_id, task_revision)``.
+    ``goal`` is a bounded short summary, not a copy of the original: the full
+    original stays in the canonical task revision and keeps its authority.
     """
 
     revision: int
@@ -1189,7 +1205,7 @@ class TaskStateProjection:
         )
         if type(data["schema_version"]) is not int:
             raise RunStateCorruptError("task_state.schema_version: ожидалось целое")
-        source = _record_text(data["goal_source"], "task_state.goal_source", limit=16)
+        source = _record_text(data["goal_source"], "task_state.goal_source", limit=32)
         try:
             goal_source = TaskGoalSource(source)
         except ValueError as exc:

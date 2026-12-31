@@ -75,6 +75,7 @@ from shared.task_run import (
     TransitionAuthority,
     canonical_json,
     sha256_hex,
+    task_original_ref,
 )
 from shared.tool_capture import (
     MAX_CAPTURE_BYTES,
@@ -289,8 +290,13 @@ class TaskStateStaleRevisionError(RunConflictError):
     """A task-state update was built from a stale projection revision."""
 
 
-class TaskStateGoalChangeRefusedError(RunConflictError):
-    """Only an explicit owner update may change the task goal or its source."""
+class TaskStateContractChangeRefusedError(RunConflictError):
+    """Plan/runtime updates cannot change the task contract fields.
+
+    The goal summary, criteria, constraints, source and original reference are
+    bound to the projection revision. A confirmed change uses a separate new
+    revision; this storage layer grants no permission by itself.
+    """
 
 
 class RunAlreadyAdmittedError(RunConflictError):
@@ -2794,6 +2800,59 @@ class TaskRunStore:
             )
             return settled
 
+    def _task_state_row(
+        self, conn: sqlite3.Connection, task_run_id: str
+    ) -> TaskStateProjection | None:
+        row = conn.execute(
+            "SELECT version, kind, schema_version, payload, payload_sha256 "
+            "FROM run_state_records WHERE task_run_id = ? AND kind = 'task_state' "
+            "ORDER BY version DESC LIMIT 1",
+            (task_run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return TaskStateProjection.from_payload(self._verified_payload(row))
+
+    def _check_task_state_write(
+        self,
+        conn: sqlite3.Connection,
+        scope: RunScope,
+        task_run_id: str,
+        state: TaskStateProjection,
+        *,
+        expected_revision: int,
+    ) -> tuple[TaskRun, TaskStateProjection | None]:
+        if not isinstance(state, TaskStateProjection):
+            raise RunStateCorruptError("task_state: ожидалась TaskStateProjection")
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise RunStateCorruptError("task_state.expected_revision: ожидалось целое >= 0")
+        run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+        latest = self._task_state_row(conn, task_run_id)
+        current_revision = 0 if latest is None else latest.revision
+        if current_revision != expected_revision:
+            raise TaskStateStaleRevisionError("task_state: stale expected_revision")
+        if state.revision != expected_revision + 1:
+            raise RunConflictError("task_state: revision must equal expected_revision + 1")
+        expected_ref = task_original_ref(run.task_id, run.task_revision)
+        if state.original_ref != expected_ref:
+            raise TaskStateContractChangeRefusedError(
+                "task_state: original_ref must bind the source task revision"
+            )
+        return run, latest
+
+    @staticmethod
+    def _check_terminal_stages(
+        latest: TaskStateProjection | None, state: TaskStateProjection
+    ) -> None:
+        if latest is None:
+            return
+        new_stages = {stage.stage_id: stage for stage in state.stages}
+        for previous in latest.stages:
+            if previous.status.terminal and new_stages.get(previous.stage_id) != previous:
+                raise RunConflictError(
+                    "task_state: terminal stage cannot be removed or reopened"
+                )
+
     def record_task_state(
         self,
         scope: RunScope,
@@ -2806,72 +2865,70 @@ class TaskRunStore:
         """Append the next task-state revision only if it is still current.
 
         The write is a compare-and-swap on the projection revision inside one
-        transaction. Only ``update_source=owner`` may change the goal or its
-        source; plan and runtime updates keep the goal intact, so plan data is
-        never read as a new user instruction. Completed and cancelled stages
-        are terminal and cannot be removed or reopened.
+        transaction. Plan and runtime updates may change only stages: goal
+        summary, criteria, constraints, source and original reference stay as
+        they are. Completed and cancelled stages are terminal.
+        """
+        if not isinstance(update_source, TaskUpdateSource):
+            raise RunStateCorruptError("task_state.update_source: неизвестный источник")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _, latest = self._check_task_state_write(
+                conn, scope, task_run_id, state, expected_revision=expected_revision
+            )
+            if latest is None:
+                if state.goal_source is not TaskGoalSource.TASK_REVISION:
+                    raise TaskStateContractChangeRefusedError(
+                        "task_state: initial projection must describe the task revision"
+                    )
+            else:
+                if (
+                    state.goal != latest.goal
+                    or state.goal_source != latest.goal_source
+                    or state.criteria != latest.criteria
+                    or state.constraints != latest.constraints
+                    or state.original_ref != latest.original_ref
+                ):
+                    raise TaskStateContractChangeRefusedError(
+                        "task_state: plan/runtime may change only stages"
+                    )
+            self._check_terminal_stages(latest, state)
+            return self._append_run_state_in_transaction(
+                conn,
+                task_run_id,
+                "task_state",
+                state.to_payload(),
+                now=datetime.now(UTC).isoformat(),
+            )
+
+    def record_confirmed_task_state(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        state: TaskStateProjection,
+        *,
+        expected_revision: int,
+    ) -> int:
+        """Append a new confirmed projection revision with contract changes.
+
+        The caller must already have a confirmed source for the change: this
+        storage method only records the new revision, checks the compare-and-
+        swap, binds ``original_ref`` to the source task revision and keeps
+        terminal stages closed. It grants no permission and does not verify
+        who confirmed the change.
         """
         if not isinstance(state, TaskStateProjection):
             raise RunStateCorruptError("task_state: ожидалась TaskStateProjection")
-        if not isinstance(update_source, TaskUpdateSource):
-            raise RunStateCorruptError("task_state.update_source: неизвестный источник")
-        if type(expected_revision) is not int or expected_revision < 0:
-            raise RunStateCorruptError("task_state.expected_revision: ожидалось целое >= 0")
+        if state.goal_source is not TaskGoalSource.CONFIRMED_REVISION:
+            raise TaskStateContractChangeRefusedError(
+                "task_state: confirmed revision requires confirmed goal source"
+            )
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
-            row = conn.execute(
-                "SELECT version, kind, schema_version, payload, payload_sha256 "
-                "FROM run_state_records WHERE task_run_id = ? AND kind = 'task_state' "
-                "ORDER BY version DESC LIMIT 1",
-                (task_run_id,),
-            ).fetchone()
-            latest: TaskStateProjection | None = None
-            if row is not None:
-                latest = TaskStateProjection.from_payload(self._verified_payload(row))
-            current_revision = 0 if latest is None else latest.revision
-            if current_revision != expected_revision:
-                raise TaskStateStaleRevisionError("task_state: stale expected_revision")
-            if state.revision != expected_revision + 1:
-                raise RunConflictError("task_state: revision must equal expected_revision + 1")
-            if latest is None:
-                admitted_goal = conn.execute(
-                    "SELECT goal FROM task_revisions WHERE task_id=? AND revision=?",
-                    (run.task_id, run.task_revision),
-                ).fetchone()[0]
-                if update_source is TaskUpdateSource.OWNER:
-                    if state.goal_source is not TaskGoalSource.OWNER:
-                        raise TaskStateGoalChangeRefusedError(
-                            "task_state: owner goal requires goal_source=owner"
-                        )
-                elif (
-                    state.goal_source is not TaskGoalSource.ADMISSION
-                    or state.goal != admitted_goal
-                ):
-                    raise TaskStateGoalChangeRefusedError(
-                        "task_state: initial projection must keep the admitted goal"
-                    )
-            else:
-                if update_source is TaskUpdateSource.OWNER:
-                    if (
-                        state.goal != latest.goal
-                        and state.goal_source is not TaskGoalSource.OWNER
-                    ):
-                        raise TaskStateGoalChangeRefusedError(
-                            "task_state: owner goal change requires goal_source=owner"
-                        )
-                elif state.goal != latest.goal or state.goal_source != latest.goal_source:
-                    raise TaskStateGoalChangeRefusedError(
-                        "task_state: only owner may change the goal"
-                    )
-                new_stages = {stage.stage_id: stage for stage in state.stages}
-                for previous in latest.stages:
-                    if previous.status.terminal:
-                        replacement = new_stages.get(previous.stage_id)
-                        if replacement != previous:
-                            raise RunConflictError(
-                                "task_state: terminal stage cannot be removed or reopened"
-                            )
+            _, latest = self._check_task_state_write(
+                conn, scope, task_run_id, state, expected_revision=expected_revision
+            )
+            self._check_terminal_stages(latest, state)
             return self._append_run_state_in_transaction(
                 conn,
                 task_run_id,
