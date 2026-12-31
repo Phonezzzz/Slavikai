@@ -553,3 +553,63 @@ def test_auto_path_continues_when_projection_write_fails_and_reports_unavailable
     assert state.task_state is None
     assert state.outcome is not None
     assert restarted.task_revision_goal(scope, run.task_id, run.task_revision) == "write a note"
+
+
+def test_stage_only_cas_keeps_goal_is_excerpt_and_refuses_a_flip(tmp_path: Path) -> None:
+    path = tmp_path / "excerpt-cas.db"
+    store, binding, scope = _admitted_auto(path, "Excerpt goal")
+    run = binding.run
+    ref = task_original_ref(run.task_id, run.task_revision)
+
+    def state(revision: int, stages: tuple[TaskStage, ...], excerpt: bool):
+        return TaskStateProjection(
+            revision=revision,
+            goal="Excerpt goal",
+            goal_source=TaskGoalSource.TASK_REVISION,
+            criteria=(),
+            constraints=(),
+            stages=stages,
+            original_ref=ref,
+            goal_is_excerpt=excerpt,
+        )
+
+    assert (
+        store.record_task_state(
+            scope,
+            run.task_run_id,
+            state(1, (), True),
+            expected_revision=0,
+            update_source=TaskUpdateSource.RUNTIME,
+        )
+        == 1
+    )
+    stages = (TaskStage("s1", "Keep flag", TaskStageStatus.IN_PROGRESS),)
+    assert (
+        store.record_task_state(
+            scope,
+            run.task_run_id,
+            state(2, stages, True),
+            expected_revision=1,
+            update_source=TaskUpdateSource.PLAN,
+        )
+        == 2
+    )
+    stored = TaskRunStore(path).run_state(scope, run.task_run_id).task_state
+    assert stored is not None
+    assert stored.goal_is_excerpt is True
+    assert stored.stages == stages
+
+    # A stage-only CAS cannot turn an excerpt into a claim of the full goal.
+    with pytest.raises(TaskStateContractChangeRefusedError):
+        store.record_task_state(
+            scope,
+            run.task_run_id,
+            state(3, stages, False),
+            expected_revision=2,
+            update_source=TaskUpdateSource.RUNTIME,
+        )
+    assert _task_state_rows(path) == 2
+    after = TaskRunStore(path).run_state(scope, run.task_run_id).task_state
+    assert after is not None
+    assert after.revision == 2
+    assert after.goal_is_excerpt is True

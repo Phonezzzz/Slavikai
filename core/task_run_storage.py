@@ -3802,8 +3802,8 @@ class TaskRunStore:
         The write is a compare-and-swap on the projection revision inside one
         transaction. Plan and runtime updates may change only stages: goal
         summary, criteria, constraints, source, original and confirmed
-        references stay as they are. Completed and cancelled stages are
-        terminal.
+        references, and the excerpt flag stay as they are. Completed and
+        cancelled stages are terminal.
         """
         if not isinstance(update_source, TaskUpdateSource):
             raise RunStateCorruptError("task_state.update_source: неизвестный источник")
@@ -3825,6 +3825,7 @@ class TaskRunStore:
                     or state.constraints != latest.constraints
                     or state.original_ref != latest.original_ref
                     or state.confirmed_ref != latest.confirmed_ref
+                    or state.goal_is_excerpt != latest.goal_is_excerpt
                 ):
                     raise TaskStateContractChangeRefusedError(
                         "task_state: plan/runtime may change only stages"
