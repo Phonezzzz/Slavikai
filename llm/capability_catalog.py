@@ -230,7 +230,14 @@ _KEYWORD_ALIASES: dict[str, tuple[str, ...]] = {
         "публичный репозиторий",
     ),
     "integrations-connectors": ("коннектор", "интеграция", "внешний сервис", "connector"),
-    "web-search-http": ("поиск в интернете", "веб поиск", "найди в сети", "web search", "url"),
+    "web-search-http": (
+        "поиск в интернете",
+        "веб поиск",
+        "найди в сети",
+        "в интернете",
+        "web search",
+        "url",
+    ),
     "github-import": ("клонировать", "clone", "импорт github", "скачать репозиторий"),
     "sandbox-files": ("sandbox файлы", "песочница файлы"),
     "sandbox-shell": ("sandbox shell", "legacy shell"),
@@ -241,20 +248,55 @@ _KEYWORD_ALIASES: dict[str, tuple[str, ...]] = {
         "изменить файл",
         "workspace",
         "создать файл",
+        "исправь баг",
+        "исправить баг",
+        "ошибка в коде",
+        "строки файла",
+        "определение класса",
+        "где определён класс",
+        "где определен класс",
     ),
-    "workspace-git": ("git", "коммит", "commit", "статус репозитория", "stage", "ветка"),
+    "workspace-git": (
+        "git",
+        "коммит",
+        "commit",
+        "статус репозитория",
+        "stage",
+        "ветка",
+        "diff",
+        "покажи diff",
+        "git diff",
+        "изменения в репозитории",
+        "покажи изменения",
+    ),
     "workspace-project-index": (
         "индекс проекта",
         "семантический поиск по проекту",
         "project index",
+        "найти класс",
+        "определение класса",
+        "где определён",
+        "где определен",
     ),
     "workspace-python-processes": (
         "python скрипт",
         "запустить скрипт",
         "фоновый процесс",
         "процесс workspace",
+        "запусти тесты",
+        "запустить тесты",
+        "pytest",
     ),
-    "workspace-terminal": ("команда", "терминал", "выполни команду", "terminal", "shell команда"),
+    "workspace-terminal": (
+        "команда",
+        "терминал",
+        "выполни команду",
+        "terminal",
+        "shell команда",
+        "запусти тесты",
+        "запустить тесты",
+        "проверь тестами",
+    ),
 }
 
 
@@ -295,6 +337,7 @@ class SelectedDocument:
     text: str
     sha256: str
     via_dependency_of: str | None = None
+    excerpt: bool = False
 
 
 @dataclass(frozen=True)
@@ -343,6 +386,12 @@ class CapabilitySelection:
                     + ("; not published in this run: " + ", ".join(missing) if missing else "")
                     + "."
                 )
+            if doc.excerpt:
+                lines.append(
+                    "Budget excerpt of the full document below; omitted sections "
+                    "are not shown. Use capability lookup with the exact "
+                    "capability_id and pagination for the complete text."
+                )
             lines.append(doc.text.strip())
         return "\n".join(lines).strip()
 
@@ -354,6 +403,7 @@ class CapabilitySelection:
             "inspected_main": self.inspected_main,
             "selected": [doc.entry.id for doc in self.documents],
             "scores": [doc.score for doc in self.documents],
+            "excerpts": [doc.entry.id for doc in self.documents if doc.excerpt],
             "excluded_stale": list(self.excluded_stale),
             "chars": self.chars,
             "max_chars": self.max_chars,
@@ -605,7 +655,18 @@ def score_entry(
                 # Exact intent phrase outweighs a single generic word.
                 score += 10 + 4 * (len(alias.split()) - 1)
         else:
-            score += _field_score(query_tokens, alias, 6)
+            # A multiword intent alias needs at least two matched tokens:
+            # one generic verb ("исправь", "найди", "проверь") must not
+            # select an unrelated document ("исправить память",
+            # "найди в сети", "проверить модель").
+            alias_tokens = _tokens(alias)
+            matched = sum(
+                1
+                for alias_token in alias_tokens
+                if any(_token_match(query_token, alias_token) for query_token in query_tokens)
+            )
+            if len(alias_tokens) < 2 or matched >= 2:
+                score += _field_score(query_tokens, alias, 6)
     lowered = query.lower()
     for tool in entry.related_tools:
         if tool.lower() in lowered:
@@ -617,6 +678,51 @@ def score_entry(
             if entry.id in catalog.skill_document_map.get(skill_id, ()):
                 score += 10
     return score
+
+
+#: Minimum useful excerpt; below this a smaller whole document wins.
+MIN_EXCERPT_CHARS = 2_000
+_EXCERPT_MARKER = "\n\n[budget excerpt: omitted sections not shown]"
+
+
+def _excerpt_document(text: str, query: str, limit: int) -> str:
+    """Pack the most relevant sections of ``text`` into ``limit`` chars.
+
+    Deterministic, no model: keep the frontmatter/intro head, then add
+    ``##`` sections ranked by query-token overlap (rendered in original
+    order). The result is explicitly marked as an excerpt; exact-ID
+    lookup pagination remains the path to the complete document.
+    """
+    if len(text) <= limit:
+        return text
+    budget = limit - len(_EXCERPT_MARKER)
+    if budget <= 0:
+        return _EXCERPT_MARKER.strip()[:limit]
+    parts = re.split(r"(?m)(?=^## )", text)
+    head, sections = parts[0], parts[1:]
+    head_cap = max(600, budget * 2 // 5)
+    kept_head = head[:head_cap].rsplit("\n", 1)[0] if len(head) > head_cap else head
+    query_tokens = _tokens(query)
+    ranked = sorted(
+        range(len(sections)),
+        key=lambda i: (-_field_score(query_tokens, sections[i], 1), i),
+    )
+    chosen: dict[int, str] = {}
+    used = len(kept_head)
+    for index in ranked:
+        section = sections[index]
+        if used + len(section) <= budget:
+            chosen[index] = section
+            used += len(section)
+        elif budget - used >= 400:
+            room = budget - used
+            chosen[index] = section[:room].rsplit("\n", 1)[0]
+            used = budget
+            break
+    excerpt = kept_head + "".join(chosen[i] for i in sorted(chosen))
+    if len(excerpt) > budget:
+        excerpt = excerpt[:budget].rsplit("\n", 1)[0]
+    return excerpt.rstrip() + _EXCERPT_MARKER
 
 
 def select_capabilities(
@@ -710,8 +816,27 @@ def select_capabilities(
             )
         cost = len(text) + 80
         if used_chars + cost + header_allowance > max_chars:
+            available = max_chars - header_allowance - used_chars - 80
+            if via is None and not documents and available >= MIN_EXCERPT_CHARS:
+                # Budget packing: a marked excerpt of the best document
+                # beats a smaller, less relevant whole document and
+                # beats empty at tight budgets. Complete text stays
+                # available via exact-ID lookup pagination.
+                excerpt = _excerpt_document(text, query, available)
+                documents.append(
+                    SelectedDocument(
+                        entry=entry,
+                        score=score,
+                        text=excerpt,
+                        sha256=digest,
+                        via_dependency_of=via,
+                        excerpt=True,
+                    )
+                )
+                used_chars += len(excerpt) + 80
+                break
             # Skip a document that cannot fit whole; a smaller later
-            # candidate may still fit. Never truncate an instruction.
+            # candidate may still fit.
             continue
         documents.append(
             SelectedDocument(
