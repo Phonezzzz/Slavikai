@@ -3191,7 +3191,7 @@
     "tests/test_browser_profile_lease.py": "fcf8959e493cabb8b7af6c381d32295c818c0ba57d68b548909df233a42d5463",
     "tests/test_browser_profile_secret_boundary.py": "4e7f67e7b3b702877e98f2c6846b0dece24b94286b5c091b83cac683c9245d9f",
     "tests/test_canonical_workspace.py": "1283bca13a4352819a83583349d1befe848d2fa5bc8fc833832a23c329f7322d",
-    "tests/test_capability_catalog.py": "00b11671f2f114b84681d8f77ad33636224676bb3396eb2dab8ef31e2bce5744",
+    "tests/test_capability_catalog.py": "d312c193086aaac62602000f79b111b7ed642b45d8f90dfe8cf5ee507b67f090",
     "tests/test_capability_lookup_tool.py": "0696bc0850a09c67af83a8135d7ece05d61d1d398d791c896c08233e11d4bbea",
     "tests/test_chatgpt_plan.py": "5e1ad2d9a6982c2cace3be0f3f4a19496c7e5756b4a6499b65cded8278f31f0a",
     "tests/test_chatgpt_plan_brain.py": "6370fd96c3e15837c5f1ddbacaf9a83faceda78a7a04ad70206f0679e9fb59fb",
