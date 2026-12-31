@@ -1031,7 +1031,7 @@ class RunOutcomeState:
         )
 
 
-TASK_STATE_SCHEMA_VERSION = 1
+TASK_STATE_SCHEMA_VERSION = 2
 MAX_TASK_STATE_GOAL_CHARS = 2048
 MAX_TASK_STATE_ITEM_CHARS = 512
 MAX_TASK_STATE_STAGES = 64
@@ -1163,6 +1163,10 @@ class TaskStateProjection:
     ``original_ref`` must equal ``task_original_ref(task_id, task_revision)``.
     ``goal`` is a bounded short summary, not a copy of the original: the full
     original stays in the canonical task revision and keeps its authority.
+    When the writer builds the field as a bounded slice of the canonical
+    revision goal, ``goal_is_excerpt`` is true and the exact full text stays
+    in ``task_revisions`` reachable by ``original_ref``. Empty ``criteria``
+    and ``constraints`` mean "not extracted", never "there are none".
     A confirmed contract change also names ``confirmed_ref``, a real task
     revision row; the enum alone is not proof of a decision.
     """
@@ -1175,6 +1179,7 @@ class TaskStateProjection:
     stages: tuple[TaskStage, ...]
     original_ref: str
     confirmed_ref: str | None = None
+    goal_is_excerpt: bool = False
     schema_version: int = TASK_STATE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -1185,6 +1190,8 @@ class TaskStateProjection:
         if not isinstance(self.goal_source, TaskGoalSource):
             raise RunStateCorruptError("task_state.goal_source: неизвестный источник")
         _record_text(self.goal, "task_state.goal", limit=MAX_TASK_STATE_GOAL_CHARS)
+        if type(self.goal_is_excerpt) is not bool:
+            raise RunStateCorruptError("task_state.goal_is_excerpt: ожидался bool")
         _record_task_ref(self.original_ref, "task_state.original_ref")
         if self.goal_source is TaskGoalSource.CONFIRMED_REVISION:
             if self.confirmed_ref is None:
@@ -1228,6 +1235,7 @@ class TaskStateProjection:
             "stages": [stage.to_payload() for stage in self.stages],
             "original_ref": self.original_ref,
             "confirmed_ref": self.confirmed_ref,
+            "goal_is_excerpt": self.goal_is_excerpt,
         }
 
     @classmethod
@@ -1245,6 +1253,7 @@ class TaskStateProjection:
                 "stages",
                 "original_ref",
                 "confirmed_ref",
+                "goal_is_excerpt",
             },
         )
         if type(data["schema_version"]) is not int:
@@ -1263,6 +1272,8 @@ class TaskStateProjection:
             if raw_confirmed is None
             else _record_task_ref(raw_confirmed, "task_state.confirmed_ref")
         )
+        if type(data["goal_is_excerpt"]) is not bool:
+            raise RunStateCorruptError("task_state.goal_is_excerpt: ожидался bool")
         return cls(
             schema_version=data["schema_version"],
             revision=data["revision"],  # type: ignore[arg-type]
@@ -1273,6 +1284,7 @@ class TaskStateProjection:
             stages=tuple(TaskStage.from_payload(item) for item in raw_stages),
             original_ref=_record_task_ref(data["original_ref"], "task_state.original_ref"),
             confirmed_ref=confirmed_ref,
+            goal_is_excerpt=data["goal_is_excerpt"],
         )
 
 

@@ -27,10 +27,12 @@ from uuid import uuid4
 
 from core.run_contract import run_policy_state
 from core.run_outcome import RunOutcome, run_outcome_state
+from core.task_run_storage import TaskStateContractChangeRefusedError
 from shared.task_run import (
     APPROVAL_GRANT_TTL_SECONDS,
     CONTINUATION_SCHEMA_VERSION,
     MAX_PENDING_SUBJECT_BYTES,
+    MAX_TASK_STATE_GOAL_CHARS,
     ApprovalGrant,
     PausedCallFacts,
     PendingSubject,
@@ -40,8 +42,13 @@ from shared.task_run import (
     RunPolicyState,
     RunPostconditionRecord,
     RunScope,
+    TaskGoalSource,
+    TaskStage,
+    TaskStateProjection,
+    TaskUpdateSource,
     canonical_json,
     sha256_hex,
+    task_original_ref,
 )
 
 if TYPE_CHECKING:
@@ -320,12 +327,16 @@ class RunOperatingStateRecorder:
         run_id: str,
         *,
         run_attempt_id: str = "",
+        task_id: str | None = None,
+        task_revision: int | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._store = store
         self._scope = scope
         self._run_id = run_id
         self._run_attempt_id = run_attempt_id
+        self._task_id = task_id
+        self._task_revision = task_revision
         self._log = logger or _log
         self._policy_recorded = False
         self._policy_sha256: str | None = None
@@ -344,6 +355,8 @@ class RunOperatingStateRecorder:
             binding.run.scope,
             binding.run.task_run_id,
             run_attempt_id=binding.run.attempt_id,
+            task_id=binding.run.task_id,
+            task_revision=binding.run.task_revision,
         )
 
     def record_policy(self, policy: RunPolicy | None) -> bool:
@@ -391,6 +404,102 @@ class RunOperatingStateRecorder:
         self._write(
             "postconditions",
             lambda: self._store.record_postconditions(self._scope, self._run_id, tuple(records)),
+        )
+
+    def _task_state_identity(self) -> tuple[str, int] | None:
+        if self._task_id is None or self._task_revision is None:
+            return None
+        return self._task_id, self._task_revision
+
+    @staticmethod
+    def _goal_excerpt(goal: str) -> str:
+        """Bounded honest excerpt; the full original stays in task_revisions."""
+        excerpt = goal.strip()[:MAX_TASK_STATE_GOAL_CHARS].rstrip()
+        if not excerpt:
+            raise TaskStateContractChangeRefusedError("task_state: canonical goal excerpt is empty")
+        return excerpt
+
+    def record_task_projection(self) -> bool:
+        """Record the first projection from the scoped canonical task revision.
+
+        Goal text is read through the store's narrow scoped revision API, never
+        from a frame local or a model summary. Criteria and constraints stay
+        empty because they are not extracted yet. A stored projection from a
+        different canonical revision is refused with a typed error instead of
+        substituting a stale goal. Returns ``True`` only when a row was written.
+        """
+        writer = getattr(self._store, "record_task_state", None)
+        goal_reader = getattr(self._store, "task_revision_goal", None)
+        state_reader = getattr(self._store, "run_state", None)
+        if not callable(writer) or not callable(goal_reader) or not callable(state_reader):
+            self._log.warning(
+                "task state projection not recorded: store has no task_state reader/writer"
+            )
+            return False
+        identity = self._task_state_identity()
+        if identity is None:
+            raise TaskStateContractChangeRefusedError(
+                "task_state: task identity is required to record the projection"
+            )
+        task_id, task_revision = identity
+        goal = goal_reader(self._scope, task_id, task_revision)
+        original_ref = task_original_ref(task_id, task_revision)
+        existing = state_reader(self._scope, self._run_id).task_state
+        if existing is not None:
+            if existing.original_ref != original_ref:
+                raise TaskStateContractChangeRefusedError(
+                    "task_state: stored projection belongs to another task revision"
+                )
+            return False
+        projection = TaskStateProjection(
+            revision=1,
+            goal=self._goal_excerpt(goal),
+            goal_source=TaskGoalSource.TASK_REVISION,
+            criteria=(),
+            constraints=(),
+            stages=(),
+            original_ref=original_ref,
+            goal_is_excerpt=True,
+        )
+        writer(
+            self._scope,
+            self._run_id,
+            projection,
+            expected_revision=0,
+            update_source=TaskUpdateSource.RUNTIME,
+        )
+        return True
+
+    def record_task_stages(self, stages: Sequence[TaskStage]) -> int:
+        """Change only stages of the current projection through the CAS path.
+
+        Contract fields are copied from the stored projection unchanged; there
+        is no parameter to set goal, criteria, constraints or references. The
+        store enforces the expected revision and keeps terminal stages closed.
+        """
+        writer = getattr(self._store, "record_task_state", None)
+        state_reader = getattr(self._store, "run_state", None)
+        if not callable(writer) or not callable(state_reader):
+            raise TaskStateContractChangeRefusedError("task_state: store has no task_state writer")
+        current = state_reader(self._scope, self._run_id).task_state
+        if current is None:
+            raise TaskStateContractChangeRefusedError(
+                "task_state: projection must exist before a stage update"
+            )
+        identity = self._task_state_identity()
+        if identity is not None and current.original_ref != task_original_ref(*identity):
+            raise TaskStateContractChangeRefusedError(
+                "task_state: stored projection belongs to another task revision"
+            )
+        projection = replace(current, revision=current.revision + 1, stages=tuple(stages))
+        return int(
+            writer(
+                self._scope,
+                self._run_id,
+                projection,
+                expected_revision=current.revision,
+                update_source=TaskUpdateSource.RUNTIME,
+            )
         )
 
     def record_pause(

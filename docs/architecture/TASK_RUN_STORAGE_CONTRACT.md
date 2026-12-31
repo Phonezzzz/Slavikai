@@ -137,7 +137,7 @@ Session prune не вызывает удаление task/run DB: session attach
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
 Existing parent directory должен быть доверенным bootstrap directory. Schema version — 16 (provisional step v15→v16 после S1; итоговый номер и порядок миграции согласует DOT при интеграции). One explicit connected task clarification may admit an immutable second revision under the same logical task only after the qualified read-only old prefix is fenced; see `docs/refinement/connected-task-clarification.md`.
 SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`), v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`) и v9→v10 (restart reconciliation process targets E05-T05: `run_target_settlements` с ключом `(handle_id, generation)`, action `restore|terminate`, resolution `restored|unconfirmed|terminated_confirmed`, отдельный от STOP settlement с обязательным evidence для подтверждения завершения и запретом удаления/понижения подтверждённой записи; проверка `tests/test_run_state_restart_targets.py`) и v10→v11 (append-only история сверок `run_target_reconciliations` с backfill из существующих settlements; проверка `tests/test_run_state_restart_targets.py`)
-и v11→v12 (durable dispatch admission и exact receipt), v12→v13 (bounded immutable admitted dialogue and adapter input checkpoint), v13→v14 (durable qualified provider-attempt reservation before wire and conservative unknown result), v14→v15 (immutable task revisions with revision >= 1), а также provisional v15→v16 (проекция TaskRun `task_state` в append-only `run_state_records`: краткая цель-сводка, критерии, ограничения, этапы, `original_ref`=`task:<task_id>@<revision>`, `confirmed_ref` для подтверждённой ревизии и монотонная ревизия; подтверждённая ревизия строго новее исходной и предыдущей подтверждённой, равный или более старый `confirmed_ref` отклоняется, идемпотентного повтора нет; обновление только этапов для того же контракта идёт через `record_task_state` с CAS; plan/runtime меняют только этапы; CHECK вида расширяется пересборкой таблицы с сохранением записей и триггеров; проверка `tests/test_task_state_projection.py`; окончательный номер согласует DOT) выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
+и v11→v12 (durable dispatch admission и exact receipt), v12→v13 (bounded immutable admitted dialogue and adapter input checkpoint), v13→v14 (durable qualified provider-attempt reservation before wire and conservative unknown result), v14→v15 (immutable task revisions with revision >= 1), а также provisional v15→v16 (проекция TaskRun `task_state` в append-only `run_state_records`: краткая excerpt-цель (`goal_is_excerpt=true`, сериализованная схема проекции v2; полный оригинал остаётся в `task_revisions`), критерии, ограничения, этапы, `original_ref`=`task:<task_id>@<revision>`, `confirmed_ref` для подтверждённой ревизии и монотонная ревизия; подтверждённая ревизия строго новее исходной и предыдущей подтверждённой, равный или более старый `confirmed_ref` отклоняется, идемпотентного повтора нет; обновление только этапов для того же контракта идёт через `record_task_state` с CAS; plan/runtime меняют только этапы; CHECK вида расширяется пересборкой таблицы с сохранением записей и триггеров; проверка `tests/test_task_state_projection.py`; окончательный номер согласует DOT) выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
 Никакие raw tool payloads или secrets не копируются в events; reason — bounded code.
 Accepted goal может содержать sensitive data, поэтому DB подчиняется private storage scope,
@@ -893,3 +893,25 @@ immutable submission_id. Не объявлять `completed` или принят
 результата: ordinary Ask acceptance относится к отдельному пути без
 инструментов. Полученная точная HTTP-квитанция и сохранённая история
 позволяют сверить доставку, но не подменяют verifier/acceptance.
+
+
+## TaskRun `task_state` writer (Auto slice)
+
+Первый writer-срез работает только в Auto-пути внутри существующего
+`RunOperatingStateRecorder` в `_execute_frame` (`core/auto_preset.py`); новых
+tools, прав модели и расширения Run dispatch нет. `record_task_projection()`
+читает цель через узкий scoped read API `TaskRunStore.task_revision_goal`
+(`task_revisions` по `task_id` + scope + `revision`), а не из frame local или
+model summary. Отсутствующая или чужая каноническая ревизия даёт typed
+`TaskRevisionStaleError` без новой строки; уже сохранённая проекция с другим
+`original_ref` отклоняется typed `TaskStateContractChangeRefusedError`.
+Компактное поле `goal` — честный bounded excerpt (до 2048 символов) с
+`goal_is_excerpt=true`; полный оригинал не изменяется и доступен по
+`original_ref`=`task:<task_id>@<revision>`. Пустые `criteria`/`constraints`
+означают только «не извлечены», не «ограничений нет»; hashes/withheld
+postconditions в текст не превращаются. Повторный вызов для той же ревизии
+строку не добавляет. `record_task_stages(stages)` меняет только этапы через
+существующий `record_task_state` с CAS и сохраняет контрактные поля;
+завершённые/отменённые этапы остаются закрытыми. Context restore в этом срезе
+не выполняется. Non-Auto пути writer не вызывают. Проверка:
+`tests/test_task_state_writer.py` и `tests/test_task_state_projection.py`.

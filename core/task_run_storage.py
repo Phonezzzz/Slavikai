@@ -408,6 +408,14 @@ class TaskStateStaleRevisionError(RunConflictError):
     """The projection compare-and-swap failed; another revision is current."""
 
 
+class TaskRevisionStaleError(RunConflictError):
+    """The requested canonical task revision does not exist in this scope.
+
+    A stale or foreign revision is refused with this typed error instead of
+    falling back to another revision's goal or a model-supplied summary.
+    """
+
+
 class TaskStateContractChangeRefusedError(RunConflictError):
     """Plan/runtime updates cannot change the task contract fields.
 
@@ -3650,6 +3658,32 @@ class TaskRunStore:
                 (task_run_id, RUN_STATE_SCHEMA_VERSION, text, sha256_hex(text), now),
             )
             return settled
+
+    def task_revision_goal(self, scope: RunScope, task_id: str, revision: int) -> str:
+        """Read one canonical task revision goal from this scope only.
+
+        This is the narrow read API for the task-state writer: goal comes from
+        the immutable ``task_revisions`` row named by task id and revision, not
+        from a frame local or a model summary. A missing or foreign revision
+        raises typed :class:`TaskRevisionStaleError`; nothing is substituted.
+        """
+        if not isinstance(task_id, str) or not task_id or task_id != task_id.strip():
+            raise TaskStateContractChangeRefusedError("task_revision: invalid task_id")
+        if type(revision) is not int or revision < 1:
+            raise TaskStateContractChangeRefusedError("task_revision: invalid revision")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT goal FROM task_revisions "
+                "WHERE task_id = ? AND revision = ? AND principal_id = ? AND session_id = ?",
+                (task_id, revision, scope.principal_id, scope.session_id),
+            ).fetchone()
+        if row is None:
+            raise TaskRevisionStaleError("task_state: canonical task revision unavailable in scope")
+        goal = row["goal"]
+        if not isinstance(goal, str) or not goal.strip():
+            raise RunStateCorruptError("task_revision.goal: ожидалась непустая строка")
+        return goal
 
     def _task_state_row(
         self, conn: sqlite3.Connection, task_run_id: str

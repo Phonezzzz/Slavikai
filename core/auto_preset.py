@@ -1037,6 +1037,10 @@ class AutoPresetRunner:
         recorder = RunOperatingStateRecorder.from_binding(frame.capture_binding)
         if recorder is not None:
             recorder.record_postconditions(expected_postconditions)
+            try:
+                recorder.record_task_projection()
+            except Exception as exc:  # noqa: BLE001 - recording never stops a run
+                _log.warning("task state projection not recorded: %s", exc)
 
         # A resumed frame may already have executed tools before the pause; the
         # whole run, not just this loop, decides whether state changed.
