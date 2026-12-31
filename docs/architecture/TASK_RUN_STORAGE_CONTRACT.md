@@ -921,5 +921,16 @@ digest не переписываются, stage CAS append добавляет н
 активную проекцию: статус `task_projection_status` и поле `task_state`
 в Auto state имеют typed значение `unavailable` (с `reason_code`), каноническая
 `task_revisions` остаётся нетронутой, а run продолжает несвязанную работу.
-Context restore в этом срезе не выполняется. Non-Auto пути writer не вызывают.
+В Auto-контексте модель получает только data-поля проекции: `original_ref`
+канонической ревизии, `goal` с явным `goal_is_excerpt`/`goal_form`
+(excerpt или full), `goal_source`, `criteria`/`constraints` с честным
+статусом `extracted`/`not_extracted` и этапы (`stage_id`, `title`, `status`).
+Блок добавляется в system prompt под меткой data-only и переживает
+компакцию как сохраняемый system message; новых инструкций, прав или
+tools он не создаёт. Если проекция отсутствует или невалидна, блок имеет
+typed `status: unavailable` и `reason_code` без чужой задачи и без
+выдуманной цели. При чтении проекция сверяется с canonical `task_revisions`
+через scoped API; проекция, называющая другую ревизию того же `task_id`,
+даёт typed отказ (`task_state_revision_mismatch`) на resume и на Auto-пути
+вместо подмены goal. Non-Auto пути writer не вызывают.
 Проверка: `tests/test_task_state_writer.py` и `tests/test_task_state_projection.py`.

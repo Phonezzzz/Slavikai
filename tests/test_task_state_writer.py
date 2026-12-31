@@ -10,12 +10,18 @@ and never change contract fields. Nothing here adds model tools or authority.
 from __future__ import annotations
 
 import inspect
+import json
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from core.auto_preset import AutoPresetRunner
+from core.approval_policy import ApprovalRequired
+from core.auto_preset import (
+    TASK_STATE_CONTEXT_PREFIX,
+    AutoContinuationUnavailable,
+    AutoPresetRunner,
+)
 from core.run_state_recorder import RunOperatingStateRecorder
 from core.task_run_storage import (
     RunConflictError,
@@ -24,6 +30,9 @@ from core.task_run_storage import (
     TaskStateContractChangeRefusedError,
     TaskStateStaleRevisionError,
 )
+from llm.brain_base import Brain
+from llm.types import LLMResult, LLMUsage, ToolCall
+from shared.models import LLMMessage, ToolResult
 from shared.task_run import (
     TASK_STATE_SCHEMA_VERSION,
     RunScope,
@@ -40,6 +49,7 @@ from shared.task_run import (
     sha256_hex,
     task_original_ref,
 )
+from shared.tool_capture import CaptureBinding
 from tests.test_run_state_product_path import WriteBrain, _agent, _durable_run
 
 SCOPE = RunScope("owner", "auto-session")
@@ -613,3 +623,207 @@ def test_stage_only_cas_keeps_goal_is_excerpt_and_refuses_a_flip(tmp_path: Path)
     assert after is not None
     assert after.revision == 2
     assert after.goal_is_excerpt is True
+
+
+class _ContextRecordingBrain(Brain):
+    """Records the real model context; optionally pauses on one tool call."""
+
+    supports_native_tools = True
+
+    def __init__(self, *, pause: bool = False) -> None:
+        super().__init__()
+        self.observed: list[tuple[LLMMessage, ...]] = []
+        self.pause = pause
+
+    def generate(self, messages, config=None, tools=None):
+        self.observed.append(tuple(messages))
+        if self.pause and messages[-1].role != "tool":
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="",
+                tool_calls=[ToolCall(id="net-1", name="pending_network", arguments={})],
+            )
+        return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+
+def _task_state_block(prompt: str) -> dict[str, object]:
+    assert TASK_STATE_CONTEXT_PREFIX in prompt
+    raw = prompt.split(TASK_STATE_CONTEXT_PREFIX, 1)[1].splitlines()[0]
+    return json.loads(raw)
+
+
+def _register_pending_network(agent) -> list[str]:
+    executed: list[str] = []
+    agent.tool_registry.register(
+        "pending_network",
+        lambda request: executed.append(request.name) or ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+    return executed
+
+
+def test_task_state_projection_reaches_model_context_before_and_after_compaction_and_restore(
+    tmp_path: Path,
+) -> None:
+    from core.tool_loop import GenerationRequestView, GenerationTransformResult
+    from llm.context_wiring import build_production_context
+    from llm.types import ModelConfig
+
+    brain = _ContextRecordingBrain(pause=True)
+    agent = _agent(tmp_path, brain)
+    executed = _register_pending_network(agent)
+    store, binding, scope = _durable_run(tmp_path)
+    goal = "write a note"
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run(goal, capture_binding=binding)
+    assert executed == []
+    assert brain.observed
+    before = _task_state_block(brain.observed[0][0].content)
+    assert before["status"] == "available"
+    assert before["original_ref"] == task_original_ref(binding.run.task_id, 1)
+    assert before["goal"] == goal
+    assert before["goal_is_excerpt"] is True
+    assert before["goal_form"] == "excerpt"
+    assert before["criteria_status"] == "not_extracted"
+    assert before["constraints_status"] == "not_extracted"
+    assert before["stages"] == []
+
+    # Compaction keeps the same system message and the same task state block.
+    filler: list[LLMMessage] = []
+    for index in range(10):
+        filler.append(LLMMessage(role="user", content=f"filler {index} " + "x" * 300))
+        filler.append(LLMMessage(role="assistant", content="y" * 300))
+    original = [*brain.observed[0], *filler]
+    context = build_production_context(
+        config=ModelConfig(
+            provider="local",
+            model="stub",
+            input_budget_chars=7000,
+            context_limit_source="route_configuration",
+        ),
+        initial_messages=list(brain.observed[0]),
+        result_factory=GenerationTransformResult,
+    )
+    transformed = context.transform(GenerationRequestView(2, False, tuple(original)))
+    assert transformed is not None
+    system_after = [m for m in transformed.messages if m.role == "system"]
+    assert any(_task_state_block(m.content) == before for m in system_after)
+
+    # A restart resumes the same scoped task and canonical revision.
+    reopened = TaskRunStore(store.path)
+    AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+        CaptureBinding(reopened, binding.run)
+    )
+    assert executed == ["pending_network"]
+    assert len(brain.observed) == 2
+    assert _task_state_block(brain.observed[-1][0].content) == before
+    state = reopened.run_state(scope, binding.run.task_run_id)
+    assert state.task_state is not None
+    assert state.task_state.original_ref == task_original_ref(binding.run.task_id, 1)
+
+
+def test_legacy_v1_full_goal_projection_is_marked_full_in_model_context(tmp_path: Path) -> None:
+    brain = _ContextRecordingBrain()
+    agent = _agent(tmp_path, brain)
+    store, binding, _scope = _durable_run(tmp_path)
+    ref = task_original_ref(binding.run.task_id, binding.run.task_revision)
+    _insert_pre_writer_v1_row(store.path, binding.run.task_run_id, ref)
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "write a note", capture_binding=binding
+    )
+    assert outcome is not None
+    block = _task_state_block(brain.observed[0][0].content)
+    assert block["status"] == "available"
+    assert block["original_ref"] == ref
+    assert block["goal"] == "Legacy goal"
+    assert block["goal_is_excerpt"] is False
+    assert block["goal_form"] == "full"
+    assert block["criteria"] == ["legacy criterion"]
+    assert block["criteria_status"] == "extracted"
+    assert block["stages"] == [{"stage_id": "s1", "title": "Legacy stage", "status": "pending"}]
+
+
+def test_task_revision_change_is_a_typed_refusal_not_a_goal_substitution(tmp_path: Path) -> None:
+    brain = _ContextRecordingBrain(pause=True)
+    agent = _agent(tmp_path, brain)
+    executed = _register_pending_network(agent)
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("write a note", capture_binding=binding)
+    calls_before = len(brain.observed)
+    run = binding.run
+    # The same task_id gets a newer canonical revision; the run now names it,
+    # while the stored projection still belongs to revision 1.
+    _insert_revision(store.path, run.task_id, revision=2, goal="FOREIGN CHANGED GOAL")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE task_runs SET task_revision = 2 WHERE task_run_id = ?",
+            (run.task_run_id,),
+        )
+    reopened = TaskRunStore(store.path)
+    changed = reopened.get(scope, run.task_run_id)
+    assert changed.task_revision == 2
+    before = reopened.run_state(scope, run.task_run_id)
+    fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(AutoContinuationUnavailable, match="task_state_revision_mismatch"):
+        fresh.resume_durable(CaptureBinding(reopened, changed))
+    assert executed == []
+    assert len(brain.observed) == calls_before
+    after = reopened.run_state(scope, run.task_run_id)
+    assert after == before
+    assert after.task_state is not None
+    assert after.task_state.original_ref == task_original_ref(run.task_id, 1)
+    assert "FOREIGN CHANGED GOAL" not in " ".join(message.content for message in brain.observed[-1])
+
+
+def test_unavailable_projection_is_typed_unavailable_and_has_no_foreign_task(
+    tmp_path: Path,
+) -> None:
+    brain = _ContextRecordingBrain()
+    agent = _agent(tmp_path, brain)
+    store, binding, scope = _durable_run(tmp_path)
+    store.admit(
+        scope,
+        request_key="foreign-request",
+        goal="FOREIGN TASK GOAL",
+        mode="auto",
+        request_fingerprint="c" * 64,
+    )
+
+    class FailingStore:
+        def __getattr__(self, name: str) -> object:
+            return getattr(store, name)
+
+        def record_task_state(self, *args: object, **kwargs: object) -> int:
+            raise RunConflictError("simulated write failure")
+
+    failing_binding = CaptureBinding(FailingStore(), binding.run)  # type: ignore[arg-type]
+    outcome = AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "write a note", capture_binding=failing_binding
+    )
+    assert outcome is not None
+    prompt = brain.observed[0][0].content
+    block = _task_state_block(prompt)
+    assert block == {
+        "status": "unavailable",
+        "reason_code": "task_state_projection_unavailable",
+    }
+    assert "FOREIGN TASK GOAL" not in prompt
+    assert "original_ref" not in block
+    assert "goal" not in block
+    assert agent.last_auto_state["task_state"] == {
+        "status": "unavailable",
+        "reason_code": "task_state_projection_unavailable",
+    }
+    restarted = TaskRunStore(store.path)
+    assert restarted.run_state(scope, binding.run.task_run_id).task_state is None
+    assert (
+        restarted.task_revision_goal(scope, binding.run.task_id, binding.run.task_revision)
+        == "write a note"
+    )
