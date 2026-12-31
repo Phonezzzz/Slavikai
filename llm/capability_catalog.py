@@ -725,6 +725,85 @@ def _excerpt_document(text: str, query: str, limit: int) -> str:
     return excerpt.rstrip() + _EXCERPT_MARKER
 
 
+
+def _trial_selection(
+    documents: list[SelectedDocument],
+    excluded_stale: list[str],
+    inspected_main: str,
+    max_chars: int,
+    available_tools: frozenset[str] | None,
+) -> CapabilitySelection:
+    return CapabilitySelection(
+        documents=tuple(documents),
+        excluded_stale=tuple(excluded_stale),
+        inspected_main=inspected_main,
+        max_chars=max_chars,
+        state="selected" if documents else "over_budget",
+        _available_tools=available_tools,
+    )
+
+
+def _rendered_len(
+    documents: list[SelectedDocument],
+    excluded_stale: list[str],
+    inspected_main: str,
+    max_chars: int,
+    available_tools: frozenset[str] | None,
+) -> int:
+    """Exact length of the actually rendered block (header, stale
+    diagnostics, per-document tool snapshot lines and excerpt notice
+    included) — no fixed header allowance."""
+    if not documents:
+        return 0
+    trial = _trial_selection(
+        documents, excluded_stale, inspected_main, max_chars, available_tools
+    )
+    return len(trial.system_instruction())
+
+
+def _shrink_to_budget(
+    documents: list[SelectedDocument],
+    excluded_stale: list[str],
+    inspected_main: str,
+    max_chars: int,
+    available_tools: frozenset[str] | None,
+    query: str,
+) -> list[SelectedDocument]:
+    """Enforce the strict rendered-block limit after packing.
+
+    Stale diagnostics discovered after a document was accepted can
+    still push the rendered block over budget; shrink the last
+    excerpt (re-excerpting its already relevant sections, marker
+    preserved), convert a lone whole document to a marked excerpt,
+    or drop trailing documents. Exact-ID lookup is a separate path
+    and stays whole.
+    """
+    docs = list(documents)
+    while docs:
+        excess = (
+            _rendered_len(docs, excluded_stale, inspected_main, max_chars, available_tools)
+            - max_chars
+        )
+        if excess <= 0:
+            break
+        last = docs[-1]
+        body = last.text.removesuffix(_EXCERPT_MARKER).rstrip()
+        new_limit = len(last.text.strip()) - excess - 8
+        if new_limit >= 400 and (last.excerpt or len(docs) == 1):
+            shrunk = _excerpt_document(body, query, new_limit)
+            docs[-1] = SelectedDocument(
+                entry=last.entry,
+                score=last.score,
+                text=shrunk,
+                sha256=last.sha256,
+                via_dependency_of=last.via_dependency_of,
+                excerpt=True,
+            )
+        else:
+            docs.pop()
+    return docs
+
+
 def select_capabilities(
     query: str,
     *,
@@ -795,9 +874,6 @@ def select_capabilities(
 
     documents: list[SelectedDocument] = []
     excluded_stale: list[str] = []
-    used_chars = 0
-    # Header allowance so the rendered block stays within max_chars.
-    header_allowance = 700
     for score, entry, via in candidates:
         if len(documents) >= max_docs:
             break
@@ -814,14 +890,50 @@ def select_capabilities(
                 error=str(exc),
                 excluded_stale=tuple(excluded_stale),
             )
-        cost = len(text) + 80
-        if used_chars + cost + header_allowance > max_chars:
-            available = max_chars - header_allowance - used_chars - 80
-            if via is None and not documents and available >= MIN_EXCERPT_CHARS:
-                # Budget packing: a marked excerpt of the best document
-                # beats a smaller, less relevant whole document and
-                # beats empty at tight budgets. Complete text stays
-                # available via exact-ID lookup pagination.
+        whole = SelectedDocument(
+            entry=entry,
+            score=score,
+            text=text,
+            sha256=digest,
+            via_dependency_of=via,
+        )
+        if (
+            _rendered_len(
+                documents + [whole],
+                excluded_stale,
+                loaded.inspected_main,
+                max_chars,
+                available_tools,
+            )
+            <= max_chars
+        ):
+            documents.append(whole)
+            continue
+        if via is None and not documents:
+            # Budget packing: a marked excerpt of the best document
+            # beats a smaller, less relevant whole document and beats
+            # empty at tight budgets. Complete text stays available
+            # via exact-ID lookup pagination. The excerpt limit is
+            # derived from the exact rendered overhead (header, stale
+            # diagnostics, tool snapshot line, excerpt notice), not a
+            # fixed allowance.
+            probe = SelectedDocument(
+                entry=entry,
+                score=score,
+                text="",
+                sha256=digest,
+                via_dependency_of=via,
+                excerpt=True,
+            )
+            overhead = _rendered_len(
+                [probe],
+                excluded_stale,
+                loaded.inspected_main,
+                max_chars,
+                available_tools,
+            )
+            available = max_chars - overhead - 1
+            if available >= MIN_EXCERPT_CHARS:
                 excerpt = _excerpt_document(text, query, available)
                 documents.append(
                     SelectedDocument(
@@ -833,21 +945,21 @@ def select_capabilities(
                         excerpt=True,
                     )
                 )
-                used_chars += len(excerpt) + 80
                 break
-            # Skip a document that cannot fit whole; a smaller later
-            # candidate may still fit.
-            continue
-        documents.append(
-            SelectedDocument(
-                entry=entry,
-                score=score,
-                text=text,
-                sha256=digest,
-                via_dependency_of=via,
-            )
-        )
-        used_chars += cost
+        # Skip a document that cannot fit whole; a smaller later
+        # candidate may still fit.
+        continue
+
+    # Stale diagnostics collected after acceptance can still push the
+    # rendered block over the strict limit; enforce it exactly.
+    documents = _shrink_to_budget(
+        documents,
+        excluded_stale,
+        loaded.inspected_main,
+        max_chars,
+        available_tools,
+        query,
+    )
 
     state = "selected" if documents else "stale_only" if excluded_stale else "over_budget"
     return CapabilitySelection(

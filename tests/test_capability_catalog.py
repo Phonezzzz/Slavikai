@@ -390,3 +390,129 @@ def test_exact_id_lookup_stays_whole_for_pagination() -> None:
     )
     assert selection.documents[0].entry.id == "workspace-files"
     assert selection.documents[0].excerpt is False
+
+
+@pytest.mark.parametrize("max_chars", [8_000, 6_000, 4_000])
+def test_rendered_block_strict_limit_with_real_tool_snapshot(max_chars: int) -> None:
+    """DOT FINDING on a343de9f: excerpt packing used a fixed header
+    allowance, so the actually rendered block (excerpt notice + tool
+    snapshot line) reached 4048 chars at a 4000 limit when a real
+    tool snapshot was published. The rendered block must never
+    exceed max_chars with the full published tool list."""
+    catalog = load_catalog()
+    entry = catalog.by_id["workspace-files"]
+    # Real snapshot: every related tool published (9 on the inspected
+    # tree), never available_tools=None.
+    snapshot = frozenset(entry.related_tools)
+    assert snapshot
+    selection = select_capabilities(
+        "Найди определение класса CapabilityCatalog",
+        available_tools=snapshot,
+        max_chars=max_chars,
+        catalog=catalog,
+    )
+    assert selection.state == "selected"
+    assert selection.documents[0].entry.id == "workspace-files"
+    rendered = selection.system_instruction()
+    assert len(rendered) <= max_chars
+    assert selection.chars <= max_chars
+    if selection.documents[0].excerpt:
+        assert "Budget excerpt" in rendered
+        assert "budget excerpt" in selection.documents[0].text
+
+
+def test_rendered_block_strict_limit_with_stale_and_tools(tmp_path: Path) -> None:
+    """Stale diagnostics and the tool snapshot line are part of the
+    rendered block and must fit the same strict limit."""
+    tools = [
+        f"workspace_{name}_tool"
+        for name in (
+            "read_file_lines",
+            "edit_file_patch",
+            "search_project_index",
+            "run_terminal_command",
+            "git_status_diff",
+            "list_directory_tree",
+            "write_new_file",
+            "delete_workspace_file",
+            "move_rename_file",
+        )
+    ]
+    caps = [
+        {
+            "id": "workspace-files",
+            "title": "Workspace files class definition",
+            "summary": "Read files, find class definition.",
+            "read_when": ["Finding a class definition in a file"],
+            "dependencies": [],
+            "related_tools": tools,
+            "domain": "workspace",
+            "doc": "docs/agent/capabilities/workspace-files.md",
+            "evidence": {"code": ["core/agent_memory.py"]},
+        },
+        {
+            "id": "stale-doc",
+            "title": "Class definition stale",
+            "summary": "Class definition stale document.",
+            "read_when": ["Finding a class definition"],
+            "dependencies": [],
+            "related_tools": [],
+            "domain": "workspace",
+            "doc": "docs/agent/capabilities/stale-doc.md",
+            "evidence": {"code": ["core/missing.py"]},
+        },
+    ]
+    body = "---\nid: workspace-files\n---\n\n# Files\n" + "\n".join(
+        f"## Section {index}\n" + "class definition file lines. " * 40
+        for index in range(12)
+    )
+    docs = {
+        "workspace-files": body,
+        "stale-doc": "---\nid: stale-doc\n---\n\n# Stale\nClass definition.\n",
+    }
+    root = _write_catalog(tmp_path, capabilities=caps, docs=docs)
+    for max_chars in (8_000, 6_000, 4_000):
+        selection = select_capabilities(
+            "Найди определение класса в файле",
+            available_tools=frozenset(tools),
+            root=root,
+            max_chars=max_chars,
+        )
+        assert selection.state == "selected", (max_chars, selection.state)
+        assert len(selection.system_instruction()) <= max_chars
+        assert selection.chars <= max_chars
+
+
+def test_shrink_to_budget_includes_stale_diagnostics() -> None:
+    """Stale diagnostics collected after acceptance are part of the
+    rendered block; shrinking keeps the strict limit and the excerpt
+    marker instead of overflowing."""
+    from llm.capability_catalog import (
+        CapabilitySelection,
+        SelectedDocument,
+        _shrink_to_budget,
+    )
+
+    catalog = load_catalog()
+    entry = catalog.by_id["workspace-files"]
+    snapshot = frozenset(entry.related_tools)
+    text = ("## Section\n" + "class definition file lines. " * 120).strip()
+    doc = SelectedDocument(
+        entry=entry, score=10, text=text, sha256="0" * 64, excerpt=True
+    )
+    stale = [f"stale-capability-{index}" for index in range(12)]
+    shrunk = _shrink_to_budget(
+        [doc], stale, catalog.inspected_main, 4_000, snapshot, "определение класса"
+    )
+    selection = CapabilitySelection(
+        documents=tuple(shrunk),
+        excluded_stale=tuple(stale),
+        inspected_main=catalog.inspected_main,
+        max_chars=4_000,
+        state="selected",
+        _available_tools=snapshot,
+    )
+    rendered = selection.system_instruction()
+    assert len(rendered) <= 4_000
+    assert "Excluded as stale" in rendered
+    assert "budget excerpt" in shrunk[0].text
