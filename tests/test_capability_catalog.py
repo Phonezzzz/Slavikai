@@ -349,3 +349,44 @@ def test_over_budget_candidate_does_not_block_smaller_document(tmp_path: Path) -
     selection = select_capabilities("workspace files approvals", root=root, max_chars=2_000)
     assert selection.state == "selected"
     assert [doc.entry.id for doc in selection.documents] == ["approvals"]
+
+
+@pytest.mark.parametrize("max_chars", [8_000, 6_000, 4_000])
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Исправь баг и запусти тесты", "workspace-files"),
+        ("Покажи diff", "workspace-git"),
+        ("Прочитай строки 10-20 файла llm/capability_catalog.py", "workspace-files"),
+        ("Найди определение класса CapabilityCatalog", "workspace-files"),
+        ("Исправь ошибку в коде и проверь тестами", "workspace-terminal"),
+        ("Покажи изменения в репозитории", "workspace-git"),
+        ("Покажи строки файла с функцией select_capabilities", "workspace-files"),
+        ("Где определён класс CapabilitySelection", "workspace-files"),
+        ("Запусти тесты после исправления бага", "workspace-python-processes"),
+    ],
+)
+def test_russian_coding_queries_across_budgets(query: str, expected: str, max_chars: int) -> None:
+    """27-combination regression: coding intent must not select memory/web
+    documents, and tight budgets pack a marked excerpt of the best
+    document instead of a smaller wrong one or empty."""
+    selection = select_capabilities(query, max_chars=max_chars)
+    assert selection.state == "selected", (query, max_chars, selection.state)
+    assert selection.documents[0].entry.id == expected
+    assert "memory-management" not in [doc.entry.id for doc in selection.documents]
+    assert selection.chars <= max_chars
+    if max_chars < 8_000 and selection.documents[0].excerpt:
+        assert "budget excerpt" in selection.documents[0].text
+        assert selection.summary_dict()["excerpts"] == [expected]
+
+
+def test_exact_id_lookup_stays_whole_for_pagination() -> None:
+    catalog = load_catalog()
+    selection = select_capabilities(
+        "workspace-files",
+        catalog=catalog,
+        max_docs=1,
+        max_chars=100_000,
+    )
+    assert selection.documents[0].entry.id == "workspace-files"
+    assert selection.documents[0].excerpt is False
