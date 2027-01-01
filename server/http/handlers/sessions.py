@@ -745,6 +745,9 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         ),
         options=effective_options,
     )
+    model_config = ui_settings._apply_fresh_catalog_context(
+        model_config, catalog_capabilities if provider == "deepseek" else None
+    )
     if model_lock.locked():
         return error_response(
             status=409,

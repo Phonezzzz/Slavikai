@@ -40,7 +40,7 @@ function ContextCapability({ snapshot }: { snapshot: Record<string, unknown> }) 
   const cap = snapshot.context_capability;
   if (record(cap) && cap.status === 'verified' && cap.source === 'verified_capability'
     && typeof cap.context_limit_tokens === 'number' && Number.isSafeInteger(cap.context_limit_tokens) && cap.context_limit_tokens > 0) {
-    return <p className="mt-2 text-xs text-zinc-400">{t('Context limit verified from provider catalog:')} {cap.context_limit_tokens} {t('tokens.')}</p>;
+    return <p className="mt-2 text-xs text-zinc-400">{t('Saved provider-catalog evidence (not a live check): context limit')} {cap.context_limit_tokens} {t('tokens.')}</p>;
   }
   if (record(cap) && cap.status === 'configured'
     && typeof cap.context_limit_tokens === 'number' && Number.isSafeInteger(cap.context_limit_tokens) && cap.context_limit_tokens > 0) {
