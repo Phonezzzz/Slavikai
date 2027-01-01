@@ -224,8 +224,10 @@ sudo systemctl status slavikai
 - Целевая модель видна в списке моделей выбранного провайдера в UI.
 - Для выбранного провайдера выставлен корректный API key.
 - Cloudflare Access email OTP открывает UI, а Bearer smoke-check проходит только для `/v1/*`.
-- Plan/Agent используют provider с native tools: `deepseek`, `local` или подписку
-  ChatGPT. У `openrouter`/`xai`/`inception`/custom native tools в текущем коде не заявлены.
+- Plan/Agent используют provider с native tools: `deepseek`, `local`, подписку
+  ChatGPT или custom-подключение после явной проверки квалификации модели. У
+  `openrouter`/`xai`/`inception` native tools в текущем коде не заявлены; без такой
+  проверки custom-подключение native tools не получает.
   Native tool adapter подписки ChatGPT сам по себе не означает квалифицированную
   связку connected-компьютера/Auto — она для подписочного маршрута не заявлена.
 - Для local embeddings установлен beta bundle и модель имеет статус `ready` в UI.
