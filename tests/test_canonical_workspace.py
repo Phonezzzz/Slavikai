@@ -1977,7 +1977,15 @@ def test_write_refusal_rolls_back_created_parent(monkeypatch, tmp_path: Path) ->
             ToolRequest("workspace_write", {"path": "a/b/c.txt", "content": "x\n"})
         )
     assert not result.ok
-    assert "simulated open failure" in (result.error or "")
+    # Typed refusal: the raw OS error text must not leak to the model.
+    assert result.error == "Доступ запрещён."
+    assert "simulated open failure" not in (result.error or "")
+    assert result.meta == {
+        "reason_code": "permission_denied",
+        "category": "post_execution",
+        "correctable": False,
+        "execution_started": None,
+    }
     assert _tree_snapshot(workspace.root) == before
 
 
