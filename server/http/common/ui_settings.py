@@ -231,6 +231,71 @@ def _parse_provider_instances(raw: object) -> dict[str, dict[str, str]]:
     return instances
 
 
+def _parse_provider_instances_strict(
+    payload: Mapping[str, object],
+) -> dict[str, dict[str, str]]:
+    """Registry membership for the API-key mutation path only.
+
+    The permissive parser above serves reads and the instance
+    writers: it drops records it cannot interpret. Reusing it to
+    filter the whole key store would turn a syntactically valid
+    document with an invalid registry structure (a non-object
+    ``provider_instances``, a malformed record, an unusable
+    base_url) into "empty membership" and silently erase every
+    custom-provider key on an ordinary save. Here any structure
+    that cannot be interpreted exactly refuses typed, before any
+    write; the message carries no file content or key material.
+
+    Absent key (absent file, or a document that never registered
+    an instance) and a valid empty object are real empty
+    membership: orphan custom keys filter out as before. A
+    present-but-null or otherwise malformed registry is not.
+    Legacy overlong display_name/base_url records stay readable,
+    matching the permissive load; field caps belong to creation.
+    """
+    if "provider_instances" not in payload:
+        return {}
+    raw = payload["provider_instances"]
+    if not isinstance(raw, dict):
+        raise UiSettingsUnreadableError(
+            "ui_settings.json provider_instances is not an object; refusing to rewrite API keys"
+        )
+    instances: dict[str, dict[str, str]] = {}
+    for provider_id, item in raw.items():
+        if (
+            not isinstance(provider_id, str)
+            or CUSTOM_PROVIDER_ID_PATTERN.fullmatch(provider_id) is None
+            or not isinstance(item, dict)
+        ):
+            raise UiSettingsUnreadableError(
+                "ui_settings.json provider_instances contains an invalid "
+                "record; refusing to rewrite API keys"
+            )
+        name, base_url = item.get("display_name"), item.get("base_url")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(base_url, str)
+            or not base_url.strip()
+        ):
+            raise UiSettingsUnreadableError(
+                "ui_settings.json provider_instances contains an invalid "
+                "record; refusing to rewrite API keys"
+            )
+        try:
+            normalized_url = _normalize_openai_base_url(base_url)
+        except ValueError:
+            raise UiSettingsUnreadableError(
+                "ui_settings.json provider_instances contains an invalid "
+                "record; refusing to rewrite API keys"
+            ) from None
+        instances[provider_id] = {
+            "display_name": name,
+            "base_url": normalized_url,
+        }
+    return instances
+
+
 def _load_provider_instance(
     provider: str, *, ui_settings_path: Path | None = None
 ) -> dict[str, str] | None:
@@ -761,7 +826,12 @@ def _save_provider_api_keys(
         payload = _load_ui_settings_blob_for_update(
             ui_settings_path=ui_settings_path or UI_SETTINGS_PATH
         )
-        instances = _parse_provider_instances(payload.get("provider_instances"))
+        # Strict structure too, not only strict syntax: a valid
+        # JSON document whose registry shape cannot be interpreted
+        # exactly must refuse here instead of reading as empty
+        # membership and dropping custom keys (see
+        # _parse_provider_instances_strict).
+        instances = _parse_provider_instances_strict(payload)
     else:
         instances = {}
     supported = {
