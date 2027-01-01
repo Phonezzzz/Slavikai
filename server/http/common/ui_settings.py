@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -394,6 +395,47 @@ def _build_model_config(
     raise ValueError(f"Неизвестный провайдер: {provider}")
 
 
+def _apply_fresh_catalog_context(
+    config: ModelConfig,
+    catalog_capabilities: dict[str, dict[str, JSONValue]] | None,
+) -> ModelConfig:
+    """Bind fresh catalog proof to an exact official default route.
+
+    Session selection of the configured default route retains the
+    operator config (manual reserve/params) and never calls
+    ``_build_model_config``, so the same-request trusted catalog
+    proof would be discarded. Only the exact official
+    ``deepseek-flash`` route without an endpoint/header override and
+    without a manual context limit receives the freshly validated
+    context. A fresh catalog answer that does not verify the context
+    (conflict/unknown) drops previously saved verified evidence
+    instead of presenting it as live; manual limits are untouched.
+    """
+    if (
+        config.provider != "deepseek"
+        or config.model != DEEPSEEK_FLASH_MODEL_ID
+        or config.base_url is not None
+        or config.extra_headers
+        or not catalog_capabilities
+    ):
+        return config
+    entry = catalog_capabilities.get(DEEPSEEK_FLASH_MODEL_ID)
+    if not isinstance(entry, dict) or entry.get("basis") != "provider_catalog":
+        return config
+    context = entry.get("context_limit_tokens")
+    if isinstance(context, int) and not isinstance(context, bool) and context > 0:
+        if config.context_limit_tokens is not None:
+            return config
+        return replace(
+            config,
+            context_limit_tokens=context,
+            context_limit_source="verified_capability",
+        )
+    if config.context_limit_source == "verified_capability":
+        return replace(config, context_limit_tokens=None, context_limit_source=None)
+    return config
+
+
 def _load_default_model(*, model_config_path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
     try:
         return load_model_configs(model_config_path)
@@ -596,22 +638,29 @@ def _parse_model_capabilities(payload: object, *, provider: str) -> dict[str, di
     data = payload.get("data")
     if not isinstance(data, list) or len(data) > MODELS_CATALOG_MAX_MODELS:
         return {}
+    # Every exact row counts: identical duplicates are one
+    # confirmation, while conflicting duplicates degrade the field
+    # to "unknown" regardless of row order (the field helpers reject
+    # more than one distinct value). Taking the first row would let
+    # catalog ordering manufacture a verified claim.
+    sources: list[dict[str, object]] = []
     for item in data:
         if not isinstance(item, dict) or item.get("id") != DEEPSEEK_FLASH_MODEL_ID:
             continue
-        sources: list[dict[str, object]] = [item]
+        sources.append(item)
         nested = item.get("capabilities")
         if isinstance(nested, dict):
             sources.append(nested)
-        return {
-            DEEPSEEK_FLASH_MODEL_ID: {
-                "basis": "provider_catalog",
-                "context_limit_tokens": _catalog_int_field(sources, _CATALOG_CONTEXT_KEYS),
-                "output_limit_tokens": _catalog_int_field(sources, _CATALOG_OUTPUT_KEYS),
-                "nonthinking": _catalog_nonthinking_field(sources),
-            }
+    if not sources:
+        return {}
+    return {
+        DEEPSEEK_FLASH_MODEL_ID: {
+            "basis": "provider_catalog",
+            "context_limit_tokens": _catalog_int_field(sources, _CATALOG_CONTEXT_KEYS),
+            "output_limit_tokens": _catalog_int_field(sources, _CATALOG_OUTPUT_KEYS),
+            "nonthinking": _catalog_nonthinking_field(sources),
         }
-    return {}
+    }
 
 
 def _fetch_provider_catalog(

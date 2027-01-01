@@ -281,3 +281,160 @@ def test_settings_save_persists_verified_context_from_same_catalog_fetch(
     assert persisted["main"]["context_limit_tokens"] == 1048576
     assert persisted["main"]["context_limit_source"] == "verified_capability"
     assert "max_tokens" not in persisted["main"]
+
+
+def test_catalog_duplicate_exact_rows_conflict_is_order_independent() -> None:
+    rows = [
+        {"id": "deepseek-flash", "context_length": 1048576, "max_output_tokens": 393216},
+        {"id": "deepseek-flash", "context_length": 8192, "max_output_tokens": 393216},
+    ]
+    for ordered in (rows, list(reversed(rows))):
+        caps = ui_settings._parse_model_capabilities({"data": ordered}, provider="deepseek")
+        assert caps["deepseek-flash"]["context_limit_tokens"] == "unknown"
+        # Identical output evidence across duplicates still confirms.
+        assert caps["deepseek-flash"]["output_limit_tokens"] == 393216
+        cfg = ui_settings._build_model_config(
+            "deepseek", "deepseek-flash", catalog_capabilities=caps
+        )
+        assert cfg.context_limit_tokens is None
+        assert cfg.context_limit_source is None
+    # Exact identical duplicates are one confirmation, not a conflict.
+    caps = ui_settings._parse_model_capabilities(
+        {"data": [rows[0], dict(rows[0])]}, provider="deepseek"
+    )
+    assert caps["deepseek-flash"]["context_limit_tokens"] == 1048576
+
+
+def test_session_selection_exact_default_route_uses_fresh_catalog_proof(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from llm.types import ModelConfig
+
+    _isolate(monkeypatch, tmp_path)
+    proof = {
+        "deepseek-flash": {
+            "basis": "provider_catalog",
+            "context_limit_tokens": 1048576,
+            "output_limit_tokens": 393216,
+            "nonthinking": "unknown",
+        }
+    }
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_catalog",
+        lambda provider, **kwargs: (["deepseek-flash", "deepseek-chat"], proof, None),
+    )
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            app = client.server.app
+            # Exact default route, context unknown, manual reserve/params set.
+            await app["runtime_model_state"].set_global_main(
+                ModelConfig(
+                    provider="deepseek",
+                    model="deepseek-flash",
+                    max_tokens=4096,
+                    temperature=0.2,
+                )
+            )
+            created = await client.post("/ui/api/sessions")
+            session_id = (await created.json())["session"]["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            response = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "deepseek", "model": "deepseek-flash"},
+            )
+            assert response.status == 200, await response.text()
+            effective = await app["runtime_model_resolver"].resolve_main(session_id)
+            assert effective.context_limit_tokens == 1048576
+            assert effective.context_limit_source == "verified_capability"
+            # Manual reserve/params preserved; output capability not copied.
+            assert effective.max_tokens == 4096
+            assert effective.temperature == 0.2
+
+            # Manual context limit is never overwritten by catalog proof.
+            await app["runtime_model_state"].set_global_main(
+                ModelConfig(
+                    provider="deepseek",
+                    model="deepseek-flash",
+                    context_limit_tokens=32768,
+                    context_limit_source="route_configuration",
+                    max_tokens=4096,
+                )
+            )
+            response = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "deepseek", "model": "deepseek-flash"},
+            )
+            assert response.status == 200, await response.text()
+            effective = await app["runtime_model_resolver"].resolve_main(session_id)
+            assert effective.context_limit_tokens == 32768
+            assert effective.context_limit_source == "route_configuration"
+
+            # Near/wrong route gets no verified context from flash proof.
+            response = await client.post(
+                "/ui/api/session-model",
+                headers=headers,
+                json={"provider": "deepseek", "model": "deepseek-chat"},
+            )
+            assert response.status == 200, await response.text()
+            effective = await app["runtime_model_resolver"].resolve_main(session_id)
+            assert effective.context_limit_tokens is None
+            assert effective.context_limit_source is None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_session_selection_fresh_conflict_drops_saved_verified_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from llm.types import ModelConfig
+
+    _isolate(monkeypatch, tmp_path)
+    conflict = {
+        "deepseek-flash": {
+            "basis": "provider_catalog",
+            "context_limit_tokens": "unknown",
+            "output_limit_tokens": "unknown",
+            "nonthinking": "unknown",
+        }
+    }
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_catalog",
+        lambda provider, **kwargs: (["deepseek-flash"], conflict, None),
+    )
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            app = client.server.app
+            await app["runtime_model_state"].set_global_main(
+                ModelConfig(
+                    provider="deepseek",
+                    model="deepseek-flash",
+                    context_limit_tokens=1048576,
+                    context_limit_source="verified_capability",
+                    max_tokens=4096,
+                )
+            )
+            created = await client.post("/ui/api/sessions")
+            session_id = (await created.json())["session"]["session_id"]
+            response = await client.post(
+                "/ui/api/session-model",
+                headers={"X-Slavik-Session": session_id},
+                json={"provider": "deepseek", "model": "deepseek-flash"},
+            )
+            assert response.status == 200, await response.text()
+            effective = await app["runtime_model_resolver"].resolve_main(session_id)
+            # Saved evidence is not presented as live after a fresh conflict.
+            assert effective.context_limit_tokens is None
+            assert effective.context_limit_source is None
+            assert effective.max_tokens == 4096
+        finally:
+            await client.close()
+
+    asyncio.run(run())
