@@ -136,7 +136,7 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
             # depth MAX_DEPTH index, deeper dirs do not descend.
             if len(parent_parts) - len(base_parts) >= MAX_DEPTH:
                 stats.truncated = True
-                stats.note_skip(f"{name}: превышена глубина {MAX_DEPTH}")
+                stats.note_skip(f"превышена глубина {MAX_DEPTH}")
                 return False
             return True
 
@@ -165,7 +165,7 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
             refusal = delegation_refusal(exc)
             if refusal is not None:
                 return refusal
-            stats.note_error(str(exc))
+            stats.note_error("indexing failed")
         skipped = stats.skip_reasons
         return ToolResult.success(
             {

@@ -200,3 +200,79 @@ def test_github_import_partial_index_not_complete(tmp_path, monkeypatch) -> None
     ok, message, _code = index_imported_project("proj")
     assert ok is False
     assert "incomplete" in message
+
+
+def test_project_index_unreadable_file_is_error_not_skip(tmp_path, monkeypatch) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root читает файл независимо от прав.")
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    base.mkdir(parents=True)
+    (base / "ok.py").write_text("x=1", encoding="utf-8")
+    secret = base / "secret.py"
+    secret.write_text("x=2", encoding="utf-8")
+    secret.chmod(0)
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    try:
+        result = handle_project_request(
+            ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+        )
+    finally:
+        secret.chmod(0o644)
+    assert result.ok
+    assert result.data.get("indexed_code") == 1
+    assert result.data.get("errors") == 1
+    assert result.data.get("truncated") is True
+    assert result.data.get("skipped_total") == 0
+    assert all("secret" not in reason for reason in result.data.get("skipped", []))
+
+
+def test_github_import_unreadable_file_incomplete(tmp_path, monkeypatch) -> None:
+    import os
+
+    from server.http.common.github_import import index_imported_project
+
+    if os.geteuid() == 0:
+        pytest.skip("root читает файл независимо от прав.")
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    base.mkdir(parents=True)
+    (base / "ok.py").write_text("x=1", encoding="utf-8")
+    secret = base / "secret.py"
+    secret.write_text("x=2", encoding="utf-8")
+    secret.chmod(0)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    try:
+        ok, message, _code = index_imported_project(
+            "proj",
+            workspace_root=sandbox_root,
+            vectors_db_path=tmp_path / "vectors.db",
+        )
+    finally:
+        secret.chmod(0o644)
+    assert ok is False
+    assert "incomplete" in message
+    assert "errors=1" in message
+
+
+def test_project_index_depth_reason_and_ignored_dir(tmp_path, monkeypatch) -> None:
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    deep = sandbox_root / "proj" / "a" / "b" / "c" / "d" / "e" / "f"
+    deep.mkdir(parents=True)
+    (deep / "g.py").write_text("x=1", encoding="utf-8")
+    ignored = sandbox_root / "proj" / "a" / "b" / "c" / "d" / "e" / ".git"
+    ignored.mkdir()
+    (ignored / "h.py").write_text("x=1", encoding="utf-8")
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    result = handle_project_request(
+        ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+    )
+    assert result.ok
+    assert result.data.get("truncated") is True
+    reasons = result.data.get("skipped", [])
+    assert sum("глубина" in reason for reason in reasons) == 1
+    assert all(".git" not in reason and "/f" not in reason for reason in reasons)

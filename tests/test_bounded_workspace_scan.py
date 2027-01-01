@@ -146,7 +146,7 @@ def test_index_refuses_oversize_and_growth_past_cap(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(os, "fstat", lying_fstat)
     fd = os.open(grown, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        data, _size = bounded_scan._read_open_fd(fd, max_bytes=100)
+        data, _size, _err = bounded_scan._read_open_fd(fd, max_bytes=100)
     finally:
         os.close(fd)
     assert data is None
