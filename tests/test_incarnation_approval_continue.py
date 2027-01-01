@@ -33,6 +33,15 @@ An effect already committed on the captured incarnation is
 reported to an own successor without successor state and
 without inviting a duplicate answer; a foreign/absent
 successor at the final writes answers 404.
+
+Desktop fixtures carry a synthetic canonical pause, not a bare
+armed fake: a durable desktop Run admitted and claimed for the
+captured session incarnation, its local-settlement decision
+bound to the continuation identity, and the run/attempt ids in
+the resume payload -- the same receipts a real desktop pause
+publishes. Without them the canonical path honestly refuses
+``approval_continuation_unavailable`` before any race window,
+which would mask the incarnation assertions below.
 """
 
 from __future__ import annotations
@@ -110,8 +119,60 @@ def _decision(root: Any, *, mode: str = "desktop", decision_type: str = "tool_ap
     }
 
 
+async def _bind_canonical_desktop_pause(app: Any, agent: Any, decision: dict[str, Any]) -> None:
+    """Publish the synthetic canonical Desktop pause receipts.
+
+    Mirrors the real admission/pause path: admit a durable
+    desktop Run for the principal+session, claim it for the
+    captured incarnation (pending local settlement), bind the
+    settlement decision to the continuation identity, name the
+    run/attempt in the resume payload, and bind the agent's
+    approval lookup to that exact run, identity and incarnation.
+    A successor carrying an identical decision copy therefore
+    names a real run -- only the incarnation checks refuse it.
+    """
+    from core.agent_tools import ChatApprovalUnavailable
+    from shared.task_run import RunScope, RunState
+
+    hub = app["ui_hub"]
+    incarnation = await hub.capture_owned_session_incarnation("s1", PRINCIPAL)
+    assert incarnation is not None
+    run_store = app["task_run_store"]
+    admitted = run_store.admit(
+        RunScope(PRINCIPAL, "s1"),
+        request_key="approval-continue-desktop",
+        goal="continue the paused desktop run",
+        mode="desktop",
+        request_fingerprint="b" * 64,
+    )
+    claimed = run_store.claim_desktop_run(admitted, session_incarnation=incarnation)
+    fact = run_store.bind_desktop_decision(
+        claimed,
+        session_incarnation=incarnation,
+        identity="cont-1",
+        expected_previous=None,
+        expected_version=0,
+    )
+    assert claimed.state == RunState.RUNNING
+    assert fact.state == "pending"
+    assert fact.decision_identity == "cont-1" and fact.decision_version == 1
+    assert run_store.desktop_live_run_ready(claimed, session_incarnation=incarnation)
+    assert not run_store.run_stop_requested(PRINCIPAL, claimed.task_run_id)
+    resume_payload = decision["context"]["resume_payload"]
+    resume_payload["desktop_run_id"] = claimed.task_run_id
+    resume_payload["desktop_attempt_id"] = claimed.attempt_id
+
+    def chat_approval_run(identity: str, *, expected_incarnation: str | None = None) -> Any:
+        if identity != "cont-1" or expected_incarnation != incarnation:
+            raise ChatApprovalUnavailable("approval_continuation_unavailable")
+        return claimed
+
+    agent.chat_approval_run = chat_approval_run
+    agent._active_desktop_run_id = claimed.task_run_id
+
+
 async def _setup(
-    app: Any, *, mode: str = "desktop", decision_type: str = "tool_approval"
+    app: Any, agent: Any, *, mode: str = "desktop", decision_type: str = "tool_approval"
 ) -> tuple[Any, dict[str, Any], Any]:
     from aiohttp.test_utils import TestClient, TestServer
 
@@ -135,6 +196,8 @@ async def _setup(
     )
     root = await _workspace_root_for_session(hub, "s1")
     decision = _decision(root, mode=mode, decision_type=decision_type)
+    if mode == "desktop":
+        await _bind_canonical_desktop_pause(app, agent, decision)
     await hub.set_session_decision("s1", deepcopy(decision))
     return client, decision, root
 
@@ -200,7 +263,7 @@ def test_continue_after_workflow_snapshot_refuses_successors() -> None:
         for scenario, expected_status, expected_code in SCENARIOS:
             app, agent = _make_send_app()
             _arm_agent(agent)
-            client, decision, root = await _setup(app)
+            client, decision, root = await _setup(app, agent)
             try:
                 _install(
                     app,
@@ -226,7 +289,7 @@ def test_continue_before_run_stop_claim_refuses_successors() -> None:
         for scenario, expected_status, expected_code in SCENARIOS:
             app, agent = _make_send_app()
             _arm_agent(agent)
-            client, decision, root = await _setup(app)
+            client, decision, root = await _setup(app, agent)
             try:
                 _install(
                     app,
@@ -254,7 +317,7 @@ def test_continue_after_in_lock_snapshot_refuses_successors() -> None:
         for scenario, expected_status, expected_code in SCENARIOS:
             app, agent = _make_send_app()
             _arm_agent(agent)
-            client, decision, root = await _setup(app)
+            client, decision, root = await _setup(app, agent)
             try:
                 _install(
                     app,
@@ -281,7 +344,7 @@ def test_continue_committed_effect_final_writes_refuse_successor() -> None:
         for scenario, expected_status, expected_code in SCENARIOS:
             app, agent = _make_send_app()
             _arm_agent(agent)
-            client, decision, root = await _setup(app)
+            client, decision, root = await _setup(app, agent)
             try:
                 # Successor lands at the final append, after the
                 # resume committed on the captured incarnation.
@@ -315,7 +378,7 @@ def test_user_auth_continue_refuses_successors() -> None:
             app, agent = _make_send_app()
             _arm_agent(agent)
             agent.chat_user_auth_request = lambda identity: object()
-            client, decision, root = await _setup(app, decision_type="user_auth")
+            client, decision, root = await _setup(app, agent, decision_type="user_auth")
             try:
                 _install(
                     app,
@@ -343,7 +406,7 @@ def test_ask_session_grant_refuses_successors() -> None:
         for scenario, expected_status, expected_code in SCENARIOS:
             app, agent = _make_send_app()
             _arm_agent(agent)
-            client, decision, root = await _setup(app, mode="ask")
+            client, decision, root = await _setup(app, agent, mode="ask")
             try:
                 admitted = app["task_run_store"].admit(
                     RunScope(PRINCIPAL, "s1"),
@@ -389,7 +452,7 @@ def test_current_incarnation_continue_still_applies() -> None:
     async def run() -> None:
         app, agent = _make_send_app()
         _arm_agent(agent)
-        client, _decision_packet, _root = await _setup(app)
+        client, _decision_packet, _root = await _setup(app, agent)
         try:
             status, payload = await _respond(client)
             assert status == 200, payload
@@ -406,7 +469,7 @@ def test_current_incarnation_continue_still_applies() -> None:
         app, agent = _make_send_app()
         _arm_agent(agent)
         agent.chat_user_auth_request = lambda identity: object()
-        client, _decision_packet, _root = await _setup(app, decision_type="user_auth")
+        client, _decision_packet, _root = await _setup(app, agent, decision_type="user_auth")
         try:
             status, payload = await _respond(client, choice="confirm")
             assert status == 200, payload
@@ -422,7 +485,7 @@ def test_current_incarnation_continue_still_applies() -> None:
 
         app, agent = _make_send_app()
         _arm_agent(agent)
-        client, _decision_packet, _root = await _setup(app, mode="ask")
+        client, _decision_packet, _root = await _setup(app, agent, mode="ask")
         try:
             admitted = app["task_run_store"].admit(
                 RunScope(PRINCIPAL, "s1"),
