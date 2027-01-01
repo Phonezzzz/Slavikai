@@ -86,3 +86,78 @@ it.each([true, false])('shows the saved web-search request without granting or a
   expect(region.querySelector('input,textarea,select')).toBeNull();
   expect(mock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
+
+const editable = { ...config, editable_generation_options: { basis: 'adapter_serialization', fields: {
+  temperature: { min: 0, max: 2, nullable: false }, top_p: { min: 0, max: 1, nullable: true },
+} } };
+const generationSetup = (initial: unknown = editable, conflict = false) => {
+  let snapshot = initial;
+  const mock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url !== '/ui/api/settings') throw new Error(url);
+    if (init?.method === 'POST') {
+      if (conflict) {
+        snapshot = { ...editable, identity: { provider: 'local', model: 'new-fixture' }, values: { ...editable.values, temperature: 0.9 } };
+        return new Response(JSON.stringify({ error: { code: 'default_model_changed', message: 'Saved default model changed. Refresh Settings before editing.' } }), { status: 409 });
+      }
+      const options = JSON.parse(init.body as string).model.generation_options;
+      snapshot = { ...editable, values: { ...editable.values, ...options } };
+    }
+    return new Response(JSON.stringify({ settings: { can_manage_installation: true, preferences_subject: 'owner', preferences_etag: 'tag', model: { provider: 'local', model: 'saved-fixture' }, model_config_snapshot: snapshot } }));
+  });
+  vi.stubGlobal('fetch', mock);
+  return mock;
+};
+it('edits only advertised sampling fields in an explicit separate exact-route save and reads back persisted values', async () => {
+  const mock = generationSetup();
+  const onSaved = vi.fn();
+  render(<Settings isOpen onClose={() => undefined} onSaved={onSaved} />);
+  await advanced();
+  const editor = await screen.findByRole('region', { name: 'Editable generation options' });
+  fireEvent.change(screen.getByRole('combobox', { name: 'Provider' }), { target: { value: 'openrouter' } });
+  const temperature = within(editor).getByRole('spinbutton', { name: 'Temperature' }) as HTMLInputElement;
+  const topP = within(editor).getByRole('spinbutton', { name: 'Top P' }) as HTMLInputElement;
+  expect(temperature.value).toBe('0.23');
+  expect(topP.value).toBe('0.61');
+  fireEvent.change(temperature, { target: { value: '0.4' } });
+  fireEvent.change(topP, { target: { value: '' } });
+  expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  fireEvent.click(within(editor).getByRole('button', { name: 'Save generation options' }));
+  await screen.findByText('Generation options saved.');
+  const writes = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0][1]?.body as string)).toEqual({ model: { provider: 'local', model: 'saved-fixture', generation_options: { temperature: 0.4, top_p: null } } });
+  expect((screen.getByRole('spinbutton', { name: 'Temperature' }) as HTMLInputElement).value).toBe('0.4');
+  expect((screen.getByRole('button', { name: 'Save generation options' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(mock.mock.calls.some(([url]) => url.includes('/models') || url.includes('/capabilities'))).toBe(false);
+  expect(onSaved).not.toHaveBeenCalled(); // General save callback refreshes provider catalog.
+  expect((screen.getByRole('combobox', { name: 'Provider' }) as HTMLSelectElement).value).toBe('openrouter');
+});
+it('refuses invalid values and ignores unsupported advertised fields; sends only changed allowed field', async () => {
+  const mock = generationSetup({ ...editable, editable_generation_options: { basis: 'adapter_serialization', fields: { temperature: editable.editable_generation_options.fields.temperature, max_tokens: { min: 0, max: 10000, nullable: false } } } });
+  render(<Settings isOpen onClose={() => undefined} />);
+  await advanced();
+  const editor = await screen.findByRole('region', { name: 'Editable generation options' });
+  expect(within(editor).queryByRole('spinbutton', { name: 'Top P' })).toBeNull();
+  expect(within(editor).getAllByRole('spinbutton')).toHaveLength(1);
+  const temperature = within(editor).getByRole('spinbutton', { name: 'Temperature' });
+  const save = within(editor).getByRole('button', { name: 'Save generation options' }) as HTMLButtonElement;
+  fireEvent.change(temperature, { target: { value: '3' } });
+  expect(save.disabled).toBe(true);
+  fireEvent.change(temperature, { target: { value: '0.5' } });
+  fireEvent.click(save);
+  await screen.findByText('Generation options saved.');
+  expect(JSON.parse(mock.mock.calls.filter(([, init])=>init?.method==='POST')[0][1]?.body as string).model.generation_options).toEqual({ temperature: 0.5 });
+});
+it('refreshes after 409, discards stale editor draft and does not retry the write', async () => {
+  const mock = generationSetup(editable, true);
+  render(<Settings isOpen onClose={() => undefined} />);
+  await advanced();
+  fireEvent.change(await screen.findByRole('spinbutton', { name: 'Temperature' }), { target: { value: '0.4' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save generation options' }));
+  await screen.findByText('Saved default model changed. Refresh Settings before editing.');
+  const editor = await screen.findByRole('region', { name: 'Editable generation options' });
+  expect(within(editor).getByText(/local.*new-fixture/)).toBeTruthy();
+  expect((within(editor).getByRole('spinbutton', { name: 'Temperature' }) as HTMLInputElement).value).toBe('0.9');
+  expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  expect(mock.mock.calls.filter(([url, init]) => url === '/ui/api/settings' && init?.method !== 'POST').length).toBeGreaterThanOrEqual(2);
+});
