@@ -334,3 +334,56 @@ def test_tool_pair_foreign_id_not_grouped() -> None:
         LLMMessage(role="user", content="next"),
     ]
     assert tool_pair_groups(msgs) == ((0,), (1,), (2,))
+
+
+def test_compaction_stub_keeps_bounded_result_references() -> None:
+    """Dropped workspace_run captures keep addressable result_id refs.
+
+    Several results under a tight budget: the stub carries at most the
+    four most recent strict-UUID references (no raw output), so the
+    continuing Run can read a bounded fragment via workspace_log
+    instead of repeating the command. Budget is not exceeded.
+    """
+    import json as _json
+    import uuid as _uuid
+
+    ids = [str(_uuid.UUID(int=n + 1)) for n in range(6)]
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal: long run"),
+    ]
+    for n, result_id in enumerate(ids):
+        payload = {
+            "trust": "untrusted_observation",
+            "ok": True,
+            "data": {
+                "output": f"RAW-{n} " + "x" * 600,
+                "capture": {"result_id": result_id},
+            },
+            "error": None,
+            "meta": {},
+        }
+        messages += _tool_pair(f"c{n}", "workspace_run", _json.dumps(payload, sort_keys=True))
+        messages.append(LLMMessage(role="assistant", content=f"note {n} " + "y" * 80))
+    # Forged non-UUID reference must not be carried.
+    messages += _tool_pair(
+        "bad",
+        "workspace_run",
+        _json.dumps({"data": {"capture": {"result_id": "not-a-uuid; rm -rf"}}}),
+    )
+    messages.append(LLMMessage(role="user", content="continue"))
+
+    result = compact_history(messages, budget_chars=1200)
+    assert result.report.compacted is True
+    assert result.report.over_budget is False
+    assert result.report.result_chars <= 1200
+    text = "\n".join(m.content for m in result.messages)
+    assert "workspace_log" in text
+    assert "not full" in text and "evidence" in text
+    carried = [rid for rid in ids if rid in text]
+    assert 1 <= len(carried) <= 4
+    # Most recent dropped references win; raw output of dropped
+    # captures is not copied into the stub.
+    stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
+    assert "RAW-" not in stub
+    assert "not-a-uuid" not in stub

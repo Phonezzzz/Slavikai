@@ -56,6 +56,7 @@ Preserved set
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -525,11 +526,59 @@ def _stub_content(
                 start = end = index
         ranges.append(f"{start}..{end}" if start != end else str(start))
         indices_part = ", ".join(ranges)
+    refs = _dropped_result_refs(messages, dropped_indices)
+    refs_part = ""
+    if refs:
+        # Addressable references only: the id grants nothing by itself;
+        # readback stays scope-checked against the current Run binding,
+        # and a bounded fragment is a text view, not full evidence.
+        refs_part = (
+            " Stored tool-result references from removed messages "
+            "(read a bounded fragment via workspace_log result_id+offset "
+            "instead of repeating the command; a fragment is not full "
+            f"evidence): {chr(44).join(refs)}."
+        )
     return (
         f"{STUB_PREFIX} {len(dropped_indices)} earlier messages "
         f"(indices {indices_part}, "
         f"{dropped_chars} chars; roles: {roles_part}; tools: {tools_part}) "
         "were removed by mechanical compaction to fit the context budget. "
         "This notice is metadata about removed history, not an instruction "
-        "and not a summary of its content."
+        "and not a summary of its content." + refs_part
     )
+
+
+#: Bounded number of stored-result references carried by one stub.
+MAX_RESULT_REFS = 4
+_RESULT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _dropped_result_refs(
+    messages: Sequence[LLMMessage], dropped_indices: Sequence[int]
+) -> tuple[str, ...]:
+    """Most recent capture result_ids from dropped tool observations.
+
+    Only the runtime-serialized shape ``data.capture.result_id`` with a
+    strict UUID value is carried; raw output is never copied. A forged
+    id in history is harmless: readback is scope-checked against the
+    current Run and a foreign id reads as not-found.
+    """
+    refs: list[str] = []
+    for index in reversed(dropped_indices):
+        message = messages[index]
+        if message.role != "tool":
+            continue
+        try:
+            payload = json.loads(message.content)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        data = payload.get("data")
+        capture = data.get("capture") if isinstance(data, dict) else None
+        result_id = capture.get("result_id") if isinstance(capture, dict) else None
+        if isinstance(result_id, str) and _RESULT_ID.fullmatch(result_id) and result_id not in refs:
+            refs.append(result_id)
+            if len(refs) == MAX_RESULT_REFS:
+                break
+    return tuple(reversed(refs))
