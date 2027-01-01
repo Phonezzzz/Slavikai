@@ -384,8 +384,11 @@ export function HistorySidebar({
       "mb-1 flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors";
     return (
       <div className={`flex h-full w-full flex-col items-center bg-sidebar py-3 md:w-[64px] ${className}`}>
-        <div className="mb-3 flex items-center justify-center">
+        <div className="mb-3 flex items-center justify-center" title={slavikAvatarStatusLabel(avatarState, language)}>
           <SlavikAvatar state={avatarState} size={46} />
+          <span role="status" aria-live="polite" className="sr-only">
+            {slavikAvatarStatusLabel(avatarState, language)}
+          </span>
         </div>
         <button
           onClick={toggleCollapsed}

@@ -263,18 +263,9 @@ export default function App() {
   const sessionTitle =
     sessions.find((session) => session.session_id === runtime.selectedConversation)?.title ??
     null;
-  const [avatarDoneUntil, setAvatarDoneUntil] = useState(0);
-  const prevGenerationActiveRef = useRef(false);
-  useEffect(() => {
-    if (prevGenerationActiveRef.current && !transport.generationActive && !transport.generationCancelling) {
-      setAvatarDoneUntil(Date.now() + 3000);
-      const timer = window.setTimeout(() => setAvatarDoneUntil(0), 3000);
-      prevGenerationActiveRef.current = transport.generationActive;
-      return () => window.clearTimeout(timer);
-    }
-    prevGenerationActiveRef.current = transport.generationActive;
-  }, [transport.generationActive, transport.generationCancelling]);
-  const derivedAvatarState = deriveSlavikAvatarState({
+  // A generation ending can mean completion, STOP or a transport failure.
+  // Never infer success simply from the absence of an active request.
+  const slavikAvatarState = deriveSlavikAvatarState({
     generationActive: transport.generationActive,
     generationCancelling: transport.generationCancelling,
     toolRunning: transport.streamingAssistantCanvasMessage?.toolActivity?.some((a) => a.status === 'running'),
@@ -282,7 +273,6 @@ export default function App() {
     waitingApproval: runtime.pendingDecision?.blocking === true && runtime.pendingDecision.status === 'pending',
     agentWorking: runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running' || !!transport.streamingAssistantCanvasMessage?.content,
   });
-  const slavikAvatarState = derivedAvatarState === 'idle' && avatarDoneUntil > Date.now() ? 'done' : derivedAvatarState;
   const selectedModelValue = runtime.selectedModel
     ? `${runtime.selectedModel.provider}::${runtime.selectedModel.model}`
     : null;
@@ -780,6 +770,7 @@ export default function App() {
               usage={transport.lastUsage} selectedModel={runtime.selectedModel}
               routeState={runtime.routeOptionsState} providers={providerModels} /> : null}
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+            mobileSidebarOpen={mobileSidebarOpen}
             sessionId={runtime.selectedConversation}
             messages={transport.canvasMessages}
             pendingMessage={transport.pendingCanvasMessage}

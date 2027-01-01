@@ -36,6 +36,7 @@ type ChatSessionScreenProps = {
   onSendFeedback: (interactionId: string, rating: 'good' | 'bad') => Promise<boolean>;
   onOpenSessionDrawer: () => void;
   onOpenMobileSidebar?: () => void;
+  mobileSidebarOpen?: boolean;
   onToggleForceCanvasNext: () => void;
   onDecisionRespond: (
     choice: DecisionRespondChoice,
@@ -77,6 +78,7 @@ export function ChatSessionScreen({
   onSendFeedback,
   onOpenSessionDrawer,
   onOpenMobileSidebar,
+  mobileSidebarOpen,
   onToggleForceCanvasNext,
   onDecisionRespond,
   onOpenArtifactPanel,
@@ -107,6 +109,7 @@ export function ChatSessionScreen({
           sessionTitle={sessionTitle}
           onOpenSessionDrawer={onOpenSessionDrawer}
           onOpenMobileSidebar={onOpenMobileSidebar}
+          mobileSidebarOpen={mobileSidebarOpen}
           onOpenArtifactPanel={!artifactPanelOpen ? onOpenArtifactPanel : undefined}
           artifactsCount={artifacts.length}
           statusMessage={statusMessage}

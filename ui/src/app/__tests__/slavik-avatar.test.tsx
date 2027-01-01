@@ -32,6 +32,17 @@ describe('SlavikAvatar', () => {
     expect(screen.getByRole('status').textContent).toBe('Thinking…');
     expect(screen.getByText('SlavikAI')).toBeTruthy();
   });
+  it('collapsed sidebar retains the single avatar and accessible truthful status', () => {
+    const { rerender } = render(<HistorySidebar compact avatarState="idle" />);
+    expect(screen.getAllByTestId('slavik-avatar')).toHaveLength(1);
+    expect(screen.getByRole('status').textContent).toBe('Idle');
+    for (const [state, label] of [['thinking', 'Thinking…'], ['waiting', 'Waiting for approval'], ['error', 'Something went wrong'], ['stopping', 'Stopping…'], ['idle', 'Idle']] as const) {
+      rerender(<HistorySidebar compact avatarState={state} />);
+      expect(screen.getAllByTestId('slavik-avatar')).toHaveLength(1);
+      expect(screen.getByTestId('slavik-avatar').getAttribute('data-state')).toBe(state);
+      expect(screen.getByRole('status').textContent).toBe(label);
+    }
+  });
   it('account menu badges real setup problems and notifications act on them', async () => {
     const payload = {
       ok: true,
