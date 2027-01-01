@@ -232,6 +232,40 @@ describe('WorkspaceIde terminal approval delivery', () => {
 
 
 describe('Workspace on-demand views', () => {
+  it('keeps testable selectors on the actual view controls and mounted content only', async () => {
+    vi.mocked(workspaceApi.fetchWorkspaceTree).mockResolvedValue(treeResult('marked-file.txt'));
+    const { container } = renderIde({explorerVisible:true});
+    const selector = screen.getByRole('combobox', {name:'Workspace view'});
+    for (const [label, id] of [['Overview','overview'], ['Files','files'], ['Changes','changes']]) {
+      const option = screen.getByRole('option', {name:label});
+      expect(option.getAttribute('data-computer-tab')).toBe(id);
+      expect(selector.contains(option)).toBe(true);
+    }
+    const terminal = screen.getByRole('button', {name:'Terminal'});
+    expect(terminal.getAttribute('data-computer-tab')).toBe('terminal');
+    expect(container.querySelector('[data-computer-tab-content="overview"]')).toBeTruthy();
+    for (const id of ['files','changes','terminal']) {
+      expect(container.querySelector(`[data-computer-tab-content="${id}"]`)).toBeNull();
+    }
+    expect(workspaceApi.fetchWorkspaceTree).not.toHaveBeenCalled();
+    fireEvent.change(selector, {target:{value:'files'}});
+    expect(container.querySelector('[data-computer-tab-content="files"]')).toBeTruthy();
+    expect(container.querySelector('[data-computer-tab-content="overview"]')).toBeNull();
+    await screen.findByText('marked-file.txt');
+    expect(workspaceApi.fetchWorkspaceTree).toHaveBeenCalledTimes(1);
+    fireEvent.click(terminal);
+    expect(container.querySelector('[data-computer-tab-content="terminal"]')).toBeTruthy();
+    expect(container.querySelector('[data-computer-tab-content="files"]')).toBeNull();
+    expect(container.querySelectorAll('[data-computer-tab="terminal"]')).toHaveLength(1);
+    expect(workspaceApi.postWorkspaceCommandRunnerRun).not.toHaveBeenCalled();
+    fireEvent.change(selector, {target:{value:'changes'}});
+    expect(container.querySelector('[data-computer-tab-content="changes"]')).toBeTruthy();
+    expect(container.querySelector('[data-computer-tab-content="terminal"]')).toBeNull();
+    fireEvent.change(selector, {target:{value:'overview'}});
+    expect(container.querySelector('[data-computer-tab-content="overview"]')).toBeTruthy();
+    expect(container.querySelector('[data-computer-tab-content="changes"]')).toBeNull();
+    expect(workspaceApi.fetchWorkspaceTree).toHaveBeenCalledTimes(1);
+  });
   it('does not fetch a tree on default Overview or an unrelated refresh; Files opens only after selection', async () => {
     vi.mocked(workspaceApi.fetchWorkspaceTree).mockResolvedValue(treeResult('explicit-file.txt'));
     vi.useFakeTimers();

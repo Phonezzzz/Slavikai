@@ -1228,12 +1228,17 @@ def test_computer_tabs_files_tab_uses_files_tab_columns() -> None:
 
 
 def test_computer_tab_data_attributes_present() -> None:
-    """Tab buttons and content areas must carry data-computer-tab attributes for testability."""
-    content = _read_text("ui/src/app/components/workspace-ide.tsx")
-    assert "data-computer-tab=" in content, "Tab buttons must carry data-computer-tab attribute"
-    assert "data-computer-tab-content=" in content, (
-        "Tab content areas must carry data-computer-tab-content attribute"
-    )
+    """Real on-demand view controls and content retain stable DOM selectors."""
+    toolbar = _read_text("ui/src/features/workspace/workspace-toolbar.tsx")
+    ide = _read_text("ui/src/app/components/workspace-ide.tsx")
+    overview = _read_text("ui/src/features/workspace/workspace-assistant-panel.tsx")
+    # The toolbar now owns the actual view selector and separate Terminal button.
+    for tab in ("overview", "files", "changes"):
+        assert f'<option value="{tab}" data-computer-tab="{tab}">' in toolbar
+    assert '<button type="button" data-computer-tab="terminal"' in toolbar
+    assert 'data-computer-tab-content="overview"' in overview
+    for tab in ("files", "changes", "terminal"):
+        assert f'data-computer-tab-content="{tab}"' in ide
 
 
 def test_generic_tool_records_matching_start_and_finish_with_elapsed_time(monkeypatch) -> None:

@@ -83,12 +83,12 @@ export function WorkspaceToolbar({
               const next = event.target.value;
               if (next === 'overview' || next === 'files' || next === 'changes') onViewChange(next);
             }} className={toolbarButtonClass}>
-            <option value="overview">{t('Overview')}</option>
-            <option value="files">{t('Files')}</option>
-            <option value="changes">{t('Changes')}</option>
+            <option value="overview" data-computer-tab="overview">{t('Overview')}</option>
+            <option value="files" data-computer-tab="files">{t('Files')}</option>
+            <option value="changes" data-computer-tab="changes">{t('Changes')}</option>
             {view === 'terminal' ? <option value="terminal" hidden>{t('Terminal')}</option> : null}
           </select>
-          <button type="button" aria-pressed={view === 'terminal'} onClick={() => onViewChange('terminal')}
+          <button type="button" data-computer-tab="terminal" aria-pressed={view === 'terminal'} onClick={() => onViewChange('terminal')}
             className={toolbarButtonClass}>
             <SquareTerminal className="h-3.5 w-3.5" />{t('Terminal')}
           </button>

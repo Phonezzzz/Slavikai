@@ -151,6 +151,7 @@ export function WorkspaceAssistantPanel({
     <section
       className="min-h-0 flex flex-col overflow-hidden h-full"
       data-computer-surface="true"
+      data-computer-tab-content="overview"
     >
       <header className="shrink-0 border-b border-zinc-800/80">
         <div className="flex items-center gap-2 px-3 py-2">
