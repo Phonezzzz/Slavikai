@@ -2834,7 +2834,7 @@
     "core/browser_service.py": "6534ba7279617b7a4b8014970124bd269d978c6723fbeef7c2b492a1a3d48be5",
     "core/computer_activity_log.py": "e89e4b6f6158405eed73f7b22c5b2f2578199785817ad160f32aa4974585e2d4",
     "core/connected_dispatch.py": "a3ffb5b7b3f7a3ce44df506f693f4f39b289f37a6d2dc783bacede29733b319f",
-    "core/desktop_policy.py": "8a46c27234955c231ab155de773e6ff52964cafea539fca3ccf7fa8f7d887cbb",
+    "core/desktop_policy.py": "f17f604e9e575d22bae1d0aef8e467480be5ddadc453f526cca4c74404097076",
     "core/desktop_runtime.py": "142e5af900f20d21e4e17e0a4f6486fa3b7e82c3be0cc4679a31585a02cbbbb4",
     "core/desktop_security.py": "5e8ee8f9f5fd8f5ec80053c611855ded71f2befe09f1376ca635c2278e25b348",
     "core/git_observation_command.py": "457fa225dd99b5523566ba1e0b8b72b3e1dc3d1de40ab40b2f36003c20f45df4",
