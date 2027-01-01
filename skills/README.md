@@ -7,21 +7,24 @@ This directory stores skill definitions and the generated manifest used at runti
 ```
 skills/
   README.md
+  __init__.py
   _schema/skill.schema.json
-  _generated/skills.manifest.json
-  _generated/skills.bundle.json            # optional
-  _candidates/                             # auto-created drafts (not active)
+  _generated/skills.manifest.json          # committed, runtime reads only this
+  _candidates/                             # auto-created drafts (not active, gitignored state)
   tools/
     build_manifest.py
     lint_skills.py
-  <skill-id>/
+    skill_utils.py
+  <skill-id>/                              # e.g. web-search/, workspace-files/, doc-generator/
     skill.md
     tests/                                 # optional
+  engineering/<skill-id>/skill.md          # nested skills are discovered recursively
 ```
 
 ## skill.md format
 
-Each `skills/<skill-id>/skill.md` must start with YAML front matter. Required fields:
+Each `skill.md` under `skills/` (discovered recursively, including
+`skills/engineering/<skill-id>/skill.md`) must start with YAML front matter. Required fields:
 
 - `id`: unique string
 - `version`: semver (`MAJOR.MINOR.PATCH`)
@@ -82,7 +85,7 @@ Defaults can be overridden via env:
 
 ## Add a new skill (minimal)
 
-1. Create `skills/<id>/skill.md` with valid front matter.
+1. Create `skills/<id>/skill.md` (or a nested path) with valid front matter.
 2. Run:
    - `python skills/tools/lint_skills.py`
    - `python skills/tools/build_manifest.py`
