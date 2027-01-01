@@ -370,14 +370,25 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
     "workspace_log": ToolMetadata(
         capability="read",
         description=(
-            "Read one bounded stream fragment of a workspace process by byte offset. "
-            "At most 2048 raw bytes are returned per call."
+            "Read one bounded stream fragment by byte offset: either a workspace "
+            "process (process_id) or a stored workspace_run capture (result_id "
+            "from capture.result_id in the brief view); give exactly one of "
+            "them. At most 2048 raw bytes are returned per call as a bounded "
+            "text view (not digest-verified evidence); use next_offset for "
+            "the following fragment."
         ),
         parameters_schema=_schema(
             {
                 "process_id": {
                     "type": "string",
                     "description": "Stable process_id returned by workspace_run.",
+                },
+                "result_id": {
+                    "type": "string",
+                    "description": (
+                        "capture.result_id of a finished workspace_run in this "
+                        "run; alternative to process_id."
+                    ),
                 },
                 "stream": {
                     "type": "string",
@@ -396,7 +407,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
                     "description": "Maximum raw bytes returned (default 2048, capped at 2048).",
                 },
             },
-            required=["process_id", "stream"],
+            required=["stream"],
         ),
     ),
     "workspace_kill": ToolMetadata(
