@@ -44,6 +44,7 @@ from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
     ChatCancellationMismatch,
     ChatCancellationRegistry,
+    ChatCancellationResult,
     ChatGenerationAlreadyActive,
 )
 from server.http.common.chat_payload import (
@@ -97,6 +98,11 @@ from server.http.common.session_end import begin_session_end, pending_session_en
 from server.http.common.singleton_headers import AmbiguousHeaderError
 from server.http.common.ui_runtime import _decision_with_status
 from server.http.handlers.chatgpt_plan import chatgpt_plan_error
+from server.http.handlers.ordinary_ask_diagnostic import (
+    OFFICIAL_ORDINARY_ASK_GATE,
+    SYNTHETIC_ORDINARY_ASK_FIXTURE,
+    handle_synthetic_ordinary_ask,
+)
 from server.http_api import (
     MAX_CONTENT_CHARS,
     MAX_TOTAL_PAYLOAD_CHARS,
@@ -3339,6 +3345,35 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
     lane_error = _validate_endpoint_lane(payload, "chat")
     if lane_error is not None:
         return lane_error
+    synthetic_fixture = request.app.get(SYNTHETIC_ORDINARY_ASK_FIXTURE)
+    official_gate = request.app.get(OFFICIAL_ORDINARY_ASK_GATE)
+    if (
+        synthetic_fixture is not None
+        and official_gate is not None
+        and declared_session_id == synthetic_fixture.session_id == official_gate.session_id
+    ):
+        return error_response(
+            status=409,
+            message="Ordinary Ask diagnostic route conflict.",
+            error_type="conflict_error",
+            code="ordinary_ask_route_conflict",
+        )
+    fixture = (
+        official_gate
+        if (official_gate is not None and declared_session_id == official_gate.session_id)
+        else synthetic_fixture
+    )
+    if fixture is not None and declared_session_id == fixture.session_id:
+        if captured_incarnation is None or declared_session_id is None:
+            return _session_not_found_response()
+        return await handle_synthetic_ordinary_ask(
+            request,
+            payload,
+            fixture=fixture,
+            principal_id=capture_principal_id,
+            session_id=declared_session_id,
+            incarnation=captured_incarnation,
+        )
     if captured_incarnation is not None and declared_session_id is not None:
         return await _handle_ui_send_impl(
             request,
@@ -3375,6 +3410,11 @@ async def _cancel_run_stop(
     fact of the run's own outcome and must not be read as a confirmed
     Run stop here.
     """
+    # The internal diagnostic ordinary Ask has no host/process authority.
+    # Its generation token and scoped durable Run fence are separate facts;
+    # never pass its identity to a host bridge or workspace STOP caller.
+    if generation.ordinary_text:
+        return not_attempted(None, REASON_NO_BOUND_RUN, covers=())
     caller: RunStopCaller | None = request.app.get("run_stop_caller")
     if caller is None:
         return not_attempted(None, REASON_NOT_CONFIGURED)
@@ -3659,20 +3699,61 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         return body_error
 
     registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
+
+    class OrdinaryDiagnosticStopError(RuntimeError):
+        pass
+
+    def cancel_bound_generation() -> (
+        ActiveChatGeneration | ChatCancellationResult | ChatCancellationMismatch | None
+    ):
+        outcome = registry.request_cancel_now(
+            resolved_session_id, expected_stream_id=expected_stream_id
+        )
+        cancelled_generation = (
+            outcome
+            if isinstance(outcome, ActiveChatGeneration)
+            else outcome.generation
+            if isinstance(outcome, ChatCancellationResult)
+            else None
+        )
+        if cancelled_generation is not None and cancelled_generation.ordinary_text:
+            # Token is committed under the shared Hub lock before this exact
+            # synthetic Run STOP fence. No host caller is involved. If admission
+            # has not happened, the token itself prevents that admission.
+            run_id = cancelled_generation.run_binding.run_id
+            if run_id is not None:
+                try:
+                    store = request.app.get("task_run_store")
+                    if type(store) is not TaskRunStore:
+                        raise RunConflictError("Ordinary Run STOP unavailable")
+                    scope = RunScope(principal_id, resolved_session_id)
+                    if store.ordinary_ask_qualification(scope, run_id) is None:
+                        raise RunConflictError("Ordinary Run STOP scope changed")
+                    current = store.get(scope, run_id)
+                    if current.state is not RunState.COMPLETED:
+                        store.request_run_stop(principal_id, run_id)
+                except Exception as exc:
+                    raise OrdinaryDiagnosticStopError() from exc
+        return outcome
+
     try:
         outcome = await hub.run_if_incarnation_current(
             resolved_session_id,
             principal_id,
             incarnation,
-            lambda: registry.request_cancel_now(
-                resolved_session_id,
-                expected_stream_id=expected_stream_id,
-            ),
+            cancel_bound_generation,
         )
     except SessionReplacedError:
         return _session_replaced_response()
     except KeyError:
         return _session_forbidden_response()
+    except OrdinaryDiagnosticStopError:
+        return error_response(
+            status=503,
+            message="Ordinary text stop is unconfirmed.",
+            error_type="server_error",
+            code="ordinary_ask_stop_unconfirmed",
+        )
     if isinstance(outcome, ActiveChatGeneration):
         # Token already committed under the lock; this closes the
         # generation's resources (idempotent via the retained

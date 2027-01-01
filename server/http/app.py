@@ -1918,6 +1918,7 @@ def create_app(
         read_only=resolved_effects_disabled,
         lock=generation_snapshot_lock,
         active_generation_provider=chat_cancellation_registry.snapshot_now,
+        active_generation_identity=chat_cancellation_registry.is_current_generation_now,
     )
 
     async def _load_session_model(session_id: str) -> ModelConfig | None:

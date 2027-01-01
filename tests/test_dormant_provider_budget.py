@@ -363,6 +363,9 @@ def test_dormant_ui_run_cannot_enroll_or_reserve(tmp_path):
 def test_v14_upgrade_rollback_preserves_existing_rows_and_no_backfill(tmp_path, monkeypatch):
     store, run, env = _fresh(tmp_path / "runs.db")
     with sqlite3.connect(store.path) as conn:
+        from tests.ordinary_ask_schema_fixture import empty_v16_to_v15_fixture
+
+        empty_v16_to_v15_fixture(conn)
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         conn.execute("PRAGMA user_version=14")
@@ -384,7 +387,7 @@ def test_v14_upgrade_rollback_preserves_existing_rows_and_no_backfill(tmp_path, 
     assert store.path.read_bytes() == previous
     store = TaskRunStore(store.path)
     with sqlite3.connect(store.path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (15,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (17,)
         assert baseline == {
             name: conn.execute(f"SELECT * FROM {name}").fetchall() for name in table_names
         }

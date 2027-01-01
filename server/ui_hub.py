@@ -7,9 +7,12 @@ import logging
 import math
 import re
 import sqlite3
+import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -31,6 +34,7 @@ from server.dialogue_survivors import (
     SurvivorReferenceError,
     checked_reference_digest,
 )
+from server.http.common.chat_cancellation import ActiveChatGeneration
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
@@ -44,6 +48,7 @@ from server.ui_session_storage import (
     PrimarySessionUnavailableError,
     SQLiteUISessionStorage,
     TranscriptDelta,
+    TranscriptMessageErasedError,
     TranscriptRevisionConflictError,
     UISessionStorage,
     bounded_route_options,
@@ -52,8 +57,9 @@ from server.ui_session_storage import (
     split_persisted_session_domains,
 )
 from shared.auto_models import AUTO_RUN_TERMINAL_STATUSES, normalize_auto_state
-from shared.dialogue_references import DialogueReferences
+from shared.dialogue_references import DialogueReferences, InputReference, UIGoalReference
 from shared.models import ActiveGenerationSnapshot, JSONValue
+from shared.ordinary_ask import OrdinaryAskPublicationClaim, OrdinaryAskPublicationReceipt
 from shared.project_pin import ProjectPin
 from shared.session_domain import (
     ChatThread,
@@ -61,6 +67,7 @@ from shared.session_domain import (
     legacy_messages_for_lane,
     normalize_session_mode,
 )
+from shared.task_run import RunScope, canonical_json, sha256_hex
 
 
 def _utc_iso_now() -> str:
@@ -791,6 +798,29 @@ class SessionSecuritySnapshot:
     profile: PolicyProfile
     tools_state: dict[str, bool] | None
     revision: str
+
+
+@dataclass(frozen=True)
+class OrdinaryTextTurn:
+    """Process-local proof of one freshly persisted text-only source."""
+
+    principal_id: str
+    session_id: str
+    incarnation: str
+    request_id: str
+    generation: ActiveChatGeneration = field(repr=False)
+    deadline_monotonic: float
+    session_lineage_id: str
+    transcript_cas: str
+    input_reference: InputReference
+    ui_goal: UIGoalReference
+    assistant_message_id: str
+    selection: tuple[str, str, str, str]
+    source_frame: str = field(repr=False)
+
+    @property
+    def generation_id(self) -> str:
+        return self.generation.stream_id
 
 
 @dataclass
@@ -1547,6 +1577,8 @@ class UIHub:
         active_generation_provider: (
             Callable[[str], ActiveGenerationSnapshot | None] | None
         ) = None,
+        active_generation_identity: Callable[[ActiveChatGeneration, asyncio.Lock], bool]
+        | None = None,
         read_only: bool = False,
     ) -> None:
         # E08 effects-disabled verification boot: restored state is
@@ -1618,6 +1650,17 @@ class UIHub:
         # so no generation change can split the pair.
         self._lock = lock if lock is not None else asyncio.Lock()
         self._active_generation_provider = active_generation_provider
+        # The private ordinary Ask seam also requires the actual registry
+        # object's identity, provided by trusted composition under this lock.
+        # A display snapshot alone is deliberately insufficient.
+        self._active_generation_identity = active_generation_identity
+        # The trusted composer must use the exact process-live source minted
+        # here, never a reconstructed dataclass or rebound generation. Weak
+        # values hold no extra strong references to source frames and disappear
+        # automatically when the caller releases the capture.
+        self._ordinary_turns: weakref.WeakValueDictionary[str, OrdinaryTextTurn] = (
+            weakref.WeakValueDictionary()
+        )
         # Explicit hub-instance epoch: sequences are only compared
         # inside one instance, so a restart (even with the host
         # clock moved backwards) never reissues a watermarked
@@ -4639,6 +4682,428 @@ class UIHub:
             raise asyncio.CancelledError()
         return payload, run_stop_applied, plan_cancel_applied, True
 
+    def _ordinary_text_state_locked(
+        self,
+        session_id: str,
+        principal_id: str,
+        incarnation: str,
+        generation: ActiveChatGeneration,
+        deadline_monotonic: float,
+    ) -> _SessionState:
+        state = self._sessions.get(session_id)
+        if state is None or state.principal_id != principal_id:
+            raise KeyError("session not found")
+        if state.incarnation_id != incarnation:
+            raise SessionReplacedError("session replaced by a newer incarnation")
+        active = (
+            self._active_generation_provider(session_id)
+            if self._active_generation_provider is not None
+            else None
+        )
+        if (
+            self._read_only
+            or not isinstance(self._storage, SQLiteUISessionStorage)
+            or not state.transcript_initialized
+            or state.transcript_revision is None
+            or state.lineage_id is None
+            or state.mode != "ask"
+            or state.connected_pin is not None
+            or state.active_plan is not None
+            or state.active_task is not None
+            or state.auto_state is not None
+            or state.decision_packet is not None
+            or type(generation) is not ActiveChatGeneration
+            or generation.session_id != session_id
+            or generation.manual_terminal
+            or generation.finished.is_set()
+            or generation.token.is_set()
+            or self._active_generation_identity is None
+            or not self._active_generation_identity(generation, self._lock)
+            or active != {"stream_id": generation.stream_id, "cancelling": False}
+            or not math.isfinite(deadline_monotonic)
+            or time.monotonic() >= deadline_monotonic
+        ):
+            raise MessageHistoryConflictError("Ordinary text scope changed")
+        return state
+
+    async def _ordinary_append_locked(
+        self,
+        session_id: str,
+        state: _SessionState,
+        message: dict[str, JSONValue],
+        deadline_monotonic: float,
+        *,
+        hold_claim_fence: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> None:
+        """One strictly fresh original under the Hub/STOP lock.
+
+        Unlike generic append, the transaction refuses any duplicate even
+        if its exact original is identical. No replay can return success.
+        """
+        _check_message_bounds(message)
+        previous_messages, previous_updated = state.messages, state.updated_at
+        state.messages = [*previous_messages, message]
+        trimmed: list[dict[str, JSONValue]] = []
+        if self._max_messages_per_session > 0:
+            trimmed = state.messages[: -self._max_messages_per_session]
+            state.messages = state.messages[-self._max_messages_per_session :]
+        state.updated_at = _utc_iso_now()
+        try:
+            cancelled = await self._persist_session_state_locked_uninterruptible(
+                session_id,
+                state,
+                transcript_delta=TranscriptDelta(
+                    accepted_messages=(message,), fresh_before_monotonic=deadline_monotonic
+                ),
+                ordinary_claim_fence=hold_claim_fence,
+            )
+        except BaseException as exc:
+            state.messages, state.updated_at = previous_messages, previous_updated
+            if isinstance(exc, (ValueError, TranscriptMessageErasedError)):
+                raise MessageHistoryConflictError("Ordinary text original refused") from exc
+            raise
+        state.history_revision = uuid.uuid4().hex
+        subscribers = list(state.subscribers.values())
+        event = self._build_event(
+            "message.append", {"session_id": session_id, "lane": "chat", "message": dict(message)}
+        )
+        self._append_event_record_locked(state, event)
+        self._publish_to_subscribers(subscribers, event)
+        for lane in ("chat", "workspace"):
+            removed = [
+                m["message_id"] for m in trimmed if _normalize_message_lane(m.get("lane")) == lane
+            ]
+            if removed:
+                event = self._build_event(
+                    "messages.removed",
+                    {
+                        "session_id": session_id,
+                        "lane": lane,
+                        "message_ids": removed,
+                    },
+                )
+                self._append_event_record_locked(state, event)
+                self._publish_to_subscribers(subscribers, event)
+        self._prune_sessions_locked(keep_session_id=session_id)
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    @staticmethod
+    def _ordinary_expected_digest(message: dict[str, JSONValue], reference: InputReference) -> str:
+        # Bind every original field, not just output text. The only value
+        # minted by the storage engine is the authoritative sequence.
+        return sha256_hex(
+            canonical_json(
+                {
+                    "schema_version": 1,
+                    **message,
+                    "sequence": reference.sequence,
+                }
+            )
+        )
+
+    async def capture_ordinary_text_turn(
+        self,
+        *,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        request_id: str,
+        generation: ActiveChatGeneration,
+        deadline_monotonic: float,
+        content: str,
+        required_model: tuple[str, str] | None = None,
+    ) -> OrdinaryTextTurn:
+        """Persist a single user original before making a trusted Run source."""
+        if (
+            type(request_id) is not str
+            or re.fullmatch(r"[0-9a-f]{32}", request_id) is None
+            or type(generation) is not ActiveChatGeneration
+            or generation.stream_id == request_id
+            or type(content) is not str
+            or not content.strip()
+            or len(content.encode("utf-8")) > 12 * 1024
+        ):
+            raise ValueError("Invalid ordinary text source")
+        assistant_id = uuid.uuid5(uuid.UUID(hex=request_id), "ordinary-assistant").hex
+        message = self.create_message(role="user", content=content, message_id=request_id)
+        async with self._lock:
+            state = self._ordinary_text_state_locked(
+                session_id, principal_id, expected_incarnation, generation, deadline_monotonic
+            )
+            if required_model is not None and (
+                self._selected_model_payload(state)
+                not in (None, {"provider": required_model[0], "model": required_model[1]})
+                or state.route_options is not None
+            ):
+                raise MessageHistoryConflictError("Ordinary text model selection changed")
+            assert isinstance(self._storage, SQLiteUISessionStorage)
+            await self._ordinary_append_locked(session_id, state, message, deadline_monotonic)
+            lineage, cas = state.lineage_id, state.transcript_revision
+            assert lineage is not None and cas is not None
+            reference, frame, persisted_content = await asyncio.to_thread(
+                self._storage.capture_ordinary_original,
+                session_id,
+                principal_id,
+                request_id,
+                expected_transcript_revision=cas,
+                expected_lineage=lineage,
+            )
+            self._ordinary_text_state_locked(
+                session_id, principal_id, expected_incarnation, generation, deadline_monotonic
+            )
+            if (
+                reference.role != "user"
+                or reference.parent_user_message_id is not None
+                or persisted_content != content
+                or reference.digest != self._ordinary_expected_digest(message, reference)
+            ):
+                raise MessageHistoryConflictError("Ordinary source changed")
+            turn = OrdinaryTextTurn(
+                principal_id,
+                session_id,
+                expected_incarnation,
+                request_id,
+                generation,
+                deadline_monotonic,
+                lineage,
+                cas,
+                reference,
+                UIGoalReference(reference.message_id, reference.digest),
+                assistant_id,
+                self._workspace_selection(state),
+                frame,
+            )
+            self._ordinary_turns[request_id] = turn
+            return turn
+
+    async def publish_ordinary_text_answer(
+        self,
+        turn: OrdinaryTextTurn,
+        claim: OrdinaryAskPublicationClaim,
+        content: str,
+        *,
+        check_claim_current: Callable[[], object],
+        hold_claim_fence: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> OrdinaryAskPublicationReceipt:
+        """Publish only the exact claimed result against the unchanged source.
+
+        The trusted composer supplies the synchronous read-only Run claim
+        guard. It runs under the Hub lock immediately before the UI write;
+        never await, reenter the Hub, mutate UI or call the provider in it.
+        The composed caller additionally supplies an exact Run write fence,
+        held in the same synchronous worker as the exact UI CAS, preventing
+        a separately committed durable STOP from interleaving. It is released
+        independently of the event loop, before in-memory installation/prune.
+        Acceptance rechecks STOP.
+        There is no cross-database atomicity; a committed original following
+        a split failure remains historical and is never replayed as success.
+        """
+        if (
+            type(turn) is not OrdinaryTextTurn
+            or type(claim) is not OrdinaryAskPublicationClaim
+            or type(content) is not str
+            or not content.strip()
+            or len(content.encode("utf-8")) > 12 * 1024
+            or claim.scope != RunScope(turn.principal_id, turn.session_id)
+            or claim.session_lineage_id != turn.session_lineage_id
+            or claim.source_transcript_cas != turn.transcript_cas
+            or claim.parent_user_message_id != turn.request_id
+            or claim.assistant_message_id != turn.assistant_message_id
+            or claim.output_digest != sha256_hex(content)
+        ):
+            raise MessageHistoryConflictError("Ordinary publication claim changed")
+        async with self._lock:
+            state = self._ordinary_text_state_locked(
+                turn.session_id,
+                turn.principal_id,
+                turn.incarnation,
+                turn.generation,
+                turn.deadline_monotonic,
+            )
+            if (
+                self._ordinary_turns.get(turn.request_id) is not turn
+                or state.transcript_revision != turn.transcript_cas
+                or state.lineage_id != turn.session_lineage_id
+                or self._workspace_selection(state) != turn.selection
+            ):
+                raise MessageHistoryConflictError("Ordinary publication source changed")
+            assert isinstance(self._storage, SQLiteUISessionStorage)
+            reference, frame, _ = await asyncio.to_thread(
+                self._storage.capture_ordinary_original,
+                turn.session_id,
+                turn.principal_id,
+                turn.request_id,
+                expected_transcript_revision=turn.transcript_cas,
+                expected_lineage=turn.session_lineage_id,
+            )
+            if reference != turn.input_reference or frame != turn.source_frame:
+                raise MessageHistoryConflictError("Ordinary publication source changed")
+            try:
+                if check_claim_current() is not None:
+                    raise MessageHistoryConflictError("Ordinary claim check did not settle")
+            except BaseException:
+                self._ordinary_turns.pop(turn.request_id, None)
+                raise
+            self._ordinary_text_state_locked(
+                turn.session_id,
+                turn.principal_id,
+                turn.incarnation,
+                turn.generation,
+                turn.deadline_monotonic,
+            )
+            message = self.create_message(
+                role="assistant",
+                content=content,
+                message_id=claim.assistant_message_id,
+                parent_user_message_id=claim.parent_user_message_id,
+                created_at=claim.created_at,
+            )
+            try:
+                self._ordinary_text_state_locked(
+                    turn.session_id,
+                    turn.principal_id,
+                    turn.incarnation,
+                    turn.generation,
+                    turn.deadline_monotonic,
+                )
+                await self._ordinary_append_locked(
+                    turn.session_id,
+                    state,
+                    message,
+                    turn.deadline_monotonic,
+                    hold_claim_fence=hold_claim_fence,
+                )
+            except BaseException:
+                self._ordinary_turns.pop(turn.request_id, None)
+                raise
+            persisted_cas = state.transcript_revision
+            assert persisted_cas is not None
+            original, _, persisted_content = await asyncio.to_thread(
+                self._storage.capture_ordinary_original,
+                turn.session_id,
+                turn.principal_id,
+                claim.assistant_message_id,
+                expected_transcript_revision=persisted_cas,
+                expected_lineage=turn.session_lineage_id,
+            )
+            self._ordinary_text_state_locked(
+                turn.session_id,
+                turn.principal_id,
+                turn.incarnation,
+                turn.generation,
+                turn.deadline_monotonic,
+            )
+            if (
+                original.role != "assistant"
+                or original.parent_user_message_id != turn.request_id
+                or persisted_content != content
+                or original.digest != self._ordinary_expected_digest(message, original)
+            ):
+                raise MessageHistoryConflictError("Ordinary published original changed")
+            return OrdinaryAskPublicationReceipt(
+                claim.scope,
+                turn.session_lineage_id,
+                original.message_id,
+                turn.request_id,
+                turn.transcript_cas,
+                persisted_cas,
+                claim.output_digest,
+                original.digest,
+            )
+
+    async def run_if_ordinary_text_current(
+        self,
+        turn: OrdinaryTextTurn,
+        action: Callable[[], _ActionResult],
+        *,
+        receipt: OrdinaryAskPublicationReceipt | None = None,
+    ) -> _ActionResult:
+        """Fence a local synchronous Run DB action against this exact UI fact.
+
+        UI lock -> durable UI read -> synchronous Run transaction is the
+        only permitted lock order. The callback must neither await/reenter
+        UIHub nor perform provider activity. A receipt does not replay a
+        write: only the current, independently verified original can pass.
+        """
+        if type(turn) is not OrdinaryTextTurn:
+            raise MessageHistoryConflictError("Ordinary source invalid")
+        expected_cas = turn.transcript_cas
+        if receipt is not None:
+            if (
+                type(receipt) is not OrdinaryAskPublicationReceipt
+                or receipt.scope != RunScope(turn.principal_id, turn.session_id)
+                or receipt.session_lineage_id != turn.session_lineage_id
+                or receipt.source_transcript_cas != turn.transcript_cas
+                or receipt.parent_user_message_id != turn.request_id
+                or receipt.assistant_message_id != turn.assistant_message_id
+            ):
+                raise MessageHistoryConflictError("Ordinary publication receipt changed")
+            expected_cas = receipt.persisted_transcript_cas
+        async with self._lock:
+            state = self._ordinary_text_state_locked(
+                turn.session_id,
+                turn.principal_id,
+                turn.incarnation,
+                turn.generation,
+                turn.deadline_monotonic,
+            )
+            if (
+                self._ordinary_turns.get(turn.request_id) is not turn
+                or state.transcript_revision != expected_cas
+                or state.lineage_id != turn.session_lineage_id
+                or self._workspace_selection(state) != turn.selection
+            ):
+                raise MessageHistoryConflictError("Ordinary source changed")
+            assert isinstance(self._storage, SQLiteUISessionStorage)
+            source, frame, _ = await asyncio.to_thread(
+                self._storage.capture_ordinary_original,
+                turn.session_id,
+                turn.principal_id,
+                turn.request_id,
+                expected_transcript_revision=expected_cas,
+                expected_lineage=turn.session_lineage_id,
+            )
+            if (
+                source != turn.input_reference
+                or frame != turn.source_frame
+                or turn.ui_goal != UIGoalReference(source.message_id, source.digest)
+                or turn.assistant_message_id
+                != uuid.uuid5(uuid.UUID(hex=turn.request_id), "ordinary-assistant").hex
+            ):
+                raise MessageHistoryConflictError("Ordinary source changed")
+            if receipt is not None:
+                answer, _, answer_text = await asyncio.to_thread(
+                    self._storage.capture_ordinary_original,
+                    turn.session_id,
+                    turn.principal_id,
+                    receipt.assistant_message_id,
+                    expected_transcript_revision=expected_cas,
+                    expected_lineage=turn.session_lineage_id,
+                )
+                if (
+                    answer.digest != receipt.original_digest
+                    or answer.role != "assistant"
+                    or answer.parent_user_message_id != turn.request_id
+                    or sha256_hex(answer_text) != receipt.output_digest
+                ):
+                    raise MessageHistoryConflictError("Ordinary publication receipt changed")
+            self._ordinary_text_state_locked(
+                turn.session_id,
+                turn.principal_id,
+                turn.incarnation,
+                turn.generation,
+                turn.deadline_monotonic,
+            )
+            try:
+                return action()
+            except BaseException:
+                # A failed Run admission/settlement is not permission to
+                # reconstruct and retry the user turn. The durable UI original
+                # is left as history; this live source can no longer publish.
+                self._ordinary_turns.pop(turn.request_id, None)
+                raise
+
     async def append_message(
         self,
         session_id: str,
@@ -6608,6 +7073,7 @@ class UIHub:
         snapshot_messages: list[dict[str, JSONValue]] | None = None,
         snapshot_existing: _SessionState | None = None,
         refill_hot_tail: bool = False,
+        ordinary_claim_fence: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         if self._read_only:
             # Second line behind the HTTP effects gate: a read path
@@ -6625,6 +7091,15 @@ class UIHub:
         if isinstance(self._storage, SQLiteUISessionStorage):
             store = self._storage
             delta = transcript_delta if transcript_delta is not None else TranscriptDelta()
+            if ordinary_claim_fence is not None and (
+                delta.fresh_before_monotonic is None
+                or restore_owner_principal_id is not None
+                or snapshot_messages is not None
+                or snapshot_existing is not None
+                or not state.transcript_initialized
+                or refill_hot_tail
+            ):
+                raise ValueError("Ordinary text publication requires a fresh delta")
             if restore_owner_principal_id is not None:
                 token = await asyncio.to_thread(
                     store.restore_session_hot_delta,
@@ -6667,17 +7142,30 @@ class UIHub:
                 token = commit.revision
                 state.messages = _bounded_messages(commit.hot_messages)
             else:
-                token = await asyncio.to_thread(
-                    store.save_session_hot_delta,
-                    persisted,
-                    delta,
-                    expected_security_revision=(
-                        expected_security_revision
-                        if expected_security_revision is not None
-                        else state.security_revision
-                    ),
-                    expected_transcript_revision=state.transcript_revision,
+                security_revision = (
+                    expected_security_revision
+                    if expected_security_revision is not None
+                    else state.security_revision
                 )
+                transcript_revision = state.transcript_revision
+
+                def save_delta() -> str:
+                    # Both SQLite operations run synchronously in one worker.
+                    # No event-loop hop, notification, prune callback or other
+                    # Run operation is needed to release the Run fence.
+                    with (
+                        ordinary_claim_fence()
+                        if ordinary_claim_fence is not None
+                        else nullcontext()
+                    ):
+                        return store.save_session_hot_delta(
+                            persisted,
+                            delta,
+                            expected_security_revision=security_revision,
+                            expected_transcript_revision=transcript_revision,
+                        )
+
+                token = await asyncio.to_thread(save_delta)
             state.transcript_revision = token
             state.transcript_initialized = True
             return
@@ -6706,6 +7194,7 @@ class UIHub:
         snapshot_messages: list[dict[str, JSONValue]] | None = None,
         snapshot_existing: _SessionState | None = None,
         refill_hot_tail: bool = False,
+        ordinary_claim_fence: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> bool:
         """Persist a state snapshot, waiting out a cancellation of the write.
 
@@ -6728,6 +7217,7 @@ class UIHub:
                 snapshot_messages=snapshot_messages,
                 snapshot_existing=snapshot_existing,
                 refill_hot_tail=refill_hot_tail,
+                ordinary_claim_fence=ordinary_claim_fence,
             )
         )
         try:

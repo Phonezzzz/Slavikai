@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from core.run_state_projection import (
@@ -54,6 +54,15 @@ from shared.dialogue_references import (
     UIGoalReference,
 )
 from shared.models import JSONValue
+from shared.ordinary_ask import (
+    OFFICIAL_ASK,
+    SYNTHETIC_ASK,
+    OfficialAskGrant,
+    OrdinaryAskPublicationClaim,
+    OrdinaryAskPublicationReceipt,
+    OrdinaryAskQualification,
+    checked_official_usage,
+)
 from shared.provider_budget import (
     MAX_PROVIDER_ATTEMPTS,
     MAX_PROVIDER_BUDGET_AMOUNT,
@@ -370,6 +379,278 @@ _PROVIDER_BUDGET_SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'UI reference execution not enabled'); END""",
 )
 
+# Synthetic-only v16 exact Ask qualification. All generic effect/grant/recovery
+# fences remain unchanged. The only exceptions are exact one-attempt budget,
+# evidence-bound digest submission and non-resumable ordinary lifecycle.
+_ORDINARY_ASK_ORIGIN_SCHEMA = (
+    _UI_REFERENCE_ORIGIN_SCHEMA[0].replace(
+        "kind = 'ui_reference'", "kind IN ('ui_reference','ordinary_ask')"
+    ),
+    *_UI_REFERENCE_ORIGIN_SCHEMA[1:],
+)
+_ORDINARY_ASK_TABLES = (
+    """CREATE TABLE run_ordinary_ask_qualifications (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES run_ui_goal_origins(task_run_id),
+        max_output_tokens INTEGER NOT NULL CHECK(max_output_tokens BETWEEN 1 AND 4096),
+        input_budget_bytes INTEGER NOT NULL CHECK(input_budget_bytes BETWEEN 1 AND 65536),
+        route_digest TEXT NOT NULL CHECK(length(route_digest)=64),
+        request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+        reserved_tokens INTEGER NOT NULL CHECK(reserved_tokens>max_output_tokens
+            AND reserved_tokens<=input_budget_bytes+max_output_tokens),
+        deadline_at TEXT NOT NULL,
+        assistant_message_id TEXT NOT NULL CHECK(length(assistant_message_id)=32),
+        references_digest TEXT NOT NULL CHECK(length(references_digest)=64),
+        qualification_kind TEXT NOT NULL CHECK(qualification_kind='synthetic_deepseek_text_v1')
+    )""",
+    """CREATE TABLE run_ordinary_ask_observations (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES
+        run_ordinary_ask_qualifications(task_run_id),
+        provider_attempt_id TEXT NOT NULL UNIQUE REFERENCES
+        run_provider_attempts(provider_attempt_id),
+        output_digest TEXT NOT NULL CHECK(length(output_digest)=64)
+    )""",
+    """CREATE TABLE run_ordinary_ask_claims (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES run_ordinary_ask_observations(task_run_id),
+        submission_id TEXT UNIQUE NOT NULL, version INTEGER NOT NULL CHECK(version=2),
+        created_at TEXT NOT NULL, payload TEXT NOT NULL CHECK(length(CAST(payload AS BLOB))<=4096),
+        payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64)
+    )""",
+    """CREATE TABLE run_ordinary_ask_publications (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES run_ordinary_ask_claims(task_run_id),
+        submission_id TEXT NOT NULL REFERENCES run_submissions(submission_id),
+        persisted_transcript_cas TEXT NOT NULL CHECK(length(persisted_transcript_cas)=36),
+        original_digest TEXT NOT NULL CHECK(length(original_digest)=64)
+    )""",
+)
+_ORDINARY_ASK_NAMES = (
+    "run_ordinary_ask_qualifications",
+    "run_ordinary_ask_observations",
+    "run_ordinary_ask_claims",
+    "run_ordinary_ask_publications",
+)
+_ORDINARY_ASK_GUARDS = (
+    *(
+        f"""CREATE TRIGGER immutable_{table}_{operation.lower()}
+    BEFORE {operation} ON {table} BEGIN SELECT RAISE(ABORT,'immutable ordinary Ask'); END"""
+        for table in _ORDINARY_ASK_NAMES
+        for operation in ("UPDATE", "DELETE")
+    ),
+    """CREATE TRIGGER fresh_ordinary_ask_qualification BEFORE INSERT ON
+        run_ordinary_ask_qualifications
+    WHEN NOT EXISTS (SELECT 1 FROM run_ui_goal_origins o JOIN task_runs r USING(task_run_id)
+        JOIN task_revisions t ON t.task_id=r.task_id AND t.revision=r.task_revision
+        JOIN run_dialogue_references d USING(task_run_id)
+        WHERE o.task_run_id=NEW.task_run_id AND o.kind='ordinary_ask' AND t.goal='' AND t.mode='ask'
+        AND r.version=0 AND r.state='admitted' AND d.payload_sha256=NEW.references_digest)
+    BEGIN SELECT RAISE(ABORT,'ordinary Ask requires fresh exact origin'); END""",
+    """CREATE TRIGGER observed_ordinary_ask_output BEFORE INSERT ON run_ordinary_ask_observations
+    WHEN NOT EXISTS (SELECT 1 FROM run_provider_attempts a JOIN run_ordinary_ask_qualifications q
+        USING(task_run_id)
+        WHERE a.provider_attempt_id=NEW.provider_attempt_id AND a.task_run_id=NEW.task_run_id
+        AND a.request_digest=q.request_digest AND a.state='observed' AND a.ordinal=1)
+    BEGIN SELECT RAISE(ABORT,'ordinary Ask observation not bound'); END""",
+    """CREATE TRIGGER fresh_ordinary_ask_claim BEFORE INSERT ON run_ordinary_ask_claims
+    WHEN NOT EXISTS (SELECT 1 FROM task_runs r JOIN run_ordinary_ask_observations o
+        USING(task_run_id)
+        JOIN task_revisions t ON t.task_id=r.task_id AND t.revision=r.task_revision
+        JOIN run_ordinary_ask_qualifications q USING(task_run_id)
+        JOIN run_dialogue_references d USING(task_run_id)
+        JOIN run_provider_attempts a ON a.provider_attempt_id=o.provider_attempt_id
+        AND a.task_run_id=r.task_run_id
+        WHERE r.task_run_id=NEW.task_run_id AND r.version=1 AND r.state='running'
+        AND NOT EXISTS (SELECT 1 FROM run_stop_requests f WHERE f.run_id=r.task_run_id
+            AND f.principal_id=t.principal_id)
+        AND NEW.payload=json_object(
+            'assistant_message_id',q.assistant_message_id,'attempt_id',r.attempt_id,
+            'created_at',NEW.created_at,'kind','synthetic_ordinary_ask_digest',
+            'output_digest',o.output_digest,
+            'parent_user_message_id',json_extract(d.payload,'$.ui_goal.message_id'),
+            'principal_id',t.principal_id,'provider_attempt_id',a.provider_attempt_id,
+            'receipt_digest',a.receipt_digest,'request_digest',a.request_digest,'schema_version',2,
+            'session_id',t.session_id,'session_lineage_id',json_extract(d.payload,'$.session_lineage_id'),
+            'source_transcript_cas',json_extract(d.payload,'$.admission_transcript_cas'),
+            'submission_id',NEW.submission_id,'task_run_id',r.task_run_id,'version',NEW.version))
+    BEGIN SELECT RAISE(ABORT,'ordinary Ask claim not current'); END""",
+    """CREATE TRIGGER fresh_ordinary_ask_publication BEFORE INSERT ON run_ordinary_ask_publications
+    WHEN NOT EXISTS (SELECT 1 FROM task_runs r JOIN run_ordinary_ask_claims c USING(task_run_id)
+        JOIN run_submissions s USING(task_run_id)
+        WHERE r.task_run_id=NEW.task_run_id AND r.version=2 AND r.state='result_submitted'
+        AND s.submission_id=NEW.submission_id AND c.submission_id=s.submission_id
+        AND NOT EXISTS (SELECT 1 FROM run_stop_requests f WHERE f.run_id=r.task_run_id))
+    BEGIN SELECT RAISE(ABORT,'ordinary Ask publication not current'); END""",
+)
+
+
+def _ordinary_run_transition(run_id: str, prior: str, state: str, version: str) -> str:
+    return f"""EXISTS (SELECT 1 FROM run_ordinary_ask_qualifications q
+        WHERE q.task_run_id={run_id} AND (
+        ({prior}='admitted' AND {state}='running' AND {version}=1
+            AND EXISTS (SELECT 1 FROM run_provider_budgets b WHERE b.task_run_id=q.task_run_id))
+        OR ({prior}='running' AND {state}='result_submitted' AND {version}=2
+            AND EXISTS (SELECT 1 FROM run_submissions s JOIN run_ordinary_ask_claims c
+        USING(task_run_id)
+                WHERE s.task_run_id=q.task_run_id AND s.submission_id=c.submission_id))
+        OR ((({prior}='result_submitted' AND {state}='accepted' AND {version}=3)
+            OR ({prior}='accepted' AND {state}='completed' AND {version}=4))
+            AND EXISTS (SELECT 1 FROM run_ordinary_ask_publications p WHERE
+        p.task_run_id=q.task_run_id))))"""
+
+
+_ORDINARY_ASK_ORIGIN_REPLACEMENTS = (
+    f"""CREATE TRIGGER dormant_ui_run_transition BEFORE UPDATE ON task_runs
+    WHEN NEW.state NOT IN ('admitted','recovery_required','aborted') AND
+        {_dormant_ui_guard("OLD.task_run_id")}
+        AND NOT
+        {_ordinary_run_transition("OLD.task_run_id", "OLD.state", "NEW.state", "NEW.version")}
+    BEGIN SELECT RAISE(ABORT,'UI reference execution not enabled'); END""",
+    f"""CREATE TRIGGER dormant_ui_run_event BEFORE INSERT ON run_transitions
+    WHEN NEW.state NOT IN ('admitted','recovery_required','aborted') AND
+        {_dormant_ui_guard("NEW.task_run_id")}
+        AND NOT ({
+        _ordinary_run_transition("NEW.task_run_id", "NEW.prior_state", "NEW.state", "NEW.version")
+    }
+        AND ((NEW.state='running' AND NEW.authority='runtime' AND
+        NEW.reason_code='ordinary_ask_synthetic_started')
+          OR (NEW.state='result_submitted' AND NEW.authority='runtime' AND
+        NEW.reason_code='ordinary_ask_digest_claimed')
+          OR (NEW.state='accepted' AND NEW.authority='acceptance' AND
+        NEW.reason_code='ordinary_ask_ui_accepted')
+          OR (NEW.state='completed' AND NEW.authority='acceptance' AND
+        NEW.reason_code='ordinary_ask_ui_completed')))
+    BEGIN SELECT RAISE(ABORT,'UI reference execution not enabled'); END""",
+    f"""CREATE TRIGGER dormant_ui_run_submissions BEFORE INSERT ON run_submissions
+    WHEN {_dormant_ui_guard("NEW.task_run_id")}
+        AND NOT EXISTS (SELECT 1 FROM run_ordinary_ask_claims c WHERE c.task_run_id=NEW.task_run_id
+            AND c.submission_id=NEW.submission_id AND c.version=NEW.version AND
+        c.created_at=NEW.created_at
+            AND c.payload=NEW.payload AND c.payload_sha256=NEW.content_digest)
+    BEGIN SELECT RAISE(ABORT,'UI reference execution not enabled'); END""",
+)
+_ORDINARY_ASK_PROVIDER_REPLACEMENTS = (
+    f"""CREATE TRIGGER dormant_ui_provider_budget BEFORE INSERT ON run_provider_budgets
+    WHEN {_dormant_ui_guard("NEW.task_run_id")}
+        AND NOT EXISTS (SELECT 1 FROM run_ordinary_ask_qualifications q JOIN task_runs r
+        USING(task_run_id)
+            JOIN task_revisions t ON t.task_id=r.task_id AND t.revision=r.task_revision
+            WHERE q.task_run_id=NEW.task_run_id AND r.version=0 AND r.state='admitted'
+            AND t.principal_id=NEW.principal_id AND t.session_id=NEW.session_id AND
+        r.attempt_id=NEW.run_attempt_id
+            AND q.route_digest=NEW.route_digest AND q.reserved_tokens=NEW.amount_cap
+            AND q.deadline_at=NEW.deadline_at AND NEW.unit='tokens' AND NEW.max_attempts=1)
+    BEGIN SELECT RAISE(ABORT,'UI reference execution not enabled'); END""",
+    f"""CREATE TRIGGER dormant_ui_provider_attempt BEFORE INSERT ON run_provider_attempts
+    WHEN {_dormant_ui_guard("NEW.task_run_id")}
+        AND NOT EXISTS (SELECT 1 FROM run_ordinary_ask_qualifications q JOIN task_runs r
+        USING(task_run_id)
+            WHERE q.task_run_id=NEW.task_run_id AND r.version=1 AND r.state='running'
+            AND q.request_digest=NEW.request_digest AND q.reserved_tokens=NEW.reserved_amount AND
+        NEW.ordinal=1)
+    BEGIN SELECT RAISE(ABORT,'UI reference execution not enabled'); END""",
+)
+
+
+# v17 keeps every v16 synthetic fact byte-for-byte, and adds a distinct
+# request-count qualification. A grant digest is consumed once across Runs.
+# It is an independently verified deployment admission fact, not a balance
+# or billing guarantee. No credential, wire body or output is persisted.
+_ORDINARY_ASK_V17_TABLES = (
+    _ORDINARY_ASK_TABLES[0]
+    .replace(
+        "reserved_tokens INTEGER NOT NULL CHECK(reserved_tokens>max_output_tokens"
+        "\n            AND reserved_tokens<=input_budget_bytes+max_output_tokens),",
+        "reserved_tokens INTEGER,",
+    )
+    .replace(
+        "qualification_kind TEXT NOT NULL CHECK(qualification_kind='synthetic_deepseek_text_v1')",
+        """qualification_kind TEXT NOT NULL,
+        grant_digest TEXT UNIQUE CHECK(grant_digest IS NULL OR length(grant_digest)=64),
+        grant_binding_digest TEXT CHECK(
+            grant_binding_digest IS NULL OR length(grant_binding_digest)=64),
+        CHECK(
+            (qualification_kind='synthetic_deepseek_text_v1'
+                AND reserved_tokens IS NOT NULL AND reserved_tokens>max_output_tokens
+                AND reserved_tokens<=input_budget_bytes+max_output_tokens AND grant_digest IS NULL
+                AND grant_binding_digest IS NULL)
+            OR (qualification_kind='official_deepseek_text_v1'
+                AND reserved_tokens IS NULL AND grant_digest IS NOT NULL
+                AND grant_binding_digest IS NOT NULL)
+        )""",
+    ),
+    *_ORDINARY_ASK_TABLES[1:],
+    """CREATE TABLE run_ordinary_ask_usage (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES
+        run_ordinary_ask_qualifications(task_run_id),
+        provider_attempt_id TEXT UNIQUE NOT NULL REFERENCES
+        run_provider_attempts(provider_attempt_id),
+        response_digest TEXT NOT NULL CHECK(length(response_digest)=64),
+        prompt_tokens INTEGER NOT NULL CHECK(prompt_tokens BETWEEN 1 AND 1048576),
+        completion_tokens INTEGER NOT NULL CHECK(completion_tokens BETWEEN 0 AND 4096),
+        total_tokens INTEGER NOT NULL CHECK(total_tokens=prompt_tokens+completion_tokens
+            AND total_tokens<=1048576)
+    )""",
+)
+_ORDINARY_ASK_V17_NAMES = (*_ORDINARY_ASK_NAMES, "run_ordinary_ask_usage")
+_ORDINARY_ASK_V17_GUARDS = (
+    *(
+        sql.replace(
+            "'kind','synthetic_ordinary_ask_digest'",
+            "'kind',CASE q.qualification_kind WHEN 'official_deepseek_text_v1' "
+            "THEN 'official_ordinary_ask_digest' ELSE 'synthetic_ordinary_ask_digest' END",
+        ).replace(
+            "AND a.request_digest=q.request_digest AND a.state='observed' AND a.ordinal=1)",
+            """AND a.request_digest=q.request_digest AND a.state='observed' AND a.ordinal=1
+            AND (q.qualification_kind='synthetic_deepseek_text_v1'
+                OR EXISTS (SELECT 1 FROM run_ordinary_ask_usage u WHERE u.task_run_id=q.task_run_id
+                    AND u.provider_attempt_id=a.provider_attempt_id)))""",
+        )
+        for sql in _ORDINARY_ASK_GUARDS
+    ),
+    *(
+        f"""CREATE TRIGGER immutable_run_ordinary_ask_usage_{operation.lower()}
+    BEFORE {operation} ON run_ordinary_ask_usage
+        BEGIN SELECT RAISE(ABORT,'immutable ordinary Ask'); END"""
+        for operation in ("UPDATE", "DELETE")
+    ),
+    """CREATE TRIGGER observed_ordinary_ask_usage BEFORE INSERT ON run_ordinary_ask_usage
+    WHEN NOT EXISTS (SELECT 1 FROM run_ordinary_ask_qualifications q JOIN run_provider_attempts a
+        USING(task_run_id) JOIN run_provider_budgets b USING(task_run_id)
+        WHERE q.task_run_id=NEW.task_run_id AND a.provider_attempt_id=NEW.provider_attempt_id
+        AND q.qualification_kind='official_deepseek_text_v1' AND a.request_digest=q.request_digest
+        AND a.state='observed' AND a.ordinal=1 AND a.reserved_amount=1 AND a.charged_amount=1
+        AND b.unit='requests' AND b.amount_cap=1 AND b.max_attempts=1
+        AND NEW.completion_tokens<=q.max_output_tokens)
+    BEGIN SELECT RAISE(ABORT,'ordinary Ask usage not bound'); END""",
+)
+_ORDINARY_ASK_V17_ORIGIN_REPLACEMENTS = tuple(
+    sql.replace(
+        "NEW.reason_code='ordinary_ask_synthetic_started'",
+        """NEW.reason_code=(
+            SELECT CASE qualification_kind WHEN 'official_deepseek_text_v1'
+                THEN 'ordinary_ask_official_started' ELSE 'ordinary_ask_synthetic_started' END
+            FROM run_ordinary_ask_qualifications WHERE task_run_id=NEW.task_run_id)""",
+    )
+    for sql in _ORDINARY_ASK_ORIGIN_REPLACEMENTS
+)
+_ORDINARY_ASK_V17_PROVIDER_REPLACEMENTS = tuple(
+    sql.replace(
+        "q.reserved_tokens=NEW.amount_cap",
+        "(CASE q.qualification_kind WHEN 'official_deepseek_text_v1' "
+        "THEN 1 ELSE q.reserved_tokens END)=NEW.amount_cap",
+    )
+    .replace(
+        "NEW.unit='tokens'",
+        "NEW.unit=(CASE q.qualification_kind WHEN 'official_deepseek_text_v1' "
+        "THEN 'requests' ELSE 'tokens' END)",
+    )
+    .replace(
+        "q.reserved_tokens=NEW.reserved_amount",
+        "(CASE q.qualification_kind WHEN 'official_deepseek_text_v1' "
+        "THEN 1 ELSE q.reserved_tokens END)=NEW.reserved_amount",
+    )
+    for sql in _ORDINARY_ASK_PROVIDER_REPLACEMENTS
+)
+
+
 _RUN_APPROVAL_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_approval_grants (
         grant_id TEXT PRIMARY KEY NOT NULL,
@@ -594,7 +875,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -609,6 +890,8 @@ class TaskRunStore:
                     dialogue_references=version >= 13,
                     ui_reference_origins=version >= 14,
                     provider_budget=version >= 15,
+                    ordinary_ask=version >= 16,
+                    official_ask=version >= 17,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -634,6 +917,10 @@ class TaskRunStore:
                     self._upgrade_ui_reference_origins(conn)
                 if version < 15:
                     self._upgrade_provider_budget(conn)
+                if version < 16:
+                    self._upgrade_ordinary_ask(conn)
+                if version < 17:
+                    self._upgrade_official_ask(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -650,6 +937,8 @@ class TaskRunStore:
                 self._upgrade_dialogue_references(conn)
                 self._upgrade_ui_reference_origins(conn)
                 self._upgrade_provider_budget(conn)
+                self._upgrade_ordinary_ask(conn)
+                self._upgrade_official_ask(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -672,6 +961,8 @@ class TaskRunStore:
             self._upgrade_dialogue_references(conn)
             self._upgrade_ui_reference_origins(conn)
             self._upgrade_provider_budget(conn)
+            self._upgrade_ordinary_ask(conn)
+            self._upgrade_official_ask(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -719,6 +1010,8 @@ class TaskRunStore:
         dialogue_references: bool = False,
         ui_reference_origins: bool = False,
         provider_budget: bool = False,
+        ordinary_ask: bool = False,
+        official_ask: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -895,6 +1188,24 @@ class TaskRunStore:
         if ui_reference_origins:
             columns["run_ui_goal_origins"] = ("task_run_id", "kind")
             expected = _UI_REFERENCE_ORIGIN_SCHEMA + _UI_REFERENCE_DORMANT_GUARDS
+            if ordinary_ask:
+                expected = _ORDINARY_ASK_ORIGIN_SCHEMA + _UI_REFERENCE_DORMANT_GUARDS
+                expected = tuple(
+                    sql
+                    for sql in expected
+                    if not any(
+                        sql.startswith(f"CREATE TRIGGER {name} ")
+                        for name in (
+                            "dormant_ui_run_transition",
+                            "dormant_ui_run_event",
+                            "dormant_ui_run_submissions",
+                        )
+                    )
+                ) + (
+                    _ORDINARY_ASK_V17_ORIGIN_REPLACEMENTS
+                    if official_ask
+                    else _ORDINARY_ASK_ORIGIN_REPLACEMENTS
+                )
             origin_objects = {
                 " ".join(row[0].rstrip(";").split())
                 for row in conn.execute(
@@ -937,8 +1248,84 @@ class TaskRunStore:
                     "AND tbl_name IN ('run_provider_budgets','run_provider_attempts')"
                 )
             }
-            if actual != {" ".join(sql.rstrip(";").split()) for sql in _PROVIDER_BUDGET_SCHEMA}:
+            expected_provider: tuple[str, ...] = _PROVIDER_BUDGET_SCHEMA
+            if ordinary_ask:
+                expected_provider = tuple(
+                    sql
+                    for sql in expected_provider
+                    if not sql.startswith("CREATE TRIGGER dormant_ui_provider_")
+                ) + (
+                    _ORDINARY_ASK_V17_PROVIDER_REPLACEMENTS
+                    if official_ask
+                    else _ORDINARY_ASK_PROVIDER_REPLACEMENTS
+                )
+            if actual != {" ".join(sql.rstrip(";").split()) for sql in expected_provider}:
                 raise RuntimeError("Unsupported task/run v15 provider budget schema")
+        if ordinary_ask:
+            columns.update(
+                {
+                    "run_ordinary_ask_qualifications": (
+                        "task_run_id",
+                        "max_output_tokens",
+                        "input_budget_bytes",
+                        "route_digest",
+                        "request_digest",
+                        "reserved_tokens",
+                        "deadline_at",
+                        "assistant_message_id",
+                        "references_digest",
+                        "qualification_kind",
+                    ),
+                    "run_ordinary_ask_observations": (
+                        "task_run_id",
+                        "provider_attempt_id",
+                        "output_digest",
+                    ),
+                    "run_ordinary_ask_claims": (
+                        "task_run_id",
+                        "submission_id",
+                        "version",
+                        "created_at",
+                        "payload",
+                        "payload_sha256",
+                    ),
+                    "run_ordinary_ask_publications": (
+                        "task_run_id",
+                        "submission_id",
+                        "persisted_transcript_cas",
+                        "original_digest",
+                    ),
+                }
+            )
+            if official_ask:
+                columns["run_ordinary_ask_qualifications"] += (
+                    "grant_digest",
+                    "grant_binding_digest",
+                )
+                columns["run_ordinary_ask_usage"] = (
+                    "task_run_id",
+                    "provider_attempt_id",
+                    "response_digest",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                )
+            actual = {
+                " ".join(row[0].rstrip(";").split())
+                for row in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                    "AND tbl_name LIKE 'run_ordinary_ask_%'"
+                )
+            }
+            if actual != {
+                " ".join(sql.rstrip(";").split())
+                for sql in (
+                    _ORDINARY_ASK_V17_TABLES + _ORDINARY_ASK_V17_GUARDS
+                    if official_ask
+                    else _ORDINARY_ASK_TABLES + _ORDINARY_ASK_GUARDS
+                )
+            }:
+                raise RuntimeError("Unsupported task/run v16 ordinary Ask schema")
         tables = {
             row[0]
             for row in conn.execute(
@@ -1178,6 +1565,109 @@ class TaskRunStore:
         for statement in _PROVIDER_BUDGET_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 15")
+
+    @staticmethod
+    def _upgrade_ordinary_ask(conn: sqlite3.Connection) -> None:
+        # Distinct immutable origin prevents activation of any prior dormant row.
+        # Drop all known origin-referencing triggers before table rename; otherwise
+        # SQLite rewrites their references to the temporary old table.
+        for statement in (
+            _UI_REFERENCE_ORIGIN_SCHEMA[1:]
+            + _UI_REFERENCE_DORMANT_GUARDS
+            + _PROVIDER_BUDGET_SCHEMA[-2:]
+        ):
+            name = statement.split()[2]
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("ALTER TABLE run_ui_goal_origins RENAME TO run_ui_goal_origins_v15")
+        conn.execute(_ORDINARY_ASK_ORIGIN_SCHEMA[0])
+        conn.execute("INSERT INTO run_ui_goal_origins SELECT * FROM run_ui_goal_origins_v15")
+        conn.execute("DROP TABLE run_ui_goal_origins_v15")
+        retained = tuple(
+            sql
+            for sql in _UI_REFERENCE_DORMANT_GUARDS
+            if not any(
+                sql.startswith(f"CREATE TRIGGER {name} ")
+                for name in (
+                    "dormant_ui_run_transition",
+                    "dormant_ui_run_event",
+                    "dormant_ui_run_submissions",
+                )
+            )
+        )
+        for statement in (
+            _ORDINARY_ASK_ORIGIN_SCHEMA[1:]
+            + _ORDINARY_ASK_TABLES
+            + _ORDINARY_ASK_GUARDS
+            + retained
+            + _ORDINARY_ASK_ORIGIN_REPLACEMENTS
+            + _ORDINARY_ASK_PROVIDER_REPLACEMENTS
+        ):
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version=16")
+
+    @staticmethod
+    def _upgrade_official_ask(conn: sqlite3.Connection) -> None:
+        # Keep migration atomic with FK enforcement. Remove the known trigger
+        # references before renaming the old four-table dependency chain.
+        for statement in (
+            _ORDINARY_ASK_GUARDS
+            + _ORDINARY_ASK_ORIGIN_REPLACEMENTS
+            + _ORDINARY_ASK_PROVIDER_REPLACEMENTS
+        ):
+            conn.execute(f"DROP TRIGGER {statement.split()[2]}")
+        for table in _ORDINARY_ASK_NAMES:
+            conn.execute(f"ALTER TABLE {table} RENAME TO {table}_v16")
+        for statement in _ORDINARY_ASK_V17_TABLES:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO run_ordinary_ask_qualifications SELECT *,NULL,NULL "
+            "FROM run_ordinary_ask_qualifications_v16"
+        )
+        for table in _ORDINARY_ASK_NAMES[1:]:
+            conn.execute(f"INSERT INTO {table} SELECT * FROM {table}_v16")
+        for table in reversed(_ORDINARY_ASK_NAMES):
+            conn.execute(f"DROP TABLE {table}_v16")
+        for statement in (
+            _ORDINARY_ASK_V17_GUARDS
+            + _ORDINARY_ASK_V17_ORIGIN_REPLACEMENTS
+            + _ORDINARY_ASK_V17_PROVIDER_REPLACEMENTS
+        ):
+            conn.execute(statement)
+        # Do not silently migrate corrupt qualified facts. This reads only
+        # exact scoped metadata, never raw UI history/provider credentials.
+        for row in conn.execute(
+            "SELECT q.task_run_id,t.principal_id,t.session_id "
+            "FROM run_ordinary_ask_qualifications q JOIN task_runs r USING(task_run_id) "
+            "JOIN task_revisions t ON t.task_id=r.task_id AND t.revision=r.task_revision"
+        ):
+            scope = RunScope(row["principal_id"], row["session_id"])
+            run = TaskRunStore._record(
+                scope, TaskRunStore._owned_row(conn, scope, row["task_run_id"])
+            )
+            q = TaskRunStore._ordinary_qualification(conn, run)
+            env = TaskRunStore._provider_envelope(conn, run)
+            if (
+                q is None
+                or q.qualification_kind != SYNTHETIC_ASK
+                or env is None
+                or env.unit is not q.unit
+                or env.amount_cap != q.reserved_amount
+                or env.route_digest != q.route_digest
+                or env.max_attempts != 1
+                or env.deadline_at != q.deadline_at
+            ):
+                raise RunStateCorruptError("Invalid v16 qualification")
+            TaskRunStore._provider_attempt_rows(conn, env)
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_ordinary_ask_claims WHERE task_run_id=?", (run.task_run_id,)
+                ).fetchone()
+                is not None
+            ):
+                TaskRunStore._read_ordinary_claim(conn, run)
+        if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise RunStateCorruptError("Invalid v16 foreign key")
+        conn.execute("PRAGMA user_version=17")
 
     @staticmethod
     def _check_dialogue_reference_binding(
@@ -1540,6 +2030,8 @@ class TaskRunStore:
     @staticmethod
     def _read_submission(conn: sqlite3.Connection, run: TaskRun) -> RunSubmission:
         scope, task_run_id = run.scope, run.task_run_id
+        if TaskRunStore._ordinary_qualification(conn, run) is not None:
+            raise LookupError("Legacy submission unavailable for reference-only Ask")
         row = conn.execute(
             "SELECT s.* FROM run_submissions s JOIN task_runs r USING(task_run_id) "
             "JOIN task_revisions t ON t.task_id=r.task_id AND t.revision=r.task_revision "
@@ -1599,6 +2091,376 @@ class TaskRunStore:
             report,
             digest,
         )
+
+    @staticmethod
+    def _ordinary_claim_material(
+        conn: sqlite3.Connection, run: TaskRun
+    ) -> tuple[OrdinaryAskQualification, DialogueReferences, sqlite3.Row]:
+        qualification = TaskRunStore._ordinary_qualification(conn, run)
+        if qualification is None:
+            raise RunConflictError("Qualified ordinary Ask required")
+        metadata = conn.execute(
+            "SELECT payload FROM run_dialogue_references WHERE task_run_id=?", (run.task_run_id,)
+        ).fetchone()
+        refs = DialogueReferences.from_json(metadata[0])
+        if refs.ui_goal is None:
+            raise RunStateCorruptError("Missing ordinary Ask goal reference")
+        observation = conn.execute(
+            "SELECT o.output_digest,a.provider_attempt_id,a.request_digest, "
+            "a.receipt_digest,a.state,a.ordinal,a.request_nonce "
+            "FROM run_ordinary_ask_observations o "
+            "JOIN run_provider_attempts a USING(provider_attempt_id) "
+            "WHERE o.task_run_id=? AND a.task_run_id=o.task_run_id",
+            (run.task_run_id,),
+        ).fetchone()
+        if (
+            observation is None
+            or observation["state"] != "observed"
+            or observation["ordinal"] != 1
+            or observation["request_digest"] != qualification.request_digest
+        ):
+            raise RunConflictError("No exact producing observation")
+        env = TaskRunStore._provider_envelope(conn, run)
+        if (
+            env is None
+            or env.route_digest != qualification.route_digest
+            or env.unit is not qualification.unit
+            or env.amount_cap != qualification.reserved_amount
+            or env.max_attempts != 1
+            or env.deadline_at != qualification.deadline_at
+        ):
+            raise RunStateCorruptError("Invalid ordinary Ask budget binding")
+        rows, pending, _, _ = TaskRunStore._provider_attempt_rows(conn, env)
+        if (
+            pending
+            or len(rows) != 1
+            or rows[0]["provider_attempt_id"] != observation["provider_attempt_id"]
+        ):
+            raise RunConflictError("Ordinary Ask attempt unsettled")
+        if qualification.qualification_kind == OFFICIAL_ASK:
+            usage = conn.execute(
+                "SELECT * FROM run_ordinary_ask_usage WHERE task_run_id=?", (run.task_run_id,)
+            ).fetchone()
+            try:
+                if (
+                    usage is None
+                    or usage["provider_attempt_id"] != observation["provider_attempt_id"]
+                ):
+                    raise ValueError("Missing official usage")
+                tokens = checked_official_usage(
+                    (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]),
+                    qualification.max_output_tokens,
+                )
+                checked_provider_digest(usage["response_digest"])
+                digest = sha256_hex(
+                    canonical_json(
+                        {
+                            "protocol": "official_text_receipt_v1",
+                            "route_digest": qualification.route_digest,
+                            "request_digest": qualification.request_digest,
+                            "request_nonce": observation["request_nonce"],
+                            "provider_attempt_id": observation["provider_attempt_id"],
+                            "receipt_kind": "response",
+                            "status_code": 200,
+                            "response_digest": usage["response_digest"],
+                            "outcome": "observed",
+                            "reported_amount": 1,
+                            "output_digest": observation["output_digest"],
+                            "reported_tokens": list(tokens),
+                        }
+                    )
+                )
+                if digest != observation["receipt_digest"]:
+                    raise ValueError("Official usage receipt mismatch")
+            except (TypeError, ValueError) as exc:
+                raise RunStateCorruptError("Official Ask observation corrupt") from exc
+        return qualification, refs, observation
+
+    @staticmethod
+    def _make_ordinary_claim(
+        run: TaskRun,
+        qualification: OrdinaryAskQualification,
+        refs: DialogueReferences,
+        observation: sqlite3.Row,
+        submission_id: str,
+        created_at: str,
+    ) -> OrdinaryAskPublicationClaim:
+        if refs.ui_goal is None:
+            raise RunStateCorruptError("Missing ordinary Ask goal reference")
+        return OrdinaryAskPublicationClaim(
+            run.scope,
+            run.task_run_id,
+            run.attempt_id,
+            submission_id,
+            2,
+            created_at,
+            refs.session_lineage_id,
+            qualification.assistant_message_id,
+            refs.ui_goal.message_id,
+            refs.admission_transcript_cas,
+            observation["provider_attempt_id"],
+            observation["request_digest"],
+            observation["receipt_digest"],
+            observation["output_digest"],
+            qualification.qualification_kind,
+        )
+
+    @staticmethod
+    def _read_ordinary_claim(conn: sqlite3.Connection, run: TaskRun) -> OrdinaryAskPublicationClaim:
+        row = conn.execute(
+            "SELECT c.*,s.payload AS submission_payload,s.content_digest AS submission_digest,"
+            "s.created_at AS submission_created_at,s.version AS submission_version, "
+            "s.submission_id AS actual_submission_id "
+            "FROM run_ordinary_ask_claims c JOIN run_submissions s USING(task_run_id) "
+            "WHERE c.task_run_id=?",
+            (run.task_run_id,),
+        ).fetchone()
+        if row is None:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_submissions WHERE task_run_id=?", (run.task_run_id,)
+                ).fetchone()
+                is not None
+            ):
+                raise RunStateCorruptError("Ordinary Ask submission has no claim")
+            raise LookupError("Ordinary Ask claim unavailable")
+        qualification, refs, observation = TaskRunStore._ordinary_claim_material(conn, run)
+        claim = TaskRunStore._make_ordinary_claim(
+            run, qualification, refs, observation, row["submission_id"], row["created_at"]
+        )
+        canonical = canonical_json(claim.payload())
+        event = conn.execute(
+            "SELECT * FROM run_transitions WHERE task_run_id=? AND version=2", (run.task_run_id,)
+        ).fetchone()
+        if (
+            row["payload"] != canonical
+            or row["payload_sha256"] != claim.content_digest
+            or row["submission_payload"] != canonical
+            or row["submission_digest"] != claim.content_digest
+            or row["submission_created_at"] != claim.created_at
+            or row["submission_version"] != 2
+            or row["version"] != 2
+            or row["actual_submission_id"] != claim.submission_id
+            or event is None
+            or event["state"] != RunState.RESULT_SUBMITTED
+            or event["submission_id"] != claim.submission_id
+            or event["occurred_at"] != claim.created_at
+        ):
+            raise RunStateCorruptError("Ordinary Ask claim integrity invalid")
+        return claim
+
+    def claim_ordinary_ask_publication(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        provider_attempt_id: str,
+        request_digest: str,
+        receipt_digest: str,
+        output_digest: str,
+        assistant_message_id: str,
+    ) -> OrdinaryAskPublicationClaim:
+        """One digest-only nonaccepted result; no raw text or automatic retry."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            if (
+                type(expected_version) is not int
+                or expected_version != 1
+                or run.version != expected_version
+                or run.state != RunState.RUNNING
+            ):
+                raise RunConflictError("Ordinary Ask claim requires fresh running version")
+            qualification, refs, observation = self._ordinary_claim_material(conn, run)
+            if self._provider_stop_requested(conn, run) or checked_provider_time(
+                qualification.deadline_at
+            ) <= datetime.now(UTC):
+                raise RunStopError("ordinary_ask_publication_closed")
+            claim = self._make_ordinary_claim(
+                run, qualification, refs, observation, str(uuid4()), datetime.now(UTC).isoformat()
+            )
+            if (
+                claim.provider_attempt_id,
+                claim.request_digest,
+                claim.receipt_digest,
+                claim.output_digest,
+                claim.assistant_message_id,
+            ) != (
+                provider_attempt_id,
+                request_digest,
+                receipt_digest,
+                output_digest,
+                assistant_message_id,
+            ):
+                raise RunConflictError("Ordinary Ask producing identity mismatch")
+            payload = canonical_json(claim.payload())
+            conn.execute(
+                "INSERT INTO run_ordinary_ask_claims VALUES (?,?,?,?,?,?)",
+                (
+                    task_run_id,
+                    claim.submission_id,
+                    claim.version,
+                    claim.created_at,
+                    payload,
+                    claim.content_digest,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO run_submissions VALUES (?,?,?,?,?,?)",
+                (
+                    claim.submission_id,
+                    task_run_id,
+                    claim.version,
+                    payload,
+                    claim.content_digest,
+                    claim.created_at,
+                ),
+            )
+            self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=1,
+                state=RunState.RESULT_SUBMITTED,
+                authority=TransitionAuthority.RUNTIME,
+                reason_code="ordinary_ask_digest_claimed",
+                now=claim.created_at,
+                submission_id=claim.submission_id,
+                ordinary_ask=True,
+            )
+            return claim
+
+    def _check_ordinary_ask_publication_current(
+        self,
+        conn: sqlite3.Connection,
+        scope: RunScope,
+        task_run_id: str,
+        claim: OrdinaryAskPublicationClaim,
+    ) -> None:
+        run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+        qualification = self._ordinary_qualification(conn, run)
+        if (
+            qualification is None
+            or run.state != RunState.RESULT_SUBMITTED
+            or run.version != 2
+            or type(claim) is not OrdinaryAskPublicationClaim
+            or self._read_ordinary_claim(conn, run) != claim
+        ):
+            raise RunConflictError("Ordinary Ask claim unavailable")
+        if self._provider_stop_requested(conn, run) or checked_provider_time(
+            qualification.deadline_at
+        ) <= datetime.now(UTC):
+            raise RunStopError("ordinary_ask_publication_closed")
+
+    def check_ordinary_ask_publication_pending(
+        self, scope: RunScope, task_run_id: str, *, claim: OrdinaryAskPublicationClaim
+    ) -> None:
+        """Read-only pre-publication check; caller must preserve its independent UI/STOP fence."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._check_ordinary_ask_publication_current(conn, scope, task_run_id, claim)
+
+    @contextmanager
+    def hold_ordinary_ask_publication_fence(
+        self, scope: RunScope, task_run_id: str, *, claim: OrdinaryAskPublicationClaim
+    ) -> Iterator[None]:
+        """Serialize durable STOP against the exact UI CAS publication only.
+
+        Trusted UI caller holds its generation/Hub mutation lock. The fence
+        and UI CAS must run in one synchronous worker with no dependency on
+        event-loop progress or callbacks. This transaction admits no effect
+        and performs no network work. A separately committed UI original
+        remains historical if later Run acceptance fails.
+        """
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_ordinary_ask_publication_current(conn, scope, task_run_id, claim)
+            yield
+
+    def accept_ordinary_ask_publication(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        claim: OrdinaryAskPublicationClaim,
+        receipt: OrdinaryAskPublicationReceipt,
+    ) -> TaskRun:
+        """Accept only independently proven exact persisted UI original.
+
+        No cross-DB atomicity or replay.
+        """
+        if (
+            type(claim) is not OrdinaryAskPublicationClaim
+            or type(receipt) is not OrdinaryAskPublicationReceipt
+        ):
+            raise RunConflictError("Typed ordinary Ask publication proof required")
+        receipt.__post_init__()
+        if (
+            receipt.scope,
+            receipt.session_lineage_id,
+            receipt.assistant_message_id,
+            receipt.parent_user_message_id,
+            receipt.source_transcript_cas,
+            receipt.output_digest,
+        ) != (
+            claim.scope,
+            claim.session_lineage_id,
+            claim.assistant_message_id,
+            claim.parent_user_message_id,
+            claim.source_transcript_cas,
+            claim.output_digest,
+        ):
+            raise RunConflictError("Ordinary Ask UI publication mismatch")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            qualification = self._ordinary_qualification(conn, run)
+            if (
+                qualification is None
+                or run.state != RunState.RESULT_SUBMITTED
+                or run.version != 2
+                or self._read_ordinary_claim(conn, run) != claim
+            ):
+                raise RunConflictError("Ordinary Ask publication is not current")
+            if self._provider_stop_requested(conn, run) or checked_provider_time(
+                qualification.deadline_at
+            ) <= datetime.now(UTC):
+                raise RunStopError("ordinary_ask_publication_closed")
+            conn.execute(
+                "INSERT INTO run_ordinary_ask_publications VALUES (?,?,?,?)",
+                (
+                    task_run_id,
+                    claim.submission_id,
+                    receipt.persisted_transcript_cas,
+                    receipt.original_digest,
+                ),
+            )
+            now = datetime.now(UTC).isoformat()
+            accepted = self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=2,
+                state=RunState.ACCEPTED,
+                authority=TransitionAuthority.ACCEPTANCE,
+                reason_code="ordinary_ask_ui_accepted",
+                now=now,
+                acceptance=True,
+                ordinary_ask=True,
+            )
+            return self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=accepted.version,
+                state=RunState.COMPLETED,
+                authority=TransitionAuthority.ACCEPTANCE,
+                reason_code="ordinary_ask_ui_completed",
+                now=now,
+                acceptance=True,
+                ordinary_ask=True,
+            )
 
     def accept_ordinary_ask(
         self,
@@ -1745,6 +2607,116 @@ class TaskRunStore:
         expected_ui_goal: UIGoalReference,
         require_new: bool = True,
     ) -> TaskRun:
+        run, _ = self._admit_ui_reference(
+            scope,
+            request_key=request_key,
+            mode=mode,
+            request_fingerprint=request_fingerprint,
+            proof=proof,
+            expected_transcript_revision=expected_transcript_revision,
+            expected_session_lineage_id=expected_session_lineage_id,
+            expected_ui_goal=expected_ui_goal,
+            require_new=require_new,
+        )
+        return run
+
+    def admit_qualified_ordinary_ask(
+        self,
+        scope: RunScope,
+        *,
+        request_key: str,
+        request_fingerprint: str,
+        proof: UIReferenceAdmission,
+        expected_transcript_revision: str,
+        expected_session_lineage_id: str,
+        expected_ui_goal: UIGoalReference,
+        qualification: OrdinaryAskQualification,
+    ) -> tuple[TaskRun, ProviderBudgetEnvelope]:
+        """Fresh synthetic Ask only. Trusted caller independently proves owned durable user turn."""
+        if (
+            type(qualification) is not OrdinaryAskQualification
+            or qualification.qualification_kind != SYNTHETIC_ASK
+        ):
+            raise RunConflictError("Exact synthetic ordinary Ask qualification required")
+        run, env = self._admit_ui_reference(
+            scope,
+            request_key=request_key,
+            mode="ask",
+            request_fingerprint=request_fingerprint,
+            proof=proof,
+            expected_transcript_revision=expected_transcript_revision,
+            expected_session_lineage_id=expected_session_lineage_id,
+            expected_ui_goal=expected_ui_goal,
+            qualification=qualification,
+        )
+        if env is None:
+            raise RunStateCorruptError("Missing qualified Ask envelope")
+        return run, env
+
+    def admit_official_ordinary_ask(
+        self,
+        scope: RunScope,
+        *,
+        request_key: str,
+        request_fingerprint: str,
+        proof: UIReferenceAdmission,
+        expected_transcript_revision: str,
+        expected_session_lineage_id: str,
+        expected_ui_goal: UIGoalReference,
+        qualification: OrdinaryAskQualification,
+        grant: OfficialAskGrant,
+    ) -> tuple[TaskRun, ProviderBudgetEnvelope]:
+        """Trusted explicit one-use official admission; no ordinary fallback."""
+        if (
+            type(qualification) is not OrdinaryAskQualification
+            or qualification.qualification_kind != OFFICIAL_ASK
+            or type(grant) is not OfficialAskGrant
+        ):
+            raise RunConflictError("Exact official Ask grant required")
+        grant.__post_init__()
+        if (
+            grant.scope != scope
+            or grant.request_key != request_key
+            or grant.request_digest != qualification.request_digest
+            or grant.route_digest != qualification.route_digest
+            or grant.grant_digest != qualification.grant_digest
+            or grant.binding_digest != qualification.grant_binding_digest
+            or checked_provider_time(grant.expires_at)
+            < checked_provider_time(qualification.deadline_at)
+            or checked_provider_time(grant.expires_at) <= datetime.now(UTC)
+        ):
+            raise RunConflictError("Official Ask grant mismatch")
+        run, env = self._admit_ui_reference(
+            scope,
+            request_key=request_key,
+            mode="ask",
+            request_fingerprint=request_fingerprint,
+            proof=proof,
+            expected_transcript_revision=expected_transcript_revision,
+            expected_session_lineage_id=expected_session_lineage_id,
+            expected_ui_goal=expected_ui_goal,
+            qualification=qualification,
+            official_grant=grant,
+        )
+        if env is None:
+            raise RunStateCorruptError("Missing official Ask envelope")
+        return run, env
+
+    def _admit_ui_reference(
+        self,
+        scope: RunScope,
+        *,
+        request_key: str,
+        mode: str,
+        request_fingerprint: str,
+        proof: UIReferenceAdmission,
+        expected_transcript_revision: str,
+        expected_session_lineage_id: str,
+        expected_ui_goal: UIGoalReference,
+        require_new: bool = True,
+        qualification: OrdinaryAskQualification | None = None,
+        official_grant: OfficialAskGrant | None = None,
+    ) -> tuple[TaskRun, ProviderBudgetEnvelope | None]:
         """Dormant trusted-only admission. No raw goal, no cross-DB CAS or execution.
 
         UI source proof must be obtained independently from current owned durable
@@ -1761,6 +2733,26 @@ class TaskRunStore:
             or proof.session_lineage_id != expected_session_lineage_id
         ):
             raise RunConflictError("UI admission snapshot mismatch")
+        if qualification is not None:
+            if (
+                type(qualification) is not OrdinaryAskQualification
+                or not require_new
+                or mode != "ask"
+                or (qualification.qualification_kind == OFFICIAL_ASK)
+                != (official_grant is not None)
+            ):
+                raise RunConflictError("Exact fresh ordinary Ask required")
+            qualification.__post_init__()
+            if (
+                not proof.inputs
+                or any(ref.lane != "chat" for ref in proof.inputs)
+                or proof.inputs[-1].message_id != proof.ui_goal.message_id
+                or proof.inputs[-1].role != "user"
+                or len(proof.ui_goal.message_id) != 32
+                or qualification.assistant_message_id in {ref.message_id for ref in proof.inputs}
+                or checked_provider_time(qualification.deadline_at) <= datetime.now(UTC)
+            ):
+                raise RunConflictError("Ordinary Ask source or deadline unavailable")
         if type(require_new) is not bool:
             raise ValueError("Invalid admission replay choice")
         if (
@@ -1780,7 +2772,20 @@ class TaskRunStore:
                 "SELECT * FROM task_revisions WHERE principal_id=? AND request_key=?",
                 (scope.principal_id, request_key),
             ).fetchone()
+            if (
+                official_grant is not None
+                and conn.execute(
+                    "SELECT 1 FROM run_ordinary_ask_qualifications WHERE grant_digest=?",
+                    (official_grant.grant_digest,),
+                ).fetchone()
+                is not None
+            ):
+                raise RunAlreadyAdmittedError("Official grant already consumed")
             if existing is not None:
+                if qualification is not None:
+                    raise RunAlreadyAdmittedError(
+                        "Admission already exists; no ordinary Ask replay"
+                    )
                 if (
                     existing["session_id"],
                     existing["goal"],
@@ -1812,7 +2817,7 @@ class TaskRunStore:
                     raise RunAlreadyAdmittedError(
                         "Admission already exists; context recovery required"
                     )
-                return run
+                return run, None
             task_id, run_id, attempt_id = (str(uuid4()) for _ in range(3))
             now = datetime.now(UTC).isoformat()
             candidate = TaskRun(
@@ -1847,8 +2852,72 @@ class TaskRunStore:
                 "INSERT INTO run_dialogue_references VALUES (?, ?, ?)",
                 (run_id, payload, sha256_hex(payload)),
             )
-            conn.execute("INSERT INTO run_ui_goal_origins VALUES (?, 'ui_reference')", (run_id,))
-            return self._record(scope, self._owned_row(conn, scope, run_id))
+            conn.execute(
+                "INSERT INTO run_ui_goal_origins VALUES (?,?)",
+                (run_id, "ordinary_ask" if qualification is not None else "ui_reference"),
+            )
+            admitted = self._record(scope, self._owned_row(conn, scope, run_id))
+            if qualification is None:
+                return admitted, None
+            env = ProviderBudgetEnvelope(
+                scope,
+                run_id,
+                attempt_id,
+                qualification.route_digest,
+                qualification.unit,
+                qualification.reserved_amount,
+                1,
+                qualification.deadline_at,
+            )
+            if checked_provider_time(env.deadline_at) <= datetime.now(UTC):
+                raise RunStopError("model_budget_deadline_exhausted")
+            conn.execute(
+                "INSERT INTO run_ordinary_ask_qualifications VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    qualification.max_output_tokens,
+                    qualification.input_budget_bytes,
+                    qualification.route_digest,
+                    qualification.request_digest,
+                    qualification.reserved_tokens,
+                    qualification.deadline_at,
+                    qualification.assistant_message_id,
+                    sha256_hex(payload),
+                    qualification.qualification_kind,
+                    qualification.grant_digest,
+                    qualification.grant_binding_digest,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO run_provider_budgets VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    scope.principal_id,
+                    scope.session_id,
+                    attempt_id,
+                    env.route_digest,
+                    env.unit.value,
+                    env.amount_cap,
+                    env.max_attempts,
+                    env.deadline_at,
+                ),
+            )
+            running = self._transition(
+                conn,
+                scope,
+                run_id,
+                expected_version=0,
+                state=RunState.RUNNING,
+                authority=TransitionAuthority.RUNTIME,
+                reason_code=(
+                    "ordinary_ask_synthetic_started"
+                    if qualification.qualification_kind == SYNTHETIC_ASK
+                    else "ordinary_ask_official_started"
+                ),
+                now=datetime.now(UTC).isoformat(),
+                ordinary_ask=True,
+            )
+            return running, env
 
     def ui_reference_origin(self, scope: RunScope, run_id: str) -> bool:
         """Only an explicit marker proves UI origin. False means unknown, not non-UI."""
@@ -1862,9 +2931,11 @@ class TaskRunStore:
                 "WHERE r.task_run_id=?",
                 (run_id,),
             ).fetchone()
-            if row is None or (row["kind"] == "ui_reference") != (row["goal"] == ""):
+            if row is None or (row["kind"] in {"ui_reference", "ordinary_ask"}) != (
+                row["goal"] == ""
+            ):
                 raise RunStateCorruptError("Invalid explicit UI origin")
-            if row["kind"] == "ui_reference":
+            if row["kind"] in {"ui_reference", "ordinary_ask"}:
                 metadata = conn.execute(
                     "SELECT payload, payload_sha256 FROM run_dialogue_references "
                     "WHERE task_run_id=?",
@@ -1923,6 +2994,7 @@ class TaskRunStore:
         now: str,
         submission_id: str | None = None,
         acceptance: bool = False,
+        ordinary_ask: bool = False,
     ) -> TaskRun:
         if not isinstance(state, RunState) or not isinstance(authority, TransitionAuthority):
             raise ValueError("Typed transition state/authority required")
@@ -1930,6 +3002,21 @@ class TaskRunStore:
         current = self._record(scope, self._owned_row(conn, scope, task_run_id))
         if current.version != expected_version:
             raise RunConflictError("Stale run version")
+        if state in {
+            RunState.RUNNING,
+            RunState.RESULT_SUBMITTED,
+            RunState.ACCEPTED,
+            RunState.COMPLETED,
+        }:
+            qualified = (
+                conn.execute(
+                    "SELECT 1 FROM run_ordinary_ask_qualifications WHERE task_run_id=?",
+                    (task_run_id,),
+                ).fetchone()
+                is not None
+            )
+            if qualified != ordinary_ask:
+                raise RunConflictError("Ordinary Ask requires exact lifecycle authority")
         if state is RunState.RUNNING and self._pending_provider_count(
             conn, scope.principal_id, task_run_id
         ):
@@ -2140,8 +3227,13 @@ class TaskRunStore:
                 "WHERE task_run_id=? AND version=?",
                 (task_run_id, run.version),
             ).fetchone()
+            ordinary_claim = None
             try:
-                submission = self._read_submission(conn, run)
+                if self._ordinary_qualification(conn, run) is not None:
+                    ordinary_claim = self._read_ordinary_claim(conn, run)
+                    submission = None
+                else:
+                    submission = self._read_submission(conn, run)
             except LookupError:
                 submission = None
             rows = conn.execute(
@@ -2253,7 +3345,17 @@ class TaskRunStore:
                         "has_failure": submission.report.failure_code is not None,
                     }
                     if submission is not None
-                    else None
+                    else (
+                        {
+                            "submission_id": ordinary_claim.submission_id,
+                            "version": ordinary_claim.version,
+                            "kind": ordinary_claim.payload()["kind"],
+                            "content_digest": ordinary_claim.content_digest,
+                            "has_failure": False,
+                        }
+                        if ordinary_claim is not None
+                        else None
+                    )
                 ),
                 "operations": operations,
                 "next_cursor": rows[page_size - 1]["operation_id"]
@@ -3552,9 +4654,10 @@ class TaskRunStore:
                     "SELECT goal FROM task_revisions WHERE task_id=? AND revision=?",
                     (run.task_id, run.task_revision),
                 ).fetchone()[0]
+                qualification = self._ordinary_qualification(conn, run)
                 if (
                     not isinstance(goal, str)
-                    or not goal.strip()
+                    or (not goal.strip() and qualification is None)
                     or len(goal.encode()) > 1024 * 1024
                     or type(run.version) is not int
                     or str(UUID(run.attempt_id)) != run.attempt_id
@@ -3570,10 +4673,43 @@ class TaskRunStore:
                     ):
                         raise RunStateCorruptError("K-7: повреждена запись состояния")
                 state = self._operating_state(rows)
+                submission: RunSubmission | OrdinaryAskPublicationClaim | None
+                ordinary_publication: Literal["claimed", "accepted"] | None = None
                 try:
-                    submission = self._read_submission(conn, run)
+                    submission = (
+                        self._read_ordinary_claim(conn, run)
+                        if qualification is not None
+                        else self._read_submission(conn, run)
+                    )
                 except LookupError:
                     submission = None
+                if qualification is not None:
+                    publication = conn.execute(
+                        "SELECT * FROM run_ordinary_ask_publications WHERE task_run_id=?",
+                        (run.task_run_id,),
+                    ).fetchone()
+                    if publication is not None:
+                        if (
+                            not isinstance(submission, OrdinaryAskPublicationClaim)
+                            or run.state != RunState.COMPLETED
+                            or publication["submission_id"] != submission.submission_id
+                        ):
+                            raise RunStateCorruptError("Ordinary Ask publication integrity invalid")
+                        OrdinaryAskPublicationReceipt(
+                            submission.scope,
+                            submission.session_lineage_id,
+                            submission.assistant_message_id,
+                            submission.parent_user_message_id,
+                            submission.source_transcript_cas,
+                            publication["persisted_transcript_cas"],
+                            submission.output_digest,
+                            publication["original_digest"],
+                        )
+                        ordinary_publication = "accepted"
+                    elif run.state in {RunState.ACCEPTED, RunState.COMPLETED}:
+                        raise RunStateCorruptError("Ordinary Ask accepted without publication")
+                    elif submission is not None:
+                        ordinary_publication = "claimed"
                 if submission is not None:
                     UUID(submission.submission_id)
                 transitions = tuple(self._event(r) for r in history)
@@ -3598,6 +4734,8 @@ class TaskRunStore:
                     transitions,
                     after,
                     limit,
+                    goal_source="ui_reference" if qualification is not None else None,
+                    ordinary_publication=ordinary_publication,
                 )
             except (ValueError, RuntimeError, TypeError, AttributeError, KeyError, IndexError):
                 # Скрываем и данные, и внутреннюю структуру повреждённой записи.
@@ -3908,7 +5046,76 @@ class TaskRunStore:
         return envelope
 
     @staticmethod
-    def _provider_dormant_ui_check(conn: sqlite3.Connection, run: TaskRun) -> None:
+    def _ordinary_qualification(
+        conn: sqlite3.Connection, run: TaskRun
+    ) -> OrdinaryAskQualification | None:
+        row = conn.execute(
+            "SELECT q.*, t.mode, t.goal, o.kind, d.payload, d.payload_sha256 "
+            "FROM run_ordinary_ask_qualifications q JOIN task_runs r USING(task_run_id) "
+            "JOIN task_revisions t ON t.task_id=r.task_id AND t.revision=r.task_revision "
+            "JOIN run_ui_goal_origins o USING(task_run_id) "
+            "JOIN run_dialogue_references d USING(task_run_id) "
+            "WHERE q.task_run_id=?",
+            (run.task_run_id,),
+        ).fetchone()
+        if row is None:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_ordinary_ask_qualifications WHERE task_run_id=?",
+                    (run.task_run_id,),
+                ).fetchone()
+                is not None
+            ):
+                raise RunStopCorruptError("model_budget_corrupt")
+            return None
+        try:
+            q = OrdinaryAskQualification(
+                row["max_output_tokens"],
+                row["input_budget_bytes"],
+                row["request_digest"],
+                row["reserved_tokens"],
+                row["deadline_at"],
+                row["assistant_message_id"],
+                row["qualification_kind"],
+                row["grant_digest"],
+                row["grant_binding_digest"],
+            )
+            refs = DialogueReferences.from_json(row["payload"])
+            TaskRunStore._check_dialogue_reference_binding(conn, run.scope, run.task_run_id, refs)
+            if (
+                row["route_digest"] != q.route_digest
+                or row["references_digest"] != row["payload_sha256"]
+                or sha256_hex(row["payload"]) != row["payload_sha256"]
+                or row["mode"] != "ask"
+                or row["goal"] != ""
+                or row["kind"] != "ordinary_ask"
+                or refs.ui_goal is None
+                or any(ref.lane != "chat" for ref in refs.inputs)
+                or refs.inputs[-1].message_id != refs.ui_goal.message_id
+                or refs.inputs[-1].role != "user"
+                or len(refs.ui_goal.message_id) != 32
+                or q.assistant_message_id in {ref.message_id for ref in refs.inputs}
+            ):
+                raise ValueError("Invalid ordinary Ask binding")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RunStopCorruptError("model_budget_corrupt") from exc
+        return q
+
+    def ordinary_ask_qualification(
+        self, scope: RunScope, task_run_id: str
+    ) -> OrdinaryAskQualification | None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            return self._ordinary_qualification(conn, run)
+
+    @staticmethod
+    def _provider_dormant_ui_check(
+        conn: sqlite3.Connection, run: TaskRun
+    ) -> OrdinaryAskQualification | None:
+        qualified = TaskRunStore._ordinary_qualification(conn, run)
+        if qualified is not None:
+            return qualified
         row = conn.execute(
             "SELECT (t.goal='') AS empty_goal, o.kind FROM task_revisions t JOIN task_runs r "
             "ON t.task_id=r.task_id AND t.revision=r.task_revision "
@@ -3917,6 +5124,7 @@ class TaskRunStore:
         ).fetchone()
         if row is None or row["empty_goal"] == 1 or row["kind"] is not None:
             raise RunStopError("model_budget_ui_reference_dormant")
+        return None
 
     @staticmethod
     def _provider_stop_requested(conn: sqlite3.Connection, run: TaskRun) -> bool:
@@ -4082,7 +5290,14 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             run = self._record(scope, self._owned_row(conn, scope, task_run_id))
-            self._provider_dormant_ui_check(conn, run)
+            qualification = self._provider_dormant_ui_check(conn, run)
+            if qualification is not None and (
+                request_digest != qualification.request_digest
+                or reserved_amount != qualification.reserved_amount
+                or route_digest != qualification.route_digest
+                or unit is not qualification.unit
+            ):
+                raise RunStopError("model_budget_attempt_mismatch")
             if run.state != RunState.RUNNING or run.attempt_id != run_attempt_id:
                 raise RunStopError("model_budget_run_not_running")
             envelope = self._provider_envelope(conn, run)
@@ -4124,6 +5339,55 @@ class TaskRunStore:
             )
             return attempt
 
+    def check_official_ask_pending_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        run_attempt_id: str,
+        provider_attempt_id: str,
+        request_nonce: str,
+        qualification: OrdinaryAskQualification,
+    ) -> None:
+        """Read-only exact pending permit check immediately before official dispatch.
+
+        Does not authorize a new attempt. STOP or deadline may still close the
+        independent network boundary; the result must never bypass publication.
+        """
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            q = self._ordinary_qualification(conn, run)
+            env = self._provider_envelope(conn, run)
+            if (
+                run.state != RunState.RUNNING
+                or run.attempt_id != run_attempt_id
+                or q is None
+                or q.qualification_kind != OFFICIAL_ASK
+                or q != qualification
+                or env is None
+                or env.route_digest != q.route_digest
+                or env.unit is not ProviderBudgetUnit.REQUESTS
+                or env.amount_cap != 1
+                or env.max_attempts != 1
+                or env.deadline_at != q.deadline_at
+                or checked_provider_time(env.deadline_at) <= datetime.now(UTC)
+                or self._provider_stop_requested(conn, run)
+            ):
+                raise RunStopError("model_budget_attempt_mismatch")
+            rows, pending, observed, refused = self._provider_attempt_rows(conn, env)
+            if len(rows) != 1 or pending != 1 or observed or refused:
+                raise RunStopError("model_budget_attempt_mismatch")
+            row = rows[0]
+            if (
+                row["provider_attempt_id"] != provider_attempt_id
+                or row["request_nonce"] != request_nonce
+                or row["request_digest"] != q.request_digest
+                or row["state"] != "pending"
+                or row["reserved_amount"] != 1
+            ):
+                raise RunStopError("model_budget_attempt_mismatch")
+
     def finish_provider_attempt(
         self,
         scope: RunScope,
@@ -4138,6 +5402,8 @@ class TaskRunStore:
         receipt_digest: str,
         outcome: ProviderAttemptOutcome,
         reported_amount: int | None,
+        ordinary_receipt: tuple[str, int | None, str | None, str | None] | None = None,
+        official_usage: tuple[int, int, int] | None = None,
     ) -> None:
         """Settle only exact trusted observation or explicit known refusal.
 
@@ -4153,7 +5419,82 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             run = self._record(scope, self._owned_row(conn, scope, task_run_id))
-            self._provider_dormant_ui_check(conn, run)
+            qualification = self._provider_dormant_ui_check(conn, run)
+            output_digest = None
+            if qualification is not None:
+                if (
+                    type(ordinary_receipt) is not tuple
+                    or len(ordinary_receipt) != 4
+                    or request_digest != qualification.request_digest
+                    or route_digest != qualification.route_digest
+                    or unit is not qualification.unit
+                ):
+                    raise RunStopError("model_budget_attempt_mismatch")
+                kind, status, response_digest, output_digest = ordinary_receipt
+                try:
+                    if qualification.qualification_kind == OFFICIAL_ASK:
+                        if outcome is ProviderAttemptOutcome.OBSERVED:
+                            tokens = checked_official_usage(
+                                official_usage, qualification.max_output_tokens
+                            )
+                            if output_digest is not None and tokens[1] == 0:
+                                raise ValueError("Official output has no completion usage")
+                            if reported_amount != 1:
+                                raise ValueError("Official observed charge records one request")
+                        elif official_usage is not None:
+                            raise ValueError("Refusal cannot report official usage")
+                    elif official_usage is not None:
+                        raise ValueError("Synthetic receipt cannot report official usage")
+                    if response_digest is not None:
+                        checked_provider_digest(response_digest)
+                    if output_digest is not None:
+                        checked_provider_digest(output_digest)
+                    valid = (
+                        outcome is ProviderAttemptOutcome.OBSERVED
+                        and kind == "response"
+                        and type(status) is int
+                        and status == 200
+                        and response_digest is not None
+                        or outcome is ProviderAttemptOutcome.REFUSED
+                        and output_digest is None
+                        and (
+                            kind in {"not_sent", "pre_call_refused"}
+                            and status is None
+                            and response_digest is None
+                            or kind == "admission_refused"
+                            and type(status) is int
+                            and status in (425, 429)
+                            and response_digest is not None
+                        )
+                    )
+                    receipt_fields: dict[str, object] = {
+                        "protocol": (
+                            "official_text_receipt_v1"
+                            if qualification.qualification_kind == OFFICIAL_ASK
+                            else "synthetic_text_receipt_v1"
+                        ),
+                        "route_digest": route_digest,
+                        "request_digest": request_digest,
+                        "request_nonce": request_nonce,
+                        "provider_attempt_id": provider_attempt_id,
+                        "receipt_kind": kind,
+                        "status_code": status,
+                        "response_digest": response_digest,
+                        "outcome": outcome.value,
+                        "reported_amount": reported_amount,
+                        "output_digest": output_digest,
+                    }
+                    if qualification.qualification_kind == OFFICIAL_ASK:
+                        receipt_fields["reported_tokens"] = (
+                            list(official_usage) if official_usage is not None else None
+                        )
+                    expected_digest = sha256_hex(canonical_json(receipt_fields))
+                    if not valid or expected_digest != receipt_digest:
+                        raise ValueError("Invalid ordinary receipt")
+                except (ValueError, TypeError) as exc:
+                    raise RunStopError("model_budget_attempt_mismatch") from exc
+            elif ordinary_receipt is not None or official_usage is not None:
+                raise RunStopError("model_budget_attempt_mismatch")
             envelope = self._provider_envelope(conn, run)
             if (
                 envelope is None
@@ -4189,6 +5530,28 @@ class TaskRunStore:
                     charged,
                     receipt_digest,
                 ):
+                    if qualification is not None:
+                        observed = conn.execute(
+                            "SELECT output_digest FROM run_ordinary_ask_observations "
+                            "WHERE task_run_id=?",
+                            (task_run_id,),
+                        ).fetchone()
+                        if (observed[0] if observed else None) != output_digest:
+                            raise RunStopError("model_budget_attempt_mismatch")
+                        if qualification.qualification_kind == OFFICIAL_ASK:
+                            prior_usage = conn.execute(
+                                "SELECT provider_attempt_id,response_digest,prompt_tokens,"
+                                "completion_tokens,total_tokens "
+                                "FROM run_ordinary_ask_usage WHERE task_run_id=?",
+                                (task_run_id,),
+                            ).fetchone()
+                            expected_usage = (
+                                (provider_attempt_id, response_digest, *official_usage)
+                                if official_usage is not None
+                                else None
+                            )
+                            if (tuple(prior_usage) if prior_usage else None) != expected_usage:
+                                raise RunStopError("model_budget_attempt_mismatch")
                     return
                 raise RunStopError("model_budget_attempt_mismatch")
             if any(r["receipt_digest"] == receipt_digest for r in rows):
@@ -4211,6 +5574,20 @@ class TaskRunStore:
             )
             if changed.rowcount != 1:
                 raise RunStopError("model_budget_attempt_mismatch")
+            if (
+                qualification is not None
+                and qualification.qualification_kind == OFFICIAL_ASK
+                and official_usage is not None
+            ):
+                conn.execute(
+                    "INSERT INTO run_ordinary_ask_usage VALUES (?,?,?,?,?,?)",
+                    (task_run_id, provider_attempt_id, response_digest, *official_usage),
+                )
+            if qualification is not None and output_digest is not None:
+                conn.execute(
+                    "INSERT INTO run_ordinary_ask_observations VALUES (?,?,?)",
+                    (task_run_id, provider_attempt_id, output_digest),
+                )
 
     @classmethod
     def _pending_provider_count(cls, conn: sqlite3.Connection, principal: str, run: str) -> int:

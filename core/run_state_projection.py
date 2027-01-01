@@ -21,6 +21,7 @@ from core.run_outcome import (
     VerificationOutcome,
     run_outcome_from_state,
 )
+from shared.ordinary_ask import OrdinaryAskPublicationClaim
 from shared.task_run import (
     RunContinuationState,
     RunOperatingState,
@@ -60,6 +61,8 @@ class RunSnapshot:
     evidence: tuple[EvidenceRef, ...]
     evidence_truncated: bool
     revision: str
+    goal_source: Literal["ui_reference"] | None = None
+    ordinary_publication: Literal["claimed", "accepted"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,12 +230,15 @@ def _project(
     goal: str,
     state: RunOperatingState,
     records: tuple[tuple[str, int, str], ...],
-    submission: RunSubmission | None,
+    submission: RunSubmission | OrdinaryAskPublicationClaim | None,
     evidence: tuple[EvidenceRef, ...],
     truncated: bool,
     history: tuple[RunTransition, ...],
     after: int,
     limit: int,
+    *,
+    goal_source: Literal["ui_reference"] | None = None,
+    ordinary_publication: Literal["claimed", "accepted"] | None = None,
 ) -> tuple[InteractionProjection, IntelligenceProjection]:
     """Обе формы строятся из одной ревизии. Курсор не меняет ревизию Run."""
     pause = state.continuation
@@ -252,6 +258,8 @@ def _project(
         [(ref.operation_id, ref.tool_attempt_id, ref.result_id) for ref in evidence],
         truncated,
     )
+    if goal_source is not None:
+        revision = _ref(run, "ordinary_ask_snapshot", revision, goal_source, ordinary_publication)
     snapshot = RunSnapshot(
         RunScope(run.scope.principal_id, run.scope.session_id),
         run.task_run_id,
@@ -263,6 +271,8 @@ def _project(
         evidence,
         truncated,
         revision,
+        goal_source,
+        ordinary_publication,
     )
     approvals = tuple(
         ApprovalFact(

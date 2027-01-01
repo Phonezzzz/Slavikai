@@ -135,7 +135,7 @@ Foreign и missing IDs дают одинаковый unavailable error. Reattach
 Session prune не вызывает удаление task/run DB: session attachment не является lifetime.
 
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
-Existing parent directory должен быть доверенным bootstrap directory. Schema version — 15.
+Existing parent directory должен быть доверенным bootstrap directory. Schema version — 17.
 SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`), v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`) и v9→v10 (restart reconciliation process targets E05-T05: `run_target_settlements` с ключом `(handle_id, generation)`, action `restore|terminate`, resolution `restored|unconfirmed|terminated_confirmed`, отдельный от STOP settlement с обязательным evidence для подтверждения завершения и запретом удаления/понижения подтверждённой записи; проверка `tests/test_run_state_restart_targets.py`) и v10→v11 (append-only история сверок `run_target_reconciliations` с backfill из существующих settlements; проверка `tests/test_run_state_restart_targets.py`)
 выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
@@ -925,3 +925,37 @@ immutable submission_id. Не объявлять `completed` или принят
 результата: ordinary Ask acceptance относится к отдельному пути без
 инструментов. Полученная точная HTTP-квитанция и сохранённая история
 позволяют сверить доставку, но не подменяют verifier/acceptance.
+
+
+Миграция v15→v16 вводит отдельный immutable origin `ordinary_ask` и
+закреплённую synthetic qualification `synthetic_deepseek_text_v1` только для
+нового exact Ask с reference-only goal. Ранее dormant `ui_reference` origins
+сохраняются без promotion. Только эта qualification допускает фиксированный
+один TOKENS attempt, digest-only submission claim и принятие после отдельного
+точного подтверждения записи UI original; raw goal/result не копируются.
+Общие dispatch, continuation, grants, tool capture и recovery-resume по-прежнему
+запрещены. Незавершённый claim не считается принятым и не переисполняется.
+Это локальная подготовка, без production send caller или реального provider
+qualification. Реальный маршрут потребует новой квалификации только для новых
+admissions и отдельного подтверждения границ provider/budget/STOP/UI.
+Остановка writer, backup и отсутствие downgrade обязательны. См.
+`docs/agent-audit/DORMANT_DEEPSEEK_TEXT_TRANSPORT.md`.
+
+Миграция v16→v17 сохраняет все synthetic записи, незавершённые попытки,
+STOP и canonical digest claims; допускает отдельно `official_deepseek_text_v1`
+только с новой точной reference-only admission. Immutable audit grant привязан
+к owner/session/request key, route/request digest, deadline и идентификатору
+независимой проверки funding/Owner approval. Стабильный grant identity
+сохраняется одноразовым между Runs/restart. Digest доказательства сам по себе
+не проверяет оплату, ключ, provider eligibility или prepaid/no-spillover.
+Официальная qualification резервирует ровно один REQUESTS attempt; фактически
+сообщённые prompt/completion/total tokens сохраняются отдельно и сверяются
+с exact receipt digest. Это не токенный или денежный лимит оплаты.
+Старые synthetic токенные записи не превращаются в real. Общие запреты на
+effects, dispatch, recovery-resume и continuation сохранены. Миграция
+транзакционная, проверяет исходную qualification, структурные FK и
+canonical claim; несовместимая/повреждённая схема отклоняется без reset.
+Нужны backup, один остановленный writer; старые бинарники v17 не открывают.
+Storage-контракт не разрешает живую активацию. Приватный gate в существующем
+chat/send проверен только с mocked official transport; реальный account/provider
+и стоимость не квалифицированы. Gate отсутствует в production boot.
