@@ -1,6 +1,6 @@
 import { useBrowserSubject } from './browser-subject';
 import { useLanguage } from './language';
-import { PlanPanel } from './components/plan-panel';
+import { getReportedPlanProgress, PlanPanel } from './components/plan-panel';
 import { RunStatusStrip } from './components/run-status-strip';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
@@ -703,6 +703,8 @@ export default function App() {
           <HostStopWarningBanner message={transport.hostStopWarning} />
           <div className="min-h-0 flex-1">
           <ChatSessionScreen
+            workflowPanelDocked={runtime.selectedConversation !== null
+              && getReportedPlanProgress(runtime.sessionMode, runtime.activePlan, runtime.activeTask) !== null}
             workflowPanel={runtime.sessionMode === 'plan' || runtime.sessionMode === 'act'
               || runtime.activePlan?.status === 'unknown' || runtime.activeTask?.status === 'unknown' ? <PlanPanel
               key={runtime.selectedConversation}

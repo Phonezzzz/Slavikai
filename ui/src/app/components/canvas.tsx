@@ -159,6 +159,7 @@ interface CanvasProps {
   composerControls?: ReactNode;
   composerDetails?: ReactNode;
   workflowPanel?: ReactNode;
+  workflowPanelDocked?: boolean;
   sessionId?: string | null;
   messages?: CanvasMessage[];
   pendingMessage?: CanvasMessage | null;
@@ -387,6 +388,7 @@ export function Canvas({
   composerControls,
   composerDetails,
   workflowPanel,
+  workflowPanelDocked = false,
 }: CanvasProps) {
   const [inputValue, setInputValue] = useState("");
   const [composerAttachments, setComposerAttachments] = useState<
@@ -1300,7 +1302,7 @@ export function Canvas({
           className="min-h-0 flex-1 overflow-y-auto"
           data-scrollbar="auto"
         >
-          {workflowPanel ? (
+          {workflowPanel && !workflowPanelDocked ? (
             <div className="mx-auto w-full max-w-3xl px-4 pt-4">{workflowPanel}</div>
           ) : null}
           <div className="mx-auto w-full max-w-3xl px-4 py-6 space-y-6">
@@ -1383,6 +1385,12 @@ export function Canvas({
           </button>
         ) : null}
       </div>
+
+      {workflowPanel && workflowPanelDocked ? (
+        <div data-workflow-dock className="mx-auto w-full max-w-3xl shrink-0 max-h-[35vh] overflow-y-auto px-4">
+          {workflowPanel}
+        </div>
+      ) : null}
 
       {decisionState.shouldRender && decisionState.decision ? (
         <DecisionPanel

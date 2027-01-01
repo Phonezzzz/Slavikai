@@ -257,6 +257,9 @@ export type TaskExecutionState = {
   plan_id: string;
   plan_hash: string;
   current_step_id: string | null;
+  // The null fallback remains for legacy consumers; only a known explicit
+  // null/string may support the compact reported-progress projection.
+  current_step_id_known?: boolean;
   status: TaskStatus;
   started_at: string;
   updated_at: string;

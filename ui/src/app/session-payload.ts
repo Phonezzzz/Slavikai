@@ -1554,6 +1554,7 @@ export const parseTaskExecution = (value: unknown): TaskExecutionState | null =>
     plan_id?: unknown;
     plan_hash?: unknown;
     current_step_id?: unknown;
+    current_step_id_known?: unknown;
     status?: unknown;
     started_at?: unknown;
     updated_at?: unknown;
@@ -1570,6 +1571,11 @@ export const parseTaskExecution = (value: unknown): TaskExecutionState | null =>
     plan_id: typeof candidate.plan_id === 'string' ? candidate.plan_id : '',
     plan_hash: typeof candidate.plan_hash === 'string' ? candidate.plan_hash : '',
     current_step_id: typeof candidate.current_step_id === 'string' ? candidate.current_step_id : null,
+    // Preserve malformed/missing evidence when an already parsed task is
+    // parsed again: its legacy null placeholder must never become known.
+    current_step_id_known: (candidate.current_step_id_known === undefined || candidate.current_step_id_known === true)
+      && Object.prototype.hasOwnProperty.call(candidate, 'current_step_id')
+      && (candidate.current_step_id === null || typeof candidate.current_step_id === 'string'),
     status,
     started_at: typeof candidate.started_at === 'string' ? candidate.started_at : '',
     updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',

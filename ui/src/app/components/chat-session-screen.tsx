@@ -11,6 +11,7 @@ type ChatSessionScreenProps = {
   composerControls?: ReactNode;
   composerDetails?: ReactNode;
   workflowPanel?: ReactNode;
+  workflowPanelDocked?: boolean;
   sessionId: string | null;
   messages: CanvasMessage[];
   pendingMessage: CanvasMessage | null;
@@ -56,6 +57,7 @@ export function ChatSessionScreen({
   composerControls,
   composerDetails,
   workflowPanel,
+  workflowPanelDocked,
   sessionId,
   messages,
   pendingMessage,
@@ -101,6 +103,7 @@ export function ChatSessionScreen({
           composerControls={composerControls}
           composerDetails={composerDetails}
           workflowPanel={workflowPanel}
+          workflowPanelDocked={workflowPanelDocked}
           sessionId={sessionId}
           messages={messages}
           pendingMessage={pendingMessage}
