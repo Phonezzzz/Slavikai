@@ -35,6 +35,20 @@ function DocumentedSamplingEffects({ snapshot }: { snapshot: Record<string, unkn
   return <p className="mt-2 text-xs text-zinc-500">{t('Actual sampling effects are unverified. A saved value may be ignored or limited by the provider.')}</p>;
 }
 
+function ContextCapability({ snapshot }: { snapshot: Record<string, unknown> }) {
+  const { t } = useLanguage();
+  const cap = snapshot.context_capability;
+  if (record(cap) && cap.status === 'verified' && cap.source === 'verified_capability'
+    && typeof cap.context_limit_tokens === 'number' && Number.isSafeInteger(cap.context_limit_tokens) && cap.context_limit_tokens > 0) {
+    return <p className="mt-2 text-xs text-zinc-400">{t('Context limit verified from provider catalog:')} {cap.context_limit_tokens} {t('tokens.')}</p>;
+  }
+  if (record(cap) && cap.status === 'configured'
+    && typeof cap.context_limit_tokens === 'number' && Number.isSafeInteger(cap.context_limit_tokens) && cap.context_limit_tokens > 0) {
+    return <p className="mt-2 text-xs text-zinc-400">{t('Context limit configured manually:')} {cap.context_limit_tokens} {t('tokens (not a provider-verified capability).')}</p>;
+  }
+  return <p className="mt-2 text-xs text-zinc-500">{t('Context limit: unknown (no verified provider evidence saved).')}</p>;
+}
+
 export function ModelConfigView({ snapshot }: { snapshot: unknown }) {
   const { t } = useLanguage();
   if (!record(snapshot) || snapshot.state !== 'available' || snapshot.basis !== 'loaded_default_model_at_refresh'
@@ -47,6 +61,7 @@ export function ModelConfigView({ snapshot }: { snapshot: unknown }) {
     <p className="mt-2 text-xs text-zinc-400">{snapshot.identity.provider} / {snapshot.identity.model}</p>
     <p className="mt-2 text-xs text-zinc-500">{t('Source:')} {snapshot.source}{t('. Loaded at Settings refresh, separately from your selection draft. Already running chats may use different options. Provider support varies; this is not a capability check.')}</p>
     <DocumentedSamplingEffects snapshot={snapshot} />
+    <ContextCapability snapshot={snapshot} />
     <table className="mt-3 w-full text-left text-xs text-zinc-300"><thead><tr><th className="py-2">{t('Option')}</th><th>{t('Loaded value')}</th></tr></thead><tbody>
       {options.map(([key, label, kind]) => <tr key={key} className="border-t border-zinc-800"><th scope="row" className="py-2 font-normal">{t(label)}</th><td>{t(unavailable.includes(key) ? 'Unavailable' : display(values[key], kind))}</td></tr>)}
       {([['api_key', 'Credential override present'], ['base_url', 'Endpoint override present'], ['extra_headers', 'Additional headers present'], ['system_prompt', 'Prompt override present']] as const).map(([key, label]) => <tr key={key} className="border-t border-zinc-800"><th scope="row" className="py-2 font-normal">{t(label)}</th><td>{t(typeof presence[key] === 'boolean' ? presence[key] ? 'Yes' : 'No' : 'Unavailable')}</td></tr>)}

@@ -188,3 +188,96 @@ def test_example_config_uses_exact_official_flash_id() -> None:
     config = load_model_configs(Path("config/model_config.example.json"))
     assert config is not None
     assert (config.provider, config.model) == ("deepseek", "deepseek-flash")
+
+
+def test_build_config_uses_only_server_catalog_evidence() -> None:
+    caps = {
+        "deepseek-flash": {
+            "basis": "provider_catalog",
+            "context_limit_tokens": 1048576,
+            "output_limit_tokens": 393216,
+            "nonthinking": "unknown",
+        }
+    }
+    config = ui_settings._build_model_config(
+        "deepseek", "deepseek-flash", catalog_capabilities=caps
+    )
+    assert config.context_limit_tokens == 1048576
+    assert config.context_limit_source == "verified_capability"
+    # Output capability is not the manual reserve; nonthinking not inferred.
+    assert config.max_tokens is None
+    assert config.thinking_enabled is False
+    # Alias / other model / unknown / wrong basis: honest unknown.
+    for model_id, evidence in [
+        ("deepseek-v4-flash", caps),
+        ("deepseek-chat", caps),
+        (
+            "deepseek-flash",
+            {"deepseek-flash": {"basis": "provider_catalog", "context_limit_tokens": "unknown"}},
+        ),
+        (
+            "deepseek-flash",
+            {"deepseek-flash": {"basis": "client", "context_limit_tokens": 1048576}},
+        ),
+        ("deepseek-flash", None),
+    ]:
+        cfg = ui_settings._build_model_config("deepseek", model_id, catalog_capabilities=evidence)
+        assert cfg.context_limit_tokens is None
+        assert cfg.context_limit_source is None
+
+
+def test_settings_save_persists_verified_context_from_same_catalog_fetch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_catalog",
+        lambda provider, **kwargs: (
+            ["deepseek-flash"],
+            {
+                "deepseek-flash": {
+                    "basis": "provider_catalog",
+                    "context_limit_tokens": 1048576,
+                    "output_limit_tokens": 393216,
+                    "nonthinking": "unknown",
+                }
+            },
+            None,
+        ),
+    )
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            # Client-supplied capability/source flags are rejected, not trusted.
+            bad = await client.post(
+                "/ui/api/settings",
+                json={
+                    "model": {
+                        "provider": "deepseek",
+                        "model": "deepseek-flash",
+                        "context_limit_tokens": 999,
+                        "context_limit_source": "verified_capability",
+                    }
+                },
+            )
+            assert bad.status == 400
+            response = await client.post(
+                "/ui/api/settings",
+                json={"model": {"provider": "deepseek", "model": "deepseek-flash"}},
+            )
+            assert response.status == 200
+            snapshot = (await response.json())["settings"]["model_config_snapshot"]
+            assert snapshot["context_capability"] == {
+                "status": "verified",
+                "context_limit_tokens": 1048576,
+                "source": "verified_capability",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    persisted = json.loads((tmp_path / "model_config.json").read_text(encoding="utf-8"))
+    assert persisted["main"]["context_limit_tokens"] == 1048576
+    assert persisted["main"]["context_limit_source"] == "verified_capability"
+    assert "max_tokens" not in persisted["main"]
