@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from collections.abc import Collection, Sequence
@@ -10,8 +11,18 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
+from server.dialogue_survivors import (
+    MAX_SURVIVOR_FRAME_BYTES,
+    SurvivorDialogueProof,
+    SurvivorReferenceError,
+    checked_reference_digest,
+    frame_surviving_dialogue,
+    survivor_frame_item,
+)
 from server.observability import log_event
+from shared.dialogue_references import DialogueReferences
 from shared.models import JSONValue
+from shared.project_pin import ProjectPin
 from shared.sanitize import safe_json_loads
 from shared.session_domain import normalize_policy_profile
 
@@ -25,8 +36,9 @@ MessageLane = Literal["chat", "workspace"]
 # v1 is the pre-existing ad-hoc schema, normalized additively; v2 adds the
 # global monotonic message sequence (DB-04/DB-05) and the meta table; v3
 # adds artifact_tombstones_json (bounded evicted-artifact identity);
-# v4 adds route_options_json (session route options, nullable).
-SCHEMA_VERSION_CURRENT = 4
+# v4 adds route_options_json; v5 adds the immutable connected project binding;
+# v6 adds durable, non-exported session lineage.
+SCHEMA_VERSION_CURRENT = 6
 _MESSAGE_SEQ_KEY = "message_seq"
 _NO_TRANSCRIPT_CAS = object()
 MAX_ORIGINAL_HISTORY_PAGE = 100
@@ -146,6 +158,30 @@ _V4_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     **_V3_TABLE_COLUMNS,
     "ui_sessions": (*_V3_TABLE_COLUMNS["ui_sessions"], "route_options_json"),
 }
+
+_V5_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V4_TABLE_COLUMNS,
+    "ui_sessions": (*_V4_TABLE_COLUMNS["ui_sessions"], "connected_pin_json"),
+}
+
+_V6_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V5_TABLE_COLUMNS,
+    "ui_sessions": (*_V5_TABLE_COLUMNS["ui_sessions"], "lineage_id"),
+}
+
+
+def _new_lineage_id() -> str:
+    return f"lineage:{uuid.uuid4().hex}"
+
+
+def _checked_lineage_id(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or re.fullmatch(r"lineage:[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", value) is None
+    ):
+        raise ValueError("Invalid persisted session lineage")
+    return value
+
 
 ROUTE_OPTION_EFFORTS = frozenset({"instant", "low", "medium", "high", "max"})
 
@@ -306,6 +342,8 @@ class PersistedSession:
     auto_state: dict[str, JSONValue] | None = None
     run_stop: dict[str, JSONValue] | None = None
     plan_cancel: dict[str, JSONValue] | None = None
+    connected_pin: ProjectPin | None = None
+    lineage_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -328,6 +366,7 @@ class TranscriptDelta:
 class TranscriptCommit:
     revision: str
     hot_messages: tuple[dict[str, JSONValue], ...] = ()
+    lineage_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -377,6 +416,8 @@ class PersistedWorkspaceSessionRecord:
     auto_state: dict[str, JSONValue] | None = None
     run_stop: dict[str, JSONValue] | None = None
     plan_cancel: dict[str, JSONValue] | None = None
+    connected_pin: ProjectPin | None = None
+    lineage_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -442,6 +483,8 @@ def split_persisted_session_domains(session: PersistedSession) -> PersistedSessi
             auto_state=(dict(session.auto_state) if session.auto_state is not None else None),
             run_stop=(dict(session.run_stop) if session.run_stop is not None else None),
             plan_cancel=(dict(session.plan_cancel) if session.plan_cancel is not None else None),
+            connected_pin=session.connected_pin,
+            lineage_id=session.lineage_id,
         ),
     )
 
@@ -490,6 +533,8 @@ def legacy_session_from_domain_records(records: PersistedSessionDomainRecords) -
         auto_state=(dict(workspace.auto_state) if workspace.auto_state is not None else None),
         run_stop=(dict(workspace.run_stop) if workspace.run_stop is not None else None),
         plan_cancel=(dict(workspace.plan_cancel) if workspace.plan_cancel is not None else None),
+        connected_pin=workspace.connected_pin,
+        lineage_id=workspace.lineage_id,
     )
 
 
@@ -623,6 +668,8 @@ class InMemoryUISessionStorage:
             expected_security_revision,
             restore_owner_principal_id,
         )
+        if current is not None and current.connected_pin != session.connected_pin:
+            raise ValueError("Connected project binding is immutable")
         self._sessions[session.session_id] = self._clone_session(session)
 
     def delete_sessions(self, session_ids: Sequence[str]) -> None:
@@ -688,6 +735,7 @@ class InMemoryUISessionStorage:
             auto_state=(dict(session.auto_state) if session.auto_state is not None else None),
             run_stop=(dict(session.run_stop) if session.run_stop is not None else None),
             plan_cancel=(dict(session.plan_cancel) if session.plan_cancel is not None else None),
+            connected_pin=session.connected_pin,
         )
 
     def _clone_folder(self, folder: PersistedFolder) -> PersistedFolder:
@@ -730,10 +778,12 @@ class SQLiteUISessionStorage:
             placeholders = ", ".join("?" for _ in sources)
             parameters = (target_principal_id, *sources)
             affected = conn.execute(
-                "SELECT session_id, principal_id FROM ui_sessions "
+                "SELECT session_id, principal_id, lineage_id FROM ui_sessions "
                 f"WHERE principal_id IN ({placeholders})",
                 tuple(sources),
             ).fetchall()
+            for row in affected:
+                _checked_lineage_id(row["lineage_id"])
             conn.execute(
                 f"UPDATE ui_sessions SET principal_id = ? WHERE principal_id IN ({placeholders})",
                 parameters,
@@ -794,6 +844,7 @@ class SQLiteUISessionStorage:
                 , tools_state_json, security_revision
                 , mode, active_plan_json, active_task_json, auto_state_json
                 , run_stop_json, plan_cancel_json, artifact_tombstones_json, route_options_json
+                , connected_pin_json, lineage_id
             FROM ui_sessions
             """,
         ).fetchall()
@@ -837,6 +888,8 @@ class SQLiteUISessionStorage:
                     auto_state=self._decode_json_object(row["auto_state_json"]),
                     run_stop=self._decode_json_object(row["run_stop_json"]),
                     plan_cancel=self._decode_json_object(row["plan_cancel_json"]),
+                    connected_pin=ProjectPin.decode(row["connected_pin_json"]),
+                    lineage_id=_checked_lineage_id(row["lineage_id"]),
                 ),
             )
         return sessions
@@ -862,12 +915,26 @@ class SQLiteUISessionStorage:
         expected_security_revision: str | None = None,
         expected_transcript_revision: object = _NO_TRANSCRIPT_CAS,
     ) -> str:
-        """Explicit full replacement, returning the token assigned inside its transaction."""
-        return self._save_session(
+        """Explicit full replacement, returning the revision assigned in its transaction."""
+        return self.save_session_snapshot_commit(
             session,
             expected_security_revision=expected_security_revision,
             expected_transcript_revision=expected_transcript_revision,
         ).revision
+
+    def save_session_snapshot_commit(
+        self,
+        session: PersistedSession,
+        *,
+        expected_security_revision: str | None = None,
+        expected_transcript_revision: object = _NO_TRANSCRIPT_CAS,
+    ) -> TranscriptCommit:
+        """Full replacement: both revision and fresh lineage come from the write transaction."""
+        return self._save_session(
+            session,
+            expected_security_revision=expected_security_revision,
+            expected_transcript_revision=expected_transcript_revision,
+        )
 
     def restore_session_hot_delta(
         self,
@@ -887,6 +954,17 @@ class SQLiteUISessionStorage:
             transcript_delta=delta,
             expected_transcript_revision=expected_transcript_revision,
         ).revision
+
+    def get_owned_session_lineage(self, session_id: str, principal_id: str) -> str | None:
+        """Read only the exact owned durable identity; never a transcript or grant."""
+        if not session_id or not principal_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT lineage_id FROM ui_sessions WHERE session_id=? AND principal_id=?",
+                (session_id, principal_id),
+            ).fetchone()
+            return _checked_lineage_id(row["lineage_id"]) if row is not None else None
 
     def get_transcript_revision(self, session_id: str, principal_id: str) -> str | None:
         """Return the scoped optimistic token; None means an unversioned legacy row."""
@@ -994,6 +1072,137 @@ class SQLiteUISessionStorage:
                 conn, session_id, principal_id, expected_transcript_revision
             )
             self._assert_not_erased(conn, session_id, principal_id, message_ids)
+
+    def resolve_surviving_dialogue(
+        self,
+        references: DialogueReferences,
+        *,
+        principal_id: str,
+        session_id: str,
+        expected_current_transcript_cas: str,
+    ) -> SurvivorDialogueProof:
+        """One coherent, bounded SQL read of exact current owned originals.
+
+        Nothing is selected by similarity, and no archived or hot snapshot
+        fallback exists. The caller must separately bind any use of this
+        proof to its own fresh authorization; this is not a dispatch grant.
+        """
+        reference_digest = checked_reference_digest(
+            references,
+            principal_id=principal_id,
+            session_id=session_id,
+            expected_current_transcript_cas=expected_current_transcript_cas,
+        )
+        try:
+            return self._read_surviving_dialogue(
+                references,
+                principal_id=principal_id,
+                session_id=session_id,
+                expected_current_transcript_cas=expected_current_transcript_cas,
+                reference_digest=reference_digest,
+            )
+        except (sqlite3.Error, UnicodeError):
+            # Corrupt/unavailable storage is never a partial recovery, and a
+            # driver diagnostic must not expose malformed raw message bytes.
+            raise SurvivorReferenceError("unavailable") from None
+
+    def _read_surviving_dialogue(
+        self,
+        references: DialogueReferences,
+        *,
+        principal_id: str,
+        session_id: str,
+        expected_current_transcript_cas: str,
+        reference_digest: str,
+    ) -> SurvivorDialogueProof:
+        ids = tuple(ref.message_id for ref in references.inputs)
+        placeholders = ", ".join("?" for _ in ids)
+        with self._connect() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT s.lineage_id, m.value FROM ui_sessions s "
+                "LEFT JOIN ui_storage_meta m ON m.key=? "
+                "WHERE s.session_id=? AND s.principal_id=?",
+                (_transcript_revision_key(session_id, principal_id), session_id, principal_id),
+            ).fetchone()
+            if row is None:
+                raise SurvivorReferenceError("unavailable")
+            try:
+                current_lineage = _checked_lineage_id(row["lineage_id"])
+            except ValueError as exc:
+                raise SurvivorReferenceError("malformed") from exc
+            if current_lineage != references.session_lineage_id:
+                raise SurvivorReferenceError("replaced")
+            if row["value"] != expected_current_transcript_cas:
+                raise SurvivorReferenceError("stale")
+            try:
+                # The strict metadata contract includes every assistant parent.
+                # Explicitly check all selected IDs and all parent IDs.
+                self._assert_not_erased(
+                    conn,
+                    session_id,
+                    principal_id,
+                    {
+                        identity
+                        for ref in references.inputs
+                        for identity in (ref.message_id, ref.parent_user_message_id)
+                        if identity is not None
+                    },
+                )
+            except TranscriptMessageErasedError as exc:
+                raise SurvivorReferenceError("erased") from exc
+            lanes: dict[str, str] = {}
+            total_bytes = 0
+            tables = (("chat_messages", "chat"), ("workspace_messages", "workspace"))
+            for table, lane in tables:
+                # Bound raw bytes before loading any content or attachment blobs.
+                for size in conn.execute(
+                    f"SELECT message_id, {_TRANSCRIPT_ROW_BYTES} AS row_bytes, "
+                    f"attachments_json='[]' AS empty_attachments FROM {table} "
+                    f"WHERE session_id=? AND message_id IN ({placeholders})",
+                    (session_id, *ids),
+                ):
+                    message_id = size["message_id"]
+                    if message_id in lanes:
+                        raise SurvivorReferenceError("replaced")
+                    lanes[message_id] = lane
+                    if size["empty_attachments"] != 1:
+                        raise SurvivorReferenceError("unsupported")
+                    total_bytes += size["row_bytes"]
+                    if total_bytes > MAX_SURVIVOR_FRAME_BYTES:
+                        raise SurvivorReferenceError("overlong")
+            if set(lanes) != set(ids):
+                raise SurvivorReferenceError("missing")
+            if any(lanes[ref.message_id] != ref.lane for ref in references.inputs):
+                raise SurvivorReferenceError("replaced")
+            rows: dict[str, dict[str, object]] = {}
+            for table, lane in tables:
+                lane_ids = tuple(ref.message_id for ref in references.inputs if ref.lane == lane)
+                if not lane_ids:
+                    continue
+                lane_placeholders = ", ".join("?" for _ in lane_ids)
+                for original in conn.execute(
+                    f"SELECT message_id,role,content,created_at,trace_id,"
+                    f"parent_user_message_id,attachments_json,seq FROM {table} "
+                    f"WHERE session_id=? AND message_id IN ({lane_placeholders})",
+                    (session_id, *lane_ids),
+                ):
+                    if original["message_id"] in rows:
+                        raise SurvivorReferenceError("replaced")
+                    rows[original["message_id"]] = dict(original)
+            if set(rows) != set(ids):
+                raise SurvivorReferenceError("missing")
+            items = [
+                survivor_frame_item(ref, rows[ref.message_id], lane=lanes[ref.message_id])
+                for ref in references.inputs
+            ]
+            return frame_surviving_dialogue(
+                references,
+                items,
+                expected_current_transcript_cas=expected_current_transcript_cas,
+                references_digest=reference_digest,
+            )
 
     def find_original_message(
         self,
@@ -1155,7 +1364,8 @@ class SQLiteUISessionStorage:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
-                "SELECT principal_id, security_revision, policy_profile, tools_state_json "
+                "SELECT principal_id, security_revision, policy_profile, tools_state_json, "
+                "connected_pin_json, lineage_id "
                 "FROM ui_sessions WHERE session_id = ?",
                 (session.session_id,),
             ).fetchone()
@@ -1193,6 +1403,27 @@ class SQLiteUISessionStorage:
                 current_token = str(row["value"]) if row is not None else None
                 if current_token != expected_transcript_revision:
                     raise ValueError("Session transcript revision conflict")
+            if (
+                current is not None
+                and ProjectPin.decode(current["connected_pin_json"]) != session.connected_pin
+            ):
+                raise ValueError("Connected project binding is immutable")
+            current_lineage = (
+                _checked_lineage_id(current["lineage_id"]) if current is not None else None
+            )
+            if transcript_delta is not None:
+                # A delta and authorized restore normalization preserve the identity.
+                # Existing transcript CAS remains mandatory; a stale internal lineage
+                # cannot be combined with a fresh revision to overwrite a successor.
+                if current_lineage is None or (
+                    session.lineage_id is not None and session.lineage_id != current_lineage
+                ):
+                    raise ValueError("Session lineage conflict")
+                lineage_id = current_lineage
+            else:
+                # Authoritative creation/replacement always mints identity here,
+                # never using a caller/import-supplied lineage, even on identical text.
+                lineage_id = _new_lineage_id()
             if current is not None and current["principal_id"] != session.principal_id:
                 # The ownership and transcript CAS checks have succeeded.
                 # Carry erasures forward before validating/applying any delta
@@ -1230,11 +1461,13 @@ class SQLiteUISessionStorage:
                     run_stop_json,
                     plan_cancel_json,
                     artifact_tombstones_json,
-                    route_options_json
+                    route_options_json,
+                    connected_pin_json,
+                    lineage_id
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id)
                 DO UPDATE SET
@@ -1264,7 +1497,8 @@ class SQLiteUISessionStorage:
                     run_stop_json=excluded.run_stop_json,
                     plan_cancel_json=excluded.plan_cancel_json,
                     artifact_tombstones_json=excluded.artifact_tombstones_json,
-                    route_options_json=excluded.route_options_json
+                    route_options_json=excluded.route_options_json,
+                    lineage_id=excluded.lineage_id
                 """,
                 (
                     session.session_id,
@@ -1295,6 +1529,8 @@ class SQLiteUISessionStorage:
                     self._encode_json_object(session.plan_cancel),
                     self._encode_artifacts(session.artifact_tombstones),
                     self._encode_route_options(session.route_options),
+                    session.connected_pin.encode() if session.connected_pin else None,
+                    lineage_id,
                 ),
             )
             # MEM-01: delta writes. Only removed messages are deleted, only
@@ -1334,7 +1570,7 @@ class SQLiteUISessionStorage:
                 else ()
             )
             conn.commit()
-            return TranscriptCommit(token, hot_messages)
+            return TranscriptCommit(token, hot_messages, lineage_id)
 
     def _move_transcript_scope(
         self,
@@ -1867,6 +2103,26 @@ class SQLiteUISessionStorage:
         if version == 4:
             self._ensure_v4_schema(conn)
             self._validate_v4_schema(conn)
+            conn.execute("ALTER TABLE ui_sessions ADD COLUMN connected_pin_json TEXT")
+            conn.execute("PRAGMA user_version = 5")
+            version = 5
+        if version == 5:
+            # Missing binding data is not healable: never convert a pinned project to unbound.
+            self._ensure_v4_schema(conn)
+            self._validate_schema_sets(conn, _V5_TABLE_COLUMNS, "v5")
+            conn.execute("ALTER TABLE ui_sessions ADD COLUMN lineage_id TEXT NOT NULL DEFAULT ''")
+            conn.executemany(
+                "UPDATE ui_sessions SET lineage_id=? WHERE session_id=?",
+                (
+                    (_new_lineage_id(), row["session_id"])
+                    for row in conn.execute("SELECT session_id FROM ui_sessions").fetchall()
+                ),
+            )
+            conn.execute("PRAGMA user_version = 6")
+            version = 6
+        if version == 6:
+            self._ensure_v4_schema(conn)
+            self._validate_schema_sets(conn, _V6_TABLE_COLUMNS, "v6")
             return
         raise _UnsupportedSchemaError(f"Unsupported UI session storage schema version: {version}")
 

@@ -25,6 +25,11 @@ from server.artifact_records import (
     normalize_artifact_state,
     trim_artifact_retention,
 )
+from server.dialogue_survivors import (
+    SurvivorDialogueProof,
+    SurvivorReferenceError,
+    checked_reference_digest,
+)
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
@@ -42,7 +47,9 @@ from server.ui_session_storage import (
     split_persisted_session_domains,
 )
 from shared.auto_models import AUTO_RUN_TERMINAL_STATUSES, normalize_auto_state
+from shared.dialogue_references import DialogueReferences
 from shared.models import ActiveGenerationSnapshot, JSONValue
+from shared.project_pin import ProjectPin
 from shared.session_domain import (
     ChatThread,
     WorkspaceSession,
@@ -789,6 +796,8 @@ class _SessionState:
     # of the same incarnation. In-memory only: after a restart no
     # stale request is in flight to bind.
     incarnation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # SQLite-minted recovery identity: distinct from a process-live incarnation.
+    lineage_id: str | None = field(default=None, repr=False)
     messages: list[dict[str, JSONValue]] = field(default_factory=list)
     # The durable CAS token comes from the same SQLite snapshot as the hot
     # tail or from a committed write. Never refresh it to retry a stale write.
@@ -826,6 +835,7 @@ class _SessionState:
     title_override: str | None = None
     folder_id: str | None = None
     workspace_root: str | None = None
+    connected_pin: ProjectPin | None = None
     workspace_selection_revision: str = field(default_factory=lambda: uuid.uuid4().hex)
     policy_profile: PolicyProfile = "sandbox"
     tools_state: dict[str, bool] | None = None
@@ -1687,9 +1697,13 @@ class UIHub:
             return
         raise SessionCapacityError("session capacity exceeded")
 
-    async def get_or_create_session(self, session_id: str | None, principal_id: str) -> str:
+    async def get_or_create_session(
+        self, session_id: str | None, principal_id: str, *, connected_pin: ProjectPin | None = None
+    ) -> str:
         normalized = session_id.strip() if session_id else ""
         normalized_principal = self._normalize_principal_id(principal_id)
+        if connected_pin is not None and normalized:
+            raise ValueError("A connected project requires a newly minted session")
         if self._read_only:
             # Read surfaces resolve through here; in the verification
             # boot they may only name an already-restored session.
@@ -1725,13 +1739,25 @@ class UIHub:
             while new_id in self._sessions:
                 new_id = uuid.uuid4().hex
             self._sessions[new_id] = self._new_session_state(normalized_principal)
+            self._sessions[new_id].connected_pin = connected_pin
             if await self._persist_session_locked(new_id):
                 raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=new_id)
             return new_id
 
-    async def create_session(self, principal_id: str) -> str:
-        return await self.get_or_create_session(None, principal_id)
+    async def create_session(
+        self, principal_id: str, *, connected_pin: ProjectPin | None = None
+    ) -> str:
+        return await self.get_or_create_session(None, principal_id, connected_pin=connected_pin)
+
+    def connected_project_pin_now(self, principal_id: str, session_id: str) -> ProjectPin | None:
+        """Event-loop-only snapshot used by the trusted Agent composition root."""
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            return None
+        state = self._sessions.get(session_id)
+        if state is None or state.principal_id != self._normalize_principal_id(principal_id):
+            return None
+        return state.connected_pin
 
     async def get_session_access(self, session_id: str, principal_id: str) -> SessionAccess:
         normalized_session = session_id.strip()
@@ -1857,6 +1883,71 @@ class UIHub:
             if state is None or state.principal_id != normalized_principal:
                 return None
             return state.incarnation_id
+
+    async def capture_owned_session_lineage(self, session_id: str, principal_id: str) -> str | None:
+        """Trusted internal recovery identity; never a grant or client/API token.
+
+        Only durable storage provides it. The exact already-authorized principal
+        is required again; never normalize an empty/alias caller into the owner.
+        """
+        if not isinstance(self._storage, SQLiteUISessionStorage) or self._read_only:
+            return None
+        if not principal_id or not session_id:
+            return None
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None or state.principal_id != principal_id or state.lineage_id is None:
+                return None
+            # Revalidate against durable ownership and identity, never adopting a
+            # replacement behind the live Hub state.
+            durable = await asyncio.to_thread(
+                self._storage.get_owned_session_lineage, session_id, principal_id
+            )
+            return durable if durable == state.lineage_id else None
+
+    async def resolve_surviving_dialogue(
+        self,
+        references: DialogueReferences,
+        *,
+        principal_id: str,
+        session_id: str,
+        expected_current_transcript_cas: str,
+        expected_incarnation: str | None = None,
+    ) -> SurvivorDialogueProof:
+        """Internal exact survivor proof; no public endpoint or model use."""
+        checked_reference_digest(
+            references,
+            principal_id=principal_id,
+            session_id=session_id,
+            expected_current_transcript_cas=expected_current_transcript_cas,
+        )
+        if expected_incarnation is not None and (
+            type(expected_incarnation) is not str
+            or re.fullmatch(r"[0-9a-f]{32}", expected_incarnation) is None
+        ):
+            raise SurvivorReferenceError("malformed")
+        if not isinstance(self._storage, SQLiteUISessionStorage):
+            raise SurvivorReferenceError("unavailable")
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None or state.principal_id != principal_id:
+                raise SurvivorReferenceError("unavailable")
+            if state.lineage_id != references.session_lineage_id or (
+                expected_incarnation is not None and expected_incarnation != state.incarnation_id
+            ):
+                raise SurvivorReferenceError("replaced")
+            if state.transcript_revision != expected_current_transcript_cas:
+                raise SurvivorReferenceError("stale")
+            # Hold the existing mutation lock until this one read transaction
+            # completes. A later write invalidates the returned CAS, not the
+            # contents of its coherent proof. No state is changed here.
+            return await asyncio.to_thread(
+                self._storage.resolve_surviving_dialogue,
+                references,
+                principal_id=principal_id,
+                session_id=session_id,
+                expected_current_transcript_cas=expected_current_transcript_cas,
+            )
 
     @staticmethod
     def _workspace_selection(state: _SessionState) -> tuple[str, str, str, str]:
@@ -2769,6 +2860,14 @@ class UIHub:
     ) -> int:
         normalized_principal = self._normalize_principal_id(principal_id)
         async with self._lock:
+            imported_ids = {item.session_id for item in sessions}
+            if any(
+                state.principal_id == normalized_principal
+                and state.connected_pin is not None
+                and (mode == "replace" or session_id in imported_ids)
+                for session_id, state in self._sessions.items()
+            ):
+                raise ValueError("Import cannot replace a connected project session")
             # An oversize imported id is refused whole before
             # capacity/replace, so a refused import leaves existing
             # sessions intact and never installs a truncated id
@@ -2985,6 +3084,9 @@ class UIHub:
                 "title_override": state.title_override,
                 "folder_id": state.folder_id,
                 "workspace_root": state.workspace_root,
+                "connected_project": state.connected_pin.to_payload()
+                if state.connected_pin
+                else None,
                 "policy": {"profile": state.policy_profile},
                 "tools_state": self._normalize_tools_state(state.tools_state),
                 "mode": state.mode,
@@ -6208,6 +6310,7 @@ class UIHub:
                 principal_id=principal_id,
                 messages=messages,
                 transcript_revision=transcript_revision,
+                lineage_id=restored.lineage_id,
                 transcript_initialized=isinstance(self._storage, SQLiteUISessionStorage),
                 output_text=restored_output,
                 output_updated_at=(
@@ -6227,6 +6330,7 @@ class UIHub:
                 title_override=restored.title_override,
                 folder_id=restored.folder_id,
                 workspace_root=_bounded_workspace_root(restored.workspace_root),
+                connected_pin=restored.connected_pin,
                 policy_profile=self._normalize_policy_profile(restored.policy_profile),
                 tools_state=(self._normalize_tools_state(restored.tools_state)),
                 security_revision=restored.security_revision,
@@ -6391,6 +6495,8 @@ class UIHub:
             artifacts=[dict(item) for item in state.artifacts],
             artifact_tombstones=[dict(item) for item in state.artifact_tombstones],
             workspace_root=state.workspace_root,
+            connected_pin=state.connected_pin,
+            lineage_id=state.lineage_id,
             policy_profile=state.policy_profile,
             tools_state=self._normalize_tools_state(state.tools_state),
             security_revision=state.security_revision,
@@ -6442,18 +6548,20 @@ class UIHub:
                 if snapshot_messages is not None:
                     persisted = replace(persisted, messages=snapshot_messages)
                 if snapshot_existing is not None:
-                    token = await asyncio.to_thread(
-                        store.save_session_snapshot_with_revision,
+                    commit = await asyncio.to_thread(
+                        store.save_session_snapshot_commit,
                         persisted,
                         expected_security_revision=expected_security_revision,
                         expected_transcript_revision=snapshot_existing.transcript_revision,
                     )
                 else:
-                    token = await asyncio.to_thread(
-                        store.save_session_snapshot_with_revision,
+                    commit = await asyncio.to_thread(
+                        store.save_session_snapshot_commit,
                         persisted,
                         expected_security_revision=expected_security_revision,
                     )
+                token = commit.revision
+                state.lineage_id = commit.lineage_id
             elif refill_hot_tail:
                 commit = await asyncio.to_thread(
                     store.erase_with_hot_refill,

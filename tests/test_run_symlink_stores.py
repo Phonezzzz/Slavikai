@@ -49,7 +49,7 @@ def test_ui_sessions_store_under_symlinked_run(tmp_path: Path) -> None:
     link, data = _run_link(tmp_path)
     storage = SQLiteUISessionStorage(link / "ui_sessions.db")
     assert (data / "ui_sessions.db").is_file()
-    assert _user_version(data / "ui_sessions.db") == 4
+    assert _user_version(data / "ui_sessions.db") == 6
     assert storage.load_sessions() == []
 
 

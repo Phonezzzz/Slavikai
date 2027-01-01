@@ -347,6 +347,11 @@ def test_startup_normalization_cannot_reassign_named_principal_or_ignore_revisio
         )
     newer = replace(record, security_revision=uuid.uuid4().hex)
     store.save_session(newer, expected_security_revision=record.security_revision)
+    committed = store.load_sessions()
+    assert len(committed) == 1
+    assert replace(committed[0], lineage_id=None) == newer
+    if backend == "sqlite":
+        assert committed[0].lineage_id is not None
     with pytest.raises(ValueError, match="revision"):
         store.save_session(record, restore_owner_principal_id="owner")
-    assert store.load_sessions() == [newer]
+    assert store.load_sessions() == committed
