@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import os
 import stat
+from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from config.private_json import write_private_json
 from config.state_paths import API_KEYS_PATH, LEGACY_API_KEYS_PATH
-from llm.strict_json import loads_strict, read_bounded_text_file
+from llm.strict_json import MAX_JSON_FILE_BYTES, loads_strict, read_bounded_text_file
 
 logger = logging.getLogger("SlavikAI.ApiKeys")
 
@@ -99,6 +104,10 @@ def _read_api_keys(path: Path) -> dict[str, str]:
         )
     except (OSError, ValueError) as exc:
         raise ApiKeyStoreError(f"Не удалось прочитать хранилище API-ключей: {exc}") from exc
+    return _parse_api_keys(raw)
+
+
+def _parse_api_keys(raw: object) -> dict[str, str]:
     if not isinstance(raw, dict):
         raise ApiKeyStoreError("Хранилище API-ключей должно содержать JSON-объект.")
 
@@ -120,6 +129,92 @@ def _read_api_keys(path: Path) -> dict[str, str]:
                 )
             api_keys[normalized_provider] = normalized_key
     return api_keys
+
+
+# This deliberately does not alter ordinary credential resolution/migration.
+# A bounded paid authorization names the private saved DeepSeek key revision
+# only, with no silent env fallback or ambiguous legacy migration.
+@dataclass(frozen=True, repr=False)
+class SavedDeepSeekKeyBinding:
+    path: Path
+    legacy_path: Path
+    _identity: tuple[int, ...] = field(repr=False)
+    _bearer: str = field(repr=False)
+    revision: str = field(default_factory=lambda: hashlib.sha256(uuid4().bytes).hexdigest())
+
+    def current(self) -> bool:
+        return self.bearer() is not None
+
+    def bearer(self) -> str | None:
+        try:
+            identity, value = _read_saved_deepseek_key(self.path, self.legacy_path)
+        except (ApiKeyStoreError, OSError, ValueError):
+            return None
+        if identity != self._identity or not hmac.compare_digest(value, self._bearer):
+            return None
+        return value
+
+
+def _key_file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_uid,
+        info.st_mode,
+        info.st_nlink,
+    )
+
+
+def _read_saved_deepseek_key(path: Path, legacy_path: Path) -> tuple[tuple[int, ...], str]:
+    if os.getenv("DEEPSEEK_API_KEY", "").strip() or os.path.lexists(legacy_path):
+        raise ApiKeyStoreError("Bounded provider credential source ambiguous")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or not 1 <= info.st_size <= MAX_JSON_FILE_BYTES
+            ):
+                raise ApiKeyStoreError("Bounded saved provider credential unavailable")
+            identity = _key_file_identity(info)
+            raw = handle.read(MAX_JSON_FILE_BYTES + 1)
+            if (
+                len(raw) != info.st_size
+                or _key_file_identity(os.fstat(handle.fileno())) != identity
+                or _key_file_identity(path.lstat()) != identity
+                or os.getenv("DEEPSEEK_API_KEY", "").strip()
+                or os.path.lexists(legacy_path)
+            ):
+                raise ApiKeyStoreError("Bounded saved provider credential changed")
+        keys = _parse_api_keys(loads_strict(raw.decode("utf-8-sig")))
+        value = keys.get("deepseek")
+        if (
+            not isinstance(value, str)
+            or not 1 <= len(value) <= 4096
+            or not all(c.isascii() and (c.isalnum() or c in "-._~+/=") for c in value)
+        ):
+            raise ApiKeyStoreError("Bounded saved provider credential unavailable")
+        return identity, value
+    except (OSError, ValueError, UnicodeError, ApiKeyStoreError):
+        # Do not echo raw parser exceptions: a credential-bearing store is
+        # never a diagnostic/log surface.
+        raise ApiKeyStoreError("Bounded saved provider credential unavailable") from None
+
+
+def capture_saved_deepseek_key(
+    *, path: Path | None = None, legacy_path: Path | None = None
+) -> SavedDeepSeekKeyBinding:
+    resolved = DEFAULT_API_KEYS_PATH if path is None else path
+    legacy = LEGACY_API_KEYS_PATH if legacy_path is None else legacy_path
+    identity, value = _read_saved_deepseek_key(resolved, legacy)
+    return SavedDeepSeekKeyBinding(resolved, legacy, identity, value)
 
 
 def save_api_keys(api_keys: dict[str, str], *, path: Path | None = None) -> None:

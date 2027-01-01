@@ -30,7 +30,18 @@ from tests.test_diagnostic_deepseek_auto import CONFIG, reply
 from .fakes import TEST_API_TOKEN, TEST_AUTH_HEADERS
 
 
-@pytest.mark.parametrize("scenario", ["success", "unknown", "legacy", "official", "no_agent"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "success",
+        "unknown",
+        "legacy",
+        "official",
+        "no_agent",
+        "explicit_unavailable",
+        "explicit_malformed",
+    ],
+)
 def test_http_auto_diagnostic_uses_actual_loop_and_durable_requests(
     tmp_path, monkeypatch, scenario
 ):
@@ -189,6 +200,36 @@ def test_http_auto_diagnostic_uses_actual_loop_and_durable_requests(
                 gate = OfficialDeepSeekAutoGate(grant, sender=official_sender)
             if not legacy:
                 app["diagnostic_deepseek_auto_gate"] = gate
+            if scenario in {"explicit_unavailable", "explicit_malformed"}:
+                # Explicit user intent must not silently activate the old
+                # injected gate or the ordinary, unbounded paid route.
+                response = await client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={
+                        "content": "Read note.txt and report its content.",
+                        "bounded_deepseek_read": (
+                            True if scenario == "explicit_unavailable" else "true"
+                        ),
+                    },
+                )
+                payload = await response.json()
+                assert response.status == (409 if scenario == "explicit_unavailable" else 400), (
+                    payload
+                )
+                assert payload["error"]["code"] == (
+                    "diagnostic_route_unavailable"
+                    if scenario == "explicit_unavailable"
+                    else "invalid_request_error"
+                )
+                assert not bodies and not ambient_reads and not handle_calls
+                assert (
+                    app["task_run_store"].find_by_request(
+                        scope, durable_ui_request_key("ui.chat.send", session, "diag-one")
+                    )
+                    is None
+                )
+                return
             if scenario == "no_agent":
 
                 def forbidden_factory(*args, **kwargs):

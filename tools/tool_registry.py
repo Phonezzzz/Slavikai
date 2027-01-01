@@ -152,7 +152,9 @@ class ToolRegistry:
         safe_block: set[str] | None = None,
         principal_id: str | None = None,
         instance_id: str | None = None,
+        registration_allowlist: frozenset[str] | None = None,
     ) -> None:
+        self._registration_allowlist = registration_allowlist
         self._tools: dict[str, ToolDescriptor] = {}
         self._logger = logger or logging.getLogger("SlavikAI.ToolRegistry")
         self.principal_id = principal_id
@@ -201,6 +203,8 @@ class ToolRegistry:
         unavailable_detail: Callable[[ToolAvailability], tuple[str, str, bool] | None]
         | None = None,
     ) -> None:
+        if self._registration_allowlist is not None and name not in self._registration_allowlist:
+            return
         if confirmed_decision_only and model_exposed:
             raise ValueError("confirmed_decision_only tool не может быть model_exposed")
         resolved: ToolHandler

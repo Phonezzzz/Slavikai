@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -25,6 +26,7 @@ from core.desktop_policy import (
     DesktopPolicyStore,
 )
 from core.desktop_runtime import DesktopRunAdmission
+from core.managed_workspace import ManagedWorkspacePool, WorkspaceAccess
 from core.response_preferences import ResponsePreferences
 from core.run_outcome import TerminalReason
 from core.run_state_stop import RunStopError
@@ -45,12 +47,21 @@ from server.http.common.ask_approval_binding import ask_binding_payload, reject_
 from server.http.common.auth import (
     _extract_ui_session_id,
     _key_access_for_request,
+    _owner_principal_id,
     _request_principal_id,
     _require_owner,
+    _require_verified_owner,
 )
 from server.http.common.auto_rejection_settlement import (
     claimed_approval_rejection_response,
     finish_auto_rejection,
+)
+from server.http.common.bounded_auto_scope import BoundedAutoScopeProof, capture_bounded_auto_scope
+from server.http.common.bounded_deepseek_product import (
+    BoundedProductMetadata,
+    bounded_execution_config,
+    enroll_bounded_run,
+    observe_bounded_metadata,
 )
 from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
@@ -184,6 +195,14 @@ _STREAM_EXHAUSTED = object()
 
 class _ChatGenerationCancelled(RuntimeError):
     pass
+
+
+class _BoundedProductRefusal(RuntimeError):
+    """Explicit bounded intent cannot continue; never enter legacy approval."""
+
+
+class _BoundedSubmissionUnconfirmed(RuntimeError):
+    """The protected transcript or separate Run settlement could not be confirmed."""
 
 
 class _IncarnationRefusal(Exception):
@@ -351,6 +370,7 @@ async def _publish_auto_progress_while(
     stop_event: asyncio.Event,
     principal_id: str | None = None,
     expected_incarnation: str | None = None,
+    defer_auto_state: bool = False,
 ) -> None:
     """Публикует auto.progress в hub параллельно с выполнением auto-run."""
     while not stop_event.is_set():
@@ -361,13 +381,14 @@ async def _publish_auto_progress_while(
             principal_id=principal_id,
             expected_incarnation=expected_incarnation,
         )
-        await _drain_auto_progress(
-            hub=hub,
-            session_id=session_id,
-            agent=agent,
-            principal_id=principal_id,
-            expected_incarnation=expected_incarnation,
-        )
+        if not defer_auto_state:
+            await _drain_auto_progress(
+                hub=hub,
+                session_id=session_id,
+                agent=agent,
+                principal_id=principal_id,
+                expected_incarnation=expected_incarnation,
+            )
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=0.2)
         except TimeoutError:
@@ -704,6 +725,13 @@ async def _handle_ui_send_impl(
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
     diagnostic_binding: DiagnosticBinding | None = None
+    bounded_read = False
+    bounded_scope_proof: BoundedAutoScopeProof | None = None
+    bounded_metadata: BoundedProductMetadata | None = None
+    bounded_dispatched = False
+    bounded_context_refused = False
+    bounded_final_refused = False
+    bounded_pointer_captured = False
     desktop_dispatch_started = False
     regeneration: dict[str, str] | None = None
     regeneration_history: list[dict[str, JSONValue]] | None = None
@@ -797,6 +825,38 @@ async def _handle_ui_send_impl(
             )
         admitted_run = current
         return True
+
+    def _settle_bounded_interrupted(*, user_cancelled: bool) -> None:
+        nonlocal admitted_run
+        if not bounded_read or not bounded_dispatched or admitted_run is None:
+            return
+        if _diagnostic_pending():
+            return
+        try:
+            store = cast(TaskRunStore, request.app["task_run_store"])
+            current_run = store.get(admitted_run.scope, admitted_run.task_run_id)
+            if current_run.state is RunState.RUNNING:
+                admitted_run = store.transition(
+                    current_run.scope,
+                    current_run.task_run_id,
+                    expected_version=current_run.version,
+                    state=RunState.ABORTED
+                    if (user_cancelled or bounded_final_refused)
+                    else RunState.RECOVERY_REQUIRED,
+                    authority=TransitionAuthority.USER
+                    if user_cancelled
+                    else TransitionAuthority.RECOVERY,
+                    reason_code="diagnostic_cancelled"
+                    if user_cancelled
+                    else (
+                        "diagnostic_final_publication_refused"
+                        if bounded_final_refused
+                        else "diagnostic_context_unavailable"
+                    ),
+                )
+        except (LookupError, RunConflictError, ValueError, RuntimeError, sqlite3.Error):
+            # Never synthesize a receipt if the durable disposition is unknown.
+            pass
 
     async def _recheck() -> None:
         """Refuse typed if the captured incarnation was replaced."""
@@ -950,6 +1010,36 @@ async def _handle_ui_send_impl(
             if expected_session_id is None or expected_incarnation is None:
                 return _session_not_found_response()
 
+        bounded_raw = payload.get("bounded_deepseek_read", False)
+        if type(bounded_raw) is not bool:
+            return error_response(
+                status=400,
+                message="bounded_deepseek_read must be boolean.",
+                error_type="invalid_request_error",
+                code="invalid_request_error",
+            )
+        bounded_read = bounded_raw
+        bounded_identity = None
+        if bounded_read:
+            bounded_identity, owner_error = _require_verified_owner(request)
+            if owner_error is not None:
+                return owner_error
+            if (
+                lane != "chat"
+                or header_key is None
+                or not idempotency_enabled
+                or regeneration is not None
+                or bypass_root_gate
+                or root_context is not None
+                or _extract_ui_session_id(request) is None
+            ):
+                return error_response(
+                    status=409,
+                    message="Bounded read-only DeepSeek route unavailable.",
+                    error_type="conflict_error",
+                    code="diagnostic_route_unavailable",
+                )
+
         content_raw = payload.get("content")
         if not isinstance(content_raw, str):
             return error_response(
@@ -1014,6 +1104,19 @@ async def _handle_ui_send_impl(
                 message="Нужно передать content или attachments.",
                 error_type="invalid_request_error",
                 code="invalid_request_error",
+            )
+        if bounded_read and (
+            not content_raw.strip()
+            or content_raw.strip().startswith("/")
+            or attachments
+            or force_canvas
+            or web_search
+        ):
+            return error_response(
+                status=409,
+                message="Bounded read-only DeepSeek route unavailable.",
+                error_type="conflict_error",
+                code="diagnostic_route_unavailable",
             )
         total_payload_chars = len(content_raw) + attachments_chars
         if total_payload_chars > MAX_TOTAL_PAYLOAD_CHARS:
@@ -1080,6 +1183,7 @@ async def _handle_ui_send_impl(
                     "lane": lane,
                     "attachments": attachments,
                     "bypass_root_gate": bypass_root_gate,
+                    **({"bounded_deepseek_read": True} if bounded_read else {}),
                     # Cached live receipts are bound to the originally
                     # admitted owner and incarnation for ordinary sends too.
                     "receipt_scope": {
@@ -1246,7 +1350,7 @@ async def _handle_ui_send_impl(
         durable_request_key = durable_request_key or durable_ui_request_key(
             idempotency_endpoint, session_id, idempotency_key or uuid.uuid4().hex
         )
-        if regeneration is not None:
+        if bounded_read or regeneration is not None:
             existing_store: TaskRunStore = request.app["task_run_store"]
             existing_scope = RunScope(bound_principal_id, session_id)
             if existing_store.find_by_request(existing_scope, durable_request_key) is not None:
@@ -1260,6 +1364,7 @@ async def _handle_ui_send_impl(
                     error_type="conflict_error",
                     code="task_run_continuation_unavailable",
                 )
+        if regeneration is not None:
             regeneration_history = await _capture_regeneration()
             original_user = regeneration_history[-2]
             if (
@@ -1343,7 +1448,8 @@ async def _handle_ui_send_impl(
         diagnostic_gate: SyntheticDeepSeekAutoGate | None = None
         diagnostic_scope = RunScope(bound_principal_id, session_id)
         if (
-            type(candidate) in (SyntheticDeepSeekAutoGate, OfficialDeepSeekAutoGate)
+            not bounded_read
+            and type(candidate) in (SyntheticDeepSeekAutoGate, OfficialDeepSeekAutoGate)
             and candidate.scope == diagnostic_scope
             and _normalize_mode_value(
                 (await _sandwich(hub.get_session_workflow(session_id))).get("mode"), default="ask"
@@ -1382,6 +1488,42 @@ async def _handle_ui_send_impl(
                     error_type="conflict_error",
                     code="diagnostic_route_unavailable",
                 )
+        if bounded_read and (
+            selected_model_metadata != {"provider": "deepseek", "model": "deepseek-flash"}
+            or _normalize_mode_value(
+                (await _sandwich(hub.get_session_workflow(session_id))).get("mode"), default="ask"
+            )
+            != "auto"
+            or hub.connected_project_pin_now(bound_principal_id, session_id) is not None
+            or _decision_is_pending_blocking(
+                _normalize_ui_decision(
+                    await _sandwich(hub.get_session_decision(session_id)), session_id=session_id
+                )
+            )
+        ):
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Bounded read-only DeepSeek route unavailable.",
+                error_type="conflict_error",
+                code="diagnostic_route_unavailable",
+            )
+        bounded_config: ModelConfig | None = None
+        chat_stream_id = uuid.uuid4().hex
+
+        async def _claim_generation() -> ActiveChatGeneration:
+            assert incarnation is not None
+            return await _bound(
+                hub.run_if_incarnation_current(
+                    session_id,
+                    bound_principal_id,
+                    incarnation,
+                    lambda: cancellation_registry.start_now(
+                        session_id=session_id, stream_id=chat_stream_id
+                    ),
+                )
+            )
+
         try:
             await _sync_session_runtime_override(
                 request,
@@ -1391,7 +1533,25 @@ async def _handle_ui_send_impl(
                 expected_incarnation=incarnation,
             )
             await _recheck()
-            if diagnostic_gate is None:
+            if bounded_read:
+                selected_main_config = await cast(
+                    RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]
+                ).resolve_main(session_id)
+                bounded_config = bounded_execution_config(selected_main_config)
+                _require_scoped_provider_access(request, bounded_config.provider, bounded_config)
+                root = await _sandwich(_workspace_root_for_session(hub, session_id))
+                if root is None:
+                    raise DiagnosticRefused("diagnostic_route_unavailable")
+                # Bind STOP before constructing the ephemeral instance. No
+                # metadata or credential is read until postappend scope proof.
+                active_generation = await _claim_generation()
+                if active_generation.token.is_set():
+                    raise DiagnosticRefused("diagnostic_route_unavailable")
+                provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
+                agent = await provider.get_credentialless_for_current_task(
+                    _agent_scope(request, session_id), bounded_config, root=Path(root)
+                )
+            elif diagnostic_gate is None:
                 agent, selected_main_config = await _resolve_agent_for_ui_session(
                     request, session_id
                 )
@@ -1430,6 +1590,14 @@ async def _handle_ui_send_impl(
             raise _IncarnationRefusal(_session_replaced_response()) from None
         except KeyError:
             raise _IncarnationRefusal(_session_not_found_response()) from None
+        except ChatGenerationAlreadyActive:
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Generation already active.",
+                error_type="conflict_error",
+                code="chat_generation_in_progress",
+            )
         except SessionModelChangedError as exc:
             await _abort_idempotency()
             return error_response(
@@ -1468,6 +1636,13 @@ async def _handle_ui_send_impl(
             )
         except Exception as exc:  # noqa: BLE001
             await _abort_idempotency()
+            if bounded_read:
+                return error_response(
+                    status=409,
+                    message="Bounded read-only DeepSeek route unavailable.",
+                    error_type="conflict_error",
+                    code="diagnostic_route_unavailable",
+                )
             return error_response(
                 status=400,
                 message=f"Не удалось применить модель сессии: {exc}",
@@ -1536,7 +1711,7 @@ async def _handle_ui_send_impl(
                     error_type="invalid_request_error",
                     code="task_run_context_changed",
                 )
-        if diagnostic_gate is not None and requires_root_gate:
+        if (diagnostic_gate is not None or bounded_read) and requires_root_gate:
             # This one-run read-only diagnostic has no root-decision
             # continuation path. Preserve the existing authorization gate,
             # without publishing a decision that could resume as legacy.
@@ -1686,25 +1861,9 @@ async def _handle_ui_send_impl(
             response.headers[UI_SESSION_HEADER] = session_id
             return response
 
-        chat_stream_id = uuid.uuid4().hex
         try:
-            # Generation registration bound to the captured
-            # incarnation atomically under the shared hub/registry
-            # lock: a successor installed meanwhile gets no
-            # generation registered under its id by this stale
-            # send (and its own generation is never displaced).
-            assert incarnation is not None
-            active_generation = await _bound(
-                hub.run_if_incarnation_current(
-                    session_id,
-                    bound_principal_id,
-                    incarnation,
-                    lambda: cancellation_registry.start_now(
-                        session_id=session_id,
-                        stream_id=chat_stream_id,
-                    ),
-                )
-            )
+            if active_generation is None:
+                active_generation = await _claim_generation()
         except ChatGenerationAlreadyActive:
             await _abort_idempotency()
             return error_response(
@@ -1718,7 +1877,7 @@ async def _handle_ui_send_impl(
         # generation's binding the moment it mints the id, so a cancel
         # never has to read the Agent's mutable field.
         attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
-        if callable(attach_run_sink):
+        if callable(attach_run_sink) and not bounded_read:
             attach_run_sink(active_generation.run_binding)
 
         # A new generation supersedes the previous run's host-stop
@@ -1758,7 +1917,11 @@ async def _handle_ui_send_impl(
             attachments=attachments,
         )
 
-        execution_model_config = _inception_runtime_config_for_lane(selected_main_config, lane)
+        execution_model_config = (
+            bounded_config
+            if bounded_config is not None
+            else _inception_runtime_config_for_lane(selected_main_config, lane)
+        )
         if web_search:
             execution_model_config = replace(execution_model_config, web_search_enabled=True)
         key_access = _key_access_for_request(request)
@@ -1769,12 +1932,34 @@ async def _handle_ui_send_impl(
                 purpose="chat",
                 embedded_api_key=execution_model_config.api_key,
             )
-            if diagnostic_gate is None
+            if diagnostic_gate is None and not bounded_read
             else None
         )
         execution_security = await _sandwich(
             _load_effective_session_security(hub=hub, session_id=session_id)
         )
+        if bounded_read and (
+            mode != "auto"
+            or approved_categories
+            or desktop_rules
+            or execution_security[0].get("safe_mode") is not True
+            or execution_security[1].get("profile") != "sandbox"
+            or active_plan is not None
+            or active_task is not None
+            or (
+                callable(memory_request := getattr(agent, "is_explicit_memory_request", None))
+                and memory_request(content_raw.strip())
+            )
+            or active_generation.token.is_set()
+        ):
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Bounded read-only DeepSeek route unavailable.",
+                error_type="conflict_error",
+                code="diagnostic_route_unavailable",
+            )
+
         accepted_history: list[dict[str, JSONValue]] = []
 
         async def admission_context_current() -> bool:
@@ -1790,6 +1975,21 @@ async def _handle_ui_send_impl(
                 )
                 if _decision_is_pending_blocking(existing_decision):
                     return False
+            bounded_current = (
+                (
+                    not active_generation.token.is_set()
+                    and (bounded_scope_proof is None or await bounded_scope_proof.is_current())
+                    and (
+                        bounded_metadata is None
+                        or (
+                            bounded_metadata.observed.binding.current()
+                            and datetime.now(UTC) < bounded_metadata.observed.expires_at
+                        )
+                    )
+                )
+                if bounded_read
+                else False
+            )
             current = (
                 not pending_session_end(await hub.get_session_decision(session_id))
                 and _normalize_mode_value(current_workflow.get("mode"), default="ask") == mode
@@ -1799,7 +1999,9 @@ async def _handle_ui_send_impl(
                 and await request.app["runtime_model_resolver"].resolve_main(session_id)
                 == selected_main_config
                 and (
-                    _resolve_provider_api_key(
+                    bounded_current
+                    if bounded_read
+                    else _resolve_provider_api_key(
                         selected_model["provider"],
                         access=key_access,
                         purpose="chat",
@@ -1943,13 +2145,16 @@ async def _handle_ui_send_impl(
                     "effective_tools": execution_security[0],
                     "effective_policy": execution_security[1],
                     "credential_hash": (
-                        diagnostic_gate.authorization.credential_binding_digest
+                        None
+                        if bounded_read
+                        else diagnostic_gate.authorization.credential_binding_digest
                         if type(diagnostic_gate) is OfficialDeepSeekAutoGate
                         else hashlib.sha256((execution_api_key or "").encode()).hexdigest()
                     ),
                     "workspace_root": str(session_root),
                     "endpoint": idempotency_endpoint,
                     **({"regenerate": regeneration} if regeneration is not None else {}),
+                    **({"bounded_deepseek_read": True} if bounded_read else {}),
                 }
                 # Run admission is an external durable effect keyed
                 # by principal+session: recheck immediately before
@@ -2020,7 +2225,7 @@ async def _handle_ui_send_impl(
                         active_generation.run_binding.bind_desktop(
                             DesktopRunAdmission(run_store, admitted_run, incarnation)
                         )
-                    else:
+                    elif not bounded_read:
                         admitted_run = run_store.transition(
                             run_scope,
                             admitted_run.task_run_id,
@@ -2131,6 +2336,7 @@ async def _handle_ui_send_impl(
         auto_stream_proof_conflict = False
         live_stream_sent = False
         generation_cancelled = False
+        bounded_assistant_message = None
         set_runtime_workspace_root(session_root)
         async with agent_lock:
             await _recheck()
@@ -2166,7 +2372,7 @@ async def _handle_ui_send_impl(
                             purpose="chat",
                             embedded_api_key=execution_model_config.api_key,
                         )
-                        if diagnostic_gate is None
+                        if diagnostic_gate is None and not bounded_read
                         else lambda: None
                     ),
                 )
@@ -2284,6 +2490,73 @@ async def _handle_ui_send_impl(
                         stream_id=active_generation.stream_id,
                     )
                 )
+            if bounded_read:
+                bounded_pointer_captured = auto_goal_reference is not None
+                try:
+                    workspace_pool = request.app.get("managed_workspace_pool")
+                    workspace_access = getattr(agent, "bounded_diagnostic_workspace_access", None)
+                    if (
+                        admitted_run is None
+                        or auto_goal_reference is None
+                        or incarnation is None
+                        or bounded_identity is None
+                        or selected_main_config is None
+                        or session_root is None
+                        or type(workspace_pool) is not ManagedWorkspacePool
+                        or type(workspace_access) is not WorkspaceAccess
+                        or active_generation.token.is_set()
+                    ):
+                        raise DiagnosticRefused("diagnostic_authorization_unavailable")
+                    bounded_scope_proof = await capture_bounded_auto_scope(
+                        hub=hub,
+                        registry=cancellation_registry,
+                        identity=bounded_identity,
+                        owner_principal=lambda: _owner_principal_id(request.app["auth_config"]),
+                        scope=run_scope,
+                        incarnation=incarnation,
+                        generation=active_generation,
+                        runtime_state=request.app["runtime_model_state"],
+                        expected_config=selected_main_config,
+                        approval_store=session_store,
+                        workspace_pool=workspace_pool,
+                        workspace_access=workspace_access,
+                        load_effective_security=lambda: _load_effective_session_security(
+                            hub=hub, session_id=session_id
+                        ),
+                        expected_security=execution_security,
+                    )
+                    if bounded_scope_proof is None:
+                        raise DiagnosticRefused("diagnostic_authorization_unavailable")
+                    bounded_metadata = await observe_bounded_metadata(bounded_scope_proof)
+                    if (
+                        not await bounded_scope_proof.is_current()
+                        or active_generation.token.is_set()
+                    ):
+                        raise DiagnosticRefused("diagnostic_authorization_unavailable")
+                    diagnostic_binding = await enroll_bounded_run(
+                        proof=bounded_scope_proof,
+                        metadata=bounded_metadata,
+                        store=run_store,
+                        run=admitted_run,
+                        incarnation=incarnation,
+                        config=execution_model_config,
+                        root=Path(session_root),
+                    )
+                    if (
+                        not await bounded_scope_proof.is_current()
+                        or active_generation.token.is_set()
+                    ):
+                        raise DiagnosticRefused("diagnostic_authorization_unavailable")
+                    admitted_run = run_store.transition(
+                        run_scope,
+                        admitted_run.task_run_id,
+                        expected_version=admitted_run.version,
+                        state=RunState.RUNNING,
+                        authority=TransitionAuthority.RUNTIME,
+                        reason_code="execution_claimed",
+                    )
+                except DiagnosticRefused:
+                    raise _BoundedProductRefusal from None
             await _activity("agent.respond.start", lane)
             if admitted_run is not None and (
                 not await admission_context_current()
@@ -2326,7 +2599,10 @@ async def _handle_ui_send_impl(
                     raise _ChatGenerationCancelled
                 regeneration_dispatched = True
             if diagnostic_binding is not None and (
-                request.app.get("diagnostic_deepseek_auto_gate") is not diagnostic_gate
+                (
+                    not bounded_read
+                    and request.app.get("diagnostic_deepseek_auto_gate") is not diagnostic_gate
+                )
                 or auto_goal_reference is None
             ):
                 await _abort_idempotency()
@@ -2353,6 +2629,8 @@ async def _handle_ui_send_impl(
                 else {}
             )
             respond_stream_method = getattr(agent, "respond_stream", None)
+            if bounded_read and not callable(respond_stream_method):
+                raise _BoundedProductRefusal
             if callable(respond_stream_method):
                 stream_text = ""
                 pending_chat_chunks: list[str] = []
@@ -2367,6 +2645,10 @@ async def _handle_ui_send_impl(
                         stop_event=stream_finished,
                         principal_id=bound_principal_id,
                         expected_incarnation=incarnation,
+                        # Persisting auto.progress rewrites the transcript CAS.
+                        # Keep actual computer events live, but defer own Auto
+                        # state until the bounded result is committed.
+                        defer_auto_state=bounded_read,
                     )
                 )
                 try:
@@ -2375,6 +2657,7 @@ async def _handle_ui_send_impl(
                     stream_typed_error: dict[str, JSONValue] | None = None
                     stream_done_received = False
                     desktop_dispatch_started = canonical_desktop
+                    bounded_dispatched = bounded_read
                     stream_iterator = iter(
                         respond_stream_method(
                             llm_messages,
@@ -2387,6 +2670,16 @@ async def _handle_ui_send_impl(
                         stream_iterator,
                         active_generation.token,
                     ):
+                        if bounded_read and (
+                            bounded_scope_proof is None
+                            or not await bounded_scope_proof.is_current()
+                        ):
+                            bounded_context_refused = (
+                                not active_generation.token.is_set() or bounded_context_refused
+                            )
+                            active_generation.token.set()
+                            generation_cancelled = True
+                            continue
                         if regeneration is not None and stream_done_received:
                             raise RuntimeError("Regeneration stream emitted an event after Done")
                         if isinstance(stream_item, ResponseProduced):
@@ -2428,7 +2721,7 @@ async def _handle_ui_send_impl(
                                 stream_item = replace(stream_item, typed_error=stream_typed_error)
                         elif active_generation.token.is_set():
                             continue
-                        if regeneration is not None:
+                        if regeneration is not None or bounded_read:
                             continue
                         if isinstance(stream_item, StreamEvent) and not isinstance(
                             stream_item,
@@ -2657,36 +2950,37 @@ async def _handle_ui_send_impl(
                         "kind": "model",
                         "message": stream_error.message,
                     }
-                    if not chat_content_stream_open:
-                        await _publish_chat_stream_start(
+                    if not bounded_read:
+                        if not chat_content_stream_open:
+                            await _publish_chat_stream_start(
+                                hub,
+                                session_id=session_id,
+                                stream_id=chat_stream_id,
+                                lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
+                            )
+                            chat_content_stream_open = True
+                        await _publish_chat_protocol_event(
                             hub,
                             session_id=session_id,
                             stream_id=chat_stream_id,
+                            event=stream_error,
                             lane=lane,
                             principal_id=bound_principal_id,
                             expected_incarnation=incarnation,
                         )
-                        chat_content_stream_open = True
-                    await _publish_chat_protocol_event(
-                        hub,
-                        session_id=session_id,
-                        stream_id=chat_stream_id,
-                        event=stream_error,
-                        lane=lane,
-                        principal_id=bound_principal_id,
-                        expected_incarnation=incarnation,
-                    )
-                    live_stream_sent = True
-                    if chat_content_stream_open:
-                        await _publish_chat_stream_done(
-                            hub,
-                            session_id=session_id,
-                            stream_id=chat_stream_id,
-                            lane=lane,
-                            principal_id=bound_principal_id,
-                            expected_incarnation=incarnation,
-                        )
-                        chat_content_stream_open = False
+                        live_stream_sent = True
+                        if chat_content_stream_open:
+                            await _publish_chat_stream_done(
+                                hub,
+                                session_id=session_id,
+                                stream_id=chat_stream_id,
+                                lane=lane,
+                                principal_id=bound_principal_id,
+                                expected_incarnation=incarnation,
+                            )
+                            chat_content_stream_open = False
                     response_raw = f"[Ошибка ответа: {exc}]"
                     agent_response = AgentResponse(
                         response_raw,
@@ -2785,7 +3079,8 @@ async def _handle_ui_send_impl(
                 ),
             )
             if (
-                admitted_run is not None
+                not bounded_read
+                and admitted_run is not None
                 and regeneration is None
                 and getattr(agent, "last_approval_source_endpoint", None) == "chat.tool_continue"
             ):
@@ -2826,7 +3121,7 @@ async def _handle_ui_send_impl(
                     error_type="conflict_error",
                     code="diagnostic_outcome_unknown",
                 )
-            if admitted_run is not None and agent_response is not None:
+            if not bounded_read and admitted_run is not None and agent_response is not None:
                 if agent_response.runtime_result is not None and (
                     not canonical_desktop
                     or (
@@ -2866,7 +3161,7 @@ async def _handle_ui_send_impl(
                 agent_response = AgentResponse(response_raw)
             response_text, mwv_report = _project_agent_response(agent_response)
             await _activity("agent.respond.end", lane)
-            decision = _extract_decision_payload(response_text)
+            decision = None if bounded_read else _extract_decision_payload(response_text)
             if isinstance(decision, dict):
                 decision = _normalize_agent_decision(
                     decision,
@@ -2885,6 +3180,96 @@ async def _handle_ui_send_impl(
             approval_request = _serialize_approval_request(
                 getattr(agent, "last_approval_request", None),
             )
+            if bounded_read and (
+                approval_request is not None
+                or getattr(agent, "last_approval_resume_payload", None) is not None
+                or getattr(agent, "last_user_auth_request", None) is not None
+            ):
+                raise _BoundedProductRefusal
+            if bounded_read:
+                if (
+                    admitted_run is None
+                    or agent_response.runtime_result is None
+                    or bounded_scope_proof is None
+                ):
+                    raise _BoundedProductRefusal
+                if not await bounded_scope_proof.is_current():
+                    bounded_final_refused = True
+                    bounded_context_refused = not active_generation.token.is_set()
+                    active_generation.token.set()
+                    raise _ChatGenerationCancelled
+                publication = bounded_scope_proof.final_publication()
+                bounded_assistant_message = hub.create_message(
+                    role="assistant",
+                    content=response_text,
+                    lane=lane,
+                    trace_id=trace_id,
+                    parent_user_message_id=user_message_id,
+                )
+                try:
+                    bounded_report = agent_response.producer_report()
+                except (TypeError, ValueError, RuntimeError):
+                    raise _BoundedProductRefusal from None
+                submitted_report = bounded_report
+
+                def settle_protected_result() -> None:
+                    nonlocal admitted_run
+                    assert publication.committed and admitted_run is not None
+                    try:
+                        # Separate durable stores: result submission follows
+                        # the proven protected transcript commit, never precedes
+                        # it. A failure is an unresolved settlement, not replay.
+                        admitted_run = run_store.submit_result(
+                            run_scope,
+                            admitted_run.task_run_id,
+                            expected_version=admitted_run.version,
+                            report=bounded_report,
+                            reason_code="runtime_result_submitted",
+                        )
+                    except (LookupError, RunConflictError, ValueError, RuntimeError, sqlite3.Error):
+                        raise _BoundedSubmissionUnconfirmed from None
+
+                try:
+                    await _bound(
+                        hub.append_bounded_auto_result(
+                            publication,
+                            bounded_assistant_message,
+                            expected_history=dispatch_history,
+                        )
+                    )
+                except MessageHistoryConflictError:
+                    bounded_final_refused = True
+                    bounded_context_refused = not active_generation.token.is_set()
+                    active_generation.token.set()
+                    raise _ChatGenerationCancelled from None
+                except asyncio.CancelledError:
+                    if publication.committed:
+                        try:
+                            settle_protected_result()
+                        except _BoundedSubmissionUnconfirmed:
+                            _settle_bounded_interrupted(user_cancelled=False)
+                    else:
+                        # A cancelled storage await is not evidence that the
+                        # durable transcript committed or was rolled back.
+                        _settle_bounded_interrupted(user_cancelled=False)
+                    raise
+                except _IncarnationRefusal:
+                    raise
+                except Exception:  # noqa: BLE001 - separate storage outcome may be ambiguous
+                    if publication.committed:
+                        settle_protected_result()
+                    raise _BoundedSubmissionUnconfirmed from None
+                if not publication.committed:
+                    raise _BoundedProductRefusal
+                settle_protected_result()
+                if incarnation is not None:
+                    await hub.clear_auto_current_pointer(
+                        session_id,
+                        bound_principal_id,
+                        incarnation,
+                        (admitted_run.task_run_id, admitted_run.attempt_id),
+                        active_generation.stream_id,
+                    )
             if (
                 mode == "ask"
                 and regeneration is None
@@ -3222,7 +3607,7 @@ async def _handle_ui_send_impl(
         # successor refuses it without being mutated/published,
         # and the committed result is still reported (own) or
         # answered 404 (foreign/absent) at the end.
-        if latest_auto_state is not None:
+        if latest_auto_state is not None and not bounded_read:
             await _bound_committed(
                 hub.set_session_workflow(
                     session_id,
@@ -3231,24 +3616,25 @@ async def _handle_ui_send_impl(
                     expected_incarnation=incarnation,
                 )
             )
-        for progress_state in auto_progress_states:
-            await _bound_committed(
-                hub.publish(
-                    session_id,
-                    {
-                        "type": "auto.progress",
-                        "payload": {
-                            "session_id": session_id,
-                            "auto_state": progress_state,
+        if not bounded_read:
+            for progress_state in auto_progress_states:
+                await _bound_committed(
+                    hub.publish(
+                        session_id,
+                        {
+                            "type": "auto.progress",
+                            "payload": {
+                                "session_id": session_id,
+                                "auto_state": progress_state,
+                            },
                         },
-                    },
-                    principal_id=bound_principal_id,
-                    expected_incarnation=incarnation,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
                 )
-            )
 
         missing_paths = _auto_missing_paths(latest_auto_state)
-        if ui_decision is None and missing_paths:
+        if not bounded_read and ui_decision is None and missing_paths:
             ui_decision = _build_missing_file_decision(
                 session_id=session_id,
                 missing_paths=missing_paths,
@@ -3258,7 +3644,7 @@ async def _handle_ui_send_impl(
                 active_task=active_task,
             )
         guidance = _auto_missing_target_path_guidance(latest_auto_state)
-        if guidance:
+        if guidance and not bounded_read:
             trimmed = response_text.strip()
             response_text = f"{trimmed}\n\n{guidance}" if trimmed else guidance
 
@@ -3269,6 +3655,39 @@ async def _handle_ui_send_impl(
                 ui_decision = None
                 approval_request = None
                 response_text = "Desktop task cancelled because the execution mode changed."
+
+        if bounded_read:
+            if (
+                bounded_assistant_message is None
+                or ui_decision is not None
+                or approval_request is not None
+            ):
+                raise _BoundedProductRefusal
+            if latest_auto_state is not None:
+                await _bound_committed(
+                    hub.set_session_workflow(
+                        session_id,
+                        auto_state=latest_auto_state,
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
+
+            for progress_state in auto_progress_states:
+                await _bound_committed(
+                    hub.publish(
+                        session_id,
+                        {
+                            "type": "auto.progress",
+                            "payload": {
+                                "session_id": session_id,
+                                "auto_state": progress_state,
+                            },
+                        },
+                        principal_id=bound_principal_id,
+                        expected_incarnation=incarnation,
+                    )
+                )
 
         if _decision_is_pending_blocking(ui_decision):
             await _set_current_plan_step_status(
@@ -3401,7 +3820,7 @@ async def _handle_ui_send_impl(
             len(_extract_named_files_from_output(response_text)) if lane == "chat" else 0
         )
         display_target: Literal["chat", "canvas"]
-        if lane != "chat" or approval_request is not None:
+        if bounded_read or lane != "chat" or approval_request is not None:
             display_target = "chat"
         else:
             display_target = (
@@ -3416,7 +3835,7 @@ async def _handle_ui_send_impl(
                 else "chat"
             )
         artifact_payloads: list[dict[str, JSONValue]] = []
-        if lane == "chat":
+        if lane == "chat" and not bounded_read:
             artifact_payloads = _build_output_artifacts(
                 response_text=response_text,
                 display_target=display_target,
@@ -3451,7 +3870,7 @@ async def _handle_ui_send_impl(
                     expected_incarnation=incarnation,
                 )
             )
-        if display_target == "chat" and not live_stream_sent:
+        if display_target == "chat" and not live_stream_sent and not bounded_read:
             await _publish_chat_stream_from_text(
                 hub,
                 session_id=session_id,
@@ -3465,22 +3884,23 @@ async def _handle_ui_send_impl(
             chat_summary = response_text
         else:
             chat_summary = response_text
-        assistant_message = hub.create_message(
+        assistant_message = bounded_assistant_message or hub.create_message(
             role="assistant",
             content=chat_summary,
             lane=lane,
             trace_id=trace_id,
             parent_user_message_id=user_message_id,
         )
-        await _bound_committed(
-            hub.append_message(
-                session_id,
-                assistant_message,
-                lane=lane,
-                principal_id=bound_principal_id,
-                expected_incarnation=incarnation,
+        if not bounded_read:
+            await _bound_committed(
+                hub.append_message(
+                    session_id,
+                    assistant_message,
+                    lane=lane,
+                    principal_id=bound_principal_id,
+                    expected_incarnation=incarnation,
+                )
             )
-        )
         await _bound_committed(
             hub.set_session_decision(
                 session_id,
@@ -3577,6 +3997,29 @@ async def _handle_ui_send_impl(
                 error_type="conflict_error",
                 code="diagnostic_outcome_unknown",
             )
+        _settle_bounded_interrupted(user_cancelled=not bounded_context_refused)
+        if (
+            bounded_read
+            and admitted_run is not None
+            and admitted_run.state is RunState.ABORTED
+            and incarnation is not None
+        ):
+            await hub.clear_terminal_auto_pointer(
+                session_id, bound_principal_id, incarnation, admitted_run
+            )
+        if bounded_context_refused:
+            await _complete_idempotency_error(
+                status=409,
+                message="Bounded scope changed; no continuation.",
+                error_type="conflict_error",
+                code="task_run_context_changed",
+            )
+            return error_response(
+                status=409,
+                message="Bounded scope changed; no continuation.",
+                error_type="conflict_error",
+                code="task_run_context_changed",
+            )
         await _activity("agent.respond.cancelled", lane)
         messages = await _committed_read(
             hub.get_messages(session_id, lane="chat"),
@@ -3642,6 +4085,42 @@ async def _handle_ui_send_impl(
         response = json_response(response_payload_cancelled)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
+    except _BoundedSubmissionUnconfirmed:
+        _settle_bounded_interrupted(user_cancelled=False)
+        await _complete_idempotency_error(
+            status=409,
+            message="Bounded result settlement unconfirmed; inspect history, do not replay.",
+            error_type="conflict_error",
+            code="diagnostic_result_commit_unconfirmed",
+        )
+        return error_response(
+            status=409,
+            message="Bounded result settlement unconfirmed; inspect history, do not replay.",
+            error_type="conflict_error",
+            code="diagnostic_result_commit_unconfirmed",
+        )
+    except _BoundedProductRefusal:
+        if _diagnostic_pending():
+            await _complete_idempotency_error(
+                status=409,
+                message="Diagnostic provider outcome unconfirmed; do not replay.",
+                error_type="conflict_error",
+                code="diagnostic_outcome_unknown",
+            )
+            return error_response(
+                status=409,
+                message="Diagnostic provider outcome unconfirmed; do not replay.",
+                error_type="conflict_error",
+                code="diagnostic_outcome_unknown",
+            )
+        _settle_bounded_interrupted(user_cancelled=False)
+        await _abort_idempotency()
+        return error_response(
+            status=409,
+            message="Bounded read-only DeepSeek authorization unavailable.",
+            error_type="conflict_error",
+            code="diagnostic_authorization_unavailable",
+        )
     except TranscriptMessageErasedError:
         # Keep a completed receipt claimed; a stale attempt must not be
         # made executable by aborting its idempotency record.
@@ -3653,6 +4132,14 @@ async def _handle_ui_send_impl(
         )
     except MessageHistoryConflictError:
         await _abort_idempotency()
+        if bounded_read:
+            _settle_bounded_interrupted(user_cancelled=False)
+            return error_response(
+                status=409,
+                message="Bounded scope changed; no continuation.",
+                error_type="conflict_error",
+                code="task_run_context_changed",
+            )
         return error_response(
             status=409,
             message="Regeneration target/history changed; refresh the conversation.",
@@ -3664,7 +4151,9 @@ async def _handle_ui_send_impl(
         # mutated or published, and the idempotency entry this
         # request created is aborted so the refusal itself records
         # nothing under the session id.
-        if admitted_run is not None and (
+        if bounded_read and bounded_dispatched:
+            _settle_bounded_interrupted(user_cancelled=False)
+        elif admitted_run is not None and (
             active_generation is None or active_generation.run_binding.desktop_admission is None
         ):
             # The durable run was admitted (and claimed RUNNING) on
@@ -3733,6 +4222,34 @@ async def _handle_ui_send_impl(
     finally:
         set_runtime_workspace_root(None)
         try:
+            if bounded_read and admitted_run is not None and not bounded_dispatched:
+                try:
+                    bounded_store = cast(TaskRunStore, request.app["task_run_store"])
+                    current_run = bounded_store.get(admitted_run.scope, admitted_run.task_run_id)
+                    if current_run.state in {RunState.ADMITTED, RunState.RUNNING}:
+                        bounded_store.transition(
+                            current_run.scope,
+                            current_run.task_run_id,
+                            expected_version=current_run.version,
+                            state=RunState.ABORTED,
+                            authority=TransitionAuthority.RECOVERY,
+                            reason_code="diagnostic_not_started",
+                        )
+                except (LookupError, RunConflictError, ValueError, RuntimeError, sqlite3.Error):
+                    pass
+                if (
+                    bounded_pointer_captured
+                    and active_generation is not None
+                    and session_id is not None
+                    and incarnation is not None
+                ):
+                    await hub.clear_auto_current_pointer(
+                        session_id,
+                        bound_principal_id,
+                        incarnation,
+                        (admitted_run.task_run_id, admitted_run.attempt_id),
+                        active_generation.stream_id,
+                    )
             if active_generation is not None and not desktop_dispatch_started:
                 desktop = active_generation.run_binding.desktop_admission
                 if desktop is not None:

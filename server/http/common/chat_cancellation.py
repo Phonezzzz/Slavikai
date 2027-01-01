@@ -281,6 +281,24 @@ class ChatCancellationRegistry:
             "cancelling": generation.token.is_set(),
         }
 
+    def matches_live_locked(
+        self, generation: ActiveChatGeneration, *, caller_lock: asyncio.Lock
+    ) -> bool:
+        """Internal identity comparison in the shared Hub/registry lock section.
+
+        A stream id alone is not the active generation or its STOP token.
+        This read changes no registry state and never accepts a foreign lock.
+        """
+        return (
+            caller_lock is self._lock
+            and caller_lock.locked()
+            and type(generation) is ActiveChatGeneration
+            and self._active.get(generation.session_id) is generation
+            and not generation.manual_terminal
+            and not generation.token.is_set()
+            and not generation.finished.is_set()
+        )
+
     async def snapshot(self, session_id: str) -> ActiveGenerationSnapshot | None:
         """Typed active-generation fact for resync snapshots."""
         async with self._lock:

@@ -48,6 +48,7 @@ from llm.brain_factory import create_brain
 from llm.brain_manager import BrainManager
 from llm.capabilities import NativeToolQualification
 from llm.chatgpt_plan import ChatGPTPlan
+from llm.diagnostic_deepseek_auto import TOOLS as BOUNDED_DIAGNOSTIC_TOOLS
 from llm.types import ModelConfig
 from memory.atom_embedding_index import AtomEmbeddingIndex
 from memory.canonical_aggregator import CanonicalAggregator
@@ -223,6 +224,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         fallback_workspace_root: Path | str | None = None,
         fallback_sandbox_root: Path | str | None = None,
         tool_key_handle_factory: Callable[[str, str], Callable[[], str | None]] | None = None,
+        diagnostic_read_only: bool = False,
     ) -> None:
         if workspace_access is not None and workspace_access.principal_id != user_id:
             raise ValueError("workspace principal mismatch")
@@ -242,6 +244,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         # The last listing reading; a reason is built only from its own pass.
         self._workspace_run_observation: _WorkspaceRunObservation | None = None
         self._workspace_access = workspace_access
+        self._diagnostic_read_only = diagnostic_read_only
         self._workspace_pool = workspace_pool
         self._workspace_process_registry = process_registry
         self._workspace_process_service = (
@@ -357,7 +360,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             ),
         )
         try:
-            persistent_desktop_rules = self.desktop_policy_store.list_rules()
+            persistent_desktop_rules = (
+                [] if diagnostic_read_only else self.desktop_policy_store.list_rules()
+            )
         except (OSError, ValueError) as exc:
             persistent_desktop_rules = []
             load_errors = self.desktop_policy_store.list_load_errors()
@@ -377,10 +382,13 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 },
             )
         self.desktop_policy_runtime = DesktopPolicyRuntime(persistent_desktop_rules)
+        # The ephemeral diagnostic instance never registers other tools, even
+        # if a later settings update or tool factory tries to enable them.
         self.tool_registry = ToolRegistry(
             safe_block=SAFE_MODE_TOOLS_OFF,
             principal_id=user_id,
             instance_id=self.trace_instance_id,
+            registration_allowlist=(BOUNDED_DIAGNOSTIC_TOOLS if diagnostic_read_only else None),
         )
         # ADR-0007: agent-internal tools that spend provider keys
         # (TTS/STT/image/web-search/project embeddings) receive bounded
@@ -1016,6 +1024,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             confirmed_decision_only=True,
             execution_targets={"sandbox", "desktop"},
         )
+
+    @property
+    def bounded_diagnostic_workspace_access(self) -> WorkspaceAccess | None:
+        """Existing construction-bound access for trusted scope proof only."""
+        return self._workspace_access if self._diagnostic_read_only else None
 
     def close_desktop_resources(self) -> None:
         try:

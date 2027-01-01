@@ -31,6 +31,7 @@ from server.dialogue_survivors import (
     SurvivorReferenceError,
     checked_reference_digest,
 )
+from server.http.common.chat_cancellation import ActiveChatGeneration, ChatCancellationRegistry
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
@@ -801,6 +802,43 @@ class SessionSecuritySnapshot:
     profile: PolicyProfile
     tools_state: dict[str, bool] | None
     revision: str
+
+
+@dataclass(frozen=True)
+class BoundedAutoHubState:
+    """Process-local owned read-only snapshot, not an execution grant."""
+
+    scope: RunScope
+    incarnation: str
+    workspace_selection: tuple[str, str, str, str]
+    history_revision: str
+    transcript_revision: str
+    lineage_id: str = field(repr=False)
+    provider: str
+    model: str
+    route_options_digest: str
+    selected_root: str | None = field(repr=False)
+    profile: PolicyProfile
+    tools_override: tuple[tuple[str, bool], ...] | None
+    terminal_decision: tuple[str, str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedAutoPublication:
+    """One final bounded transcript commit, with exact generation and Hub CAS.
+
+    This is not a transaction with the separately stored TaskRun result.
+    The receipt records only whether this exact assistant message persisted.
+    """
+
+    expected: BoundedAutoHubState
+    registry: ChatCancellationRegistry = field(repr=False)
+    generation: ActiveChatGeneration = field(repr=False)
+    _committed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    @property
+    def committed(self) -> bool:
+        return self._committed
 
 
 @dataclass
@@ -2086,6 +2124,101 @@ class UIHub:
             if state is None or state.principal_id != self._normalize_principal_id(principal_id):
                 return None
             return self._workspace_selection(state)
+
+    async def capture_owned_bounded_auto_state(
+        self,
+        scope: RunScope,
+        *,
+        expected_incarnation: str,
+        registry: ChatCancellationRegistry,
+        generation: ActiveChatGeneration,
+    ) -> BoundedAutoHubState | None:
+        """One coherent Hub + exact live generation read, no callbacks or writes.
+
+        Current terminal decision identity is observed, not an approval grant.
+        No assertion about a decision which changed and returned between reads.
+        """
+        async with self._lock:
+            return self._capture_bounded_auto_state_locked(
+                scope,
+                expected_incarnation=expected_incarnation,
+                registry=registry,
+                generation=generation,
+            )
+
+    def _capture_bounded_auto_state_locked(
+        self,
+        scope: RunScope,
+        *,
+        expected_incarnation: str,
+        registry: ChatCancellationRegistry,
+        generation: ActiveChatGeneration,
+    ) -> BoundedAutoHubState | None:
+        if (
+            type(scope) is not RunScope
+            or type(registry) is not ChatCancellationRegistry
+            or type(generation) is not ActiveChatGeneration
+        ):
+            return None
+        state = self._sessions.get(scope.session_id)
+        if (
+            self._read_only
+            or state is None
+            or state.principal_id != scope.principal_id
+            or state.incarnation_id != expected_incarnation
+            or generation.session_id != scope.session_id
+            or not registry.matches_live_locked(generation, caller_lock=self._lock)
+            or state.mode != "auto"
+            or state.connected_pin is not None
+            or not state.model_provider
+            or not state.model_id
+            or not state.lineage_id
+            or not state.transcript_revision
+            or state.policy_profile not in {"sandbox", "index"}
+            or state.active_plan is not None
+            or state.active_task is not None
+        ):
+            return None
+        decision = state.decision_packet
+        terminal_decision = None
+        if decision is not None:
+            decision_id, status = decision.get("id"), decision.get("status")
+            if (
+                not isinstance(decision_id, str)
+                or not decision_id
+                or state.last_decision_id != decision_id
+                or not isinstance(status, str)
+                or status not in {"resolved", "rejected", "expired", "cancelled"}
+            ):
+                return None
+            terminal_decision = (decision_id, status)
+        elif state.last_decision_id is not None:
+            return None
+        tools = self._normalize_tools_state(state.tools_state)
+        options = bounded_route_options(state.route_options)
+        return BoundedAutoHubState(
+            scope=scope,
+            incarnation=state.incarnation_id,
+            workspace_selection=self._workspace_selection(state),
+            history_revision=state.history_revision,
+            transcript_revision=state.transcript_revision,
+            lineage_id=state.lineage_id,
+            provider=state.model_provider,
+            model=state.model_id,
+            route_options_digest=sha256_hex(
+                json.dumps(
+                    options,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            ),
+            selected_root=state.workspace_root,
+            profile=state.policy_profile,
+            tools_override=tuple(sorted(tools.items())) if tools is not None else None,
+            terminal_decision=terminal_decision,
+        )
 
     async def run_if_incarnation_current(
         self,
@@ -5251,6 +5384,30 @@ class UIHub:
             )
         return history
 
+    async def append_bounded_auto_result(
+        self,
+        publication: BoundedAutoPublication,
+        message: dict[str, JSONValue],
+        *,
+        expected_history: list[dict[str, JSONValue]],
+    ) -> list[dict[str, JSONValue]]:
+        """Persist final assistant output only on the exact live bounded generation.
+
+        STOP and the Hub state CAS share the transcript mutation lock. The
+        cross-store model/approval proof is checked separately by the caller.
+        """
+        scope = publication.expected.scope
+        _, history = await self._append_message(
+            scope.session_id,
+            message,
+            lane="chat",
+            expected_history=expected_history,
+            principal_id=scope.principal_id,
+            expected_incarnation=publication.expected.incarnation,
+            bounded_publication=publication,
+        )
+        return history
+
     async def _append_message(
         self,
         session_id: str,
@@ -5260,6 +5417,7 @@ class UIHub:
         expected_history: list[dict[str, JSONValue]] | None = None,
         principal_id: str | None = None,
         expected_incarnation: str | None = None,
+        bounded_publication: BoundedAutoPublication | None = None,
     ) -> tuple[dict[str, JSONValue], list[dict[str, JSONValue]]]:
         normalized_message = _normalize_message_payload(message)
         normalized_message["lane"] = _normalize_message_lane(lane)
@@ -5267,6 +5425,33 @@ class UIHub:
         trimmed_events: list[dict[str, JSONValue]] = []
         cancelled = False
         subscribers: list[_SubscriberState] = []
+
+        def check_bounded_publication() -> None:
+            if bounded_publication is None:
+                return
+            expected = bounded_publication.expected
+            if (
+                bounded_publication.committed
+                or lane != "chat"
+                or normalized_message.get("role") != "assistant"
+                or expected_history is None
+                or not expected_history
+                or expected_history[-1].get("role") != "user"
+                or normalized_message.get("parent_user_message_id")
+                != expected_history[-1].get("message_id")
+                or expected.scope.session_id != session_id
+                or expected.scope.principal_id != principal_id
+                or expected.incarnation != expected_incarnation
+                or self._capture_bounded_auto_state_locked(
+                    expected.scope,
+                    expected_incarnation=expected.incarnation,
+                    registry=bounded_publication.registry,
+                    generation=bounded_publication.generation,
+                )
+                != expected
+            ):
+                raise MessageHistoryConflictError("Bounded final publication changed")
+
         async with self._lock:
             # With an expected incarnation the append binds to the
             # incarnation verified at admission (same-principal
@@ -5286,6 +5471,7 @@ class UIHub:
                 self._check_new_session_id(session_id)
                 state = _SessionState()
                 self._sessions[session_id] = state
+            check_bounded_publication()
             existing_message = next(
                 (
                     message
@@ -5316,6 +5502,8 @@ class UIHub:
                     expected_transcript_revision=state.transcript_revision,
                 )
             if existing_message is not None:
+                if bounded_publication is not None:
+                    raise MessageHistoryConflictError("Bounded final publication already exists")
                 # Idempotent append: a repeated message_id returns the stored
                 # message and publishes no second event, so memory and the
                 # persisted snapshot cannot diverge into two copies. This
@@ -5336,6 +5524,7 @@ class UIHub:
                 and self._messages_for_lane(state.messages, lane=lane) != expected_history
             ):
                 raise MessageHistoryConflictError("Accepted history changed")
+            check_bounded_publication()
             previous_messages = state.messages
             state.messages = [*previous_messages, normalized_message]
             trimmed_ids_by_lane: dict[str, list[JSONValue]] = {}
@@ -5364,6 +5553,11 @@ class UIHub:
                 # report success without persisting or publishing.
                 state.messages = previous_messages
                 raise
+            if bounded_publication is not None:
+                # Persistence has returned a confirmed commit. Even if the
+                # caller was cancelled during that commit, do not mislabel
+                # the durable transcript as refused.
+                object.__setattr__(bounded_publication, "_committed", True)
             state.history_revision = uuid.uuid4().hex
             self._prune_sessions_locked(keep_session_id=session_id)
             subscribers = list(state.subscribers.values())
