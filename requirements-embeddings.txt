@@ -110,7 +110,7 @@ packaging==26.4
     # via
     #   huggingface-hub
     #   transformers
-pygments==2.21.0
+pygments==2.21.1
     # via rich
 pyyaml==6.0.3
     # via

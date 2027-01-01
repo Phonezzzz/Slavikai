@@ -91,7 +91,7 @@ pydantic-core==2.41.5
     # via pydantic
 pyee==13.0.1
     # via playwright
-pygments==2.21.0
+pygments==2.21.1
     # via
     #   -r requirements.in
     #   rich
