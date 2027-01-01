@@ -3161,7 +3161,7 @@
     "tools/tts_tool.py": "e6bc1ac7ae4536597d233cd3eb18df59e88859d08f1b8b8db2450c64da258bc7",
     "tools/web_search_tool.py": "35f27018113ace7575dfdba34f73711367411ccd62ef330aed4550696ce21f1f",
     "tools/workspace_process_tools.py": "2d5c2a2ddc61eff78211d6eacc5d4778985eef0e26e34f6feadfcd098248fb89",
-    "tools/workspace_tools.py": "b6b8693e64eff5bafae432b077dc503935684fc97f038f71cca37951e1eec6bb",
+    "tools/workspace_tools.py": "f05beff7290b51bc201e2f22bde6229bf1bb599b3ab4525cbd593550bb9b223f",
     "ui/package.json": "faecc22ec145937627f886b5c8d67726e23ebb397ed54e6c53067a6cdf192fe3",
     "ui/src/app/App.tsx": "f6d0efe093e16033d99fad11fa5666d34c0a6d9340790c1ae145f129768226c4",
     "ui/src/app/AuthGate.tsx": "2bef1bd6f72dbad1323b37759b5407305e409a3b4a1152e6300f160e864d7cbd",

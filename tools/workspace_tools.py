@@ -1262,6 +1262,14 @@ def _check_start_path(target: Path, *, base_root: Path) -> None:
             raise ValueError("Каталог недоступен для просмотра.")
 
 
+class _ReadContentError(ValueError):
+    """Read bytes were not valid UTF-8."""
+
+
+class _ReadSizeError(ValueError):
+    """The pinned descriptor exceeded the read limit."""
+
+
 def _read_binary_handle(handle: BinaryIO, *, limit: int) -> tuple[str, int, bool]:
     raw = handle.read(limit + 1)
     truncated = len(raw) > limit
@@ -1272,7 +1280,7 @@ def _read_binary_handle(handle: BinaryIO, *, limit: int) -> tuple[str, int, bool
             break
         except UnicodeDecodeError as exc:
             if not truncated or exc.reason != "unexpected end of data" or exc.end != len(prefix):
-                raise ValueError("Файл не является корректным UTF-8 текстом.") from exc
+                raise _ReadContentError("Файл не является корректным UTF-8 текстом.") from exc
             prefix = prefix[: exc.start]
     else:
         content = ""
@@ -1290,7 +1298,7 @@ def _read_fd_content(fd: int, *, max_bytes: int | None = None) -> tuple[str, int
         raise FileNotFoundError("Файл не найден.")
     size = os.fstat(fd).st_size
     if size > MAX_FILE_BYTES:
-        raise ValueError("Файл слишком большой для чтения.")
+        raise _ReadSizeError("Файл слишком большой для чтения.")
     if max_bytes is not None and (max_bytes <= 0 or max_bytes > MAX_FILE_BYTES):
         raise ValueError(f"max_bytes должен быть в диапазоне 1..{MAX_FILE_BYTES}.")
     limit = max_bytes or MAX_FILE_BYTES
@@ -1680,15 +1688,107 @@ class ListFilesTool:
         return entries, children_truncated
 
 
+_TYPED_FAILURE_MESSAGES = {
+    "invalid_argument": "Некорректный аргумент вызова.",
+    "invalid_patch": "Некорректный формат patch.",
+    "patch_not_applicable": "Patch не соответствует текущему содержимому файла.",
+    "path_not_found": "Указанный путь не найден.",
+    "path_is_directory": "Указанный путь является каталогом.",
+    "path_not_directory": "Указанный путь не является каталогом.",
+    "extension_not_allowed": "Расширение файла запрещено политикой workspace.",
+    "permission_denied": "Доступ запрещён.",
+    "path_not_allowed": "Путь вне рабочей директории запрещён политикой workspace.",
+    "content_not_utf8": "Содержимое файла не является корректным UTF-8.",
+    "file_too_large": "Файл слишком большой для чтения.",
+    "read_failed": "Не удалось прочитать файл.",
+    "partial_write": (
+        "Запись выполнена частично: файл мог измениться. "
+        "Не повторяйте автоматически, проверьте текущее содержимое."
+    ),
+    "partial_rollback": "Операция отклонена, но созданные каталоги удалить полностью не удалось.",
+    "write_failed": (
+        "Запись не завершена, результат не подтверждён. "
+        "Не повторяйте автоматически, проверьте текущее содержимое."
+    ),
+    "unknown": "Результат операции не подтверждён.",
+}
+_TYPED_FAILURE_CATEGORIES = {
+    "invalid_argument": "preexecution_validation",
+    "invalid_patch": "preexecution_validation",
+    "patch_not_applicable": "preexecution_validation",
+    "path_not_found": "preexecution_validation",
+    "path_is_directory": "preexecution_validation",
+    "path_not_directory": "preexecution_validation",
+    "extension_not_allowed": "policy_refusal",
+    "permission_denied": "policy_refusal",
+    "path_not_allowed": "policy_refusal",
+    "content_not_utf8": "content",
+    "file_too_large": "size",
+    "read_failed": "post_execution",
+    "partial_write": "post_execution",
+    "partial_rollback": "post_execution",
+    "write_failed": "post_execution",
+    "unknown": "unknown",
+}
+_TYPED_FAILURE_HINTS = {
+    "invalid_argument": "Исправьте аргумент и повторите вызов.",
+    "invalid_patch": "Исправьте формат patch и повторите вызов.",
+    "patch_not_applicable": "Перечитайте файл и сформируйте patch по текущему содержимому.",
+    "path_not_found": "Проверьте путь и повторите вызов.",
+    "path_is_directory": "Укажите путь к файлу, а не к каталогу.",
+    "path_not_directory": "Укажите путь к каталогу.",
+    "partial_write": "Проверьте текущее содержимое файла перед любым повтором.",
+    "write_failed": "Проверьте текущее содержимое файла перед любым повтором.",
+    "unknown": "Проверьте текущее состояние перед любым повтором.",
+}
+
+
+def _typed_failure(
+    error: str,
+    reason_code: str,
+    *,
+    correctable: bool,
+    execution_started: bool | None = False,
+    category: str | None = None,
+    extra_meta: dict[str, JSONValue] | None = None,
+    data: dict[str, JSONValue] | None = None,
+) -> ToolResult:
+    # Typed observation for the next model step. Messages are static and
+    # safe: raw exception text (paths, OS detail) never reaches the model.
+    # correctable never grants anything: the corrected call goes through
+    # the same gateway/policy/budget as any other call.
+    meta: dict[str, JSONValue] = {
+        "reason_code": reason_code,
+        "category": category or _TYPED_FAILURE_CATEGORIES.get(reason_code, "unknown"),
+        "correctable": correctable,
+        "execution_started": execution_started,
+    }
+    hint = _TYPED_FAILURE_HINTS.get(reason_code)
+    if hint is not None:
+        meta["hint"] = hint
+    if extra_meta:
+        meta.update(extra_meta)
+    return ToolResult.failure(
+        error or _TYPED_FAILURE_MESSAGES.get(reason_code, _TYPED_FAILURE_MESSAGES["unknown"]),
+        meta=meta,
+        data=data,
+    )
+
+
 class ReadFileTool:
     def handle(self, request: ToolRequest) -> ToolResult:
         raw_path = str(request.args.get("path") or "").strip()
         if not raw_path:
-            return ToolResult.failure("Не указан путь файла.")
+            return _typed_failure("", "invalid_argument", correctable=True)
         max_bytes_raw = request.args.get("max_bytes")
-        if max_bytes_raw is not None and type(max_bytes_raw) is not int:
-            return ToolResult.failure("max_bytes должен быть целым числом.")
+        if max_bytes_raw is not None and (
+            type(max_bytes_raw) is not int or max_bytes_raw <= 0 or max_bytes_raw > MAX_FILE_BYTES
+        ):
+            # Range is validated before any open: an out-of-range argument
+            # is a correctable caller mistake, never a policy refusal.
+            return _typed_failure("", "invalid_argument", correctable=True)
         max_bytes = max_bytes_raw if type(max_bytes_raw) is int else None
+        read_started = False
         try:
             root = get_workspace_root()
             rel = _workspace_rel_from_raw(raw_path, base_root=root)
@@ -1697,9 +1797,25 @@ class ReadFileTool:
                 try:
                     resolved = root / resolved_rel
                     if is_private_runtime_path(resolved):
-                        raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
+                        return _typed_failure("", "path_not_allowed", correctable=False)
+                    # Verified type from the pinned descriptor, before the
+                    # extension policy: an ordinary directory is a
+                    # correctable path mistake, not a forbidden file.
+                    mode = os.fstat(fd).st_mode
+                    if stat.S_ISDIR(mode):
+                        return _typed_failure("", "path_is_directory", correctable=True)
+                    if not stat.S_ISREG(mode):
+                        return _typed_failure("", "path_not_allowed", correctable=False)
                     if not _is_allowed_workspace_file(resolved):
-                        return ToolResult.failure("Расширение файла запрещено для чтения.")
+                        return _typed_failure("", "extension_not_allowed", correctable=False)
+                    if os.fstat(fd).st_size > MAX_FILE_BYTES:
+                        return _typed_failure(
+                            "",
+                            "file_too_large",
+                            correctable=False,
+                            execution_started=True,
+                        )
+                    read_started = True
                     content, bytes_read, truncated = _read_fd_content(fd, max_bytes=max_bytes)
                 finally:
                     os.close(fd)
@@ -1711,8 +1827,29 @@ class ReadFileTool:
                     "truncated": truncated,
                 }
             )
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.failure(str(exc))
+        except UnicodeDecodeError:
+            # Decoding happens after bytes were read: execution did start.
+            return _typed_failure("", "content_not_utf8", correctable=False, execution_started=True)
+        except FileNotFoundError:
+            return _typed_failure("", "path_not_found", correctable=True)
+        except IsADirectoryError:
+            return _typed_failure("", "path_is_directory", correctable=True)
+        except PermissionError:
+            return _typed_failure("", "permission_denied", correctable=False)
+        except ValueError:
+            if read_started:
+                # _read_binary_handle wraps decode failure in ValueError;
+                # size was pre-checked, so this stage means content.
+                return _typed_failure(
+                    "", "content_not_utf8", correctable=False, execution_started=True
+                )
+            return _typed_failure("", "path_not_allowed", correctable=False)
+        except OSError:
+            if read_started:
+                return _typed_failure("", "read_failed", correctable=False, execution_started=True)
+            return _typed_failure("", "unknown", correctable=False, execution_started=None)
+        except Exception:  # noqa: BLE001
+            return _typed_failure("", "unknown", correctable=False, execution_started=None)
 
 
 def _workspace_subtree(path: Path) -> Iterator[Path]:
@@ -1792,13 +1929,26 @@ class WriteFileTool:
         raw_path = str(request.args.get("path") or "").strip()
         content = request.args.get("content", "")
         if not raw_path:
-            return ToolResult.failure("Не указан путь файла.")
+            return _typed_failure("Не указан путь файла.", "invalid_argument", correctable=True)
         if not isinstance(content, str):
-            return ToolResult.failure("content должен быть строкой.")
+            return _typed_failure(
+                "content должен быть строкой.", "invalid_argument", correctable=True
+            )
+        mutation_started = False
         try:
             path = _ensure_in_workspace(raw_path)
             if not _is_allowed_workspace_file(path):
-                return ToolResult.failure("Расширение файла запрещено для записи.")
+                return _typed_failure(
+                    "Расширение файла запрещено для записи.",
+                    "extension_not_allowed",
+                    correctable=False,
+                )
+            if path.is_dir():
+                return _typed_failure(
+                    "По указанному пути уже существует директория.",
+                    "path_is_directory",
+                    correctable=True,
+                )
             # F1 (Codex round 12): the binder must tell a fresh
             # creation from a replacement — this handler always
             # overwrites, so the tool reports the fact itself,
@@ -1810,6 +1960,10 @@ class WriteFileTool:
             # before the pinned write open and could create a folder
             # outside the root on a swapped parent link — and a writer
             # refusal would not undo it.
+            # From here the mutation may create/truncate/write before it
+            # fails: an error in this stage must never claim
+            # execution_started=False or promise a safe retry.
+            mutation_started = True
             _write_text_file(path, content, create=True)
             return ToolResult.success(
                 {"output": "Файл сохранён.", "path": str(path), "existed": existed}, meta=effects
@@ -1819,23 +1973,57 @@ class WriteFileTool:
         except _PartialWriteError as exc:
             # The file was truncated (or partially written) before the
             # write failed: report the actual effect (S5, DOT FINDING
-            # 22:11) instead of pretending nothing happened.
-            return ToolResult.failure(
-                str(exc),
-                meta={"workspace_changed_paths": [exc.rel]},
+            # 22:11) instead of pretending nothing happened. The message
+            # is static: exc text carries paths/OS detail.
+            return _typed_failure(
+                "",
+                "partial_write",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
             )
         except _PartialRollbackError as exc:
             # The refusal left created parent directories behind:
             # report them as a remaining effect (S5, DOT FINDING
             # 22:58) instead of pretending the refusal left nothing.
-            return ToolResult.failure(
-                str(exc),
-                meta={"workspace_changed_paths": sorted(exc.remaining)},
+            return _typed_failure(
+                "",
+                "partial_rollback",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": sorted(exc.remaining)},
                 data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
             )
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.failure(str(exc))
+        except ValueError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_not_allowed", correctable=False)
+        except PermissionError:
+            if mutation_started:
+                # May have surfaced after creation/truncation: outcome
+                # is unconfirmed, never a policy refusal with no effect.
+                return _typed_failure(
+                    "",
+                    "permission_denied",
+                    correctable=False,
+                    execution_started=None,
+                    category="post_execution",
+                )
+            return _typed_failure("", "permission_denied", correctable=False)
+        except FileNotFoundError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_not_found", correctable=True)
+        except IsADirectoryError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_is_directory", correctable=True)
+        except Exception:  # noqa: BLE001
+            # Static message only: raw exception text carries paths.
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "unknown", correctable=False, execution_started=None)
 
 
 class CreateFileTool:
@@ -2058,15 +2246,20 @@ class ApplyPatchTool:
         diff_text = str(request.args.get("patch") or "")
         dry_run = bool(request.args.get("dry_run", False))
         if not raw_path or not diff_text.strip():
-            return ToolResult.failure("Нужны path и patch.")
+            return _typed_failure("Нужны path и patch.", "invalid_argument", correctable=True)
         contract_error = _validate_patch_contract(diff_text)
         if contract_error is not None:
-            return ToolResult.failure(contract_error)
+            return _typed_failure(contract_error, "invalid_patch", correctable=True)
+        mutation_started = False
         try:
             root = get_workspace_root()
             path = _ensure_in_workspace(raw_path)
             if not _is_allowed_workspace_file(path):
-                return ToolResult.failure("Расширение файла запрещено для patch.")
+                return _typed_failure(
+                    "Расширение файла запрещено для patch.",
+                    "extension_not_allowed",
+                    correctable=False,
+                )
             # The original is read from the pinned root, not by re-resolving
             # the path (S5, DEC-E04-T02-BUDGET-001): _read_file stats the path
             # and then opens it, so a swap between the check and the open
@@ -2075,18 +2268,47 @@ class ApplyPatchTool:
             with _PinnedWorkspace(root) as pinned:
                 fd, _resolved_rel = pinned.open(path.relative_to(root))
                 try:
-                    original, _, _ = _read_fd_content(fd)
+                    try:
+                        original, _, truncated = _read_fd_content(fd)
+                        if truncated:
+                            raise _ReadSizeError("Файл слишком большой для чтения.")
+                    except _ReadSizeError:
+                        return _typed_failure(
+                            "",
+                            "file_too_large",
+                            correctable=False,
+                            execution_started=True,
+                            extra_meta={"workspace_changed_paths": []},
+                        )
+                    except (UnicodeDecodeError, _ReadContentError):
+                        return _typed_failure(
+                            "",
+                            "content_not_utf8",
+                            correctable=False,
+                            execution_started=True,
+                            extra_meta={"workspace_changed_paths": []},
+                        )
+                    except ValueError:
+                        # Unexpected read failure is not evidence of invalid text.
+                        return _typed_failure(
+                            "", "unknown", correctable=False, execution_started=None
+                        )
                 finally:
                     os.close(fd)
             try:
                 patched = _apply_unified_patch(original, diff_text)
-            except Exception as exc:  # noqa: BLE001
-                return ToolResult.failure(f"Патч не применён: {exc}")
+            except Exception:  # noqa: BLE001
+                # Context/version mismatch, detected on the in-memory
+                # original before admission or any write.
+                return _typed_failure("", "patch_not_applicable", correctable=True)
             effects: dict[str, JSONValue] = (
                 {"workspace_changed_paths": []} if request.workspace_file_budget else {}
             )
             if not dry_run:
                 effects = _admit_workspace_write(request, path, writes_bytes=True) or {}
+                # From here the file may be truncated/partially written
+                # before a failure: never claim not-started/correctable.
+                mutation_started = True
                 _write_text_file(path, patched, create=False)
             return ToolResult.success(
                 {
@@ -2102,23 +2324,54 @@ class ApplyPatchTool:
         except _PartialWriteError as exc:
             # The file was truncated (or partially written) before the
             # write failed: report the actual effect (S5, DOT FINDING
-            # 22:11) instead of pretending nothing happened.
-            return ToolResult.failure(
-                str(exc),
-                meta={"workspace_changed_paths": [exc.rel]},
+            # 22:11) instead of pretending nothing happened. The message
+            # is static: exc text carries paths/OS detail.
+            return _typed_failure(
+                "",
+                "partial_write",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
             )
         except _PartialRollbackError as exc:
             # The refusal left created parent directories behind:
             # report them as a remaining effect (S5, DOT FINDING
             # 22:58) instead of pretending the refusal left nothing.
-            return ToolResult.failure(
-                str(exc),
-                meta={"workspace_changed_paths": sorted(exc.remaining)},
+            return _typed_failure(
+                "",
+                "partial_rollback",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": sorted(exc.remaining)},
                 data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
             )
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.failure(str(exc))
+        except FileNotFoundError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_not_found", correctable=True)
+        except IsADirectoryError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_is_directory", correctable=True)
+        except ValueError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_not_allowed", correctable=False)
+        except PermissionError:
+            if mutation_started:
+                return _typed_failure(
+                    "",
+                    "permission_denied",
+                    correctable=False,
+                    execution_started=None,
+                    category="post_execution",
+                )
+            return _typed_failure("", "permission_denied", correctable=False)
+        except Exception:  # noqa: BLE001
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "unknown", correctable=False, execution_started=None)
 
 
 MAX_SEARCH_MATCHES = 50
@@ -2147,17 +2400,29 @@ class SearchFilesTool:
     def handle(self, request: ToolRequest) -> ToolResult:
         query = str(request.args.get("query") or "").strip()
         if not query:
-            return ToolResult.failure("Не указан поисковый запрос.")
+            return _typed_failure(
+                "Не указан поисковый запрос.", "invalid_argument", correctable=True
+            )
         max_matches_raw = request.args.get("max_matches")
         max_matches = MAX_SEARCH_MATCHES
         if max_matches_raw is not None:
             if type(max_matches_raw) is not int:
-                return ToolResult.failure("max_matches должен быть целым числом.")
+                return _typed_failure(
+                    "max_matches должен быть целым числом.",
+                    "invalid_argument",
+                    correctable=True,
+                )
             max_matches = max(1, min(MAX_SEARCH_MATCHES_LIMIT, max_matches_raw))
         try:
             root = get_workspace_root()
             raw_path = str(request.args.get("path") or "").strip()
             rel = Path(".") if not raw_path else _workspace_rel_from_raw(raw_path, base_root=root)
+        except FileNotFoundError:
+            return _typed_failure("", "path_not_found", correctable=True)
+        except PermissionError:
+            return _typed_failure("", "permission_denied", correctable=False)
+        except ValueError:
+            return _typed_failure("", "path_not_allowed", correctable=False)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
         needle = query.casefold()
@@ -2185,7 +2450,11 @@ class SearchFilesTool:
                 try:
                     _check_start_path(root / base_resolved, base_root=root)
                     if not stat.S_ISDIR(os.fstat(base_fd).st_mode):
-                        return ToolResult.failure(f"Директория не найдена: {root / base_resolved}")
+                        return _typed_failure(
+                            f"Директория не найдена: {root / base_resolved}",
+                            "path_not_directory",
+                            correctable=True,
+                        )
                     # Each resolved directory is visited once: a link may
                     # point at a directory already reached via another path
                     # (e.g. two branches both linking back to the root).
@@ -2295,6 +2564,12 @@ class SearchFilesTool:
                             os.close(current_fd)
                 finally:
                     os.close(base_fd)
+        except FileNotFoundError:
+            return _typed_failure("", "path_not_found", correctable=True)
+        except PermissionError:
+            return _typed_failure("", "permission_denied", correctable=False)
+        except ValueError:
+            return _typed_failure("", "path_not_allowed", correctable=False)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
         if files_searched >= MAX_TREE_FILES:
