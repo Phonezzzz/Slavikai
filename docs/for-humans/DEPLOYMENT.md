@@ -29,10 +29,13 @@ DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 
 `provider` для chat-модели поддерживает: `xai`, `openrouter`, `local`, `inception`,
 `deepseek`, пользовательские OpenAI-compatible подключения (`custom-<id>`, создаются в
-Settings) и модели подписки ChatGPT (`chatgpt-plan-<id>`, только при
-`SLAVIK_CHATGPT_PLAN_LOCAL=true` в Cloudflare-режиме; `make up-cloudflare` выставляет
-это сама). `openai` как chat provider в runtime нет: OpenAI key используется для
-STT/TTS и, при явном выборе, remote embeddings.
+Settings) и модели подписки ChatGPT (`chatgpt-plan-<id>`; только для
+проверенного Owner через Cloudflare Access в Cloudflare-режиме без
+unauth-local bypass, при включённых effects и
+`SLAVIK_CHATGPT_PLAN_LOCAL=true` — одной переменной недостаточно,
+`make up-cloudflare` выставляет её сама. Подписочная модель действует
+только в сессии Owner, не как global main/default и не как fallback).
+`openai` как chat provider в runtime нет: OpenAI key используется для STT/TTS и, при явном выборе, remote embeddings.
 
 После входа выбери `Settings → Models and connections → Default chat model`, загрузи live-список
 DeepSeek models и сохрани выбранную модель. Конфиг `.run/model_config.json`
@@ -166,13 +169,14 @@ make up-cloudflare
 Один раз собери интерфейс командой `make ui-build`. Повтори сборку после изменения
 файлов UI. При обычном перезапуске достаточно `make up-cloudflare`. Команда
 запускает production на loopback с обязательным входом,
-включает подключение подписки ChatGPT и запускает службу туннеля при необходимости.
+выставляет opt-in флаг подключения подписки ChatGPT (сам по себе он недостаточен: нужны Cloudflare-режим без local bypass, включённые effects и проверенный Owner) и запускает службу туннеля при необходимости.
 Если у туннеля уже настроен другой порт origin, передай его как
 `make up-cloudflare CLOUDFLARE_ORIGIN_PORT=8001`. Сначала освободи этот порт,
 если на нём работает сервер разработки.
 
 Открой защищённый домен SlavikAI в браузере того же компьютера, войди как
-владелец и выбери **Settings → Models and connections → ChatGPT subscription →
+проверенный Owner через Cloudflare Access (без local bypass, effects
+включены) и выбери **Settings → Models and connections → ChatGPT subscription →
 Sign in with ChatGPT**.
 Для остановки приложения используй `make down-prod`. Эта команда оставляет
 службу туннеля запущенной для её остальных маршрутов.
@@ -222,6 +226,8 @@ sudo systemctl status slavikai
 - Cloudflare Access email OTP открывает UI, а Bearer smoke-check проходит только для `/v1/*`.
 - Plan/Agent используют provider с native tools: `deepseek`, `local` или подписку
   ChatGPT. У `openrouter`/`xai`/`inception`/custom native tools в текущем коде не заявлены.
+  Native tool adapter подписки ChatGPT сам по себе не означает квалифицированную
+  связку connected-компьютера/Auto — она для подписочного маршрута не заявлена.
 - Для local embeddings установлен beta bundle и модель имеет статус `ready` в UI.
 
 ## 8) Clean, backup и restore состояния
