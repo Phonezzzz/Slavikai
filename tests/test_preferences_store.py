@@ -151,4 +151,69 @@ def test_legacy_payload_without_user_message_color_is_readable(tmp_path: Path) -
                 0
             ]
         )
-    assert stored == updated.value.to_dict()
+    assert stored == {
+        key: value for key, value in updated.value.to_dict().items() if key != "manual_speech"
+    }
+
+
+def test_legacy_without_manual_speech_defaults_off_and_persists(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    legacy = Preferences(theme="warm").to_dict()
+    del legacy["manual_speech"]
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO preferences VALUES (?, ?, ?)", ("owner", 7, json.dumps(legacy)))
+    restored = store.get("owner")
+    assert restored.revision == 7
+    assert restored.value.theme == "warm"
+    assert restored.value.manual_listen_enabled is False
+    updated = store.update(
+        "owner", expected_etag=restored.etag, payload={"manual_speech": {"listen_enabled": True}}
+    )
+    assert PreferencesStore(path).get("owner") == updated
+    assert updated.value.manual_listen_enabled is True
+    assert not store.get("other").value.manual_listen_enabled
+    with pytest.raises(PreferencesConflictError):
+        store.update(
+            "owner",
+            expected_etag=restored.etag,
+            payload={"manual_speech": {"listen_enabled": False}},
+        )
+
+
+def test_manual_speech_storage_is_legacy_compatible_until_explicit_consent(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+
+    def stored_payload() -> dict:
+        with sqlite3.connect(path) as conn:
+            return json.loads(
+                conn.execute(
+                    "SELECT payload FROM preferences WHERE principal_id = 'owner'"
+                ).fetchone()[0]
+            )
+
+    initial = store.get("owner")
+    assert initial.value.to_dict()["manual_speech"] == {"listen_enabled": False}
+    updated = store.update(
+        "owner", expected_etag=initial.etag, payload={"appearance": {"theme": "warm"}}
+    )
+    assert "manual_speech" not in stored_payload()
+    assert PreferencesStore(path).get("owner") == updated
+    enabled = store.update(
+        "owner", expected_etag=updated.etag, payload={"manual_speech": {"listen_enabled": True}}
+    )
+    assert stored_payload()["manual_speech"] == {"listen_enabled": True}
+    assert PreferencesStore(path).get("owner") == enabled
+    enabled_other_save = store.update(
+        "owner", expected_etag=enabled.etag, payload={"appearance": {"theme": "oled"}}
+    )
+    assert stored_payload()["manual_speech"] == {"listen_enabled": True}
+    revoked = store.update(
+        "owner",
+        expected_etag=enabled_other_save.etag,
+        payload={"manual_speech": {"listen_enabled": False}},
+    )
+    assert "manual_speech" not in stored_payload()
+    assert PreferencesStore(path).get("owner") == revoked
+    assert revoked.value.to_dict()["manual_speech"] == {"listen_enabled": False}

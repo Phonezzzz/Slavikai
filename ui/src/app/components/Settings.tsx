@@ -116,6 +116,7 @@ type ParsedSettings = {
   appearanceTheme: AppearanceTheme;
   userMessageColor: UserMessageColor;
   longPasteToFileEnabled: boolean;
+  manualListenEnabled: boolean;
   longPasteThresholdChars: number;
   memorySettingsProvided: boolean;
   contextBudgetSnapshot: unknown;
@@ -461,6 +462,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     appearanceTheme: DEFAULT_APPEARANCE_THEME,
     userMessageColor: DEFAULT_USER_MESSAGE_COLOR,
     longPasteToFileEnabled: DEFAULT_LONG_PASTE_TO_FILE_ENABLED,
+    manualListenEnabled: false,
     longPasteThresholdChars: DEFAULT_LONG_PASTE_THRESHOLD_CHARS,
     memorySettingsProvided: false,
     contextBudgetSnapshot: null,
@@ -530,6 +532,9 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     }
   }
 
+  const manualSpeech = (settings as { manual_speech?: unknown }).manual_speech;
+  const manualListenEnabled = !!(manualSpeech && typeof manualSpeech === 'object' &&
+    (manualSpeech as { listen_enabled?: unknown }).listen_enabled === true);
   let longPasteToFileEnabled = defaults.longPasteToFileEnabled;
   let longPasteThresholdChars = defaults.longPasteThresholdChars;
   const composer = (settings as { composer?: unknown }).composer;
@@ -712,6 +717,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     appearanceTheme,
     userMessageColor,
     longPasteToFileEnabled,
+    manualListenEnabled,
     longPasteThresholdChars,
     memorySettingsProvided,
     memoryInboxMaxItems,
@@ -1008,6 +1014,7 @@ export function Settings({
   });
   const previewApplied = useRef(false);
   const [showInputAdvanced, setShowInputAdvanced] = useState(false);
+  const [manualListenEnabled, setManualListenEnabled] = useState(false);
   const [longPasteToFileEnabled, setLongPasteToFileEnabled] = useState(DEFAULT_LONG_PASTE_TO_FILE_ENABLED);
   const [longPasteThresholdChars, setLongPasteThresholdChars] = useState(DEFAULT_LONG_PASTE_THRESHOLD_CHARS);
   const [contextBudgetSnapshot, setContextBudgetSnapshot] = useState<unknown>(null);
@@ -1129,7 +1136,7 @@ export function Settings({
     setCanManageInstallation(parsed.canManageInstallation);
     setChatGptPlanAvailable(parsed.chatGptPlanAvailable);
     setChatGptPlanUnavailableReason(parsed.chatGptPlanUnavailableReason);
-    const privateDirty = ['tone', 'systemPrompt', 'appearanceTheme', 'userMessageColor', 'longPasteToFileEnabled', 'longPasteThresholdChars'].some((key) => dirtyFields.current.has(key));
+    const privateDirty = ['tone', 'systemPrompt', 'appearanceTheme', 'userMessageColor', 'longPasteToFileEnabled', 'longPasteThresholdChars', 'manualListenEnabled'].some((key) => dirtyFields.current.has(key));
     if (!preserveDraft || !privateDirty) preferencesEtag.current = parsed.preferencesEtag;
     applyCredentialSnapshot(parsed);
     setProviderInstances((current) => {
@@ -1154,6 +1161,7 @@ export function Settings({
       previewApplied.current = false;
       applyAppearancePreview(parsed.appearanceTheme, parsed.userMessageColor);
     }
+    if (!preserveDraft || !dirtyFields.current.has('manualListenEnabled')) setManualListenEnabled(parsed.manualListenEnabled);
     if (!preserveDraft || !dirtyFields.current.has('longPasteToFileEnabled')) setLongPasteToFileEnabled(parsed.longPasteToFileEnabled);
     if (!preserveDraft || !dirtyFields.current.has('longPasteThresholdChars')) setLongPasteThresholdChars(parsed.longPasteThresholdChars);
     if (!preserveDraft || !dirtyFields.current.has('memoryInboxMaxItems')) setMemoryInboxMaxItems(parsed.memoryInboxMaxItems);
@@ -1748,6 +1756,10 @@ export function Settings({
       if (changed(['userMessageColor'])) appearancePayload.user_message_color = userMessageColor;
       if (Object.keys(appearancePayload).length > 0) personal.appearance = appearancePayload;
       if (changed(['longPasteToFileEnabled', 'longPasteThresholdChars'])) personal.composer = payload.composer;
+      if (changed(['manualListenEnabled'])) {
+        if (!canManageInstallation) throw new Error('Owner access required for manual speech.');
+        personal.manual_speech = { listen_enabled: manualListenEnabled };
+      }
       const installation: Record<string, unknown> = {};
       if (changed(['defaultModelProvider', 'defaultModelId'])) installation.model = payload.model;
       if (changed(['memoryInboxMaxItems', 'memoryInboxTtlDays', 'memoryInboxWritesPerMinute', 'embeddingsProvider', 'embeddingsLocalModel', 'embeddingsOpenaiModel'])) installation.memory = payload.memory;
@@ -2903,6 +2915,15 @@ export function Settings({
 
                   {canManageInstallation && settingsReady && !loading && activeTab === 'api' ? (
                     <div>
+                      <SectionCard title={t("Manual read aloud")} description={t("Send selected message text to the configured speech provider when you press Listen. Provider charges may apply. This does not grant any agent tools or microphone access.")}>
+                        <label className="flex items-center gap-2 text-[13px] text-zinc-100">
+                          <input type="checkbox" checked={manualListenEnabled} disabled={saving} onChange={(event) => {
+                            dirtyFields.current.add('manualListenEnabled');
+                            setManualListenEnabled(event.target.checked);
+                          }} />
+                          {t("Enable manual read aloud")}
+                        </label>
+                      </SectionCard>
                       <SectionCard
                         title={t("Speech backend")}
                         description={t("Status for the text-to-speech backend configured from environment variables.")}
