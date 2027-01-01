@@ -40,6 +40,7 @@ from server.ui_session_storage import (
     PersistedSession,
     SQLiteUISessionStorage,
     TranscriptDelta,
+    TranscriptRevisionConflictError,
     UISessionStorage,
     bounded_route_options,
     bounded_tools_state,
@@ -307,6 +308,10 @@ class SessionIdTooLongError(ValueError):
 
 class FolderNameConflictError(ValueError):
     """A rename would collide with another folder of the same principal."""
+
+
+class DurableHistoryUnavailableError(RuntimeError):
+    """The configured session storage does not provide durable original history."""
 
 
 class MessageHistoryConflictError(RuntimeError):
@@ -2173,7 +2178,7 @@ class UIHub:
 
         The caller must pass the returned revision on subsequent pages.
         New writes or incarnation replacement require restarting the read.
-        Not exposed over HTTP yet.
+        The HTTP route uses the same scoped continuation semantics.
         """
         if (
             not isinstance(expected_incarnation, str)
@@ -2189,18 +2194,23 @@ class UIHub:
             if state is None:
                 return None
             if not isinstance(self._storage, SQLiteUISessionStorage):
-                raise RuntimeError("Durable transcript storage unavailable")
+                raise DurableHistoryUnavailableError("Durable transcript storage unavailable")
             if after_seq != 0 and continuation_revision != state.transcript_revision:
                 raise MessageHistoryConflictError("Transcript history changed")
-            return await asyncio.to_thread(
-                self._storage.get_original_history_page,
-                session_id,
-                state.principal_id,
-                lane=lane,
-                after_seq=after_seq,
-                limit=limit,
-                expected_transcript_revision=state.transcript_revision,
-            )
+            try:
+                return await asyncio.to_thread(
+                    self._storage.get_original_history_page,
+                    session_id,
+                    state.principal_id,
+                    lane=lane,
+                    after_seq=after_seq,
+                    limit=limit,
+                    expected_transcript_revision=state.transcript_revision,
+                )
+            except PermissionError:
+                return None
+            except TranscriptRevisionConflictError as exc:
+                raise MessageHistoryConflictError("Transcript history changed") from exc
 
     async def get_chat_thread(self, session_id: str) -> ChatThread | None:
         async with self._lock:

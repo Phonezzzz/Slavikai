@@ -219,6 +219,9 @@ QUERY_PARAMETERS: dict[tuple[str, str], frozenset[str]] = {
             "lane",
         }
     ),
+    ("GET", "/ui/api/sessions/{session_id}/history/originals"): frozenset(
+        {"lane", "limit", "cursor"}
+    ),
     ("DELETE", "/ui/api/sessions/{session_id}/messages/last"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/output"): frozenset({}),
     ("GET", "/ui/api/sessions/{session_id}/files"): frozenset({}),

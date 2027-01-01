@@ -230,3 +230,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/ui/api/chat/cancel", ui_chat.handle_ui_chat_cancel)
     app.router.add_post("/ui/api/tools/project", project.handle_ui_project_command)
     app.router.add_get("/ui/api/chat/events/{session_id}", events.handle_ui_chat_events_stream)
+    app.router.add_get(
+        "/ui/api/sessions/{session_id}/history/originals",
+        sessions.handle_ui_session_original_history_get,
+    )

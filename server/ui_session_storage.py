@@ -289,6 +289,18 @@ def bounded_tools_state(value: object) -> dict[str, bool] | None:
     return dict(entries) or None
 
 
+class TranscriptRevisionConflictError(ValueError):
+    """The observed transcript revision no longer matches storage."""
+
+
+class OriginalHistoryPageTooLargeError(ValueError):
+    """One original cannot fit in a bounded history page."""
+
+
+class OriginalHistorySequenceError(ValueError):
+    """The durable ordering cannot be represented safely."""
+
+
 class TranscriptMessageErasedError(RuntimeError):
     """An accepted message identity or its parent was explicitly erased."""
 
@@ -1000,7 +1012,7 @@ class SQLiteUISessionStorage:
             raise PermissionError("Session unavailable")
         current = str(row["value"]) if row["value"] is not None else None
         if current != expected_transcript_revision:
-            raise ValueError("Session transcript revision conflict")
+            raise TranscriptRevisionConflictError("Session transcript revision conflict")
 
     def assert_complete_export(
         self,
@@ -1269,12 +1281,14 @@ class SQLiteUISessionStorage:
                 later["seq"] <= earlier["seq"]
                 for earlier, later in zip(sizes, sizes[1:], strict=False)
             ):
-                raise ValueError("Invalid history sequence")
+                raise OriginalHistorySequenceError("Invalid history sequence")
             count, total = 0, 0
             for row in sizes[:limit]:
                 if total + row["row_bytes"] > MAX_ORIGINAL_HISTORY_PAGE_BYTES:
                     if count == 0:
-                        raise ValueError("Original history row exceeds page byte limit")
+                        raise OriginalHistoryPageTooLargeError(
+                            "Original history row exceeds page byte limit"
+                        )
                     break
                 total += row["row_bytes"]
                 count += 1

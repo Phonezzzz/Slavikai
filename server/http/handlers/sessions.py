@@ -26,6 +26,12 @@ from server.http.common.auth import (
     _single_session_header,
 )
 from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.history_cursor import (
+    HistoryCursor,
+    HistoryCursorStaleError,
+    decode_history_cursor,
+    encode_history_cursor,
+)
 from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
@@ -34,6 +40,7 @@ from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.query_params import (
     parse_bool_query_param,
     parse_enum_query_param,
+    parse_int_query_param,
     single_query_value,
 )
 from server.http.common.responses import download_response, error_response, json_response
@@ -89,9 +96,11 @@ from server.ui_hub import (
     MAX_FOLDER_NAME_LENGTH,
     MAX_SESSION_MODEL_ID_LENGTH,
     MAX_SESSION_TITLE_LENGTH,
+    DurableHistoryUnavailableError,
     FolderCapacityError,
     FolderNameConflictError,
     FolderNameTooLongError,
+    MessageHistoryConflictError,
     SessionCapacityError,
     SessionIdTooLongError,
     SessionModelIdTooLongError,
@@ -100,6 +109,9 @@ from server.ui_hub import (
     UIHub,
 )
 from server.ui_session_storage import (
+    MAX_ORIGINAL_HISTORY_PAGE,
+    OriginalHistoryPageTooLargeError,
+    OriginalHistorySequenceError,
     PersistedSession,
     TranscriptExportChangedError,
     TranscriptExportIncompleteError,
@@ -1285,6 +1297,116 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
             "lane": lane,
             "messages": list(messages),
             "history_revision": messages.revision,
+        }
+    )
+
+
+async def handle_ui_session_original_history_get(request: web.Request) -> web.Response:
+    """Read only one bounded page of original (not model-context) history."""
+    hub: UIHub = request.app["ui_hub"]
+    session_id = request.match_info.get("session_id", "").strip()
+    if not session_id:
+        return error_response(
+            status=400,
+            message="session_id is required.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    captured = await _capture_owned_incarnation(request, hub, session_id)
+    if isinstance(captured, web.Response):
+        return captured
+    principal_id, incarnation = captured
+    try:
+        lane = parse_enum_query_param(
+            request.query, "lane", allowed=("chat", "workspace"), default="chat"
+        )
+        limit = parse_int_query_param(
+            request.query, "limit", default=50, minimum=1, maximum=MAX_ORIGINAL_HISTORY_PAGE
+        )
+        assert lane is not None and limit is not None
+        raw_cursor = single_query_value(request.query, "cursor")
+        cursor = (
+            decode_history_cursor(
+                raw_cursor,
+                principal_id=principal_id,
+                session_id=session_id,
+                lane=lane,
+                expected_incarnation=incarnation,
+            )
+            if raw_cursor is not None
+            else None
+        )
+    except HistoryCursorStaleError:
+        return _session_replaced_response()
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Invalid original history page parameters.",
+            error_type="invalid_request_error",
+            code="history_cursor_invalid",
+        )
+    try:
+        page = await hub.get_original_history_page(
+            session_id,
+            principal_id=principal_id,
+            expected_incarnation=incarnation,
+            lane=cast(Literal["chat", "workspace"], lane),
+            after_seq=cursor.after_seq if cursor is not None else 0,
+            limit=limit,
+            continuation_revision=cursor.revision if cursor is not None else None,
+        )
+    except SessionReplacedError:
+        return _session_replaced_response()
+    except MessageHistoryConflictError:
+        return error_response(
+            status=409,
+            message="History changed; restart from the first page.",
+            error_type="conflict_error",
+            code="history_cursor_stale",
+        )
+    except OriginalHistoryPageTooLargeError:
+        return error_response(
+            status=413,
+            message="An original exceeds the history page byte limit.",
+            error_type="invalid_request_error",
+            code="history_original_too_large",
+        )
+    except (OriginalHistorySequenceError, DurableHistoryUnavailableError):
+        return error_response(
+            status=503,
+            message="Original history is unavailable.",
+            error_type="configuration_error",
+            code="history_original_unavailable",
+        )
+    if page is None:
+        return _session_not_found_response()
+    next_cursor = None
+    if page.next_after_seq is not None:
+        try:
+            next_cursor = encode_history_cursor(
+                principal_id=principal_id,
+                session_id=session_id,
+                lane=lane,
+                cursor=HistoryCursor(incarnation, page.revision, page.next_after_seq),
+            )
+        except ValueError:
+            return error_response(
+                status=503,
+                message="Original history continuation is unavailable.",
+                error_type="configuration_error",
+                code="history_original_unavailable",
+            )
+    messages: list[JSONValue] = []
+    for item in page.messages:
+        message = dict(item)
+        message.pop("seq", None)
+        messages.append(message)
+    return json_response(
+        {
+            "session_id": session_id,
+            "lane": lane,
+            "messages": messages,
+            "next_cursor": next_cursor,
         }
     )
 
