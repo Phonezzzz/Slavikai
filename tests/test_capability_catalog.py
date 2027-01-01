@@ -463,8 +463,7 @@ def test_rendered_block_strict_limit_with_stale_and_tools(tmp_path: Path) -> Non
         },
     ]
     body = "---\nid: workspace-files\n---\n\n# Files\n" + "\n".join(
-        f"## Section {index}\n" + "class definition file lines. " * 40
-        for index in range(12)
+        f"## Section {index}\n" + "class definition file lines. " * 40 for index in range(12)
     )
     docs = {
         "workspace-files": body,
@@ -497,9 +496,7 @@ def test_shrink_to_budget_includes_stale_diagnostics() -> None:
     entry = catalog.by_id["workspace-files"]
     snapshot = frozenset(entry.related_tools)
     text = ("## Section\n" + "class definition file lines. " * 120).strip()
-    doc = SelectedDocument(
-        entry=entry, score=10, text=text, sha256="0" * 64, excerpt=True
-    )
+    doc = SelectedDocument(entry=entry, score=10, text=text, sha256="0" * 64, excerpt=True)
     stale = [f"stale-capability-{index}" for index in range(12)]
     shrunk = _shrink_to_budget(
         [doc], stale, catalog.inspected_main, 4_000, snapshot, "определение класса"

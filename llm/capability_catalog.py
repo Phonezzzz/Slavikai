@@ -725,7 +725,6 @@ def _excerpt_document(text: str, query: str, limit: int) -> str:
     return excerpt.rstrip() + _EXCERPT_MARKER
 
 
-
 def _trial_selection(
     documents: list[SelectedDocument],
     excluded_stale: list[str],
@@ -755,9 +754,7 @@ def _rendered_len(
     included) — no fixed header allowance."""
     if not documents:
         return 0
-    trial = _trial_selection(
-        documents, excluded_stale, inspected_main, max_chars, available_tools
-    )
+    trial = _trial_selection(documents, excluded_stale, inspected_main, max_chars, available_tools)
     return len(trial.system_instruction())
 
 
