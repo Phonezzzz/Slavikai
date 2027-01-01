@@ -2948,7 +2948,7 @@
     "server/http/routes.py": "9a322458da9807ea5aac024c35ae64dfe58b85a042bb54632d863803b49ddf1d",
     "server/http_api.py": "87d5d0e91a1eacea72e7ae3368401aa2bd79bbfd8ebeb0fdb31db438b8d2fceb",
     "server/preferences_store.py": "bc3e706c4432dadfafd78757cb927837a2096ce2b13e85d43b8c33e9e88cc450",
-    "server/ui_hub.py": "286554ae593ee4cd4dd4cb4de909a0c83b092b0af9fdaf11f89d7bcb1f16e191",
+    "server/ui_hub.py": "74d5cb65c6cbc34b3c10dda142071560fde70559442a36c604b3015a8acf596e",
     "server/ui_session_storage.py": "502156c2fe5a19936fa5456b608d4febecaf1d47043ff289799bbf12a3f59b3a",
     "setup.py": "455a03c50984550ff1a1271c4066bb7692262fc239ff3bd6c5ee05d0f689f461",
     "shared/dialogue_references.py": "7490d945eb321ff1f9c77d8275eab7ef52a480ecb8e65abd2379243ac95900c3",

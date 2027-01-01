@@ -6765,8 +6765,14 @@ class UIHub:
                     {state.principal_id for state in self._sessions.values()}
                 )
             except sqlite3.Error:
-                logging.getLogger(__name__).warning(
-                    "Session retention skipped: pointer storage unavailable"
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.WARNING,
+                    "server.cleanup_failed",
+                    "Session retention skipped: pointer storage unavailable",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="retention_pointer_storage_unavailable",
                 )
                 return
             primary_ids = {
@@ -6837,8 +6843,14 @@ class UIHub:
                     }
                 )
             except sqlite3.Error:
-                logging.getLogger(__name__).warning(
-                    "Session retention skipped: prune transaction unavailable"
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.WARNING,
+                    "server.cleanup_failed",
+                    "Session retention skipped: prune transaction unavailable",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="retention_prune_transaction_unavailable",
                 )
                 return
         else:
