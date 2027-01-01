@@ -79,7 +79,6 @@ const renderRepositoryActions = () => {
       transportRef: { current: transport },
       applyRuntimePayload: vi.fn(),
       loadSessions: vi.fn(async () => []),
-      onSessionIdChange: vi.fn(),
       onStatusMessage: vi.fn(),
     }),
   );
@@ -249,4 +248,68 @@ describe('terminal approval outcomes', () => {
     }));
     expect(hook.result.current.terminalDecisionOutcome?.lines).toContain('exit=unknown cwd=unknown');
   });
+});
+
+describe('GitHub import result evidence', () => {
+  it.each([
+    [{cloned:false,indexed:null},'GitHub repository was not cloned.'],
+    [undefined,'GitHub import result is unconfirmed.'],
+    [{cloned:'true',indexed:true},'GitHub import result is unconfirmed.'],
+  ])('does not present a missing or refused clone as success',async (github_import,message)=>{
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({session_id:'s1',github_import}))));
+    const hook=renderRepositoryActions();
+    try { await expect(hook.result.current.handleWorkspaceGithubImport('https://github.com/example/project')).rejects.toThrow(message); }
+    finally { vi.unstubAllGlobals(); }
+  });
+  it('reports clone and indexing separately',async()=>{
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({session_id:'s1',github_import:{cloned:true,indexed:false,index_error_code:'index_unavailable'}}))));
+    const hook=renderRepositoryActions();
+    try { await act(async()=>{expect(await hook.result.current.handleWorkspaceGithubImport('https://github.com/example/project')).toEqual({status:'partial',message:'Repository cloned; indexing failed.'});}); }
+    finally {vi.unstubAllGlobals();}
+  });
+});
+
+it('keeps explicit project approval pending without claiming a clone',async()=>{
+  const decision={...gitDecision,decision_type:'project.command/github_import',context:{source_endpoint:'project.command'}};
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({session_id:'s1',decision}))));
+  const hook=renderRepositoryActions();
+  try { await act(async()=>{expect(await hook.result.current.handleWorkspaceGithubImport('https://github.com/example/project')).toEqual({status:'pending',message:'Close Settings to review approval in the current chat.'});}); }
+  finally {vi.unstubAllGlobals();}
+});
+
+it('does not apply mismatching GitHub import response to current chat',async()=>{
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({session_id:'other',github_import:{cloned:true,indexed:true}}))));
+  const hook=renderRepositoryActions();
+  try { await expect(hook.result.current.handleWorkspaceGithubImport('https://github.com/example/project')).rejects.toThrow('Current chat changed'); }
+  finally {vi.unstubAllGlobals();}
+});
+
+it('ignores a prior-chat import response after an asynchronous session switch', async()=>{
+  let resolve!: (value:Response)=>void;
+  const pending=new Promise<Response>(done=>{resolve=done;});
+  const applyRuntimePayload=vi.fn();
+  const transport:SessionTransportBridge={
+    captureGenerationSnapshot:vi.fn(()=>({hostStopVersion:0,lastSeenStreamId:null,conversationEpoch:0})),
+    applyGenerationSnapshot:vi.fn(),applyLoadedConversation:vi.fn(),
+    applySessionPayload:vi.fn(()=>({lane:'chat' as const})),clearConversationState:vi.fn(),abandonInitialLoad:vi.fn(),
+  };
+  const ref={current:transport};
+  vi.stubGlobal('fetch',vi.fn(()=>pending));
+  const hook=renderHook(({sessionId})=>useRepositoryActions({sessionId,sessionHeader:'X-Test',pendingDecision:null,
+    transportRef:ref,applyRuntimePayload,loadSessions:async()=>[],onStatusMessage:()=>{}}),{initialProps:{sessionId:'old'}});
+  try {
+    const request=hook.result.current.handleWorkspaceGithubImport('https://github.com/example/project');
+    hook.rerender({sessionId:'new'});
+    resolve(new Response(JSON.stringify({session_id:'old',github_import:{cloned:true,indexed:true}})));
+    await expect(request).rejects.toThrow('Current chat changed');
+    expect(applyRuntimePayload).not.toHaveBeenCalled();
+    expect(transport.applySessionPayload).not.toHaveBeenCalled();
+  } finally {vi.unstubAllGlobals();}
+});
+
+it('accepts a positively proven clone and index result',async()=>{
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({session_id:'s1',github_import:{cloned:true,indexed:true}}))));
+  const hook=renderRepositoryActions();
+  try { await act(async()=>{expect(await hook.result.current.handleWorkspaceGithubImport('https://github.com/example/project')).toEqual({status:'done',message:'GitHub import completed.'});}); }
+  finally {vi.unstubAllGlobals();}
 });

@@ -74,7 +74,6 @@ type WorkspaceIdeProps = {
   statusMessage?: string | null;
   onBackToChat: () => void;
   onOpenSessionDrawer: () => void;
-  onOpenRepositoryPanel: () => void;
   onApplyWorkspaceRoot: (workspaceRoot: string) => void;
   onSendFeedback?: (interactionId: string, rating: 'good' | 'bad') => Promise<boolean>;
   mode: SessionMode;
@@ -116,7 +115,6 @@ export function WorkspaceIde({
   statusMessage,
   onBackToChat,
   onOpenSessionDrawer,
-  onOpenRepositoryPanel,
   onApplyWorkspaceRoot,
   onSendFeedback,
   mode,
@@ -1135,7 +1133,6 @@ export function WorkspaceIde({
         }}
         view={computerTab}
         onViewChange={setComputerTab}
-        onOpenRepositoryPanel={onOpenRepositoryPanel}
       />
 
       <div className="flex-1 min-h-0">

@@ -1,5 +1,6 @@
 import { useBrowserSubject } from './browser-subject';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { WorkspaceGithubImportResult } from './components/repository-panel';
 
 import type { SessionTransportBridge } from './session-bridges';
 import { extractErrorMessage, extractSessionIdFromPayload, parseUiDecision } from './session-payload';
@@ -43,7 +44,7 @@ export type RepositoryActionsResult = {
   handleWorkspaceGithubImport: (
     repoUrl: string,
     branch?: string,
-  ) => Promise<{ status: 'done' | 'pending'; message?: string | null }>;
+  ) => Promise<WorkspaceGithubImportResult>;
   handleDecisionResume: (resume: unknown) => void;
   handleDecisionRejected: () => void;
 };
@@ -56,7 +57,6 @@ type UseRepositoryActionsOptions = {
   transportRef: React.MutableRefObject<SessionTransportBridge | null>;
   applyRuntimePayload: (payload: unknown) => void;
   loadSessions: () => Promise<unknown>;
-  onSessionIdChange: (sessionId: string) => void;
   onStatusMessage: (message: string | null) => void;
 };
 
@@ -68,10 +68,11 @@ export function useRepositoryActions({
   transportRef,
   applyRuntimePayload,
   loadSessions,
-  onSessionIdChange,
   onStatusMessage,
 }: UseRepositoryActionsOptions): RepositoryActionsResult {
   const browserSubject = useBrowserSubject();
+  const currentSessionRef = useRef(sessionId);
+  currentSessionRef.current = sessionId;
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [gitDecisionOutcome, setGitDecisionOutcome] = useState<GitDecisionOutcome | null>(null);
 
@@ -95,10 +96,14 @@ export function useRepositoryActions({
   const handleWorkspaceGithubImport = async (
     repoUrl: string,
     branch?: string,
-  ): Promise<{ status: 'done' | 'pending'; message?: string | null }> => {
+  ): Promise<WorkspaceGithubImportResult> => {
     if (!sessionId) {
       throw new Error('No active session. Create chat first.');
     }
+    const epoch = transportRef.current?.captureGenerationSnapshot().conversationEpoch;
+    const stillCurrent = () => currentSessionRef.current === sessionId
+      && transportRef.current?.captureGenerationSnapshot().conversationEpoch === epoch;
+    if (!stillCurrent()) throw new Error('Current chat changed; import status is unconfirmed here.');
     const normalizedRepoUrl = repoUrl.trim();
     if (!normalizedRepoUrl) {
       throw new Error('Repository URL is required.');
@@ -124,37 +129,39 @@ export function useRepositoryActions({
       throw new Error(extractErrorMessage(payload, 'Failed to run GitHub import.'));
     }
 
-    const headerSession = response.headers.get(sessionHeader);
+    const headerSession = response.headers.get(sessionHeader)?.trim();
     const payloadSession = extractSessionIdFromPayload(payload);
-    const nextSession =
-      (headerSession && headerSession.trim()) || payloadSession || sessionId;
-    if (nextSession !== sessionId) {
-      onSessionIdChange(nextSession);
+    if ((!headerSession && !payloadSession) || (headerSession && headerSession !== sessionId)
+        || (payloadSession && payloadSession !== sessionId) || !stillCurrent()) {
+      throw new Error('Current chat changed; import status is unconfirmed here.');
     }
-    saveLastSessionId(browserSubject, nextSession);
+    saveLastSessionId(browserSubject, sessionId);
 
     transportRef.current?.applySessionPayload(payload, { applyDisplay: false });
     applyRuntimePayload(payload);
-    await loadSessions();
-    const decision = parseUiDecision((payload as { decision?: unknown }).decision)
-      ?? pendingDecision;
+    // A best-effort list refresh is not proof of clone success or failure.
+    await loadSessions().catch(() => undefined);
+    if (!stillCurrent()) throw new Error('Current chat changed; import status is unconfirmed here.');
+    const body = payload as { decision?: unknown; github_import?: unknown };
+    if (body.github_import !== undefined) {
+      const evidence = body.github_import as { cloned?: unknown; indexed?: unknown } | null;
+      if (evidence?.cloned === false) throw new Error('GitHub repository was not cloned.');
+      if (evidence?.cloned !== true) throw new Error('GitHub import result is unconfirmed.');
+      setWorkspaceRefreshToken((value) => value + 1);
+      if (evidence.indexed !== true) {
+        return { status: 'partial', message: evidence.indexed === false
+          ? 'Repository cloned; indexing failed.' : 'Repository cloned; indexing unconfirmed.' };
+      }
+      return { status: 'done', message: 'GitHub import completed.' };
+    }
+    const decision = parseUiDecision(body.decision);
     if (decision?.status === 'unknown' || decision?.unreadable === true) {
-      return {
-        status: 'pending',
-        message: 'Решение есть, но нечитаемо; результат действия не подтверждён.',
-      };
+      return { status: 'pending', message: 'Import decision is unreadable; result unconfirmed.' };
     }
     if (decision?.status === 'pending' && decision.blocking === true) {
-      return {
-        status: 'pending',
-        message: 'Действие ожидает подтверждения в DecisionPanel (AI Assistant).',
-      };
+      return { status: 'pending', message: 'Close Settings to review approval in the current chat.' };
     }
-    setWorkspaceRefreshToken((value) => value + 1);
-    return {
-      status: 'done',
-      message: 'GitHub import completed.',
-    };
+    throw new Error('GitHub import result is unconfirmed.');
   };
 
   const handleDecisionResume = (resume: unknown) => {
@@ -245,13 +252,16 @@ export function useRepositoryActions({
 
     const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : 'project';
     const data = payload.data && typeof payload.data === 'object'
-      ? (payload.data as { command?: unknown; output?: unknown })
+      ? (payload.data as { command?: unknown; output?: unknown; result?: unknown })
       : null;
     const command = data && typeof data.command === 'string' ? data.command : null;
+    if (command === 'github_import') {
+      if (payload.ok === true) setWorkspaceRefreshToken((value) => value + 1);
+      const result = typeof data?.result === 'string' && data.result.trim() ? data.result.trim() : null;
+      onStatusMessage(result ?? (payload.ok === false ? 'GitHub repository was not cloned.' : 'GitHub import result is unconfirmed.'));
+      return;
+    }
     if (payload.ok === true) {
-      if (command === 'github_import') {
-        setWorkspaceRefreshToken((value) => value + 1);
-      }
       const outputPreview =
         data && typeof data.output === 'string' && data.output.trim()
           ? data.output.trim()
