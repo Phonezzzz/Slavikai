@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,8 +22,12 @@ MAX_LOOKUP_QUERY_CHARS = 256
 class CapabilityLookupTool:
     """Page a catalog reference for an already published tool mid-task.
 
-    The catalog root and the published-tool snapshot come from the trusted
-    Python composition root; neither is supplied by a model. A document is
+    The catalog root comes from the trusted Python composition root and the
+    exact published model-batch snapshot arrives server-only on the request
+    (``published_tool_names``, set by core/tool_loop dispatch from its
+    ``allowed_tool_names``); neither is supplied by a model. Without that
+    exact snapshot the lookup refuses instead of falling back to a general
+    registry listing. A document is
     served only when it names no related tools (general reference) or at
     least one related tool is in the current published snapshot; an exact
     id whose related tools are all unpublished is refused honestly instead
@@ -32,14 +36,12 @@ class CapabilityLookupTool:
     claim of current tool availability beyond that snapshot check.
     """
 
-    def __init__(
-        self,
-        *,
-        catalog_root: Path | None = None,
-        published_tools: Callable[[], frozenset[str]] | None = None,
-    ) -> None:
+    def __init__(self, *, catalog_root: Path | None = None) -> None:
         self._catalog_root = catalog_root
-        self._published_tools = published_tools
+
+    @staticmethod
+    def _snapshot_sha256(published: frozenset[str]) -> str:
+        return hashlib.sha256("\n".join(sorted(published)).encode()).hexdigest()
 
     @staticmethod
     def _allowed(entry: CapabilityEntry, published: frozenset[str]) -> bool:
@@ -47,12 +49,19 @@ class CapabilityLookupTool:
 
     def handle(self, request: ToolRequest) -> ToolResult:
         args = request.args
-        if set(args) - {"query", "offset", "max_chars", "expected_sha256"}:
+        if set(args) - {
+            "query",
+            "offset",
+            "max_chars",
+            "expected_sha256",
+            "expected_snapshot_sha256",
+        }:
             return ToolResult.failure("Unknown capability lookup argument.")
         query = args.get("query")
         offset = args.get("offset", 0)
         limit = args.get("max_chars", MAX_LOOKUP_CHARS)
         expected = args.get("expected_sha256")
+        expected_snapshot = args.get("expected_snapshot_sha256")
         if (
             not isinstance(query, str)
             or not query.strip()
@@ -64,32 +73,35 @@ class CapabilityLookupTool:
         ):
             return ToolResult.failure("Invalid bounded capability lookup.")
         query = query.strip()
-        if expected is not None and (
-            not isinstance(expected, str)
-            or len(expected) != 64
-            or any(c not in "0123456789abcdef" for c in expected)
-        ):
-            return ToolResult.failure("Invalid expected SHA256.")
-        if self._published_tools is None:
-            # No trusted snapshot wired: fail closed rather than serving
-            # documentation for tools this run may not call.
+        for value in (expected, expected_snapshot):
+            if value is not None and (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(c not in "0123456789abcdef" for c in value)
+            ):
+                return ToolResult.failure("Invalid expected SHA256.")
+        published = request.published_tool_names
+        if published is None or "capability_lookup" not in published:
+            # No exact current model-batch snapshot proven: fail closed
+            # rather than serving documentation from a general catalog.
             return ToolResult.failure(
-                "Capability lookup is not wired to a published tool snapshot.",
-                data={"state": "error"},
+                "No exact published tool snapshot for this batch; capability lookup refused.",
+                data={"state": "no_snapshot"},
             )
-        try:
-            published = frozenset(self._published_tools())
-        except Exception:  # noqa: BLE001 - a failed snapshot proves nothing
+        snapshot_sha256 = self._snapshot_sha256(published)
+        if expected_snapshot is not None and expected_snapshot != snapshot_sha256:
             return ToolResult.failure(
-                "Published tool snapshot unavailable.",
-                data={"state": "error"},
+                "Published tool snapshot changed; look it up again from offset zero.",
+                data={"state": "snapshot_changed"},
+                meta={"reason_code": "capability_snapshot_changed"},
             )
         try:
             catalog = load_catalog_cached(self._catalog_root)
             exact = catalog.by_id.get(query)
-            if offset and (exact is None or expected is None):
+            if offset and (exact is None or expected is None or expected_snapshot is None):
                 return ToolResult.failure(
-                    "Continue using the exact capability_id, next_offset and expected_sha256."
+                    "Continue using the exact capability_id, next_offset, "
+                    "expected_sha256 and expected_snapshot_sha256."
                 )
             if exact is not None and not self._allowed(exact, published):
                 return ToolResult.failure(
@@ -142,6 +154,7 @@ class CapabilityLookupTool:
             {
                 "capability_id": document.entry.id,
                 "sha256": document.sha256,
+                "snapshot_sha256": snapshot_sha256,
                 "inspected_main": selection.inspected_main,
                 "authority": "reference_only",
                 "availability": (

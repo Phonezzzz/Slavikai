@@ -791,11 +791,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
         register_tool(
             "capability_lookup",
-            CapabilityLookupTool(
-                published_tools=lambda: frozenset(
-                    spec.name for spec in self.tool_registry.list_tool_specs()
-                ),
-            ),
+            # No registry listing: the exact published snapshot arrives
+            # server-only via ToolRequest.published_tool_names at dispatch.
+            CapabilityLookupTool(),
             enabled=True,
             capability="read",
             risk_classes=["read"],
