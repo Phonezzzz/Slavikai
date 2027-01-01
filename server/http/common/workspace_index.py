@@ -96,6 +96,8 @@ def index_workspace_root(
             "indexed_docs": 0,
             "skipped": 0,
             "truncated": False,
+            "cap_reached": False,
+            "errors": 0,
         }
 
     embeddings = load_embeddings_settings()
@@ -309,6 +311,7 @@ def _index_workspace_root_with_index(
     total_bytes = 0
     examined = 0
     truncated = False
+    cap_reached = False
     errors = 0
     root_resolved = Path(os.path.realpath(root))
     result: dict[str, JSONValue] = {
@@ -319,6 +322,7 @@ def _index_workspace_root_with_index(
         "indexed_docs": 0,
         "skipped": 0,
         "truncated": False,
+        "cap_reached": False,
         "errors": 0,
     }
     if is_private_runtime_path(root) or is_private_runtime_path(root_resolved):
@@ -376,6 +380,7 @@ def _index_workspace_root_with_index(
                         for entry in scan:
                             if examined >= MAX_INDEX_EXAMINED_ENTRIES:
                                 truncated = True
+                                cap_reached = True
                                 break
                             examined += 1
                             try:
@@ -399,6 +404,7 @@ def _index_workspace_root_with_index(
                                 continue
                             if indexed_code + indexed_docs >= MAX_INDEXED_FILES:
                                 truncated = True
+                                cap_reached = True
                                 break
                             if is_private_runtime_path(lexical):
                                 skipped += 1
@@ -406,6 +412,7 @@ def _index_workspace_root_with_index(
                             remaining_bytes = MAX_INDEX_TOTAL_BYTES - total_bytes
                             if remaining_bytes <= 0:
                                 truncated = True
+                                cap_reached = True
                                 break
                             data, size = _read_index_candidate(
                                 root_fd=root_fd,
@@ -418,6 +425,7 @@ def _index_workspace_root_with_index(
                             if data is None:
                                 if size is not None and remaining_bytes < size <= max_file_bytes:
                                     truncated = True
+                                    cap_reached = True
                                 skipped += 1
                                 continue
                             content = data.decode("utf-8", errors="ignore")
@@ -446,6 +454,7 @@ def _index_workspace_root_with_index(
         indexed_docs=indexed_docs,
         skipped=skipped,
         truncated=truncated,
+        cap_reached=cap_reached,
         errors=errors,
     )
     return result

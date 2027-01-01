@@ -441,3 +441,25 @@ def test_index_missing_root_not_full_success(tmp_path: Path, monkeypatch) -> Non
     assert result["truncated"] is True
     assert result["errors"] >= 1
     assert dummy.upserted == []
+
+
+def test_index_errors_without_cap_not_cap_reached(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "missing"
+    result, _dummy = _index(root, monkeypatch)
+    assert result["ok"] is False
+    assert result["truncated"] is True
+    assert result["cap_reached"] is False
+    assert result["errors"] >= 1
+
+
+def test_index_cap_reached_flag_only_on_cap(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    for i in range(5):
+        (root / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(workspace_index, "MAX_INDEXED_FILES", 2)
+    result, _dummy = _index(root, monkeypatch)
+    assert result["ok"] is True
+    assert result["truncated"] is True
+    assert result["cap_reached"] is True
+    assert result["errors"] == 0
