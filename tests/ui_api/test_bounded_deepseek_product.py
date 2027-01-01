@@ -478,7 +478,7 @@ def test_ordinary_selector_proof_survives_send_sync(tmp_path, monkeypatch, scena
         def iter_content(self, chunk_size=8192):
             row = {"id": "deepseek-flash"}
             if scenario != "unknown_selection":
-                row.update({"context_limit_tokens": 1048576, "output_limit_tokens": 393216})
+                row.update({"context_window": 1048576, "max_output_tokens": 393216})
             yield json.dumps({"data": [row]}).encode()
 
         def close(self):
