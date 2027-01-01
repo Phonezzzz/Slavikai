@@ -29,7 +29,6 @@ settlement (``confirmed``) is reported separately from the request.
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import queue
@@ -86,6 +85,7 @@ from host_bridge.desktop import (
     DesktopConfig,
     DesktopError,
     _check_binary,
+    _open_and_hash_pinned_binary,
     desktop_subprocess_env,
     desktop_subprocess_env_for_read,
     send_indicator_announce,
@@ -217,6 +217,29 @@ class _ConnectionState:
     def __init__(self) -> None:
         self.inflight = 0
         self.closed = False
+
+
+def _write_spec_run_dir_locator(spec_path: Path, run_dir: Path) -> None:
+    """Write the trusted run-dir locator beside a broker spec.
+
+    The helper routes a bad_spec refusal by this locator when the
+    spec itself cannot be parsed (DOT P2 on #674); it lives in the
+    same broker-private dir as the spec, created O_EXCL 0600 so a
+    planted file is never adopted. Raises OSError on failure; the
+    caller refuses the spawn typed instead of launching a helper
+    whose refusal would be unroutable.
+    """
+    locator_path = spec_path.with_name(spec_path.name + ".run_dir")
+    fd = os.open(
+        locator_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+    )
+    try:
+        payload = str(run_dir).encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
 
 
 class BrokerServer:
@@ -989,26 +1012,13 @@ class BrokerServer:
     def _open_verified_binary(config: DesktopConfig) -> int:
         """Open + hash the pinned binary over one fd (fexecve target)."""
         try:
-            fd = os.open(str(config.binary), os.O_RDONLY | os.O_CLOEXEC)
-        except OSError as exc:
+            fd, digest = _open_and_hash_pinned_binary(config.binary)
+        except (OSError, BridgeConfigError) as exc:
             raise BrokerError(
                 "desktop_unavailable",
                 f"desktop backend binary is unreadable: {config.binary} ({exc})",
             ) from exc
-        try:
-            digest = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        except OSError as exc:
-            os.close(fd)
-            raise BrokerError(
-                "desktop_unavailable",
-                f"desktop backend binary is unreadable: {config.binary} ({exc})",
-            ) from exc
-        if digest.hexdigest() != config.sha256:
+        if digest != config.sha256:
             os.close(fd)
             raise BrokerError(
                 "desktop_unavailable",
@@ -1522,6 +1532,7 @@ class BrokerServer:
                 timeout_s=timeout_s,
                 token=token,
             )
+            _write_spec_run_dir_locator(spec_path, run_base / process_id)
             spawn_handle = self._spawner.spawn(
                 spec_path, unit_name=unit_name, run_dir=run_base / process_id
             )

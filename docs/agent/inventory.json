@@ -2870,7 +2870,7 @@
     "docs/architecture/decisions/ADR-0013-owner-host-bridge-trust-model.md": "dbf273a48e4e29527fd67232df1c9aac9a6684973471e30ac1591d89b0b22afe",
     "host_bridge/__main__.py": "1e2bcaf6599dea8216b3e9779dc83e0dd72d484c6451fd1e6ae751fd427ef2f3",
     "host_bridge/broker.py": "3340ed6137d69bc4185fc9397d9b84318723ef31c44b8ebffbc20fcf3890af1b",
-    "host_bridge/broker_server.py": "3646a34d877c98146a966ea921419872b7f530ab7e9b78f115ef96c8ca24e43a",
+    "host_bridge/broker_server.py": "540bc931332d220e877f34f38d8126a075785cf4a0030dea3c27544147d1afb7",
     "host_bridge/daemon.py": "fb8e2d1ebdaec97c224bf2973795e2fad6eb6424d735056a31df353a6dbfecc0",
     "host_bridge/protocol.py": "afc6e8f155ea44e81c06dc0ff11abc57cd597b8a183e6d576e6976ed11260595",
     "llm/brain_factory.py": "da46757c630cedd1e6ee8587b354accfd3a9d7a3bbc059fec864d0d49d650d25",
