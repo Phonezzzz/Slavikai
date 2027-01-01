@@ -3,7 +3,7 @@ id: tool-gateway
 title: "Tool discovery, dispatch and policy"
 summary: "Distinguish registration, publication and authorized execution; choose the correct run mode and target."
 read_when: ["A tool is missing, denied, unavailable or unexpectedly blocked", "Choosing Ask, Plan, Act, Auto or Desktop before a task"]
-related_tools: []
+related_tools: ["capability_lookup"]
 dependencies: []
 related_docs: ["docs/WORKFLOW.md", "docs/USABLE.md", "docs/SOURCE_OF_TRUTH.md", "docs/agent/capabilities/approvals.md", "docs/agent/capabilities/run-workflow.md", "docs/agent/capabilities/server-operations.md"]
 ---
@@ -22,8 +22,12 @@ Do not prompt the model to invent an absent tool, call a hidden cleanup tool, we
 
 Example: “Inspect the repository without changing it; if writes are required, tell me what permission and execution mode are needed.”
 
+## Capability reference lookup
+The published read-only `capability_lookup` tool pages maintained catalog documentation by exact capability_id (offset + expected_sha256 continuation, at most 5000 characters per call) or a short discovery query. It serves a document only when it names no related tools or at least one related tool is in the current published snapshot; an exact id whose related tools are all unpublished is refused, and discovery never surfaces unpublished capabilities. The returned text is reference only: it grants no tool, permission or approval, and availability still comes from the published snapshot and runtime policy. Use it when a budget excerpt omitted sections you actually need; do not call it before every tool use.
+
 ## Evidence
 Code:
+- `tools/capability_lookup_tool.py:CapabilityLookupTool.handle`
 - `tools/tool_registry.py:ToolDescriptor`
 - `tools/tool_registry.py:ToolRegistry.list_tool_specs_snapshot`
 - `tools/tool_registry.py:ToolRegistry.call`

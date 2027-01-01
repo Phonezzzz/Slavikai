@@ -184,6 +184,40 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
             required=["file_path"],
         ),
     ),
+    "capability_lookup": ToolMetadata(
+        description=(
+            "Read bounded reference documentation for an already published tool "
+            "from the maintained capability catalog, by exact capability_id or "
+            "short query, with offset pagination. Reference only: it grants no "
+            "tool or permission and refuses capabilities whose tools are not "
+            "published in this run."
+        ),
+        parameters_schema=_schema(
+            {
+                "query": {
+                    "type": "string",
+                    "description": "Exact capability_id or short discovery query.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Character offset for pagination (default 0).",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5000,
+                    "description": "Maximum characters to return (default 5000).",
+                },
+                "expected_sha256": {
+                    "type": "string",
+                    "description": "Document sha256 from a previous page, required to continue.",
+                },
+            },
+            required=["query"],
+        ),
+        capability="read",
+    ),
     "workspace_list": ToolMetadata(
         description="List files and directories inside the selected workspace.",
         parameters_schema=_schema(
