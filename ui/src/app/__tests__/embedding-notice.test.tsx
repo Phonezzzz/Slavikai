@@ -26,8 +26,22 @@ const setup = (provider: 'local' | 'openai', value: unknown) => {
 };
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-it('does not mount an embeddings notice in the ordinary chat shell', () => {
+// The historical contract evidence path is retained: diagnostics now live in Settings → Memory,
+// not in the ordinary chat shell.
+it('does not mount or fetch embedding diagnostics in the ordinary chat shell', () => {
   expect(AppSource).not.toContain('<EmbeddingNotice');
+  expect(AppSource).not.toContain('/ui/api/embeddings/status');
+});
+it('keeps embedding diagnostics out of Settings until Memory is deliberately opened', async () => {
+  const fetcher = setup('local', status({ state: 'package_missing', can_download: true }));
+  render(<Settings isOpen onClose={() => undefined} />);
+  await screen.findByRole('button', { name: 'Memory' });
+  expect(screen.queryByRole('region', { name: 'Semantic search availability' })).toBeNull();
+  expect(fetcher.mock.calls.filter(([url]) => url === downloadUrl)).toHaveLength(0);
+  await memory();
+  const view = await region();
+  expect(await within(view).findByRole('button', { name: 'Install and download' })).toBeTruthy();
+  expect(fetcher.mock.calls.filter(([url]) => url === downloadUrl)).toHaveLength(0);
 });
 it('shows saved OpenAI and its remote model without misreading the local package status as remote failure', async () => {
   const fetcher = setup('openai', status({ provider: 'openai', state: 'package_missing', can_activate: false }));
