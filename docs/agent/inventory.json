@@ -3141,7 +3141,7 @@
     "tools/workspace_process_tools.py": "9175b16a8b3aeace2af66d3fb87e5eecda068a7af5552e15d26b64a5351dcc34",
     "tools/workspace_tools.py": "b6b8693e64eff5bafae432b077dc503935684fc97f038f71cca37951e1eec6bb",
     "ui/package.json": "faecc22ec145937627f886b5c8d67726e23ebb397ed54e6c53067a6cdf192fe3",
-    "ui/src/app/App.tsx": "ddc9c1794198f24dbdab2de888017365776910dfd235f68e367d616d2b3b56ce",
+    "ui/src/app/App.tsx": "0273d7b90e9b36a8f31b7bc4e28342db6347083173c43e35188d378ac85dbc02",
     "ui/src/app/AuthGate.tsx": "2bef1bd6f72dbad1323b37759b5407305e409a3b4a1152e6300f160e864d7cbd",
     "ui/src/app/__tests__/client-send-request.test.ts": "70cd858d98cb9f16d01f2ab512b4c0f06d801d81cfd0ece44974f9c6505c3caa",
     "ui/src/app/__tests__/computer-activity-panel.test.tsx": "b2914939c2cd4c27ce274873c1e8cd985a8fff03639639a1cd85c48ddf83c1a0",

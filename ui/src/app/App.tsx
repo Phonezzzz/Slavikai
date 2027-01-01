@@ -16,7 +16,6 @@ import { ComposerUsage } from './components/composer-usage';
 import { RouteOptionsControl } from './components/route-options-control';
 import { deriveSlavikAvatarState } from './components/slavik-avatar';
 import { SessionModelPicker } from './components/session-model-picker';
-import { PlanQuotaBanner } from './components/plan-quota-banner';
 import { SessionControlShell } from './components/session-control-shell';
 import { WorkspaceSessionScreen } from './components/workspace-session-screen';
 import type { SessionTransportBridge } from './session-bridges';
@@ -146,8 +145,14 @@ export default function App() {
     });
     const payload: unknown = await response.json().catch(() => null);
     if (!response.ok) {
-      setStatusMessage(extractErrorMessage(payload, 'Failed to unlock ChatGPT plan.'));
-      return;
+      throw new Error(extractErrorMessage(payload, 'Local plan pause could not be cleared.'));
+    }
+    // This is a local pause receipt, not proof of available provider quota.
+    // Malformed, mismatched and still-locked receipts never unlock the UI.
+    if (!payload || typeof payload !== 'object'
+      || (payload as { provider?: unknown }).provider !== provider
+      || (payload as { quota_locked?: unknown }).quota_locked !== false) {
+      throw new Error('Local plan pause was not confirmed cleared.');
     }
     setProviderModels((current) => current.map((item) => (
       item.provider === provider ? { ...item, quotaLocked: false } : item
@@ -732,10 +737,6 @@ export default function App() {
             /> : null}
             composerControls={
               <div>
-                <PlanQuotaBanner
-                  lockedProviders={providerModels.filter((item) => item.quotaLocked)}
-                  onClearLock={(provider) => { void clearPlanQuotaLock(provider); }}
-                />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <SessionModelPicker
@@ -751,7 +752,7 @@ export default function App() {
                     onLoadProviderModels={loadProviderModels}
                     onStartLocalOllama={startLocalOllama}
                     onSelectModel={(provider, model) => { void runtime.handleSetModel(provider, model); }}
-                    onClearPlanQuotaLock={(provider) => { void clearPlanQuotaLock(provider); }}
+                    onClearPlanQuotaLock={clearPlanQuotaLock}
                   />
                   <RouteOptionsControl
                     key={`route-options:${runtime.selectedConversation ?? ''}`}
