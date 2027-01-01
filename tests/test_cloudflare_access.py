@@ -612,6 +612,11 @@ def test_ui_tts_speak_requires_owner_for_application_key(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    from tests.ui_api.fakes import enable_manual_speech, fake_manual_speech_service
+
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     audio_path = audio_dir / "tts_test.mp3"
@@ -646,6 +651,15 @@ def test_ui_tts_speak_requires_owner_for_application_key(
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
+            member_headers = {"Cf-Access-Jwt-Assertion": "member-token"}
+            member_snapshot = await client.get("/ui/api/settings", headers=member_headers)
+            member_etag = (await member_snapshot.json())["settings"]["preferences_etag"]
+            member_opt_in = await client.post(
+                "/ui/api/settings",
+                headers={**member_headers, "If-Match": member_etag},
+                json={"manual_speech": {"listen_enabled": True}},
+            )
+            assert member_opt_in.status == 403
             member_resp = await client.post(
                 "/ui/api/tts/speak",
                 headers={"Cf-Access-Jwt-Assertion": "member-token"},
@@ -656,6 +670,7 @@ def test_ui_tts_speak_requires_owner_for_application_key(
             assert member_body["error"]["code"] == "owner_required"
             assert tts_agent.last_tts_args is None
 
+            await enable_manual_speech(client, {"Cf-Access-Jwt-Assertion": "owner-token"})
             owner_resp = await client.post(
                 "/ui/api/tts/speak",
                 headers={"Cf-Access-Jwt-Assertion": "owner-token"},

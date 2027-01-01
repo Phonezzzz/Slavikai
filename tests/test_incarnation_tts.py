@@ -35,7 +35,13 @@ from server.http.app import create_app
 from server.http.handlers import settings as settings_handlers
 from server.ui_hub import UIHub
 from server.ui_session_storage import InMemoryUISessionStorage, PersistedSession
-from tests.ui_api.fakes import TEST_API_TOKEN, TEST_AUTH_HEADERS, TtsAgent
+from tests.ui_api.fakes import (
+    TEST_API_TOKEN,
+    TEST_AUTH_HEADERS,
+    TtsAgent,
+    enable_manual_speech,
+    fake_manual_speech_service,
+)
 
 
 async def _client_and_session(
@@ -47,6 +53,7 @@ async def _client_and_session(
     audio_path = audio_dir / "tts_test.mp3"
     audio_path.write_bytes(b"fake-mp3")
     monkeypatch.setattr(settings_handlers, "_SANDBOX_AUDIO_ROOT", audio_dir.resolve())
+    monkeypatch.setattr(settings_handlers, "_manual_tts_synthesize", fake_manual_speech_service)
     agent = TtsAgent(audio_path=audio_path)
     app = create_app(
         agent=agent,
@@ -63,6 +70,7 @@ async def _client_and_session(
     app["ui_hub"] = hub
     client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
     await client.start_server()
+    await enable_manual_speech(client)
     status = await client.get("/ui/api/status")
     session_id = (await status.json())["session_id"]
     principal = await hub.get_session_principal_id(session_id)
@@ -103,7 +111,7 @@ def _assert_refusal(kind: str, status: int, text: str) -> None:
         assert "session_not_found" in text
 
 
-@pytest.mark.parametrize("window", ["agent", "categories"])
+@pytest.mark.parametrize("window", ["agent", "final_check"])
 @pytest.mark.parametrize("kind", ["own", "foreign", "absent"])
 def test_tts_speak_refuses_successors_before_tool(
     window: str,
@@ -125,14 +133,19 @@ def test_tts_speak_refuses_successors_before_tool(
 
             monkeypatch.setattr(settings_handlers, "_resolve_agent", resolve_then_successor)
         else:
-            store = app["session_store"]
-            original_categories = store.get_categories
+            original_refusal = settings_handlers._tts_incarnation_refusal
+            checks = 0
 
-            async def categories_then_successor(scope: Any) -> Any:
-                await _install_successor(hub, session_id, principal, kind)
-                return await original_categories(scope)
+            async def refusal_with_successor(*args: Any) -> Any:
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    await _install_successor(hub, session_id, principal, kind)
+                return await original_refusal(*args)
 
-            store.get_categories = categories_then_successor
+            monkeypatch.setattr(
+                settings_handlers, "_tts_incarnation_refusal", refusal_with_successor
+            )
         try:
             resp = await client.post(
                 "/ui/api/tts/speak",
@@ -210,7 +223,7 @@ def test_tts_speak_current_incarnation_still_speaks(
             assert await resp.read() == b"fake-mp3"
             assert agent.last_tts_args is not None
             assert agent.last_tts_args["text"] == "hello current"
-            assert agent._session_id == session_id
+            assert agent._session_id is None
         finally:
             await client.close()
 

@@ -11,7 +11,6 @@ from aiohttp.web_protocol import RequestPayloadError
 
 from config.memory_config import MemoryConfig
 from config.ui_embeddings_settings import UIEmbeddingsSettings
-from core.approval_policy import ApprovalRequired
 from llm.speech_upstream import (
     SpeechUpstreamCode,
     SpeechUpstreamError,
@@ -51,7 +50,6 @@ from server.http.common.outbound_response import read_bounded_body, read_bounded
 from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
-    _agent_scope,
     _resolve_agent,
 )
 from server.http.common.singleton_headers import (
@@ -64,8 +62,10 @@ from server.metrics import increment_metric
 from server.observability import correlation_fields, log_event
 from server.preferences_store import PERSONAL_FIELDS, PreferencesConflictError, PreferencesStore
 from server.ui_hub import MAX_SESSION_MODEL_ID_LENGTH, UIHub
-from shared.models import JSONValue
+from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.audio_storage import read_audio_bytes
+from tools.http_client import HttpClient, HttpConfig
+from tools.tts_tool import TtsTool
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
 #: Legacy owner audio area, used only when the resolved Agent carries
@@ -475,6 +475,10 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
     if payload_error is not None:
         return payload_error
     assert payload is not None
+    if "manual_speech" in payload:
+        owner_error = _require_owner(request)
+        if owner_error is not None:
+            return owner_error
     if set(payload) & PERSONAL_FIELDS:
         if set(payload) - PERSONAL_FIELDS:
             owner_error = _require_owner(request)
@@ -1162,6 +1166,21 @@ async def handle_admin_security_settings_update(request: web.Request) -> web.Res
     return _settings_response(request)
 
 
+def _manual_tts_synthesize(
+    request: web.Request, agent: object, args: dict[str, JSONValue]
+) -> ToolResult:
+    """Owner-requested speech only. No model-controlled gateway or session grants."""
+    access = _key_access_for_request(request)
+    service = TtsTool(
+        HttpClient(HttpConfig(max_bytes=20_000_000)),
+        api_key_provider=lambda: api._resolve_provider_api_key(
+            "openai", access=access, purpose="tts"
+        ),
+        audio_root_getter=lambda: _agent_audio_root(agent),
+    )
+    return service.handle(ToolRequest(name="tts", args=args))
+
+
 async def handle_ui_tts_speak(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
@@ -1218,8 +1237,8 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
     # client-supplied id binds the incarnation creation
     # established; a foreign successor in this window captures
     # None and reads as absent. Acting by session id alone would
-    # resolve the successor's model, install its approved
-    # categories as the agent session context and spend the
+    # resolve the successor's model, use its scoped audio
+    # root, and spend the
     # provider TTS call for a session the caller no longer owns
     # (or that no longer exists).
     principal_id = _request_principal_id(request) or ""
@@ -1239,20 +1258,18 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
             error_type="configuration_error",
             code="model_not_found",
         )
-    approval_scope = _agent_scope(request, session_id)
-    session_store = request.app["session_store"]
-    approved_categories = await session_store.get_categories(approval_scope)
-    # Final gate immediately before the synchronous context
-    # install and tool call below: no await separates this
-    # recheck from the effect, so a successor cannot interleave
-    # on the event loop between them. A successor after the
-    # committed tool call is reported as the committed audio
-    # (the caller's own text, no successor data) rather than
-    # inviting a duplicate provider spend.
+    # Recheck the owning incarnation immediately before the effect.
     refusal = await _tts_incarnation_refusal(hub, session_id, principal_id, incarnation)
     if refusal is not None:
         return refusal
-    agent.set_session_context(session_id, approved_categories)
+    preferences = cast(PreferencesStore, request.app["preferences_store"])
+    if not preferences.get(principal_id).value.manual_listen_enabled:
+        return error_response(
+            status=409,
+            message="Включите ручную озвучку в Settings → Models and connections.",
+            error_type="configuration_error",
+            code="speech_disabled",
+        )
 
     args: dict[str, JSONValue] = {"text": text_raw.strip()}
     voice_value = (
@@ -1268,23 +1285,7 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
     if isinstance(format_raw, str) and format_raw.strip():
         args["format"] = format_raw.strip().lower()
 
-    try:
-        # User-initiated speak action: explicit act execution context.
-        # The chat default stays ask (TTS is capability="exec" and would
-        # otherwise hit ASK_READ_ONLY_BLOCK in a fresh session).
-        result = agent.call_tool(
-            "tts",
-            args,
-            raw_input="ui:tts",
-            run_mode="act",
-        )
-    except ApprovalRequired:
-        return error_response(
-            status=409,
-            message="Для TTS требуется подтверждение.",
-            error_type="invalid_request_error",
-            code="approval_required",
-        )
+    result = _manual_tts_synthesize(request, agent, args)
     if not result.ok:
         return _tts_error_response(result.error or "TTS tool failed.")
 
