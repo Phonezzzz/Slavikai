@@ -2820,17 +2820,17 @@
     "core/run_contract.py": "6770b261d82657a129a195c04e20f042e8b6b16b02ee0b133f67553ea2173238",
     "core/run_outcome.py": "5fd7abb3a236cc852148269eda0ee6d7c458193e5de09d9be0a46bdac7843b61",
     "core/run_state_recovery.py": "d92894b5bfa22859962a671feb4091840da527d576551723480ccf05b3077521",
-    "core/run_state_stop.py": "c77f344c1405aaef83bde6df8a4e383479849416ae2e97fa61a661dbf6172e49",
+    "core/run_state_stop.py": "3fc3be951b34058614de47aa5d5ddb3cfa2836a3dded3a18100a03da51eba2a5",
     "core/skills/candidates.py": "78c9db28a13f9623d5b211ee285b40ddbda6dbd32512ae5f6b665734f91afdf9",
     "core/skills/index.py": "3b7cae94a15c71aa2ae4e82e6f8f854171a2ff6a5c28f01c3085769192e421d9",
     "core/skills/manifest.py": "7541df7ee85b68cc4e4405e08b6a834e1aba7f06c7aa1a5778101bd55c055aae",
-    "core/task_run_storage.py": "e7fa6f9a59de19e2ab8c69e750cc63f0286e09352cb1888568e36fc71e8116de",
-    "core/tool_gateway.py": "1fda2efa175b15dfa86d89738e23fdff0bb96f898155a94740166406858de3f9",
+    "core/task_run_storage.py": "4c9f8c2060c76c0a955177bcc7b6b8a70aed55b1c7cc30a61b604af6fb797913",
+    "core/tool_gateway.py": "a65b39e1298e7d7dba3b6f662861dfe64bfe4308b524a241466343b226201662",
     "core/tool_loop.py": "34961299ecff329da3d32554688fb27fb8e13cc699132ed9b78cc93b7b1f9596",
     "core/tracer.py": "e28aaacab0dcf510544beeca0d1eb28aadc3b9844351169ab2f67b34e887a6b7",
     "core/workspace_podman_process_backend.py": "1ed7fad8d2a65572fd6d98c83510a5eab42147009102d9cf168f6fba352f81af",
     "core/workspace_process_registry.py": "905e90e9bd647d0ffcfa28e8f584736a7d2ade4efe7209d5a0f8e8d52738025b",
-    "core/workspace_process_service.py": "e1f38ec16fd19d5a6aec0a8c6df8b060809bf169e26f80bba1ee385a06f2b478",
+    "core/workspace_process_service.py": "6d11f10a7c837b9ceb05eaf1a4ebb2dc871e5929056e24fe6a6119c74b76f0ec",
     "core/workspace_python_execution.py": "891c43c625dc9854ea118749a60e6c4228152dd22ace15648c5e89662ed8cc32",
     "deploy/slavikai-host-bridge-broker.service.example": "f6b3f390e4261e7274c8d818f55d66417ce3001aea7705a8c1d793ac5b7b158d",
     "deploy/slavikai-host-bridge.service.example": "f7d2d2774d262c38e1a4f77cabba1a2c1fc8208bbbae2bbedd96aa3ef2b5534c",
@@ -2839,7 +2839,7 @@
     "docs/USABLE.md": "af6b68b8db74f2b96ed57011e266eab52f7936485a4e00b9fd65d7cc5f015dd9",
     "docs/WORKFLOW.md": "b6edf6165629c737611e49f6d3344a412a28cd5abd9a94c8a43feb9046992657",
     "docs/architecture/ATOMIC_CHAT_REGENERATION.md": "090ab352153140e76d8a59464598dadd876e2d2b07b02d541271eca539f9f1cf",
-    "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md": "da46eced813465b8fa390b80e7885cfea678f8e227f620a23b22acfba12febdd",
+    "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md": "b3d451d4fd47200bb31b5abd4b4841e32710d098658b4d6578f59c5778251d74",
     "docs/architecture/decisions/ADR-0013-owner-host-bridge-trust-model.md": "dbf273a48e4e29527fd67232df1c9aac9a6684973471e30ac1591d89b0b22afe",
     "host_bridge/__main__.py": "1e2bcaf6599dea8216b3e9779dc83e0dd72d484c6451fd1e6ae751fd427ef2f3",
     "host_bridge/broker.py": "3340ed6137d69bc4185fc9397d9b84318723ef31c44b8ebffbc20fcf3890af1b",
@@ -2882,7 +2882,7 @@
     "server/http/common/host_processes.py": "413c9bb403048ee09aee7d003d265fbd53d0c2ecf2319828ff3ded0fbeac63eb",
     "server/http/common/manual_terminal.py": "803bfb8cf1898b807b3070e2ee73b056989ec5fe8590ddd42fa1ace35a275d67",
     "server/http/common/proxy_model.py": "9e6216c196fbaf008a28c21e058198bd4b335f30d8862d1fb252edad1247a51e",
-    "server/http/common/run_stop.py": "71ead95cd79c9cf71566c6ad8629b050d6a2583b324166e5fb114717ca07dae0",
+    "server/http/common/run_stop.py": "148afbf0644b8e1ce569dc4b4000553ff23199ee379a6a6b24da30576c47d0e9",
     "server/http/common/settings_runtime.py": "670f080c72e8029950a987bc133ba18c826970bd98baadcf52e17263adcb4b18",
     "server/http/common/ui_artifacts.py": "330e1fc5244f94bb050654ee3f64015b79e65335b6d8d3b199692dac7f681cfc",
     "server/http/common/ui_settings.py": "67e9f0dd1d87b5ad672dec506a62cef62952a99c25126611c05e4086b6a50fb3",
@@ -3019,7 +3019,7 @@
     "tests/test_run_outcome.py": "8cd3c67fa0d6e41fc41e7dcf0c7c743bdd01c812ffabb6e13e9b9017a5832783",
     "tests/test_run_state_recovery.py": "44c039c46bda1385316d949bac86100ca3d21525d07d2efbcde03af1f4d5a65c",
     "tests/test_run_state_restart_process.py": "5283dd1b704e25cfeeb339d6828c6df0151718b6ce9ed75becf12f75350f57d4",
-    "tests/test_run_state_stop.py": "22bada4bb418823494bb284a8650ac5b7000381e9bfb892262ca7d57f83743bc",
+    "tests/test_run_state_stop.py": "b4c3032f8ba02bfa1ab8abd088bb9ca58beba2ef52277e8bdc98deb7cca2d3da",
     "tests/test_sandbox_execution_fence.py": "2dc141f34b24d08e33892ca539f2b469b2ef59356f3d074386cbe680e8a7ef75",
     "tests/test_session_drop_cleanup.py": "3b298986e09618540c3748fe102e37c2e0421bbd36a6b71dbb1c7766f73fed94",
     "tests/test_session_lineage.py": "68dde7e5c9d6cc9266a2480d25746c4265ed129f69e99f346dee1c3c279bde91",
@@ -3100,7 +3100,7 @@
     "tools/stt_tool.py": "2d6ec01eccaad4947f7c0f8212ca7a9200c8e2724587b569215c65dcaf0fe321",
     "tools/terminal_tool.py": "e0e1c42a3608b0ede29fa5fab93fd0f184623a75f0373dd0b745f5882e0bd9c7",
     "tools/tool_descriptors.py": "49c5a36ad06bb217c8c5300b1e7f87e9c2ecb192e32d8596044e2ee6f5569b93",
-    "tools/tool_registry.py": "97406423a4fe1d71794904b695d3817366e3787d5fbbec2f76441a073be1acb5",
+    "tools/tool_registry.py": "7443f66fd39ca9d083d22c4511bb9927292517addfd9df54d128e2251b0d7d9a",
     "tools/tts_tool.py": "e6bc1ac7ae4536597d233cd3eb18df59e88859d08f1b8b8db2450c64da258bc7",
     "tools/web_search_tool.py": "35f27018113ace7575dfdba34f73711367411ccd62ef330aed4550696ce21f1f",
     "tools/workspace_process_tools.py": "9175b16a8b3aeace2af66d3fb87e5eecda068a7af5552e15d26b64a5351dcc34",
@@ -4087,7 +4087,8 @@
           "server/http/common/ask_approval_binding.py",
           "server/http/handlers/decision.py",
           "server/http/common/auto_rejection_settlement.py:finish_auto_rejection",
-          "server/http/handlers/ui_chat.py:_durable_auto_payload"
+          "server/http/handlers/ui_chat.py:_durable_auto_payload",
+          "core/run_state_stop.py:UnifiedStop.admit_dispatch"
         ],
         "tests": [
           "tests/test_run_state_stop.py",
@@ -4098,7 +4099,9 @@
           "tests/test_desktop_runtime.py",
           "tests/test_desktop_system_tools.py",
           "tests/ui_api/test_ask_approval_run_binding.py",
-          "tests/ui_api/test_auto_reject_settlement.py"
+          "tests/ui_api/test_auto_reject_settlement.py",
+          "tests/test_run_state_stop.py:test_stop_cannot_settle_while_admitted_handler_is_in_flight",
+          "tests/test_run_state_stop.py:test_unknown_dispatch_blocks_retry_after_restart"
         ],
         "executed": []
       },
@@ -4107,7 +4110,8 @@
         "No claim that any actual OS process has stopped absent target-specific evidence.",
         "Recovery GET surfaces report facts, not permission to rerun an operation; records may be absent, corrupt or unresumable.",
         "By-request lookup is durable ui.chat.send only; direct command and decision ACKs need distinct reconciliation.",
-        "Ask recovery is live-server only; durable Auto continuation is separately bound."
+        "Ask recovery is live-server only; durable Auto continuation is separately bound.",
+        "An unresolved admitted dispatch prevents STOP settlement or another dispatch; unknown outcome is not permission to replay."
       ],
       "domain": "gateway",
       "related_tools": [

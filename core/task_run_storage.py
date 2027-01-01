@@ -23,6 +23,7 @@ from core.run_state_projection import (
 )
 from core.run_state_stop import (
     MAX_STOP_RECORDS,
+    RUN_DISPATCH_UNRESOLVED,
     RunStopCapacityError,
     RunStopCensusConflictError,
     RunStopCorruptError,
@@ -161,6 +162,39 @@ _RUN_STOP_SCHEMA = (
     """CREATE TRIGGER IF NOT EXISTS immutable_run_stop_record_delete
     BEFORE DELETE ON run_stop_records
     BEGIN SELECT RAISE(ABORT, 'immutable run stop'); END;""",
+)
+
+# A bounded, per-run outstanding permit. It survives restart and cannot be
+# cleared just because a worker died or a transport timed out. The dispatch
+# UUID also names a connected executor's exact query-only receipt.
+_MAX_RUN_DISPATCH_RECORDS = 4096
+_RUN_DISPATCH_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_dispatch_evidence (
+        principal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        dispatch_id TEXT PRIMARY KEY NOT NULL,
+        tool TEXT NOT NULL,
+        subject_digest TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending','observed')),
+        result_digest TEXT,
+        admitted_at TEXT NOT NULL,
+        settled_at TEXT,
+        CHECK ((status = 'observed') = (result_digest IS NOT NULL AND settled_at IS NOT NULL))
+    );""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_pending_run_dispatch
+       ON run_dispatch_evidence(principal_id, run_id) WHERE status = 'pending';""",
+    """CREATE INDEX IF NOT EXISTS run_dispatch_scope
+       ON run_dispatch_evidence(principal_id, run_id);""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_dispatch_delete
+    BEFORE DELETE ON run_dispatch_evidence
+    BEGIN SELECT RAISE(ABORT, 'immutable dispatch evidence'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_dispatch_update
+    BEFORE UPDATE ON run_dispatch_evidence WHEN OLD.status != 'pending'
+        OR NEW.status != 'observed' OR OLD.principal_id != NEW.principal_id
+        OR OLD.run_id != NEW.run_id OR OLD.dispatch_id != NEW.dispatch_id
+        OR OLD.tool != NEW.tool OR OLD.subject_digest != NEW.subject_digest
+        OR OLD.admitted_at != NEW.admitted_at
+    BEGIN SELECT RAISE(ABORT, 'immutable dispatch evidence'); END;""",
 )
 
 _RUN_APPROVAL_SCHEMA = (
@@ -387,7 +421,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -398,6 +432,7 @@ class TaskRunStore:
                     approval_grants=version >= 9,
                     target_settlements=version >= 10,
                     target_reconciliations=version >= 11,
+                    dispatch=version >= 12,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -415,6 +450,8 @@ class TaskRunStore:
                     self._upgrade_target_settlements(conn)
                 if version < 11:
                     self._upgrade_target_reconciliations(conn)
+                if version < 12:
+                    self._upgrade_run_dispatch(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -427,6 +464,7 @@ class TaskRunStore:
                 self._upgrade_approval_grants(conn)
                 self._upgrade_target_settlements(conn)
                 self._upgrade_target_reconciliations(conn)
+                self._upgrade_run_dispatch(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -445,6 +483,7 @@ class TaskRunStore:
             self._upgrade_approval_grants(conn)
             self._upgrade_target_settlements(conn)
             self._upgrade_target_reconciliations(conn)
+            self._upgrade_run_dispatch(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -488,6 +527,7 @@ class TaskRunStore:
         approval_grants: bool = False,
         target_settlements: bool = False,
         target_reconciliations: bool = False,
+        dispatch: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -634,6 +674,18 @@ class TaskRunStore:
                 "version",
                 "updated_at",
             )
+        if dispatch:
+            columns["run_dispatch_evidence"] = (
+                "principal_id",
+                "run_id",
+                "dispatch_id",
+                "tool",
+                "subject_digest",
+                "status",
+                "result_digest",
+                "admitted_at",
+                "settled_at",
+            )
         tables = {
             row[0]
             for row in conn.execute(
@@ -681,6 +733,11 @@ class TaskRunStore:
                 "immutable_observation_update",
                 "immutable_observation_delete",
             }
+        if dispatch:
+            required |= {"immutable_run_dispatch_delete", "immutable_run_dispatch_update"}
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(run_dispatch_evidence)")}
+            if not {"one_pending_run_dispatch", "run_dispatch_scope"} <= indexes:
+                raise RuntimeError("Unsupported task/run current schema")
         if tables != set(columns) or not required <= triggers:
             raise RuntimeError("Unsupported task/run current schema")
         for table, names in columns.items():
@@ -844,6 +901,12 @@ class TaskRunStore:
             "ORDER BY recorded_at, handle_id, generation"
         )
         conn.execute("PRAGMA user_version = 11")
+
+    @staticmethod
+    def _upgrade_run_dispatch(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_DISPATCH_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 12")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1433,6 +1496,14 @@ class TaskRunStore:
                 raise RunStateCorruptError("run_state_records: повреждённая версия continuation")
             if latest != expected_continuation_version:
                 return None
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id = ? AND run_id = ?",
+                    (scope.principal_id, task_run_id),
+                ).fetchone()
+                is not None
+            ):
+                raise RunTargetsUnreconciledError()
             if not self._run_targets_reconciled(conn, scope, task_run_id):
                 raise RunTargetsUnreconciledError()
             self._consume_approval_grant(
@@ -1620,7 +1691,12 @@ class TaskRunStore:
                         ),
                     }
                 )
+            dispatch_evidence, dispatch_truncated = self._dispatch_evidence_page(
+                conn, scope.principal_id, task_run_id, 128
+            )
             return {
+                "dispatch_evidence": list(dispatch_evidence),
+                "dispatch_evidence_truncated": dispatch_truncated,
                 "task_id": run.task_id,
                 "task_revision": run.task_revision,
                 "task_run_id": run.task_run_id,
@@ -1715,6 +1791,14 @@ class TaskRunStore:
             )
             if current_version != expected_version:
                 return False
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id = ? AND run_id = ?",
+                    (scope.principal_id, task_run_id),
+                ).fetchone()
+                is not None
+            ):
+                raise RunTargetsUnreconciledError()
             if not self._run_targets_reconciled(conn, scope, task_run_id):
                 raise RunTargetsUnreconciledError()
             self._consume_approval_grant(
@@ -2584,6 +2668,8 @@ class TaskRunStore:
     def _run_targets_reconciled(
         self, conn: sqlite3.Connection, scope: RunScope, task_run_id: str
     ) -> bool:
+        if self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None:
+            return False
         current_unconfirmed = conn.execute(
             "SELECT 1 FROM run_target_reconciliations rec "
             "WHERE rec.principal_id = ? AND rec.session_id = ? AND rec.task_run_id = ? "
@@ -3067,6 +3153,183 @@ class TaskRunStore:
         except Exception as exc:  # noqa: BLE001 - any malformed row is corrupt
             raise RunStopCorruptError() from exc
 
+    @staticmethod
+    def _pending_tool_dispatch(
+        conn: sqlite3.Connection, principal_id: str, run_id: str
+    ) -> str | None:
+        row = conn.execute(
+            "SELECT dispatch_id FROM run_dispatch_evidence WHERE principal_id = ? AND run_id = ? "
+            "AND status = 'pending'",
+            (principal_id, run_id),
+        ).fetchone()
+        if row is None:
+            return None
+        value = row["dispatch_id"]
+        try:
+            if not isinstance(value, str) or str(UUID(value)) != value:
+                raise ValueError()
+        except (ValueError, TypeError) as exc:
+            raise RunStopCorruptError() from exc
+        return value
+
+    def pending_tool_dispatch(self, principal_id: str, run_id: str) -> str | None:
+        """Trusted reconciliation lookup; not a new dispatch authorization."""
+        principal, run = validate_stop_scope(principal_id, run_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._check_stop_run_owner(conn, principal, run)
+            return self._pending_tool_dispatch(conn, principal, run)
+
+    @staticmethod
+    def _dispatch_digest(value: object) -> str:
+        if (
+            not isinstance(value, str)
+            or len(value) != 64
+            or any(c not in "0123456789abcdef" for c in value)
+        ):
+            raise RunStopCorruptError("run_dispatch_digest_invalid")
+        return value
+
+    @classmethod
+    def _dispatch_evidence_page(
+        cls, conn: sqlite3.Connection, principal: str, run: str, limit: int
+    ) -> tuple[tuple[dict[str, JSONValue], ...], bool]:
+        if type(limit) is not int or not 1 <= limit <= 256:
+            raise ValueError("Invalid dispatch evidence page size")
+        rows = conn.execute(
+            "SELECT dispatch_id, tool, subject_digest, status, result_digest, "
+            "admitted_at, settled_at "
+            "FROM run_dispatch_evidence WHERE principal_id = ? AND run_id = ? "
+            "ORDER BY rowid DESC LIMIT ?",
+            (principal, run, limit + 1),
+        ).fetchall()
+        entries: list[dict[str, JSONValue]] = []
+        for row in reversed(rows[:limit]):
+            try:
+                dispatch_id = row["dispatch_id"]
+                if str(UUID(dispatch_id)) != dispatch_id:
+                    raise ValueError()
+                tool = validate_stop_target(row["tool"])
+                status = row["status"]
+                result = row["result_digest"]
+                settled_at = row["settled_at"]
+                if (
+                    status not in {"pending", "observed"}
+                    or (status == "pending" and (result is not None or settled_at is not None))
+                    or (status == "observed" and (result is None or settled_at is None))
+                ):
+                    raise ValueError()
+                if result is not None:
+                    cls._dispatch_digest(result)
+                for timestamp in (row["admitted_at"], settled_at):
+                    if timestamp is not None and (
+                        not isinstance(timestamp, str) or not timestamp or len(timestamp) > 64
+                    ):
+                        raise ValueError()
+                entry: dict[str, JSONValue] = {
+                    "dispatch_id": dispatch_id,
+                    "tool": tool,
+                    "subject_digest": cls._dispatch_digest(row["subject_digest"]),
+                    "status": status,
+                    "result_digest": result,
+                    "admitted_at": row["admitted_at"],
+                    "settled_at": settled_at,
+                }
+            except (ValueError, TypeError, RunStopError) as exc:
+                raise RunStopCorruptError() from exc
+            entries.append(entry)
+        return tuple(entries), len(rows) > limit
+
+    def run_dispatch_evidence(
+        self, scope: RunScope, task_run_id: str, limit: int = 128
+    ) -> tuple[dict[str, JSONValue], ...]:
+        """Bounded latest dispatch facts; hashes only, never raw arguments/results."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._owned_row(conn, scope, task_run_id)
+            entries, _ = self._dispatch_evidence_page(conn, scope.principal_id, task_run_id, limit)
+            return entries
+
+    def admit_tool_dispatch(
+        self,
+        principal_id: str,
+        run_id: str,
+        tool: str,
+        subject_digest: str,
+        *,
+        session_id: str | None = None,
+    ) -> str | None:
+        """Commit an outstanding permit only if STOP has not won admission."""
+        principal, run = validate_stop_scope(principal_id, run_id)
+        tool = validate_stop_target(tool)
+        subject_digest = self._dispatch_digest(subject_digest)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_stop_run_owner(conn, principal, run)
+            if session_id is not None:
+                current = self._record(
+                    RunScope(principal, session_id),
+                    self._owned_row(conn, RunScope(principal, session_id), run),
+                )
+                if current.state != RunState.RUNNING:
+                    raise RunStopError("run_dispatch_not_running")
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id = ? AND run_id = ?",
+                    (principal, run),
+                ).fetchone()
+                is not None
+            ):
+                return None
+            if self._pending_tool_dispatch(conn, principal, run) is not None:
+                raise RunStopError(RUN_DISPATCH_UNRESOLVED)
+            if (
+                conn.execute(
+                    "SELECT COUNT(*) FROM run_dispatch_evidence "
+                    "WHERE principal_id = ? AND run_id = ?",
+                    (principal, run),
+                ).fetchone()[0]
+                >= _MAX_RUN_DISPATCH_RECORDS
+            ):
+                raise RunStopCapacityError()
+            dispatch_id = str(uuid4())
+            conn.execute(
+                "INSERT INTO run_dispatch_evidence (principal_id, run_id, dispatch_id, tool, "
+                "subject_digest, status, admitted_at) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (principal, run, dispatch_id, tool, subject_digest, datetime.now(UTC).isoformat()),
+            )
+            return dispatch_id
+
+    def finish_tool_dispatch(
+        self, principal_id: str, run_id: str, dispatch_id: str, result_digest: str
+    ) -> None:
+        """Only a trusted observed exact result may release this permit."""
+        principal, run = validate_stop_scope(principal_id, run_id)
+        result_digest = self._dispatch_digest(result_digest)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_stop_run_owner(conn, principal, run)
+            existing = conn.execute(
+                "SELECT status, result_digest FROM run_dispatch_evidence "
+                "WHERE principal_id = ? AND run_id = ? AND dispatch_id = ?",
+                (principal, run, dispatch_id),
+            ).fetchone()
+            if existing is None:
+                raise RunStopError("run_dispatch_permit_mismatch")
+            if existing["status"] == "observed":
+                if existing["result_digest"] == result_digest:
+                    return
+                raise RunStopError("run_dispatch_receipt_mismatch")
+            cursor = conn.execute(
+                "UPDATE run_dispatch_evidence SET status = 'observed', "
+                "result_digest = ?, settled_at = ? "
+                "WHERE principal_id = ? AND run_id = ? AND dispatch_id = ? AND status = 'pending'",
+                (result_digest, datetime.now(UTC).isoformat(), principal, run, dispatch_id),
+            )
+            if cursor.rowcount != 1:
+                raise RunStopError("run_dispatch_permit_mismatch")
+
     def request_run_stop(
         self,
         principal_id: str,
@@ -3084,6 +3347,11 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             self._check_stop_run_owner(conn, principal, run)
+            if self._pending_tool_dispatch(conn, principal, run) is not None:
+                # Close admission now; a fresh complete census can be fixed
+                # only after the outstanding permit has been reconciled.
+                checked_expected = ()
+                serialized_expected = self._serialize_stop_expected_targets(())
             existing = conn.execute(
                 "SELECT expected_targets FROM run_stop_requests "
                 "WHERE principal_id = ? AND run_id = ?",
@@ -3203,6 +3471,7 @@ class TaskRunStore:
                 (principal, run),
             ).fetchone()
             requested = request_row is not None
+            pending_dispatches = int(self._pending_tool_dispatch(conn, principal, run) is not None)
             expected_targets = (
                 self._parse_stop_expected_targets(request_row["expected_targets"])
                 if request_row is not None
@@ -3221,6 +3490,7 @@ class TaskRunStore:
             requested=requested,
             expected_targets=expected_targets,
             records=records,
+            pending_dispatches=pending_dispatches,
         )
 
     @staticmethod

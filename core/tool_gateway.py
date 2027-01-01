@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -16,13 +16,16 @@ from core.approval_policy import (
 )
 from core.managed_workspace import ManagedWorkspacePool, WorkspaceAccess
 from core.run_state_stop import (
+    RUN_DISPATCH_UNRESOLVED,
     RUN_STOP_FENCE_ACTIVE,
     RUN_STOP_FENCE_SCOPE_MISSING,
     RUN_STOP_FENCE_UNAVAILABLE,
+    RunStopError,
     UnifiedStop,
 )
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from shared.models import JSONValue, ToolRequest, ToolResult
+from shared.task_run import canonical_json, sha256_hex
 from shared.tool_capture import ToolCaptureFault
 from shared.workspace_binding import (
     WorkspaceBinding,
@@ -31,9 +34,10 @@ from shared.workspace_binding import (
     WorkspaceFileBudgetExceeded,
     WorkspaceUnavailable,
 )
-from tools.tool_registry import ToolRegistry
+from tools.tool_registry import ToolHandler, ToolRegistry
 
 if TYPE_CHECKING:
+    from core.connected_dispatch import ConnectedGatewayDispatch
     from core.run_contract import RunPolicy
 
 logger = logging.getLogger("SlavikAI.ToolGateway")
@@ -143,6 +147,8 @@ class ToolGateway:
     stop_fence: UnifiedStop | None = None
     stop_principal_id: str | None = None
     stop_run_id: str | None = None
+    # Trusted pinned project adapter; selected by server composition only.
+    connected_dispatch: ConnectedGatewayDispatch | None = None
 
     def _stop_fence_refusal(self) -> ToolResult | None:
         if self.stop_fence is None:
@@ -177,7 +183,161 @@ class ToolGateway:
             },
         )
 
+    def _call_admitted_handler(self, handler: ToolHandler, request: ToolRequest) -> ToolResult:
+        fence = self.stop_fence
+        connected = self.connected_dispatch
+        use_remote = connected is not None and connected.supports(request.name)
+        if connected is not None and (
+            (use_remote and request.workspace_binding is None)
+            or (
+                not use_remote
+                and (
+                    request.workspace_binding is not None
+                    or not connected.allows_local(request.name)
+                )
+            )
+        ):
+            # A capability disappearing or changing route after policy is not
+            # permission to fall through to a backend-local implementation.
+            return _workspace_failure(WorkspaceUnavailable("Connected tool route changed."))
+        if fence is None:
+            if use_remote:
+                return ToolResult.failure(
+                    "Connected dispatch requires a durable run fence.",
+                    meta={"reason_code": RUN_STOP_FENCE_SCOPE_MISSING, "execution_started": False},
+                )
+            return handler(request)
+        principal, run = self.stop_principal_id, self.stop_run_id
+        if not principal or not run:
+            return ToolResult.failure(
+                "STOP fence scope is missing; tool dispatch is refused.",
+                meta={"reason_code": RUN_STOP_FENCE_SCOPE_MISSING, "execution_started": False},
+            )
+        try:
+            subject_digest = sha256_hex(
+                canonical_json(
+                    {
+                        "name": request.name,
+                        "args": request.args,
+                        "binding": asdict(request.workspace_binding)
+                        if request.workspace_binding
+                        else None,
+                    }
+                )
+            )
+            permit = fence.admit_dispatch(
+                principal,
+                run,
+                request.name,
+                subject_digest,
+                session_id=request.workspace_binding.session_id
+                if use_remote and request.workspace_binding
+                else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - ambiguous admission always fails closed
+            reason = (
+                RUN_DISPATCH_UNRESOLVED
+                if isinstance(exc, RunStopError) and exc.code == RUN_DISPATCH_UNRESOLVED
+                else RUN_STOP_FENCE_UNAVAILABLE
+            )
+            return ToolResult.failure(
+                "Outstanding or unavailable dispatch authority; tool dispatch is refused.",
+                meta={
+                    "reason_code": reason,
+                    "execution_started": False,
+                    "execution_review_required": True,
+                },
+            )
+        if permit is None:
+            return ToolResult.failure(
+                "Run STOP is not settled; new tool dispatch and retries are refused.",
+                meta={
+                    "reason_code": RUN_STOP_FENCE_ACTIVE,
+                    "execution_started": False,
+                    "run_id": run,
+                },
+            )
+        # The permit was durably reserved immediately before the handler.
+        # Keep it on unexpected exception/unknown result. STOP can still be
+        # requested without waiting for this handler, but cannot settle until
+        # the permit has an exact terminal observation.
+        try:
+            if use_remote:
+                assert connected is not None
+                result = connected.dispatch(request, run_id=run, operation_id=permit)
+            else:
+                result = handler(request)
+        except UserAuthRequired:
+            # A typed login handoff is a deliberate pause, not lost dispatch.
+            fence.finish_dispatch(principal, run, permit, sha256_hex("user_auth_pause"))
+            raise
+        except ToolCaptureFault:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the handler may have partially executed
+            logger.warning("Unconfirmed tool dispatch: %s", type(exc).__name__)
+            return ToolResult.failure(
+                "Tool dispatch outcome is unconfirmed; automatic replay is refused.",
+                meta={
+                    "reason_code": RUN_DISPATCH_UNRESOLVED,
+                    "execution_started": None,
+                    "execution_review_required": True,
+                },
+            )
+        meta = result.meta or {}
+        unknown = (
+            ("execution_started" in meta and meta["execution_started"] is None)
+            or (
+                meta.get("execution_review_required") is True
+                and meta.get("execution_started") is not False
+            )
+            or meta.get("reason_code")
+            in {"process_spawn_unconfirmed", "process_run_binding_failed"}
+        )
+        if unknown:
+            result.meta = {**meta, "execution_review_required": True}
+            return result
+        try:
+            digest = sha256_hex(
+                canonical_json(
+                    {
+                        "ok": result.ok,
+                        "data": result.data,
+                        "error": result.error,
+                        "meta": result.meta,
+                    }
+                )
+            )
+            fence.finish_dispatch(principal, run, permit, digest)
+        except Exception as exc:  # noqa: BLE001 - failed settlement is never success
+            logger.warning("Dispatch receipt persistence failed: %s", type(exc).__name__)
+            return ToolResult.failure(
+                "Tool dispatch settlement is unconfirmed; automatic replay is refused.",
+                meta={
+                    "reason_code": RUN_DISPATCH_UNRESOLVED,
+                    "execution_started": None,
+                    "execution_review_required": True,
+                },
+            )
+        return result
+
     def _workspace_binding(self, request: ToolRequest) -> WorkspaceBinding | None:
+        if self.connected_dispatch is not None:
+            if not self.connected_dispatch.supports(request.name):
+                if self.connected_dispatch.allows_local(request.name):
+                    return None
+                raise WorkspaceUnavailable("Tool unavailable for the pinned connected project.")
+            context = self.approval_context
+            if context is None or not context.session_id or context.execution_target != "sandbox":
+                raise WorkspaceUnavailable(
+                    "Connected workspace requires trusted session and sandbox policy."
+                )
+            binding = self.connected_dispatch.workspace_binding(context.session_id)
+            if (
+                binding.session_id != context.session_id
+                or binding.principal_id != self.stop_principal_id
+            ):
+                raise WorkspaceConflict("Connected workspace binding scope changed")
+            return binding
         if request.name not in _WORKSPACE_OPERATIONS:
             return None
         access = self.workspace_access
@@ -410,12 +570,25 @@ class ToolGateway:
         context = self.pre_call(request) if self.pre_call else None
         try:
             guard = None
-            if workspace_access is not None and binding is not None:
+            if (
+                self.connected_dispatch is None
+                and workspace_access is not None
+                and binding is not None
+            ):
                 if request.name in _WORKSPACE_WRITERS:
                     guard = workspace_access.workspace.mutation(binding)
                 elif request.name in _WORKSPACE_READERS:
                     guard = workspace_access.workspace.inspection(binding)
-            if guard is not None:
+            if self.stop_fence is not None or self.connected_dispatch is not None:
+                result = self.registry.call(
+                    request,
+                    bypass_safe_mode=bypass_safe_mode,
+                    confirmed_decision=self.confirmed_decision,
+                    effect_guard=guard,
+                    policy=self.run_policy,
+                    dispatch_handler=self._call_admitted_handler,
+                )
+            elif guard is not None:
                 result = self.registry.call(
                     request,
                     bypass_safe_mode=bypass_safe_mode,

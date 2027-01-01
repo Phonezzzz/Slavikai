@@ -299,6 +299,7 @@ def _workspace_stop_result(result: RunStopResult, *, census_complete: bool) -> W
         reason_code=result.reason_code,
         expected_targets=result.expected_targets,
         targets=result.targets,
+        pending_dispatches=result.pending_dispatches,
         census_complete=census_complete,
     )
 
@@ -332,7 +333,11 @@ def stop_workspace_processes(
     # Durable dispatch fence first: no enumeration or kill happens while new
     # dispatch is still admitted. An empty census here leaves room to set the
     # real census once the process records are known.
-    stop.stop(principal_id, run_id, expected_targets=())
+    initial_stop = stop.stop(principal_id, run_id, expected_targets=())
+    # An admitted handler may publish a process after both snapshots. Kill
+    # everything observed, but withhold the census until a fresh STOP starts
+    # after the outstanding dispatch has received a terminal observation.
+    dispatch_clear_at_start = initial_stop.pending_dispatches == 0
     try:
         records = registry.list_for_run(caller, refresh=False)
     except Exception:  # noqa: BLE001 - a failed census must not leave admission open
@@ -368,6 +373,8 @@ def stop_workspace_processes(
         workspace_targets.add(target)
         reports_by_target[target] = _kill_process_report(registry, caller, record, reason)
 
+    if not dispatch_clear_at_start:
+        return _workspace_stop_result(stop.status(principal_id, run_id), census_complete=False)
     census = tuple(sorted(workspace_targets | extra))
     if census_complete:
         reports = [reports_by_target[target] for target in sorted(reports_by_target)]

@@ -413,6 +413,7 @@ class RunStopCaller:
         # unconfirmed (census_complete is False or a target is not confirmed).
         empty_complete_census = (
             payload.get("census_complete") is True
+            and payload.get("pending_dispatches") == 0
             and payload.get("expected_targets") == []
             and payload.get("targets") == []
         )
