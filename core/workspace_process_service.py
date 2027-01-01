@@ -300,6 +300,7 @@ def _workspace_stop_result(result: RunStopResult, *, census_complete: bool) -> W
         expected_targets=result.expected_targets,
         targets=result.targets,
         pending_dispatches=result.pending_dispatches,
+        pending_provider_attempts=result.pending_provider_attempts,
         census_complete=census_complete,
     )
 

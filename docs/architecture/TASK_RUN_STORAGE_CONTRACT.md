@@ -135,7 +135,7 @@ Foreign и missing IDs дают одинаковый unavailable error. Reattach
 Session prune не вызывает удаление task/run DB: session attachment не является lifetime.
 
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
-Existing parent directory должен быть доверенным bootstrap directory. Schema version — 14.
+Existing parent directory должен быть доверенным bootstrap directory. Schema version — 15.
 SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`), v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`) и v9→v10 (restart reconciliation process targets E05-T05: `run_target_settlements` с ключом `(handle_id, generation)`, action `restore|terminate`, resolution `restored|unconfirmed|terminated_confirmed`, отдельный от STOP settlement с обязательным evidence для подтверждения завершения и запретом удаления/понижения подтверждённой записи; проверка `tests/test_run_state_restart_targets.py`) и v10→v11 (append-only история сверок `run_target_reconciliations` с backfill из существующих settlements; проверка `tests/test_run_state_restart_targets.py`)
 выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
@@ -164,6 +164,16 @@ storage-only admission, не execution route: handler, provider и live resolver
 не подключены. Миграция additive, выполняется с остановленными writer-процессами
 одним writer под эксклюзивной lease после backup Run DB; downgrade не поддерживается.
 См. `docs/agent-audit/UI_REFERENCE_ADMISSION_DORMANT.md`.
+
+Миграция v14→v15 добавляет immutable `run_provider_budgets` и bounded
+`run_provider_attempts`: точную Run/attempt/route привязку, одну целочисленную
+единицу измерения, исходный UTC deadline, лимиты суммы и попыток, digest
+запроса и receipt без исходного payload. Данные прежних схем не переписываются;
+неизвестный результат сохраняется pending и не подтверждает STOP. Новый ledger
+остаётся dormant: нет production caller или provider route; typed UI reference
+Run не может получить budget или reservation. Миграция additive, выполняется
+одним writer под существующей lease после backup Run DB; downgrade не поддерживается.
+См. `docs/agent-audit/DORMANT_PROVIDER_BUDGET_V15.md`.
 
 E05-T06: grant привязан к `attempt_id` запуска; consume сверяет его с `task_runs.attempt_id` и ожиданием. Consume валидирует все поля строки grant (`issued_at`, `expires_at`, `consumed_at`, `revoked_at`, версия, категории); версия должна быть точным целым `int >= 1` без приведения (REAL или текст отвергаются), порча — `RunStateCorruptError` до записи. Pause writer пишет continuation, pending approval и строку `run_approval_grants`
 одной транзакцией. Если запись grant не проходит, не остаётся ни возобновляемой паузы,

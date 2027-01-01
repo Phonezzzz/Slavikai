@@ -54,6 +54,16 @@ from shared.dialogue_references import (
     UIGoalReference,
 )
 from shared.models import JSONValue
+from shared.provider_budget import (
+    MAX_PROVIDER_ATTEMPTS,
+    MAX_PROVIDER_BUDGET_AMOUNT,
+    ProviderAttemptOutcome,
+    ProviderBudgetEnvelope,
+    ProviderBudgetUnit,
+    checked_provider_digest,
+    checked_provider_time,
+    checked_provider_uuid,
+)
 from shared.task_run import (
     MAX_RUN_STATE_PAYLOAD_BYTES,
     MAX_RUN_STATE_REFS,
@@ -305,6 +315,61 @@ class UIReferenceAdmission:
         )
 
 
+# v15 adaptation of reviewed reservation/settlement semantics: separate immutable
+# budget envelope, typed integer unit and bounded attempts. No raw wire material.
+_PROVIDER_BUDGET_SCHEMA = (
+    f"""CREATE TABLE run_provider_budgets (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(task_run_id),
+        principal_id TEXT NOT NULL, session_id TEXT NOT NULL, run_attempt_id TEXT NOT NULL,
+        route_digest TEXT NOT NULL CHECK (length(route_digest)=64),
+        unit TEXT NOT NULL CHECK (unit IN ('tokens','requests','usd_micros','eur_micros')),
+        amount_cap INTEGER NOT NULL CHECK (amount_cap BETWEEN 1 AND {MAX_PROVIDER_BUDGET_AMOUNT}),
+        max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND {MAX_PROVIDER_ATTEMPTS}),
+        deadline_at TEXT NOT NULL
+    )""",
+    f"""CREATE TABLE run_provider_attempts (
+        provider_attempt_id TEXT PRIMARY KEY NOT NULL,
+        task_run_id TEXT NOT NULL REFERENCES run_provider_budgets(task_run_id),
+        request_nonce TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 1 AND {MAX_PROVIDER_ATTEMPTS}),
+        request_digest TEXT NOT NULL CHECK (length(request_digest)=64),
+        reserved_amount INTEGER NOT NULL
+            CHECK (reserved_amount BETWEEN 1 AND {MAX_PROVIDER_BUDGET_AMOUNT}),
+        state TEXT NOT NULL CHECK (state IN ('pending','observed','refused')),
+        charged_amount INTEGER CHECK (charged_amount BETWEEN 0 AND reserved_amount),
+        receipt_digest TEXT CHECK (length(receipt_digest)=64),
+        admitted_at TEXT NOT NULL, settled_at TEXT,
+        UNIQUE (task_run_id, request_nonce), UNIQUE (task_run_id, ordinal),
+        UNIQUE (task_run_id, receipt_digest),
+        CHECK ((state='pending' AND charged_amount IS NULL AND receipt_digest IS NULL
+            AND settled_at IS NULL) OR (state!='pending' AND charged_amount IS NOT NULL
+            AND receipt_digest IS NOT NULL AND settled_at IS NOT NULL)),
+        CHECK (state!='refused' OR charged_amount=reserved_amount)
+    )""",
+    """CREATE UNIQUE INDEX one_pending_provider_attempt
+    ON run_provider_attempts(task_run_id) WHERE state='pending'""",
+    """CREATE TRIGGER immutable_provider_budget_update BEFORE UPDATE ON run_provider_budgets
+    BEGIN SELECT RAISE(ABORT, 'immutable provider budget'); END""",
+    """CREATE TRIGGER immutable_provider_budget_delete BEFORE DELETE ON run_provider_budgets
+    BEGIN SELECT RAISE(ABORT, 'immutable provider budget'); END""",
+    """CREATE TRIGGER immutable_provider_attempt_delete BEFORE DELETE ON run_provider_attempts
+    BEGIN SELECT RAISE(ABORT, 'immutable provider reservation'); END""",
+    """CREATE TRIGGER immutable_provider_attempt_update BEFORE UPDATE ON run_provider_attempts
+    WHEN OLD.state!='pending' OR NEW.state='pending'
+        OR OLD.provider_attempt_id!=NEW.provider_attempt_id
+        OR OLD.task_run_id!=NEW.task_run_id OR OLD.request_nonce!=NEW.request_nonce
+        OR OLD.ordinal!=NEW.ordinal
+        OR OLD.request_digest!=NEW.request_digest OR OLD.reserved_amount!=NEW.reserved_amount
+        OR OLD.admitted_at!=NEW.admitted_at
+    BEGIN SELECT RAISE(ABORT, 'immutable provider reservation'); END""",
+    f"""CREATE TRIGGER dormant_ui_provider_budget BEFORE INSERT ON run_provider_budgets
+    WHEN {_dormant_ui_guard("NEW.task_run_id")}
+    BEGIN SELECT RAISE(ABORT, 'UI reference execution not enabled'); END""",
+    f"""CREATE TRIGGER dormant_ui_provider_attempt BEFORE INSERT ON run_provider_attempts
+    WHEN {_dormant_ui_guard("NEW.task_run_id")}
+    BEGIN SELECT RAISE(ABORT, 'UI reference execution not enabled'); END""",
+)
+
 _RUN_APPROVAL_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_approval_grants (
         grant_id TEXT PRIMARY KEY NOT NULL,
@@ -529,7 +594,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -543,6 +608,7 @@ class TaskRunStore:
                     dispatch=version >= 12,
                     dialogue_references=version >= 13,
                     ui_reference_origins=version >= 14,
+                    provider_budget=version >= 15,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -566,6 +632,8 @@ class TaskRunStore:
                     self._upgrade_dialogue_references(conn)
                 if version < 14:
                     self._upgrade_ui_reference_origins(conn)
+                if version < 15:
+                    self._upgrade_provider_budget(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -581,6 +649,7 @@ class TaskRunStore:
                 self._upgrade_run_dispatch(conn)
                 self._upgrade_dialogue_references(conn)
                 self._upgrade_ui_reference_origins(conn)
+                self._upgrade_provider_budget(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -602,6 +671,7 @@ class TaskRunStore:
             self._upgrade_run_dispatch(conn)
             self._upgrade_dialogue_references(conn)
             self._upgrade_ui_reference_origins(conn)
+            self._upgrade_provider_budget(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -648,6 +718,7 @@ class TaskRunStore:
         dispatch: bool = False,
         dialogue_references: bool = False,
         ui_reference_origins: bool = False,
+        provider_budget: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -828,11 +899,46 @@ class TaskRunStore:
                 " ".join(row[0].rstrip(";").split())
                 for row in conn.execute(
                     "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND "
-                    "(tbl_name='run_ui_goal_origins' OR name LIKE 'dormant_ui_%')"
+                    "(tbl_name='run_ui_goal_origins' OR (name LIKE 'dormant_ui_%' "
+                    "AND tbl_name NOT IN ('run_provider_budgets','run_provider_attempts')))"
                 )
             }
             if origin_objects != {" ".join(sql.rstrip(";").split()) for sql in expected}:
                 raise RuntimeError("Unsupported task/run v14 UI reference origin schema")
+        if provider_budget:
+            columns["run_provider_budgets"] = (
+                "task_run_id",
+                "principal_id",
+                "session_id",
+                "run_attempt_id",
+                "route_digest",
+                "unit",
+                "amount_cap",
+                "max_attempts",
+                "deadline_at",
+            )
+            columns["run_provider_attempts"] = (
+                "provider_attempt_id",
+                "task_run_id",
+                "request_nonce",
+                "ordinal",
+                "request_digest",
+                "reserved_amount",
+                "state",
+                "charged_amount",
+                "receipt_digest",
+                "admitted_at",
+                "settled_at",
+            )
+            actual = {
+                " ".join(row[0].rstrip(";").split())
+                for row in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                    "AND tbl_name IN ('run_provider_budgets','run_provider_attempts')"
+                )
+            }
+            if actual != {" ".join(sql.rstrip(";").split()) for sql in _PROVIDER_BUDGET_SCHEMA}:
+                raise RuntimeError("Unsupported task/run v15 provider budget schema")
         tables = {
             row[0]
             for row in conn.execute(
@@ -1066,6 +1172,12 @@ class TaskRunStore:
         for statement in _UI_REFERENCE_ORIGIN_SCHEMA + _UI_REFERENCE_DORMANT_GUARDS:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 14")
+
+    @staticmethod
+    def _upgrade_provider_budget(conn: sqlite3.Connection) -> None:
+        for statement in _PROVIDER_BUDGET_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 15")
 
     @staticmethod
     def _check_dialogue_reference_binding(
@@ -1365,6 +1477,8 @@ class TaskRunStore:
             run = self._record(scope, self._owned_row(conn, scope, task_run_id))
             if run.version != expected_version or run.state != RunState.RUNNING:
                 raise RunConflictError("Submission requires the current running version")
+            if self._pending_provider_count(conn, scope.principal_id, task_run_id):
+                raise RunConflictError("Provider attempt unresolved")
             identity, now = str(uuid4()), datetime.now(UTC).isoformat()
             payload = json.dumps(
                 {
@@ -1816,6 +1930,10 @@ class TaskRunStore:
         current = self._record(scope, self._owned_row(conn, scope, task_run_id))
         if current.version != expected_version:
             raise RunConflictError("Stale run version")
+        if state is RunState.RUNNING and self._pending_provider_count(
+            conn, scope.principal_id, task_run_id
+        ):
+            raise RunConflictError("Provider attempt unresolved")
         allowed = {
             (RunState.ADMITTED, RunState.RUNNING, TransitionAuthority.RUNTIME),
             (RunState.ADMITTED, RunState.RECOVERY_REQUIRED, TransitionAuthority.RECOVERY),
@@ -3087,7 +3205,9 @@ class TaskRunStore:
     def _run_targets_reconciled(
         self, conn: sqlite3.Connection, scope: RunScope, task_run_id: str
     ) -> bool:
-        if self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None:
+        if self._pending_tool_dispatch(
+            conn, scope.principal_id, task_run_id
+        ) is not None or self._pending_provider_count(conn, scope.principal_id, task_run_id):
             return False
         current_unconfirmed = conn.execute(
             "SELECT 1 FROM run_target_reconciliations rec "
@@ -3700,6 +3820,8 @@ class TaskRunStore:
                 is not None
             ):
                 return None
+            if self._pending_provider_count(conn, principal, run):
+                raise RunStopError("model_usage_unknown")
             if self._pending_tool_dispatch(conn, principal, run) is not None:
                 raise RunStopError(RUN_DISPATCH_UNRESOLVED)
             if (
@@ -3748,6 +3870,400 @@ class TaskRunStore:
             )
             if cursor.rowcount != 1:
                 raise RunStopError("run_dispatch_permit_mismatch")
+
+    @staticmethod
+    def _provider_envelope(conn: sqlite3.Connection, run: TaskRun) -> ProviderBudgetEnvelope | None:
+        row = conn.execute(
+            "SELECT * FROM run_provider_budgets WHERE task_run_id=?", (run.task_run_id,)
+        ).fetchone()
+        if row is None:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_provider_attempts WHERE task_run_id=? LIMIT 1",
+                    (run.task_run_id,),
+                ).fetchone()
+                is not None
+            ):
+                raise RunStopCorruptError("model_budget_corrupt")
+            return None
+        try:
+            envelope = ProviderBudgetEnvelope(
+                scope=RunScope(row["principal_id"], row["session_id"]),
+                task_run_id=row["task_run_id"],
+                run_attempt_id=row["run_attempt_id"],
+                route_digest=row["route_digest"],
+                unit=ProviderBudgetUnit(row["unit"]),
+                amount_cap=row["amount_cap"],
+                max_attempts=row["max_attempts"],
+                deadline_at=row["deadline_at"],
+            )
+            if (envelope.scope, envelope.task_run_id, envelope.run_attempt_id) != (
+                run.scope,
+                run.task_run_id,
+                run.attempt_id,
+            ):
+                raise ValueError("Foreign provider budget envelope")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RunStopCorruptError("model_budget_corrupt") from exc
+        return envelope
+
+    @staticmethod
+    def _provider_dormant_ui_check(conn: sqlite3.Connection, run: TaskRun) -> None:
+        row = conn.execute(
+            "SELECT (t.goal='') AS empty_goal, o.kind FROM task_revisions t JOIN task_runs r "
+            "ON t.task_id=r.task_id AND t.revision=r.task_revision "
+            "LEFT JOIN run_ui_goal_origins o ON o.task_run_id=r.task_run_id WHERE r.task_run_id=?",
+            (run.task_run_id,),
+        ).fetchone()
+        if row is None or row["empty_goal"] == 1 or row["kind"] is not None:
+            raise RunStopError("model_budget_ui_reference_dormant")
+
+    @staticmethod
+    def _provider_stop_requested(conn: sqlite3.Connection, run: TaskRun) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                (run.scope.principal_id, run.task_run_id),
+            ).fetchone()
+            is not None
+        )
+
+    def enroll_provider_budget(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        envelope: ProviderBudgetEnvelope,
+    ) -> None:
+        """Dormant trusted-only budget enrollment on exact fresh ADMITTED Run.
+
+        This records no authorization, pricing verification or usable provider route.
+        No live caller exists. A future integration must prove scope/authority and
+        conservative units before calling it, independent of model/config input.
+        """
+        if type(envelope) is not ProviderBudgetEnvelope:
+            raise ValueError("Typed provider budget required")
+        envelope.__post_init__()
+        if type(expected_version) is not int or expected_version != 0:
+            raise RunStopError("model_budget_fresh_admission_required")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            if run.state != RunState.ADMITTED or run.version != expected_version:
+                raise RunStopError("model_budget_fresh_admission_required")
+            if (envelope.scope, envelope.task_run_id, envelope.run_attempt_id) != (
+                run.scope,
+                run.task_run_id,
+                run.attempt_id,
+            ):
+                raise RunStopError("model_budget_attempt_mismatch")
+            self._provider_dormant_ui_check(conn, run)
+            if self._provider_stop_requested(conn, run):
+                raise RunStopError("run_stop_fence_active")
+            if self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None:
+                raise RunStopError(RUN_DISPATCH_UNRESOLVED)
+            if checked_provider_time(envelope.deadline_at) <= datetime.now(UTC):
+                raise RunStopError("model_budget_deadline_exhausted")
+            existing = self._provider_envelope(conn, run)
+            if existing is not None:
+                if existing != envelope:
+                    raise RunStopError("model_budget_envelope_changed")
+                return
+            conn.execute(
+                "INSERT INTO run_provider_budgets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    scope.principal_id,
+                    scope.session_id,
+                    run.attempt_id,
+                    envelope.route_digest,
+                    envelope.unit.value,
+                    envelope.amount_cap,
+                    envelope.max_attempts,
+                    envelope.deadline_at,
+                ),
+            )
+
+    @staticmethod
+    def _provider_attempt_rows(
+        conn: sqlite3.Connection,
+        envelope: ProviderBudgetEnvelope,
+    ) -> tuple[list[sqlite3.Row], int, int, int]:
+        rows = conn.execute(
+            "SELECT * FROM run_provider_attempts WHERE task_run_id=? ORDER BY ordinal LIMIT ?",
+            (envelope.task_run_id, envelope.max_attempts + 1),
+        ).fetchall()
+        if len(rows) > envelope.max_attempts:
+            raise RunStopCorruptError("model_budget_corrupt")
+        reserved = observed = refused = 0
+        seen_nonces: set[str] = set()
+        pending = False
+        try:
+            deadline = checked_provider_time(envelope.deadline_at)
+            for i, row in enumerate(rows, 1):
+                checked_provider_uuid(row["provider_attempt_id"])
+                nonce = checked_provider_uuid(row["request_nonce"])
+                checked_provider_digest(row["request_digest"])
+                amount, charged, state = row["reserved_amount"], row["charged_amount"], row["state"]
+                admitted = checked_provider_time(row["admitted_at"])
+                if (
+                    type(row["ordinal"]) is not int
+                    or row["ordinal"] != i
+                    or nonce in seen_nonces
+                    or type(amount) is not int
+                    or not 1 <= amount <= envelope.amount_cap
+                    or admitted >= deadline
+                    or (envelope.unit is ProviderBudgetUnit.REQUESTS and amount != 1)
+                    or pending
+                ):
+                    raise ValueError("Invalid provider reservation")
+                seen_nonces.add(nonce)
+                if (
+                    state == "pending"
+                    and charged is None
+                    and row["receipt_digest"] is None
+                    and row["settled_at"] is None
+                ):
+                    pending = True
+                    reserved += amount
+                elif (
+                    state in ("observed", "refused")
+                    and type(charged) is int
+                    and 0 <= charged <= amount
+                ):
+                    checked_provider_digest(row["receipt_digest"])
+                    if (
+                        checked_provider_time(row["settled_at"]) < admitted
+                        or (state == "refused" and charged != amount)
+                        or (envelope.unit is ProviderBudgetUnit.REQUESTS and charged != 1)
+                    ):
+                        raise ValueError("Invalid settled provider amount")
+                    if state == "observed":
+                        observed += charged
+                    else:
+                        refused += charged
+                else:
+                    raise ValueError("Invalid provider settlement")
+                if reserved + observed + refused > envelope.amount_cap:
+                    raise ValueError("Provider amount exceeds cap")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RunStopCorruptError("model_budget_corrupt") from exc
+        return rows, reserved, observed, refused
+
+    def reserve_provider_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        run_attempt_id: str,
+        route_digest: str,
+        unit: ProviderBudgetUnit,
+        request_nonce: str,
+        request_digest: str,
+        reserved_amount: int,
+    ) -> str:
+        """Atomically reserve one unique intended attempt before any external use.
+
+        Receipt identity is opaque. Repeating the nonce never returns a second
+        permit, including after confirmed refusal; a new attempt needs a new nonce
+        and budget. An ambiguous attempt remains charged and blocks further attempts.
+        """
+        checked_provider_uuid(run_attempt_id)
+        checked_provider_uuid(request_nonce)
+        checked_provider_digest(route_digest)
+        checked_provider_digest(request_digest)
+        if (
+            type(unit) is not ProviderBudgetUnit
+            or type(reserved_amount) is not int
+            or reserved_amount < 1
+        ):
+            raise ValueError("Invalid provider reservation")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            self._provider_dormant_ui_check(conn, run)
+            if run.state != RunState.RUNNING or run.attempt_id != run_attempt_id:
+                raise RunStopError("model_budget_run_not_running")
+            envelope = self._provider_envelope(conn, run)
+            if envelope is None:
+                raise RunStopError("model_budget_not_enrolled")
+            if envelope.route_digest != route_digest or envelope.unit is not unit:
+                raise RunStopError("model_budget_route_changed")
+            if self._provider_stop_requested(conn, run):
+                raise RunStopError("run_stop_fence_active")
+            if self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None:
+                raise RunStopError(RUN_DISPATCH_UNRESOLVED)
+            rows, reserved, observed, refused = self._provider_attempt_rows(conn, envelope)
+            if reserved:
+                raise RunStopError("model_usage_unknown")
+            if any(row["request_nonce"] == request_nonce for row in rows):
+                raise RunStopError("model_budget_attempt_already_reserved")
+            if (
+                len(rows) >= envelope.max_attempts
+                or reserved_amount > envelope.amount_cap - observed - refused
+                or (unit is ProviderBudgetUnit.REQUESTS and reserved_amount != 1)
+            ):
+                raise RunStopError("model_budget_exhausted")
+            now = datetime.now(UTC)
+            if now >= checked_provider_time(envelope.deadline_at):
+                raise RunStopError("model_budget_deadline_exhausted")
+            attempt = str(uuid4())
+            conn.execute(
+                "INSERT INTO run_provider_attempts "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)",
+                (
+                    attempt,
+                    task_run_id,
+                    request_nonce,
+                    len(rows) + 1,
+                    request_digest,
+                    reserved_amount,
+                    now.isoformat(),
+                ),
+            )
+            return attempt
+
+    def finish_provider_attempt(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        provider_attempt_id: str,
+        *,
+        run_attempt_id: str,
+        route_digest: str,
+        unit: ProviderBudgetUnit,
+        request_nonce: str,
+        request_digest: str,
+        receipt_digest: str,
+        outcome: ProviderAttemptOutcome,
+        reported_amount: int | None,
+    ) -> None:
+        """Settle only exact trusted observation or explicit known refusal.
+
+        Receipt can arrive after STOP/deadline; recording truth does not authorize
+        replay or reopen STOP. Missing/unknown receipt must leave the permit pending.
+        """
+        for identity in (provider_attempt_id, run_attempt_id, request_nonce):
+            checked_provider_uuid(identity)
+        for digest in (route_digest, request_digest, receipt_digest):
+            checked_provider_digest(digest)
+        if type(unit) is not ProviderBudgetUnit or type(outcome) is not ProviderAttemptOutcome:
+            raise ValueError("Explicit provider settlement required")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            self._provider_dormant_ui_check(conn, run)
+            envelope = self._provider_envelope(conn, run)
+            if (
+                envelope is None
+                or run.attempt_id != run_attempt_id
+                or envelope.route_digest != route_digest
+                or envelope.unit is not unit
+            ):
+                raise RunStopError("model_budget_attempt_mismatch")
+            rows, _, _, _ = self._provider_attempt_rows(conn, envelope)
+            row = next((r for r in rows if r["provider_attempt_id"] == provider_attempt_id), None)
+            if (
+                row is None
+                or row["request_nonce"] != request_nonce
+                or row["request_digest"] != request_digest
+            ):
+                raise RunStopError("model_budget_attempt_mismatch")
+            size = row["reserved_amount"]
+            if outcome is ProviderAttemptOutcome.REFUSED:
+                if reported_amount is not None:
+                    raise RunStopError("model_usage_unknown")
+                charged = size
+            else:
+                if (
+                    type(reported_amount) is not int
+                    or not 0 <= reported_amount <= size
+                    or (unit is ProviderBudgetUnit.REQUESTS and reported_amount != 1)
+                ):
+                    raise RunStopError("model_usage_unknown")
+                charged = reported_amount
+            if row["state"] != "pending":
+                if (row["state"], row["charged_amount"], row["receipt_digest"]) == (
+                    outcome.value,
+                    charged,
+                    receipt_digest,
+                ):
+                    return
+                raise RunStopError("model_budget_attempt_mismatch")
+            if any(r["receipt_digest"] == receipt_digest for r in rows):
+                raise RunStopError("model_budget_receipt_reused")
+            now = datetime.now(UTC)
+            if now < checked_provider_time(row["admitted_at"]):
+                raise RunStopError("model_usage_unknown")
+            changed = conn.execute(
+                "UPDATE run_provider_attempts SET state=?, charged_amount=?, "
+                "receipt_digest=?, settled_at=? "
+                "WHERE task_run_id=? AND provider_attempt_id=? AND state='pending'",
+                (
+                    outcome.value,
+                    charged,
+                    receipt_digest,
+                    now.isoformat(),
+                    task_run_id,
+                    provider_attempt_id,
+                ),
+            )
+            if changed.rowcount != 1:
+                raise RunStopError("model_budget_attempt_mismatch")
+
+    @classmethod
+    def _pending_provider_count(cls, conn: sqlite3.Connection, principal: str, run: str) -> int:
+        # Absent enrollment is the unchanged legacy path. A malformed or orphan
+        # ledger is never proof of settlement and cannot unblock effect admission.
+        row = conn.execute(
+            "SELECT principal_id, session_id FROM run_provider_budgets WHERE task_run_id=?",
+            (run,),
+        ).fetchone()
+        if row is None:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_provider_attempts WHERE task_run_id=? LIMIT 1", (run,)
+                ).fetchone()
+                is not None
+            ):
+                raise RunStopCorruptError("model_budget_corrupt")
+            return 0
+        if row["principal_id"] != principal:
+            raise RunStopCorruptError("model_budget_corrupt")
+        try:
+            scope = RunScope(principal, row["session_id"])
+            current = cls._record(scope, cls._owned_row(conn, scope, run))
+            envelope = cls._provider_envelope(conn, current)
+            if envelope is None:
+                raise ValueError("Missing provider budget")
+        except (ValueError, TypeError, AttributeError, LookupError) as exc:
+            raise RunStopCorruptError("model_budget_corrupt") from exc
+        _, reserved, _, _ = cls._provider_attempt_rows(conn, envelope)
+        return int(bool(reserved))
+
+    def run_provider_budget_status(self, scope: RunScope, task_run_id: str) -> dict[str, JSONValue]:
+        """Typed conservative amount facts, never provider price/authorization proof."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            envelope = self._provider_envelope(conn, run)
+            if envelope is None:
+                return {"status": "not_enrolled", "attempt_count": 0, "pending_attempts": 0}
+            rows, reserved, observed, refused = self._provider_attempt_rows(conn, envelope)
+            return {
+                "status": "unconfirmed" if reserved else ("observed" if rows else "not_started"),
+                "unit": envelope.unit.value,
+                "amount_cap": envelope.amount_cap,
+                "max_attempts": envelope.max_attempts,
+                "attempt_count": len(rows),
+                "pending_attempts": int(bool(reserved)),
+                "deadline_at": envelope.deadline_at,
+                "reserved_amount": reserved,
+                "observed_amount": observed,
+                "conservatively_charged_amount": refused,
+                "remaining_amount": envelope.amount_cap - reserved - observed - refused,
+            }
 
     def request_run_stop(
         self,
@@ -3891,6 +4407,7 @@ class TaskRunStore:
             ).fetchone()
             requested = request_row is not None
             pending_dispatches = int(self._pending_tool_dispatch(conn, principal, run) is not None)
+            pending_provider_attempts = self._pending_provider_count(conn, principal, run)
             expected_targets = (
                 self._parse_stop_expected_targets(request_row["expected_targets"])
                 if request_row is not None
@@ -3910,6 +4427,7 @@ class TaskRunStore:
             expected_targets=expected_targets,
             records=records,
             pending_dispatches=pending_dispatches,
+            pending_provider_attempts=pending_provider_attempts,
         )
 
     @staticmethod

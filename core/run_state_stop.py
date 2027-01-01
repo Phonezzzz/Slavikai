@@ -230,13 +230,14 @@ def _stop_summary(
     expected_targets: tuple[str, ...],
     records: tuple[StopTargetRecord, ...],
     pending_dispatches: int = 0,
+    pending_provider_attempts: int = 0,
 ) -> tuple[bool, bool, str]:
     if not requested:
         if expected_targets or records:
             raise RunStopCorruptError()
         return False, False, STOP_REASON_NOT_REQUESTED
     outcomes = _target_outcomes(expected_targets, records)
-    if pending_dispatches:
+    if pending_dispatches or pending_provider_attempts:
         return False, True, STOP_REASON_UNCONFIRMED
     if not outcomes:
         return False, True, STOP_REASON_NO_TARGETS
@@ -258,6 +259,7 @@ class RunStopResult:
     expected_targets: tuple[str, ...]
     targets: tuple[StopTargetRecord, ...]
     pending_dispatches: int = 0
+    pending_provider_attempts: int = 0
 
     def __post_init__(self) -> None:
         try:
@@ -267,8 +269,9 @@ class RunStopResult:
         for flag in (self.requested, self.stopped, self.unconfirmed):
             if type(flag) is not bool:
                 raise RunStopCorruptError("run_stop_corrupt")
-        if type(self.pending_dispatches) is not int or self.pending_dispatches not in (0, 1):
-            raise RunStopCorruptError()
+        for pending in (self.pending_dispatches, self.pending_provider_attempts):
+            if type(pending) is not int or pending not in (0, 1):
+                raise RunStopCorruptError()
         if not isinstance(self.expected_targets, tuple) or not isinstance(self.targets, tuple):
             raise RunStopCorruptError("run_stop_corrupt")
         try:
@@ -282,7 +285,11 @@ class RunStopResult:
         if not all(isinstance(record, StopTargetRecord) for record in self.targets):
             raise RunStopCorruptError()
         if (self.stopped, self.unconfirmed, self.reason_code) != _stop_summary(
-            self.requested, self.expected_targets, self.targets, self.pending_dispatches
+            self.requested,
+            self.expected_targets,
+            self.targets,
+            self.pending_dispatches,
+            self.pending_provider_attempts,
         ):
             raise RunStopCorruptError()
 
@@ -312,6 +319,7 @@ class RunStopResult:
             "expected_targets": list(self.expected_targets),
             "targets": [record.to_payload() for record in self.targets],
             "pending_dispatches": self.pending_dispatches,
+            "pending_provider_attempts": self.pending_provider_attempts,
         }
 
 
@@ -323,6 +331,7 @@ def build_run_stop_result(
     expected_targets: _Sequence[str],
     records: _Sequence[StopTargetRecord],
     pending_dispatches: int = 0,
+    pending_provider_attempts: int = 0,
 ) -> RunStopResult:
     """Derive the typed result from durable facts; never invents success."""
 
@@ -335,7 +344,7 @@ def build_run_stop_result(
         raise RunStopCorruptError("run_stop_corrupt") from exc
     ordered = tuple(sorted(records, key=lambda record: record.target))
     stopped, unconfirmed, reason_code = _stop_summary(
-        requested, validated_expected, ordered, pending_dispatches
+        requested, validated_expected, ordered, pending_dispatches, pending_provider_attempts
     )
     return RunStopResult(
         principal_id=principal_id,
@@ -347,6 +356,7 @@ def build_run_stop_result(
         expected_targets=validated_expected,
         targets=ordered,
         pending_dispatches=pending_dispatches,
+        pending_provider_attempts=pending_provider_attempts,
     )
 
 
