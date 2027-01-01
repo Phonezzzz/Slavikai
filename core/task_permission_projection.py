@@ -105,20 +105,24 @@ def project_operation_approval(
         or tuple(grant.required_categories) != tuple(required_categories)
     ):
         return _UNKNOWN
-    fact = {
-        "tool": grant.tool,
-        "required_categories": tuple(grant.required_categories),
-        "expires_at": grant.expires_at,
-    }
+
+    def projection(status: OperationApprovalStatus) -> OperationApprovalProjection:
+        return OperationApprovalProjection(
+            status,
+            tool=grant.tool,
+            required_categories=tuple(grant.required_categories),
+            expires_at=grant.expires_at,
+        )
+
     if grant.consumed_at is not None:
-        return OperationApprovalProjection("consumed", **fact)
+        return projection("consumed")
     if grant.revoked_at is not None:
-        return OperationApprovalProjection("revoked", **fact)
+        return projection("revoked")
     if stop_requested:
-        return OperationApprovalProjection("stop_requested", **fact)
+        return projection("stop_requested")
     expires_at = _parse_time(grant.expires_at)
     moment = now if now is not None else datetime.now(UTC)
     if expires_at is None or moment.tzinfo is None:
         return _UNKNOWN
     status: OperationApprovalStatus = "expired" if moment >= expires_at else "pending"
-    return OperationApprovalProjection(status, **fact)
+    return projection(status)
