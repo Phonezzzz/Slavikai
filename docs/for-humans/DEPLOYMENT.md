@@ -27,13 +27,20 @@ SLAVIK_OWNER_EMAIL=owner@example.com
 DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 ```
 
-`provider` для chat-модели поддерживает: `xai`, `openrouter`, `local`, `inception`, `deepseek`.
-`openai` в runtime используется только для STT-транскрипции (не как chat provider).
+`provider` для chat-модели поддерживает: `xai`, `openrouter`, `local`, `inception`,
+`deepseek`, пользовательские OpenAI-compatible подключения (`custom-<id>`, создаются в
+Settings) и модели подписки ChatGPT (`chatgpt-plan-<id>`; только для
+проверенного Owner через Cloudflare Access в Cloudflare-режиме без
+unauth-local bypass, при включённых effects и
+`SLAVIK_CHATGPT_PLAN_LOCAL=true` — одной переменной недостаточно,
+`make up-cloudflare` выставляет её сама. Подписочная модель действует
+только в сессии Owner, не как global main/default и не как fallback).
+`openai` как chat provider в runtime нет: OpenAI key используется для STT/TTS и, при явном выборе, remote embeddings.
 
-После входа выбери `Settings → API Keys → Default chat model`, загрузи live-список
+После входа выбери `Settings → Models and connections → Default chat model`, загрузи live-список
 DeepSeek models и сохрани выбранную модель. Конфиг `.run/model_config.json`
 (persistent state, переживает смену дерева деплоя) будет создан автоматически;
-новые сессии наследуют эту модель. API-ключи аналогично хранятся в
+новые сессии наследуют эту модель. В обычном чате можно выбрать другую модель. При отсутствии выбранной модели попытка отправки открывает компактный выбор и сохраняет текст и вложения; после выбора нужно снова нажать `Send`. Кнопка `Configure model connections` ведёт к настройкам подключений, а не запускает запрос к модели. API-ключи аналогично хранятся в
 `.run/api_keys.json`, а env-ключи можно держать в `.run/.env` — файлы внутри
 дерева кода (`config/api_keys.json`, `config/model_config.json`, `.env`)
 мигрируют в `.run/` один раз при первом чтении и дальше не используются.
@@ -55,7 +62,7 @@ export LOCAL_LLM_API_KEY=""
 export INCEPTION_API_KEY="..."
 export INCEPTION_API_URL="https://api.inceptionlabs.ai/v1"
 
-# optional: OpenAI key for STT transcription endpoint
+# optional: OpenAI key for STT/TTS and explicitly selected remote embeddings
 export OPENAI_API_KEY="..."
 
 # выбранная в UI модель должна быть доступна у настроенного провайдера
@@ -162,13 +169,15 @@ make up-cloudflare
 Один раз собери интерфейс командой `make ui-build`. Повтори сборку после изменения
 файлов UI. При обычном перезапуске достаточно `make up-cloudflare`. Команда
 запускает production на loopback с обязательным входом,
-включает подключение подписки ChatGPT и запускает службу туннеля при необходимости.
+выставляет opt-in флаг подключения подписки ChatGPT (сам по себе он недостаточен: нужны Cloudflare-режим без local bypass, включённые effects и проверенный Owner) и запускает службу туннеля при необходимости.
 Если у туннеля уже настроен другой порт origin, передай его как
 `make up-cloudflare CLOUDFLARE_ORIGIN_PORT=8001`. Сначала освободи этот порт,
 если на нём работает сервер разработки.
 
 Открой защищённый домен SlavikAI в браузере того же компьютера, войди как
-владелец и выбери **Settings → Models and connections → Войти через ChatGPT**.
+проверенный Owner через Cloudflare Access (без local bypass, effects
+включены) и выбери **Settings → Models and connections → ChatGPT subscription →
+Sign in with ChatGPT**.
 Для остановки приложения используй `make down-prod`. Эта команда оставляет
 службу туннеля запущенной для её остальных маршрутов.
 
@@ -215,8 +224,36 @@ sudo systemctl status slavikai
 - Целевая модель видна в списке моделей выбранного провайдера в UI.
 - Для выбранного провайдера выставлен корректный API key.
 - Cloudflare Access email OTP открывает UI, а Bearer smoke-check проходит только для `/v1/*`.
-- Plan/Auto используют provider с native tools: `deepseek` или `local`.
-- Для local embeddings установлен beta bundle и модель имеет статус `ready` в UI.
+- Plan/Agent используют provider с native tools: `deepseek`, `local`, подписку
+  ChatGPT или custom-подключение после явной проверки квалификации модели. У
+  `openrouter`/`xai`/`inception` native tools в текущем коде не заявлены; без такой
+  проверки custom-подключение native tools не получает.
+  Native tool adapter подписки ChatGPT сам по себе не означает квалифицированную
+  связку connected-компьютера/Auto — она для подписочного маршрута не заявлена.
+- Для local embeddings установлен beta bundle; `Settings → Memory → Local model availability`
+  отличает наличие файлов от активированного runtime. При выборе OpenAI embeddings
+  состояние локальной библиотеки к удалённому сервису не относится; UI сообщает,
+  что его доступность не проверялась, и не заявляет готовность.
+- В обычном чате есть один компактный выбор модели; при отсутствии модели попытка
+  отправки сохраняет черновик/вложения, а выбор сам ничего не отправляет. Проверяй
+  каталог, явный выбор и последующее нажатие `Send` раздельно.
+- Компактная кнопка доступа показывает последнюю прочитанную конфигурацию профиля
+  текущего чата. Панель открывается по запросу; наличие выбранного профиля не
+  заменяет проверку разрешений и approvals. Для опасного профиля сохраняются
+  явный ввод подтверждения и отметка согласия.
+- Workspace начинается с `Overview`. `Files`, `Changes` и отдельный `Terminal`
+  открываются по запросу; встроенного браузера в этой поверхности нет.
+- `Settings → Connectors → GitHub` — запрос импорта для текущего чата, не
+  подключение аккаунта. Штатный clone-исполнитель недоступен; импорт на
+  подключённый компьютер не реализован. Не считай отправку запроса или approval
+  доказательством clone — нужны явные серверные результаты. MCP Store в этой
+  сборке не заявлен.
+- Ручная озвучка (`Listen`) требует модели активного чата, настроенного backend
+  речи, доступа Owner к текущему чату и отдельного сохранённого согласия в
+  `Settings → Models and connections → Manual read aloud → Enable manual read aloud`.
+  Она передаёт текст настроенному провайдеру (возможна плата); после отзыва
+  согласия и сохранения новые запросы отклоняются. Это не разрешает агенту
+  вызовы TTS/STT и не включает микрофон.
 
 ## 8) Clean, backup и restore состояния
 
