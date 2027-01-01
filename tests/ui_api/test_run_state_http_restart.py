@@ -1670,3 +1670,92 @@ def test_current_auto_run_actual_live_pause_and_terminal_readback(
             await client.close()
 
     asyncio.run(run())
+
+
+def test_current_auto_operation_approval_states_are_honest(tmp_path, monkeypatch) -> None:
+    """Pending grant is a request, not permission; states read back exactly."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+
+    async def run() -> None:
+        db = tmp_path / "runs.db"
+        client = await _start_server(
+            _agent_with_counter(tmp_path, _ApprovalBrain(), executed),
+            SQLiteUISessionStorage(tmp_path / "ui.db"),
+            TaskRunStore(db),
+        )
+        try:
+            hub = client.app["ui_hub"]
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session)
+            await hub.set_session_workflow(session, mode="auto")
+            headers = {"X-Slavik-Session": session}
+            sent = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "synthetic approval goal"}
+            )
+            assert sent.status == 200, await sent.json()
+            assert executed == []
+
+            async def approval() -> dict:
+                body = await (await client.get("/ui/api/status", headers=headers)).json()
+                task = body["active_auto_task"]
+                assert task["availability"] == "verified", body
+                assert task["permission_status"] == "unknown"
+                return task["operation_approval"]
+
+            pending = await approval()
+            assert pending["status"] == "pending", pending
+            assert pending["tool"] == "pending_network" and pending["expires_at"]
+            assert pending["broader_task_permissions"] == "unknown"
+            rendered = json.dumps(pending)
+            assert "active" not in rendered and "grant_id" not in rendered
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                grant = dict(conn.execute("SELECT * FROM run_approval_grants").fetchone())
+            for secret in (
+                grant["grant_id"],
+                grant["call_id"],
+                grant["subject_digest"],
+                grant["request_sha256"],
+                grant["policy_sha256"],
+            ):
+                assert secret not in rendered
+
+            def mutate(sql: str, params: tuple = ()) -> None:
+                with sqlite3.connect(db) as conn, conn:
+                    conn.execute(sql, params)
+
+            mutate("UPDATE run_approval_grants SET expires_at='2020-01-01T00:00:00+00:00'")
+            assert (await approval())["status"] == "expired"
+            mutate("UPDATE run_approval_grants SET expires_at=?", (grant["expires_at"],))
+            mutate("UPDATE run_approval_grants SET revoked_at='2027-01-01T00:00:00+00:00'")
+            assert (await approval())["status"] == "revoked"
+            mutate(
+                "UPDATE run_approval_grants SET revoked_at=NULL, "
+                "consumed_at='2027-01-01T00:00:00+00:00'"
+            )
+            assert (await approval())["status"] == "consumed"
+            # Foreign scope and a replaced continuation version project unknown.
+            mutate("UPDATE run_approval_grants SET session_id='foreign-session'")
+            foreign = await approval()
+            assert foreign["status"] == "unknown" and foreign["tool"] is None
+            mutate(
+                "UPDATE run_approval_grants SET session_id=?, consumed_at=NULL, "
+                "continuation_version=continuation_version+1",
+                (grant["session_id"],),
+            )
+            replaced = await approval()
+            assert replaced["status"] == "unknown" and replaced["tool"] is None
+            # STOP is immutable, so it is checked last on the restored grant.
+            mutate("UPDATE run_approval_grants SET continuation_version=continuation_version-1")
+            owner = _principal_id_from_token(TEST_API_TOKEN)
+            mutate(
+                "INSERT INTO run_stop_requests VALUES (?, ?, '[]', ?)",
+                (owner, grant["task_run_id"], "2027-01-01T00:00:00+00:00"),
+            )
+            assert (await approval())["status"] == "stop_requested"
+            assert executed == []
+        finally:
+            await client.close()
+
+    asyncio.run(run())

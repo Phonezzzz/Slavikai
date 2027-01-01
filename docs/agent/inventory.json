@@ -2851,7 +2851,7 @@
     "core/skills/candidates.py": "78c9db28a13f9623d5b211ee285b40ddbda6dbd32512ae5f6b665734f91afdf9",
     "core/skills/index.py": "3b7cae94a15c71aa2ae4e82e6f8f854171a2ff6a5c28f01c3085769192e421d9",
     "core/skills/manifest.py": "7541df7ee85b68cc4e4405e08b6a834e1aba7f06c7aa1a5778101bd55c055aae",
-    "core/task_run_storage.py": "ee92de3ba94bef134f84798b56e2ca024e0b38db25c8edc28f7bbbe9226500c2",
+    "core/task_run_storage.py": "198ea7dba3cd9df4d445967ee4581b24116cc0c9a4ff0613b8d050542ea15fcb",
     "core/tool_gateway.py": "a65b39e1298e7d7dba3b6f662861dfe64bfe4308b524a241466343b226201662",
     "core/tool_loop.py": "34961299ecff329da3d32554688fb27fb8e13cc699132ed9b78cc93b7b1f9596",
     "core/tracer.py": "e28aaacab0dcf510544beeca0d1eb28aadc3b9844351169ab2f67b34e887a6b7",

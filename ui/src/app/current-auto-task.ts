@@ -17,6 +17,19 @@ type RecordedLimits = {
   deadline_seconds: number | null;
 };
 
+const approvalStatuses = [
+  'pending', 'expired', 'revoked', 'consumed', 'stop_requested', 'unknown',
+] as const;
+
+export type OperationApproval = {
+  status: typeof approvalStatuses[number];
+  tool: string | null;
+  required_categories: string[];
+  single_use: true;
+  expires_at: string | null;
+  broader_task_permissions: 'unknown';
+};
+
 export type CurrentAutoTask = { availability: 'unknown' } | {
   availability: 'verified';
   task_run_id: string;
@@ -29,6 +42,7 @@ export type CurrentAutoTask = { availability: 'unknown' } | {
   stop_requested: boolean;
   recorded_limits: RecordedLimits | null;
   permission_status: 'unknown';
+  operation_approval: OperationApproval | null;
 };
 
 const unknown = { availability: 'unknown' } as const;
@@ -70,10 +84,29 @@ export function parseCurrentAutoTask(raw: unknown): CurrentAutoTask | null {
       max_model_tokens: r.max_model_tokens, max_files_touched: r.max_files_touched,
       deadline_seconds: r.deadline_seconds };
   }
+  let operationApproval: OperationApproval | null = null;
+  if (value.operation_approval !== null && value.operation_approval !== undefined) {
+    const a = value.operation_approval as Record<string, unknown>;
+    if (!a || typeof a !== 'object'
+      || !approvalStatuses.includes(a.status as OperationApproval['status'])
+      || !(a.tool === null || (typeof a.tool === 'string' && a.tool.length > 0 && a.tool.length <= 128))
+      || !Array.isArray(a.required_categories) || a.required_categories.length > 16
+      || !a.required_categories.every(c => typeof c === 'string' && c.length > 0 && c.length <= 64)
+      || a.single_use !== true
+      || !(a.expires_at === null || (typeof a.expires_at === 'string'
+        && !Number.isNaN(Date.parse(a.expires_at))))
+      || a.broader_task_permissions !== 'unknown'
+      || (a.status === 'unknown') !== (a.tool === null)) return unknown;
+    operationApproval = { status: a.status as OperationApproval['status'],
+      tool: a.tool as string | null, required_categories: a.required_categories as string[],
+      single_use: true, expires_at: a.expires_at as string | null,
+      broader_task_permissions: 'unknown' };
+  }
   return { availability: 'verified', task_run_id: value.task_run_id, run_version: value.run_version,
     run_state: value.run_state, activity, goal: value.goal, stream_id: value.stream_id,
     decision_id: value.decision_id, stop_requested: value.stop_requested,
-    recorded_limits: recordedLimits, permission_status: 'unknown' };
+    recorded_limits: recordedLimits, permission_status: 'unknown',
+    operation_approval: operationApproval };
 }
 
 // Read-only existing status endpoint. The observation belongs only to the
