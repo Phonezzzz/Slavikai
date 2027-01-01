@@ -8,6 +8,7 @@ import type { SlavikAvatarState } from './slavik-avatar';
 
 type ChatSessionScreenProps = {
   composerControls?: ReactNode;
+  composerDetails?: ReactNode;
   workflowPanel?: ReactNode;
   sessionId: string | null;
   messages: CanvasMessage[];
@@ -48,6 +49,7 @@ type ChatSessionScreenProps = {
 
 export function ChatSessionScreen({
   composerControls,
+  composerDetails,
   workflowPanel,
   sessionId,
   messages,
@@ -88,6 +90,7 @@ export function ChatSessionScreen({
         <Canvas
           className="h-full min-h-0"
           composerControls={composerControls}
+          composerDetails={composerDetails}
           workflowPanel={workflowPanel}
           sessionId={sessionId}
           messages={messages}

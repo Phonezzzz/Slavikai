@@ -14,6 +14,7 @@ import { MobileNavigationPanel } from './components/mobile-navigation-panel';
 import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
 import { ComposerModes } from './components/composer-modes';
+import { ComposerUsage } from './components/composer-usage';
 import { RouteOptionsControl } from './components/route-options-control';
 import { deriveSlavikAvatarState } from './components/slavik-avatar';
 import { SessionModelPicker } from './components/session-model-picker';
@@ -739,7 +740,7 @@ export default function App() {
               decision={runtime.pendingDecision}
             /> : null}
             composerControls={
-              <div className="mb-2">
+              <div>
                 <PlanQuotaBanner
                   lockedProviders={providerModels.filter((item) => item.quotaLocked)}
                   onClearLock={(provider) => { void clearPlanQuotaLock(provider); }}
@@ -760,6 +761,7 @@ export default function App() {
                     onClearPlanQuotaLock={(provider) => { void clearPlanQuotaLock(provider); }}
                   />
                   <RouteOptionsControl
+                    key={runtime.selectedConversation}
                     state={runtime.routeOptionsState}
                     busy={runtime.modeBusy || transport.generationActive || transport.generationCancelling || runtime.decisionBusy
                       || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
@@ -779,18 +781,12 @@ export default function App() {
                     onChangeMode={runtime.handleChangeMode}
                   />
                 </div>
-                {transport.lastUsage ? (
-                  <span role="status" className="text-xs text-zinc-500">
-                    {t('Tokens')}: {transport.lastUsage.totalTokens ?? '—'}
-                    {transport.lastUsage.promptTokens !== null || transport.lastUsage.completionTokens !== null
-                      ? ` (${transport.lastUsage.promptTokens ?? '—'} + ${transport.lastUsage.completionTokens ?? '—'})`
-                      : ''}
-                    {' · '}{t(runtime.routeOptionsState?.quota === 'exhausted' || providerModels.some((item) => item.quotaLocked) ? 'Quota exhausted' : 'Quota unknown')}
-                  </span>
-                ) : null}
               </div>
               </div>
             }
+            composerDetails={transport.lastUsage || runtime.selectedModel ? <ComposerUsage key={runtime.selectedConversation}
+              usage={transport.lastUsage} selectedModel={runtime.selectedModel}
+              routeState={runtime.routeOptionsState} providers={providerModels} /> : null}
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
             sessionId={runtime.selectedConversation}
             messages={transport.canvasMessages}

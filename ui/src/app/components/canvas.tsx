@@ -156,6 +156,7 @@ export async function readSttTranscription(response: Response): Promise<string> 
 
 interface CanvasProps {
   composerControls?: ReactNode;
+  composerDetails?: ReactNode;
   workflowPanel?: ReactNode;
   sessionId?: string | null;
   messages?: CanvasMessage[];
@@ -394,6 +395,7 @@ export function Canvas({
   decisionError = null,
   onDecisionRespond,
   composerControls,
+  composerDetails,
   workflowPanel,
 }: CanvasProps) {
   const [inputValue, setInputValue] = useState("");
@@ -935,7 +937,6 @@ export function Canvas({
               </button>
             </div>
           ) : null}
-          {composerControls ? <div className="mb-2 px-1">{composerControls}</div> : null}
           <input
             ref={fileInputRef}
             type="file"
@@ -1203,9 +1204,11 @@ export function Canvas({
               )}
             </button>
             </div>
+            {composerControls ? (
+              <div className="border-t border-zinc-800/70 px-1 pt-2">{composerControls}</div>
+            ) : null}
           </div>
-
-
+          {composerDetails ? <div className="mt-1 px-2">{composerDetails}</div> : null}
         </div>
       </div>
   );
