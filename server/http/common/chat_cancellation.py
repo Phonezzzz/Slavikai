@@ -4,6 +4,7 @@ import asyncio
 import threading
 from dataclasses import dataclass, field
 
+from core.desktop_runtime import DesktopRunAdmission
 from llm.cancellation import cancel_generation
 from shared.models import ActiveGenerationSnapshot
 
@@ -20,11 +21,12 @@ class GenerationRunBinding:
     later writes never replace it.
     """
 
-    __slots__ = ("_lock", "_run_id")
+    __slots__ = ("_lock", "_run_id", "_desktop_admission")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._run_id: str | None = None
+        self._desktop_admission: DesktopRunAdmission | None = None
 
     def bind(self, run_id: str | None) -> None:
         """Record the run identity once; a repeat bind is a no-op."""
@@ -33,6 +35,20 @@ class GenerationRunBinding:
         with self._lock:
             if self._run_id is None:
                 self._run_id = run_id
+
+    def bind_desktop(self, admission: DesktopRunAdmission) -> None:
+        with self._lock:
+            if self._run_id not in {None, admission.run.task_run_id}:
+                raise ValueError("Desktop generation binding changed")
+            if self._desktop_admission not in {None, admission}:
+                raise ValueError("Desktop generation admission changed")
+            self._run_id = admission.run.task_run_id
+            self._desktop_admission = admission
+
+    @property
+    def desktop_admission(self) -> DesktopRunAdmission | None:
+        with self._lock:
+            return self._desktop_admission
 
     @property
     def run_id(self) -> str | None:

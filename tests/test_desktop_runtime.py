@@ -73,6 +73,10 @@ class DesktopParent:
         self.gateway_requests: list[ToolRequest] = []
         self.tracer: RecordingTracer | None = None
 
+    def close_desktop_resources(self) -> None:
+        # This pure file-tool fixture owns no browser/GUI resources.
+        return
+
     def _get_main_brain(self) -> Brain:
         return self.brain
 

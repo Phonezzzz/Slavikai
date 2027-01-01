@@ -787,8 +787,13 @@ def test_timeout_with_failed_close_keeps_profile_lease(
     assert parent.closed_resources == 1
     # Закрытие Chromium не подтверждено — lease профиля не освобождается.
     assert _lease_is_held(tmp_path)
+    with pytest.raises(DesktopContinuationUnavailable, match="user_auth_retry_unavailable"):
+        runtime.resume("login", continuation, user_auth="retry")
+    assert runtime.has_continuation(continuation)
     playwright.chromium.fail_close = False
-    runtime.cancel_pending()
+    receipt = runtime.cancel_pending()
+    assert receipt is not None and receipt.resources == "unknown"
+    assert not runtime.run_coordinator.try_acquire()
     runtime.close()
 
 
@@ -2652,3 +2657,167 @@ def test_real_chromium_session_strict_masking_covers_later_snapshot(tmp_path: Pa
     finally:
         tool.close()
         server.shutdown()
+
+
+def test_cancelled_handoff_close_failure_retains_host_lease(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    runtime, parent, brain, _ = _runtime_setup(tmp_path, [_handoff_call()])
+    with pytest.raises(UserAuthRequired) as paused:
+        runtime.run("synthetic login fixture")
+    continuation = paused.value.continuation
+    assert continuation is not None
+    playwright.chromium.fail_close = True
+    receipt = runtime.cancel_pending()
+    assert receipt is not None and receipt.resources == "unknown"
+    assert _lease_is_held(tmp_path)
+    assert not runtime.has_continuation(continuation)
+    assert not runtime.run_coordinator.try_acquire()
+    refused = runtime.run("no new work while cleanup is unknown")
+    assert refused.loop_result.error == "desktop_host_busy"
+    assert len(brain.messages_seen) == 1
+    runtime.close()
+    assert not runtime.run_coordinator.try_acquire()
+
+
+def test_cancelled_handoff_confirmed_close_releases_host_lease(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    runtime, parent, _, _ = _runtime_setup(tmp_path, [_handoff_call()])
+    with pytest.raises(UserAuthRequired):
+        runtime.run("synthetic login fixture")
+    receipt = runtime.cancel_pending()
+    assert receipt is not None and receipt.resources == "confirmed"
+    assert not _lease_is_held(tmp_path)
+    assert runtime.run_coordinator.try_acquire()
+    runtime.run_coordinator.release()
+    runtime.close()
+
+
+def test_failed_tracked_rollback_keeps_host_lease_after_confirmed_browser_close(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    from types import SimpleNamespace
+
+    runtime, parent, _, _ = _runtime_setup(tmp_path, [_handoff_call()])
+    with pytest.raises(UserAuthRequired):
+        runtime.run("synthetic login fixture")
+    # Synthetic tracked handle only; no real process signalling or launch.
+    parent.desktop_execution_control.register_launch(SimpleNamespace(pid=43210))  # type: ignore[arg-type]
+    parent.tool_registry.register(
+        "desktop_cleanup_unverified_launches",
+        lambda _: ToolResult.failure("synthetic retained handle"),
+        capability="exec",
+        model_exposed=False,
+        execution_targets={"desktop"},
+    )
+    receipt = runtime.cancel_pending()
+    assert receipt is not None
+    assert receipt.resources == "confirmed" and receipt.rollback == "unknown"
+    assert parent.desktop_execution_control.has_unverified_launches()
+    assert not _lease_is_held(tmp_path)
+    assert not runtime.run_coordinator.try_acquire()
+    runtime.close()
+
+
+def test_completed_browser_work_reports_unconfirmed_cleanup_separately(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    runtime, _, _, _ = _runtime_setup(
+        tmp_path,
+        [
+            LLMResult(
+                text="open fixture",
+                tool_calls=[
+                    ToolCall(
+                        id="open-1",
+                        name="desktop_browser",
+                        arguments={"operation": "open", "url": LOGIN_URL},
+                    )
+                ],
+            ),
+            _snapshot_call(),
+            LLMResult(text="fixture observed"),
+        ],
+    )
+    playwright.chromium.fail_close = True
+    outcome = runtime.run("synthetic page observation")
+    assert outcome.local_cleanup is not None and not outcome.local_cleanup.confirmed
+    assert outcome.local_cleanup.resources == "unknown"
+    assert "cleanup is unconfirmed" in outcome.text
+    assert outcome.cleanup_failure == "desktop_resource_cleanup_unconfirmed"
+    assert not runtime.run_coordinator.try_acquire()
+    runtime.close()
+
+
+@pytest.mark.parametrize("resuming", [False, True])
+def test_verifier_exception_after_close_keeps_unverified_launch_lease(
+    tmp_path: Path, playwright: _Playwright, monkeypatch: pytest.MonkeyPatch, resuming: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from core.mwv.verifier_runtime import VerifierRuntime
+
+    results = (
+        [_handoff_call(), _snapshot_call(), LLMResult(text="fixture observed")]
+        if resuming
+        else [LLMResult(text="fixture observed")]
+    )
+    runtime, parent, brain, _ = _runtime_setup(tmp_path, results)
+    continuation = None
+    if resuming:
+        with pytest.raises(UserAuthRequired) as paused:
+            runtime.run("synthetic fixture")
+        continuation = paused.value.continuation
+        assert continuation is not None
+    # A dummy tracked handle, never used for signalling or actual process work.
+    parent.desktop_execution_control.register_launch(SimpleNamespace(pid=43210))  # type: ignore[arg-type]
+
+    def fail_verifier(_self, _observations):  # noqa: ANN001, ANN202
+        # This verifier runs after the loop's resource-close finally block.
+        raise RuntimeError("synthetic verifier fault")
+
+    monkeypatch.setattr(VerifierRuntime, "verify_browser_postconditions", fail_verifier)
+    with pytest.raises(RuntimeError, match="synthetic verifier fault"):
+        if continuation is not None:
+            runtime.resume("synthetic fixture", continuation, user_auth="done")
+        else:
+            runtime.run("synthetic fixture")
+    assert parent.desktop_execution_control.has_unverified_launches()
+    receipt = runtime.cancel_pending()
+    assert receipt is not None
+    assert receipt.resources == "confirmed" and receipt.rollback == "unknown"
+    assert not runtime.run_coordinator.try_acquire()
+    assert not _lease_is_held(tmp_path)
+    calls = len(brain.messages_seen)
+    assert runtime.run("must not dispatch").loop_result.error == "desktop_host_busy"
+    assert len(brain.messages_seen) == calls
+    runtime.close()
+
+
+def test_cancel_exception_with_late_tracked_handle_retains_lease(
+    tmp_path: Path, playwright: _Playwright, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    runtime, parent, _, _ = _runtime_setup(tmp_path, [_handoff_call()])
+    with pytest.raises(UserAuthRequired):
+        runtime.run("synthetic fixture")
+    gateway = runtime._paused_gateway
+    assert gateway is not None
+
+    def fail_cleanup(_request):  # noqa: ANN001, ANN202
+        assert not parent.desktop_execution_control.has_unverified_launches()
+        parent.desktop_execution_control.register_launch(SimpleNamespace(pid=43210))  # type: ignore[arg-type]
+        raise RuntimeError("synthetic cleanup fault")
+
+    monkeypatch.setattr(gateway, "call", fail_cleanup)
+    with pytest.raises(RuntimeError, match="synthetic cleanup fault"):
+        runtime.cancel_pending()
+    receipt = runtime.cancel_pending()
+    assert receipt is not None
+    assert receipt.resources == "confirmed" and receipt.rollback == "unknown"
+    assert parent.desktop_execution_control.has_unverified_launches()
+    assert not runtime.run_coordinator.try_acquire()
+    assert not _lease_is_held(tmp_path)
+    runtime.close()

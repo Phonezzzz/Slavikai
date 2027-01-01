@@ -48,6 +48,7 @@ from core.run_state_targets import (
     validate_target_evidence,
 )
 from core.task_permission_projection import project_operation_approval
+from shared.desktop_cleanup import DesktopCleanupReceipt, DesktopLocalSettlement
 from shared.dialogue_references import (
     MAX_REFERENCE_BYTES,
     DialogueReferences,
@@ -484,6 +485,41 @@ _RUN_STATE_SCHEMA = (
 )
 
 
+_DESKTOP_LOCAL_SETTLEMENT_SCHEMA = (
+    """CREATE TABLE run_desktop_local_settlements (
+        task_run_id TEXT PRIMARY KEY REFERENCES task_runs(task_run_id),
+        attempt_id TEXT NOT NULL,
+        run_version INTEGER NOT NULL CHECK (run_version >= 1),
+        session_incarnation TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'confirmed', 'unknown', 'not_started')),
+        resources TEXT NOT NULL CHECK (resources IN ('not_attempted', 'confirmed', 'unknown')),
+        rollback TEXT NOT NULL CHECK (rollback IN ('not_applicable', 'confirmed', 'unknown')),
+        decision_identity TEXT,
+        decision_version INTEGER NOT NULL CHECK (decision_version >= 0),
+        CHECK ((decision_version = 0 AND decision_identity IS NULL)
+            OR (decision_version >= 1 AND decision_identity IS NOT NULL)),
+        CHECK (state NOT IN ('pending', 'not_started') OR
+            (resources = 'not_attempted' AND rollback = 'not_applicable')),
+        CHECK (state != 'not_started' OR decision_version = 0),
+        CHECK (state != 'confirmed' OR (resources = 'confirmed' AND rollback != 'unknown'))
+    )""",
+    """CREATE TRIGGER immutable_desktop_local_settlement_update
+    BEFORE UPDATE ON run_desktop_local_settlements
+    WHEN OLD.state != 'pending'
+        OR OLD.task_run_id != NEW.task_run_id OR OLD.attempt_id != NEW.attempt_id
+        OR OLD.run_version != NEW.run_version OR OLD.session_incarnation != NEW.session_incarnation
+        OR (NEW.state = 'pending' AND (NEW.decision_version != OLD.decision_version + 1
+            OR NEW.decision_identity IS NULL OR NEW.decision_identity IS OLD.decision_identity
+            OR NEW.resources != OLD.resources OR NEW.rollback != OLD.rollback))
+        OR (NEW.state != 'pending' AND (NEW.decision_version != OLD.decision_version
+            OR NEW.decision_identity IS NOT OLD.decision_identity))
+    BEGIN SELECT RAISE(ABORT, 'immutable desktop local settlement'); END""",
+    """CREATE TRIGGER immutable_desktop_local_settlement_delete
+    BEFORE DELETE ON run_desktop_local_settlements
+    BEGIN SELECT RAISE(ABORT, 'immutable desktop local settlement'); END""",
+)
+
+
 class RunConflictError(ValueError):
     pass
 
@@ -596,7 +632,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -611,6 +647,7 @@ class TaskRunStore:
                     dialogue_references=version >= 13,
                     ui_reference_origins=version >= 14,
                     provider_budget=version >= 15,
+                    desktop_local_settlement=version >= 16,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -636,6 +673,8 @@ class TaskRunStore:
                     self._upgrade_ui_reference_origins(conn)
                 if version < 15:
                     self._upgrade_provider_budget(conn)
+                if version < 16:
+                    self._upgrade_desktop_local_settlement(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -652,6 +691,7 @@ class TaskRunStore:
                 self._upgrade_dialogue_references(conn)
                 self._upgrade_ui_reference_origins(conn)
                 self._upgrade_provider_budget(conn)
+                self._upgrade_desktop_local_settlement(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -674,6 +714,7 @@ class TaskRunStore:
             self._upgrade_dialogue_references(conn)
             self._upgrade_ui_reference_origins(conn)
             self._upgrade_provider_budget(conn)
+            self._upgrade_desktop_local_settlement(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -721,6 +762,7 @@ class TaskRunStore:
         dialogue_references: bool = False,
         ui_reference_origins: bool = False,
         provider_budget: bool = False,
+        desktop_local_settlement: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -941,6 +983,29 @@ class TaskRunStore:
             }
             if actual != {" ".join(sql.rstrip(";").split()) for sql in _PROVIDER_BUDGET_SCHEMA}:
                 raise RuntimeError("Unsupported task/run v15 provider budget schema")
+        if desktop_local_settlement:
+            columns["run_desktop_local_settlements"] = (
+                "task_run_id",
+                "attempt_id",
+                "run_version",
+                "session_incarnation",
+                "state",
+                "resources",
+                "rollback",
+                "decision_identity",
+                "decision_version",
+            )
+            actual = {
+                " ".join(row[0].rstrip(";").split())
+                for row in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                    "AND tbl_name='run_desktop_local_settlements'"
+                )
+            }
+            if actual != {
+                " ".join(sql.rstrip(";").split()) for sql in _DESKTOP_LOCAL_SETTLEMENT_SCHEMA
+            }:
+                raise RuntimeError("Unsupported task/run v16 local Desktop settlement schema")
         tables = {
             row[0]
             for row in conn.execute(
@@ -1180,6 +1245,12 @@ class TaskRunStore:
         for statement in _PROVIDER_BUDGET_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 15")
+
+    @staticmethod
+    def _upgrade_desktop_local_settlement(conn: sqlite3.Connection) -> None:
+        for statement in _DESKTOP_LOCAL_SETTLEMENT_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 16")
 
     @staticmethod
     def _check_dialogue_reference_binding(
@@ -1567,6 +1638,15 @@ class TaskRunStore:
                 raise RunConflictError("Submission requires the current running version")
             if self._pending_provider_count(conn, scope.principal_id, task_run_id):
                 raise RunConflictError("Provider attempt unresolved")
+            local = conn.execute(
+                "SELECT state FROM run_desktop_local_settlements WHERE task_run_id=?",
+                (task_run_id,),
+            ).fetchone()
+            if local is not None and (
+                local["state"] != "confirmed"
+                or self._pending_tool_dispatch(conn, scope.principal_id, task_run_id) is not None
+            ):
+                raise RunConflictError("Local Desktop cleanup unresolved")
             identity, now = str(uuid4()), datetime.now(UTC).isoformat()
             payload = json.dumps(
                 {
@@ -1820,6 +1900,285 @@ class TaskRunStore:
             )
             return self._record(scope, self._owned_row(conn, scope, run_id))
 
+    @staticmethod
+    def _desktop_incarnation(value: str) -> str:
+        if not isinstance(value, str) or not value or value != value.strip() or len(value) > 256:
+            raise ValueError("Invalid Desktop session incarnation")
+        return value
+
+    def claim_desktop_run(self, admitted: TaskRun, *, session_incarnation: str) -> TaskRun:
+        incarnation = self._desktop_incarnation(session_incarnation)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._record(
+                admitted.scope, self._owned_row(conn, admitted.scope, admitted.task_run_id)
+            )
+            mode = conn.execute(
+                "SELECT mode FROM task_revisions WHERE task_id=? AND revision=?",
+                (current.task_id, current.task_revision),
+            ).fetchone()
+            if current != admitted or current.state != RunState.ADMITTED or mode[0] != "desktop":
+                raise RunConflictError("Desktop admission unavailable")
+            if conn.execute(
+                "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                (current.scope.principal_id, current.task_run_id),
+            ).fetchone():
+                raise RunConflictError("Desktop admission stopped")
+            run = self._transition(
+                conn,
+                current.scope,
+                current.task_run_id,
+                expected_version=current.version,
+                state=RunState.RUNNING,
+                authority=TransitionAuthority.RUNTIME,
+                reason_code="desktop_execution_claimed",
+                now=datetime.now(UTC).isoformat(),
+            )
+            conn.execute(
+                "INSERT INTO run_desktop_local_settlements VALUES "
+                "(?, ?, ?, ?, 'pending', 'not_attempted', 'not_applicable', NULL, 0)",
+                (run.task_run_id, run.attempt_id, run.version, incarnation),
+            )
+            return run
+
+    def _desktop_local_settlement(
+        self, conn: sqlite3.Connection, run: TaskRun, incarnation: str
+    ) -> DesktopLocalSettlement:
+        current = self._record(run.scope, self._owned_row(conn, run.scope, run.task_run_id))
+        row = conn.execute(
+            "SELECT * FROM run_desktop_local_settlements WHERE task_run_id=?", (run.task_run_id,)
+        ).fetchone()
+        mode = conn.execute(
+            "SELECT mode FROM task_revisions WHERE task_id=? AND revision=?",
+            (current.task_id, current.task_revision),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT state, prior_state FROM run_transitions WHERE task_run_id=? AND version=?",
+            (run.task_run_id, run.version),
+        ).fetchone()
+        if (
+            mode is None
+            or mode[0] != "desktop"
+            or event is None
+            or event[0] != RunState.RUNNING
+            or event[1] != RunState.ADMITTED
+        ):
+            raise RunConflictError("Desktop settlement run binding unavailable")
+        if (
+            row is None
+            or current.attempt_id != run.attempt_id
+            or current.task_id != run.task_id
+            or current.task_revision != run.task_revision
+            or current.created_at != run.created_at
+            or run.state != RunState.RUNNING
+            or row["attempt_id"] != run.attempt_id
+            or row["run_version"] != run.version
+            or row["session_incarnation"] != incarnation
+        ):
+            raise RunConflictError("Desktop settlement binding unavailable")
+        receipt = DesktopCleanupReceipt(resources=row["resources"], rollback=row["rollback"])
+        state = row["state"]
+        if (
+            state not in {"pending", "confirmed", "unknown", "not_started"}
+            or receipt.resources not in {"confirmed", "unknown", "not_attempted"}
+            or receipt.rollback not in {"confirmed", "unknown", "not_applicable"}
+            or (state == "confirmed" and not receipt.confirmed)
+            or (state in {"pending", "not_started"} and receipt != DesktopCleanupReceipt())
+        ):
+            raise RunStateCorruptError("Desktop settlement corrupt")
+        identity, decision_version = row["decision_identity"], row["decision_version"]
+        if (
+            type(decision_version) is not int
+            or decision_version < 0
+            or (decision_version == 0) != (identity is None)
+            or (state == "not_started" and decision_version != 0)
+            or (
+                identity is not None
+                and (
+                    not isinstance(identity, str)
+                    or not identity
+                    or identity != identity.strip()
+                    or len(identity) > 256
+                )
+            )
+        ):
+            raise RunStateCorruptError("Desktop decision binding corrupt")
+        return DesktopLocalSettlement(
+            run.task_run_id,
+            run.attempt_id,
+            run.version,
+            incarnation,
+            state,
+            receipt,
+            identity,
+            decision_version,
+        )
+
+    def desktop_local_settlement(
+        self, run: TaskRun, *, session_incarnation: str
+    ) -> DesktopLocalSettlement:
+        incarnation = self._desktop_incarnation(session_incarnation)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            return self._desktop_local_settlement(conn, run, incarnation)
+
+    def bind_desktop_decision(
+        self,
+        run: TaskRun,
+        *,
+        session_incarnation: str,
+        identity: str,
+        expected_previous: str | None,
+        expected_version: int,
+    ) -> DesktopLocalSettlement:
+        incarnation = self._desktop_incarnation(session_incarnation)
+        if (
+            not isinstance(identity, str)
+            or not identity
+            or identity != identity.strip()
+            or len(identity) > 256
+            or type(expected_version) is not int
+            or expected_version < 0
+        ):
+            raise ValueError("Invalid Desktop decision binding")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._record(run.scope, self._owned_row(conn, run.scope, run.task_run_id))
+            fact = self._desktop_local_settlement(conn, run, incarnation)
+            if (
+                current != run
+                or run.state != RunState.RUNNING
+                or fact.state != "pending"
+                or identity == expected_previous
+                or fact.decision_identity != expected_previous
+                or fact.decision_version != expected_version
+            ):
+                raise RunConflictError("Desktop decision binding changed")
+            if conn.execute(
+                "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                (run.scope.principal_id, run.task_run_id),
+            ).fetchone():
+                raise RunConflictError("Desktop decision binding stopped")
+            conn.execute(
+                "UPDATE run_desktop_local_settlements SET decision_identity=?, decision_version=? "
+                "WHERE task_run_id=? AND state='pending' AND decision_version=?",
+                (identity, expected_version + 1, run.task_run_id, expected_version),
+            )
+            return self._desktop_local_settlement(conn, run, incarnation)
+
+    def desktop_live_run_ready(self, run: TaskRun, *, session_incarnation: str) -> bool:
+        """Storage precondition only: a separate exact live runtime checkpoint is required."""
+        incarnation = self._desktop_incarnation(session_incarnation)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            current = self._record(run.scope, self._owned_row(conn, run.scope, run.task_run_id))
+            return (
+                current == run
+                and run.state == RunState.RUNNING
+                and self._desktop_local_settlement(conn, run, incarnation).state == "pending"
+                and conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                    (run.scope.principal_id, run.task_run_id),
+                ).fetchone()
+                is None
+                and self._pending_tool_dispatch(conn, run.scope.principal_id, run.task_run_id)
+                is None
+                and not self._pending_provider_count(conn, run.scope.principal_id, run.task_run_id)
+            )
+
+    def desktop_local_fact_for_identity(
+        self, scope: RunScope, run_id: str, attempt_id: str, *, session_incarnation: str
+    ) -> tuple[TaskRun, DesktopLocalSettlement]:
+        """Read exact owned local settlement, including after restart; never resume authority."""
+        incarnation = self._desktop_incarnation(session_incarnation)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            current = self._record(scope, self._owned_row(conn, scope, run_id))
+            row = conn.execute(
+                "SELECT run_version FROM run_desktop_local_settlements WHERE task_run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None or current.attempt_id != attempt_id:
+                raise RunConflictError("Desktop settlement binding unavailable")
+            claim = replace(
+                current, version=row["run_version"], state=RunState.RUNNING, terminal_at=None
+            )
+            return current, self._desktop_local_settlement(conn, claim, incarnation)
+
+    def record_desktop_not_started(
+        self, run: TaskRun, *, session_incarnation: str
+    ) -> DesktopLocalSettlement:
+        """Trusted live pre-lease refusal only; never infer from missing evidence or restart."""
+        incarnation = self._desktop_incarnation(session_incarnation)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            fact = self._desktop_local_settlement(conn, run, incarnation)
+            if (
+                self._record(run.scope, self._owned_row(conn, run.scope, run.task_run_id)) != run
+                or fact.state != "pending"
+                or fact.decision_version != 0
+                or conn.execute(
+                    "SELECT 1 FROM run_dispatch_evidence WHERE principal_id=? AND run_id=?",
+                    (run.scope.principal_id, run.task_run_id),
+                ).fetchone()
+                or conn.execute(
+                    "SELECT 1 FROM run_provider_attempts WHERE task_run_id=?", (run.task_run_id,)
+                ).fetchone()
+            ):
+                raise RunConflictError("Desktop not-started proof unavailable")
+            conn.execute(
+                "UPDATE run_desktop_local_settlements SET state='not_started' "
+                "WHERE task_run_id=? AND state='pending' AND decision_version=0",
+                (run.task_run_id,),
+            )
+            self._transition(
+                conn,
+                run.scope,
+                run.task_run_id,
+                expected_version=run.version,
+                state=RunState.ABORTED,
+                authority=TransitionAuthority.RECOVERY,
+                reason_code="desktop_not_started",
+                now=datetime.now(UTC).isoformat(),
+            )
+            return self._desktop_local_settlement(conn, run, incarnation)
+
+    def record_desktop_local_cleanup(
+        self, run: TaskRun, *, session_incarnation: str, receipt: DesktopCleanupReceipt
+    ) -> DesktopLocalSettlement:
+        incarnation = self._desktop_incarnation(session_incarnation)
+        if (
+            type(receipt) is not DesktopCleanupReceipt
+            or receipt.resources not in {"confirmed", "unknown", "not_attempted"}
+            or receipt.rollback not in {"confirmed", "unknown", "not_applicable"}
+        ):
+            raise ValueError("Typed Desktop cleanup receipt required")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            fact = self._desktop_local_settlement(conn, run, incarnation)
+            if (
+                self._record(run.scope, self._owned_row(conn, run.scope, run.task_run_id)) != run
+                or run.state != RunState.RUNNING
+            ):
+                raise RunConflictError("Desktop settlement run moved")
+            state = (
+                "confirmed"
+                if receipt.confirmed
+                and self._pending_tool_dispatch(conn, run.scope.principal_id, run.task_run_id)
+                is None
+                else "unknown"
+            )
+            if fact.state != "pending":
+                if fact.state == state and fact.receipt == receipt:
+                    return fact
+                raise RunConflictError("Desktop settlement already recorded")
+            conn.execute(
+                "UPDATE run_desktop_local_settlements SET state=?, resources=?, rollback=? "
+                "WHERE task_run_id=? AND state='pending'",
+                (state, receipt.resources, receipt.rollback, run.task_run_id),
+            )
+            return self._desktop_local_settlement(conn, run, incarnation)
+
     def admit_ui_reference(
         self,
         scope: RunScope,
@@ -2049,6 +2408,12 @@ class TaskRunStore:
             RunState.ABORTED,
             RunState.COMPLETED,
         }:
+            local = conn.execute(
+                "SELECT state FROM run_desktop_local_settlements WHERE task_run_id=?",
+                (task_run_id,),
+            ).fetchone()
+            if local is not None and local["state"] not in {"confirmed", "not_started"}:
+                raise RunConflictError("Local Desktop cleanup unresolved")
             valid = authority in {TransitionAuthority.USER, TransitionAuthority.RECOVERY}
         else:
             valid = (current.state, state, authority) in allowed
@@ -3293,6 +3658,11 @@ class TaskRunStore:
     def _run_targets_reconciled(
         self, conn: sqlite3.Connection, scope: RunScope, task_run_id: str
     ) -> bool:
+        local = conn.execute(
+            "SELECT state FROM run_desktop_local_settlements WHERE task_run_id=?", (task_run_id,)
+        ).fetchone()
+        if local is not None and local["state"] != "confirmed":
+            return False
         if self._pending_tool_dispatch(
             conn, scope.principal_id, task_run_id
         ) is not None or self._pending_provider_count(conn, scope.principal_id, task_run_id):

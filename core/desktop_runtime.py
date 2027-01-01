@@ -32,6 +32,7 @@ from core.run_outcome import (
     outcome_from_loop_result,
     unverified_effects_verification,
 )
+from core.task_run_storage import TaskRunStore
 from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
@@ -51,7 +52,9 @@ from llm.brain_base import Brain
 from llm.cancellation import cancellation_requested
 from llm.context_wiring import build_production_context, effective_route_config, log_context_summary
 from llm.types import ModelConfig, ToolSpec
+from shared.desktop_cleanup import DesktopCleanupReceipt
 from shared.models import LLMMessage, ToolRequest, ToolResult
+from shared.task_run import RunState, TaskRun, TransitionAuthority
 from tools.postcondition_readers import make_user_postcondition_reader
 from tools.tool_registry import ToolListSnapshot, ToolRegistry
 
@@ -101,7 +104,13 @@ class DesktopAgentProtocol(Protocol):
 
     def _get_main_brain(self) -> Brain: ...
 
-    def _build_tool_gateway(self, *, budget: RunBudget | None = None) -> ToolGateway: ...
+    def _build_tool_gateway(
+        self,
+        *,
+        budget: RunBudget | None = None,
+        stop_store: object | None = None,
+        stop_run_id: str | None = None,
+    ) -> ToolGateway: ...
 
     def close_desktop_resources(self) -> None: ...
 
@@ -127,6 +136,10 @@ class DesktopExecutionControl:
     def register_launch(self, process: subprocess.Popen[bytes]) -> None:
         with self._lock:
             self._launched_processes[process.pid] = process
+
+    def has_unverified_launches(self) -> bool:
+        with self._lock:
+            return bool(self._launched_processes)
 
     def drain_launches(self) -> list[subprocess.Popen[bytes]]:
         with self._lock:
@@ -155,6 +168,25 @@ class DesktopRunCoordinator:
 
 
 @dataclass(frozen=True, slots=True)
+class DesktopRunAdmission:
+    """Trusted live HTTP admission, never model or request payload data."""
+
+    store: TaskRunStore
+    run: TaskRun
+    session_incarnation: str
+
+    def validate(self) -> None:
+        try:
+            available = self.store.desktop_live_run_ready(
+                self.run, session_incarnation=self.session_incarnation
+            )
+        except Exception as exc:  # noqa: BLE001 - unavailable durable proof never dispatches
+            raise DesktopContinuationUnavailable("approval_continuation_unavailable") from exc
+        if not available:
+            raise DesktopContinuationUnavailable("approval_continuation_unavailable")
+
+
+@dataclass(frozen=True, slots=True)
 class DesktopRunOutcome:
     text: str
     verification: VerificationResult | None
@@ -168,6 +200,7 @@ class DesktopRunOutcome:
     # выполнялась. Известный отказ rollback не должен скрываться
     # неизвестностью основного результата (E02-T06 rework round 3).
     cleanup_failure: str | None = None
+    local_cleanup: DesktopCleanupReceipt | None = None
 
 
 class DesktopContinuationUnavailable(ValueError):
@@ -206,6 +239,8 @@ class DesktopRuntime:
         self._timer: threading.Timer | None = None
         self._lease_held = False
         self._closed = False
+        self._cleanup_receipt = DesktopCleanupReceipt()
+        self._desktop_admission: DesktopRunAdmission | None = None
         # E02-T04: срок активной попытки ручного входа и её истечение.
         self._user_auth_deadline: float | None = None
         self._user_auth_expired = False
@@ -218,6 +253,7 @@ class DesktopRuntime:
         cancellation_token: asyncio.Event | None = None,
         postconditions: Sequence[Postcondition] | None = None,
         postcondition_reader: PostconditionReader | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> DesktopRunOutcome:
         """Run one desktop goal.
 
@@ -258,6 +294,7 @@ class DesktopRuntime:
                 cancellation_token=cancellation_token,
                 postconditions=bound_postconditions,
                 postcondition_reader=postcondition_reader,
+                desktop_admission=desktop_admission,
             )
         )
 
@@ -273,10 +310,49 @@ class DesktopRuntime:
         cancellation_token: asyncio.Event | None = None,
         postconditions: Sequence[Postcondition] | None = None,
         postcondition_reader: PostconditionReader | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> DesktopRunOutcome:
         with self._state_lock:
             self._cancel_pending()
+            if desktop_admission is not None:
+                if (
+                    getattr(self.parent, "user_id", None)
+                    != desktop_admission.run.scope.principal_id
+                    or getattr(self.parent, "session_id", None)
+                    != desktop_admission.run.scope.session_id
+                    or getattr(self.parent, "_active_desktop_run_id", None)
+                    != desktop_admission.run.task_run_id
+                    or (self._lease_held and self._desktop_admission == desktop_admission)
+                ):
+                    raise DesktopContinuationUnavailable("approval_continuation_unavailable")
+                if (cancellation_token is not None and cancellation_token.is_set()) or (
+                    desktop_admission.store.run_stop_requested(
+                        desktop_admission.run.scope.principal_id, desktop_admission.run.task_run_id
+                    )
+                ):
+                    desktop_admission.store.record_desktop_not_started(
+                        desktop_admission.run,
+                        session_incarnation=desktop_admission.session_incarnation,
+                    )
+                    raise DesktopContinuationUnavailable("approval_continuation_unavailable")
+                try:
+                    desktop_admission.validate()
+                except DesktopContinuationUnavailable:
+                    # STOP can win between the first check and durable readiness.
+                    if desktop_admission.store.run_stop_requested(
+                        desktop_admission.run.scope.principal_id, desktop_admission.run.task_run_id
+                    ):
+                        desktop_admission.store.record_desktop_not_started(
+                            desktop_admission.run,
+                            session_incarnation=desktop_admission.session_incarnation,
+                        )
+                    raise
             if not self.run_coordinator.try_acquire():
+                if desktop_admission is not None:
+                    desktop_admission.store.record_desktop_not_started(
+                        desktop_admission.run,
+                        session_incarnation=desktop_admission.session_incarnation,
+                    )
                 verification = _failed_verification("desktop_host_busy")
                 empty = AgentToolLoopResult(text="", messages=[], error="desktop_host_busy")
                 return DesktopRunOutcome(
@@ -286,8 +362,10 @@ class DesktopRuntime:
                     canonical_outcome=self._derive_canonical_outcome(empty, None, ()),
                 )
             self._lease_held = True
+            self._cleanup_receipt = DesktopCleanupReceipt()
+            self._desktop_admission = desktop_admission
             try:
-                return self._run_with_lease(
+                outcome = self._run_with_lease(
                     goal,
                     messages=messages,
                     cancellation_token=cancellation_token,
@@ -296,7 +374,9 @@ class DesktopRuntime:
                 )
             finally:
                 if self._paused is None:
+                    self._ensure_resources_closed()
                     self._release_lease()
+            return self._with_local_cleanup(outcome)
 
     def has_continuation(self, continuation: ToolLoopContinuation) -> bool:
         with self._state_lock:
@@ -309,6 +389,7 @@ class DesktopRuntime:
         *,
         cancellation_token: asyncio.Event | None = None,
         user_auth: UserAuthChoice | None = None,
+        desktop_decision_identity: str | None = None,
     ) -> DesktopRunOutcome:
         return self._on_owner(
             lambda: self._resume(
@@ -316,6 +397,7 @@ class DesktopRuntime:
                 continuation,
                 cancellation_token=cancellation_token,
                 user_auth=user_auth,
+                desktop_decision_identity=desktop_decision_identity,
             )
         )
 
@@ -326,10 +408,22 @@ class DesktopRuntime:
         *,
         cancellation_token: asyncio.Event | None = None,
         user_auth: UserAuthChoice | None = None,
+        desktop_decision_identity: str | None = None,
     ) -> DesktopRunOutcome:
         with self._state_lock:
             if not self.has_continuation(continuation):
                 raise DesktopContinuationUnavailable("approval_continuation_unavailable")
+            admission = self._desktop_admission
+            if admission is not None:
+                admission.validate()
+                fact = admission.store.desktop_local_settlement(
+                    admission.run, session_incarnation=admission.session_incarnation
+                )
+                if (
+                    desktop_decision_identity is None
+                    or fact.decision_identity != desktop_decision_identity
+                ):
+                    raise DesktopContinuationUnavailable("approval_continuation_unavailable")
             resumed = self._resumable(continuation, user_auth)
             self._paused = None
             self._paused_gateway = None
@@ -340,8 +434,11 @@ class DesktopRuntime:
             self._cancel_timer()
             self._user_auth_deadline = None
             self._user_auth_expired = False
+            # A confirmed login timeout close may have preceded this new
+            # attempt. The next completion must prove its own close.
+            self._cleanup_receipt = replace(self._cleanup_receipt, resources="not_attempted")
             try:
-                return self._run_with_lease(
+                outcome = self._run_with_lease(
                     goal,
                     cancellation_token=cancellation_token,
                     continuation=resumed,
@@ -350,13 +447,15 @@ class DesktopRuntime:
                 )
             finally:
                 if self._paused is None:
+                    self._ensure_resources_closed()
                     self._release_lease()
+            return self._with_local_cleanup(outcome)
 
-    def cancel_pending(self) -> None:
+    def cancel_pending(self) -> DesktopCleanupReceipt | None:
         with self._state_lock:
             if self._paused is None:
-                return
-        self._on_owner(self._cancel_pending)
+                return self._cleanup_receipt if self._lease_held else None
+        return self._on_owner(self._cancel_pending)
 
     def user_auth_expired(self, continuation: ToolLoopContinuation) -> bool:
         """Истекла ли попытка ручного входа этой паузы (E02-T04)."""
@@ -392,7 +491,7 @@ class DesktopRuntime:
             if self._user_auth_expired:
                 raise DesktopContinuationUnavailable("user_auth_attempt_expired")
             return replace(continuation, approval=replace(pause, control_returned=True))
-        if not self._user_auth_expired:
+        if not self._user_auth_expired or self._cleanup_receipt.resources == "unknown":
             raise DesktopContinuationUnavailable("user_auth_retry_unavailable")
         return replace(continuation, approval=replace(pause, control_returned=False))
 
@@ -427,7 +526,14 @@ class DesktopRuntime:
         tracer = getattr(self.parent, "tracer", None)
         log = getattr(tracer, "log", None)
         if callable(log):
-            log("desktop_user_auth_expired", "Manual login attempt expired; window closed", {})
+            confirmed = self._cleanup_receipt.resources == "confirmed"
+            log(
+                "desktop_user_auth_expired",
+                "Manual login attempt expired; window closed"
+                if confirmed
+                else "Manual login attempt expired; window close unconfirmed",
+                {"resource_close": self._cleanup_receipt.resources},
+            )
 
     def close(self) -> None:
         with self._state_lock:
@@ -444,16 +550,17 @@ class DesktopRuntime:
                 self._close_resources()
             self._closed = True
 
-    def _cancel_pending(self) -> None:
+    def _cancel_pending(self) -> DesktopCleanupReceipt | None:
         with self._state_lock:
             gateway = self._paused_gateway
             if self._paused is None:
-                return
+                return self._cleanup_receipt if self._lease_held else None
             self._paused = None
             self._paused_gateway = None
             self._paused_postconditions = None
             self._paused_postcondition_reader = None
             self._cancel_timer()
+            admission = self._desktop_admission
             try:
                 if gateway is not None:
                     self._cleanup_unverified_launches(gateway)
@@ -461,6 +568,20 @@ class DesktopRuntime:
                 self._close_resources()
                 self.parent.desktop_execution_control.clear()
                 self._release_lease()
+                if admission is not None:
+                    try:
+                        if self._cleanup_receipt.confirmed:
+                            admission.store.transition(
+                                admission.run.scope,
+                                admission.run.task_run_id,
+                                expected_version=admission.run.version,
+                                state=RunState.ABORTED,
+                                authority=TransitionAuthority.RECOVERY,
+                                reason_code="desktop_pause_invalidated",
+                            )
+                    except Exception:  # noqa: BLE001 - absence of durable transition is unresolved
+                        pass
+            return self._cleanup_receipt
 
     def _start_timer(
         self,
@@ -502,8 +623,26 @@ class DesktopRuntime:
             self._timer = None
 
     def _release_lease(self) -> None:
-        if self._lease_held:
+        if not self._lease_held:
+            return
+        # All terminal exits converge here, including verifier exceptions.
+        if self.parent.desktop_execution_control.has_unverified_launches():
+            self._cleanup_receipt = replace(self._cleanup_receipt, rollback="unknown")
+        admission = self._desktop_admission
+        if admission is not None:
+            try:
+                fact = admission.store.record_desktop_local_cleanup(
+                    admission.run,
+                    session_incarnation=admission.session_incarnation,
+                    receipt=self._cleanup_receipt,
+                )
+                if fact.state != "confirmed":
+                    self._cleanup_receipt = replace(self._cleanup_receipt, rollback="unknown")
+            except Exception:  # noqa: BLE001 - ambiguous durable settlement retains ownership
+                self._cleanup_receipt = replace(self._cleanup_receipt, rollback="unknown")
+        if self._cleanup_receipt.confirmed:
             self._lease_held = False
+            self._desktop_admission = None
             self.run_coordinator.release()
 
     def _expire(self, continuation: ToolLoopContinuation) -> None:
@@ -546,7 +685,26 @@ class DesktopRuntime:
                 canonical_outcome=self._derive_canonical_outcome(empty, None, ()),
             )
         run_budget = RunBudget(max_iterations=self.max_iterations)
-        gateway = self.parent._build_tool_gateway(budget=run_budget)
+        admission = self._desktop_admission
+        gateway = (
+            self.parent._build_tool_gateway(
+                budget=run_budget, stop_store=admission.store, stop_run_id=admission.run.task_run_id
+            )
+            if admission is not None
+            else self.parent._build_tool_gateway(budget=run_budget)
+        )
+        approval_context = gateway.approval_context
+        if admission is not None and (
+            approval_context is None
+            or approval_context.execution_target != "desktop"
+            or approval_context.session_id != admission.run.scope.session_id
+            or approval_context.run_id != admission.run.task_run_id
+            or gateway.stop_fence is None
+            or gateway.stop_principal_id != admission.run.scope.principal_id
+            or gateway.stop_run_id != admission.run.task_run_id
+            or gateway.connected_dispatch is not None
+        ):
+            raise DesktopContinuationUnavailable("approval_continuation_unavailable")
         registry = self.parent.tool_registry
         # Bind the live registry to the default verifier (see __init__):
         # the verifier classifies against it (E05-T03). Only the plain
@@ -857,7 +1015,23 @@ class DesktopRuntime:
         )
 
     def _cleanup_unverified_launches(self, gateway: ToolGateway) -> ToolResult:
-        result = gateway.call(ToolRequest("desktop_cleanup_unverified_launches", {}))
+        pending = self.parent.desktop_execution_control.has_unverified_launches()
+        try:
+            result = gateway.call(ToolRequest("desktop_cleanup_unverified_launches", {}))
+        except Exception:
+            if pending:
+                self._cleanup_receipt = replace(self._cleanup_receipt, rollback="unknown")
+            raise
+        if pending or self.parent.desktop_execution_control.has_unverified_launches():
+            verified = (
+                result.ok
+                and result.data.get("verified") is True
+                and not self.parent.desktop_execution_control.has_unverified_launches()
+            )
+            if self._cleanup_receipt.rollback != "unknown":
+                self._cleanup_receipt = replace(
+                    self._cleanup_receipt, rollback="confirmed" if verified else "unknown"
+                )
         details = dict(result.data)
         if result.meta:
             details.update(result.meta)
@@ -877,21 +1051,43 @@ class DesktopRuntime:
             )
         return result
 
+    def _with_local_cleanup(self, outcome: DesktopRunOutcome) -> DesktopRunOutcome:
+        receipt = self._cleanup_receipt
+        if receipt.confirmed:
+            return replace(outcome, local_cleanup=receipt)
+        warning = "Local Desktop cleanup is unconfirmed; host lease retained."
+        return replace(
+            outcome,
+            text=f"{outcome.text} {warning}",
+            cleanup_failure=outcome.cleanup_failure or "desktop_resource_cleanup_unconfirmed",
+            local_cleanup=receipt,
+        )
+
+    def _ensure_resources_closed(self) -> None:
+        if self._cleanup_receipt.resources == "not_attempted":
+            self._close_resources()
+
     def _close_resources(self) -> None:
-        close = getattr(self.parent, "close_desktop_resources", None)
-        if not callable(close):
+        if self._cleanup_receipt.resources == "unknown":
+            # An earlier failure cannot be certified by a later no-op.
             return
+        close = getattr(self.parent, "close_desktop_resources", None)
         try:
+            if not callable(close):
+                raise RuntimeError("desktop_resource_close_unavailable")
             close()
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - cleanup uncertainty remains fenced
+            self._cleanup_receipt = replace(self._cleanup_receipt, resources="unknown")
             tracer = getattr(self.parent, "tracer", None)
             log = getattr(tracer, "log", None)
             if callable(log):
                 log(
                     "desktop_resource_cleanup_failed",
-                    "Desktop browser/GUI cleanup failed",
-                    {"error": str(exc)},
+                    "Desktop browser/GUI cleanup unconfirmed",
+                    {"reason_code": "desktop_resource_cleanup_unconfirmed"},
                 )
+        else:
+            self._cleanup_receipt = replace(self._cleanup_receipt, resources="confirmed")
 
 
 def _failed_verification(reason: str) -> VerificationResult:

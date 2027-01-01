@@ -10,6 +10,7 @@ from aiohttp import web
 from core.agent_response import AgentResponse
 from core.approval_policy import ApprovalCategory, ApprovalRequest
 from core.desktop_policy import DesktopApprovalRule
+from core.desktop_runtime import DesktopRunAdmission
 from core.response_preferences import ResponsePreferences
 from core.task_run_storage import TaskRunStore
 from core.user_auth import UserAuthChoice, UserAuthRequest
@@ -105,7 +106,11 @@ class AgentProtocol(Protocol):
     ) -> None: ...
 
     def respond(
-        self, messages: list[LLMMessage], *, auto_capture: CaptureBinding | None = None
+        self,
+        messages: list[LLMMessage],
+        *,
+        auto_capture: CaptureBinding | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> AgentResponse: ...
 
     def bind_chat_approval_run(
@@ -163,6 +168,7 @@ class AgentProtocol(Protocol):
         cancellation_token: asyncio.Event | None = None,
         *,
         auto_capture: CaptureBinding | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> Iterator[StreamEvent]: ...
 
     def update_tools_enabled(self, state: dict[str, bool]) -> None: ...

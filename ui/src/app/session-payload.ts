@@ -172,7 +172,26 @@ export const classifyHostStop = (runStop: unknown): HostStopState => {
     attempted?: unknown;
     settled?: unknown;
     unconfirmed?: unknown;
+    covers?: unknown;
+    local_desktop_cleanup?: unknown;
   };
+  // Local Desktop settlement covers owned resources and tracked unverified
+  // launches only; missing or contradictory local proof is never settled.
+  if (body.covers === 'local_desktop_cleanup') return 'unknown';
+  if (Array.isArray(body.covers) && body.covers.includes('local_desktop_cleanup')) {
+    const local = body.local_desktop_cleanup;
+    if (body.covers.length !== 1 || !local || typeof local !== 'object' || Array.isArray(local)) {
+      return 'unknown';
+    }
+    const receipt = local as { state?: unknown; resources?: unknown; rollback?: unknown };
+    if (receipt.state === 'not_started' && receipt.resources === 'not_attempted'
+      && receipt.rollback === 'not_applicable' && body.attempted === false
+      && body.settled === false && body.unconfirmed === false) return 'not_attempted';
+    if (receipt.state !== 'confirmed' || receipt.resources !== 'confirmed'
+      || (receipt.rollback !== 'confirmed' && receipt.rollback !== 'not_applicable')) {
+      return body.attempted === true && body.unconfirmed === true ? 'unconfirmed' : 'unknown';
+    }
+  }
   if (typeof body.attempted !== 'boolean') {
     return 'unknown';
   }

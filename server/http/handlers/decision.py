@@ -62,6 +62,7 @@ from server.http.common.workspace_git import (
 from server.http.common.workspace_target import ExpectedWorkspaceTarget, verify_target
 from server.http.handlers.ui_chat import (
     _drain_auto_progress,
+    cancel_bound_local_desktop,
     handle_ui_approval_continue,
     handle_ui_send_resume,
 )
@@ -2481,6 +2482,28 @@ async def _complete_ui_decision(
             )
             if refusal is not None:
                 return refusal
+        elif (
+            source_endpoint == "chat.tool_continue"
+            and resume_payload.get("execution_mode") == "desktop"
+        ):
+            async with agent_lock:
+                await _recheck()
+                outcome = await cancel_bound_local_desktop(
+                    request,
+                    hub=hub,
+                    session_id=session_id,
+                    principal_id=principal_id,
+                    incarnation=incarnation,
+                    payload=resume_payload,
+                )
+            if not outcome.settled:
+                return error_response(
+                    status=409,
+                    message="Local Desktop cleanup unconfirmed.",
+                    error_type="server_error",
+                    code="desktop_stop_unconfirmed",
+                    details=outcome.to_payload(),
+                )
         elif source_endpoint == "chat.tool_continue":
             identity = resume_payload.get("continuation_id")
             if isinstance(identity, str):

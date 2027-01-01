@@ -621,9 +621,8 @@ class _EchoStopCaller:
 
 
 def test_cancel_running_continuation_stops_its_bound_run(tmp_path: Path, monkeypatch) -> None:
-    # DOT P1: cancelling a currently running approved continuation must
-    # call host.process.stop with the run bound to THAT generation — not
-    # answer cancelled + no_bound_run.
+    # Cancelling an admitted local Desktop continuation must use the exact
+    # generation's local receipt, never substitute a Host Bridge census.
     monkeypatch.chdir(tmp_path)
     target = str(tmp_path / "Downloads" / "running.iso")
     Path(target).parent.mkdir(parents=True, exist_ok=True)
@@ -685,7 +684,10 @@ def test_cancel_running_continuation_stops_its_bound_run(tmp_path: Path, monkeyp
             run_stop = cancel_payload["run_stop"]
             assert run_stop["attempted"] is True
             assert run_stop["reason"] != REASON_NO_BOUND_RUN
-            assert run_stop["run_id"] == caller.calls[0][1]
+            assert caller.calls == []
+            assert run_stop["covers"] == ["local_desktop_cleanup"]
+            assert run_stop["desktop"] is None and run_stop["workspace_processes"] is None
+            assert run_stop["local_desktop_cleanup"]["state"] == "confirmed"
             assert isinstance(run_stop["run_id"], str) and run_stop["run_id"]
             # The continuation bound the paused run's identity.
             assert run_stop["run_id"] == agent.bound_run_ids[1]
@@ -793,11 +795,12 @@ def test_cancel_not_attempted_keeps_previous_workflow_fact() -> None:
     asyncio.run(run())
 
 
-def test_decision_cancel_reports_not_attempted_and_keeps_workflow_fact(
+def test_local_desktop_decision_cancel_reports_scoped_receipt_and_keeps_workflow_fact(
     tmp_path: Path, monkeypatch
 ) -> None:
-    # Decision branch (pending approval, no generation): typed
-    # not-attempted in the response, previous workflow fact untouched.
+    # The canonical pending decision names a local attempt even without an
+    # active generation; its scoped receipt must not overwrite an older
+    # independent generation's Host Bridge fact.
     monkeypatch.chdir(tmp_path)
     target = str(tmp_path / "Downloads" / "decision.iso")
     Path(target).parent.mkdir(parents=True, exist_ok=True)
@@ -830,10 +833,15 @@ def test_decision_cancel_reports_not_attempted_and_keeps_workflow_fact(
             assert cancel_payload["cancelled"] is True
             assert cancel_payload["stream_id"] is None
             run_stop = cancel_payload["run_stop"]
-            assert run_stop["attempted"] is False
-            assert run_stop["settled"] is False
+            assert run_stop["attempted"] is True
+            assert run_stop["settled"] is True
             assert run_stop["unconfirmed"] is False
-            assert run_stop["reason"] == REASON_NO_BOUND_RUN
+            assert run_stop["covers"] == ["local_desktop_cleanup"]
+            assert run_stop["local_desktop_cleanup"]["state"] == "confirmed"
+            assert (
+                run_stop["run_id"]
+                == payload["decision"]["context"]["resume_payload"]["desktop_run_id"]
+            )
             workflow = await hub.get_session_workflow(session_id)
             assert workflow["run_stop"] == seeded
         finally:

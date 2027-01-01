@@ -135,7 +135,7 @@ Foreign и missing IDs дают одинаковый unavailable error. Reattach
 Session prune не вызывает удаление task/run DB: session attachment не является lifetime.
 
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
-Existing parent directory должен быть доверенным bootstrap directory. Schema version — 15.
+Existing parent directory должен быть доверенным bootstrap directory. Schema version — 16.
 SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`), v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`) и v9→v10 (restart reconciliation process targets E05-T05: `run_target_settlements` с ключом `(handle_id, generation)`, action `restore|terminate`, resolution `restored|unconfirmed|terminated_confirmed`, отдельный от STOP settlement с обязательным evidence для подтверждения завершения и запретом удаления/понижения подтверждённой записи; проверка `tests/test_run_state_restart_targets.py`) и v10→v11 (append-only история сверок `run_target_reconciliations` с backfill из существующих settlements; проверка `tests/test_run_state_restart_targets.py`)
 выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
@@ -535,13 +535,43 @@ HTTP cancellation до/после dispatch, web-search approval, original call I
 один user turn, отсутствие permission leak/wire injection, post-tool provider error.
 
 
-### Native Desktop approval continuation (volatile)
+Миграция v15→v16 добавляет `run_desktop_local_settlements`: отдельная запись
+локальной settlement для точно admitted Desktop Run/attempt/incarnation. Старые
+записи не получают invented receipt; pending/unknown не подтверждают cleanup.
+Транзакционная миграция сохраняет v15 и более раннюю историю, выполняется под
+существующей exclusive writer lease после остановки writer и backup. Downgrade
+не поддерживается.
+
+### Native Desktop approval continuation (volatile checkpoint, canonical local admission)
 
 Desktop pause принадлежит `DesktopRuntime`: исходный tool-loop checkpoint, host lease и
 browser/GUI/process resources сохраняются вместе. Execution, resume и cleanup выполняются
 на одном runtime-owned потоке, в том числе для thread-affine browser resources. Пауза
 ограничена 300 секундами; timeout, reject, новый user turn, выход из Desktop и Agent shutdown
-инвалидируют checkpoint и освобождают lease после cleanup через ToolGateway. После cleanup
+инвалидируют checkpoint. Локальный `DesktopCleanupReceipt` различает подтверждённое
+закрытие browser/GUI resources и неподтверждённое закрытие; rollback отдельно учитывает
+только tracked unverified launches. Host lease освобождается только после подтверждённого
+локального cleanup; неизвестность сохраняется до завершения процесса, не снимается
+повторным no-op close. Истёкший login retry не запускается при неподтверждённом закрытии.
+Для owner-scoped ordinary local Desktop UI chat текущий session incarnation связывает
+canonical Run/attempt до dispatch. Exact live pending decision содержит отдельную
+Desktop correlation (не Ask correlation, не durable restart key). Pending decision identity
+закрепляется CAS по предыдущей identity/version и обновляется при повторной паузе;
+неподходящая identity не даёт resume/cleanup, terminal fact замораживает её. Runtime передаёт
+этот Run ID в существующий Gateway/STOP; receipt записывается до release host lease.
+Settlement CAS pending→confirmed/unknown, terminal fact immutable; неподтверждённые
+tracked launches или outstanding dispatch не дают confirmed. Generic result submission,
+abort и recovery reconciliation не подтверждают unresolved local cleanup. Доказанный live
+отказ до первого dispatch и до lease (в том числе host busy и pre-dispatch STOP) атомарно
+записывает `not_started` с `not_attempted/not_applicable` и переводит Run в ABORTED;
+это не доказательство закрытия или rollback. Решение, dispatch/provider evidence,
+перезапуск или неизвестная acquisition не позволяют объявить `not_started`.
+Local STOP открывает существующий permanent dispatch fence до ожидания generation;
+его отдельная `covers=["local_desktop_cleanup"]` подтверждает только browser/GUI close
+и rollback tracked unverified launches. Workspace/Host Bridge census не подменяется;
+intentional committed effects не откатываются. Paused STOP/reject читает exact durable
+fact и вызывает только exact live continuation; после restart без receipt состояние
+pending/unknown и никакого implicit resume. Typed report не является acceptance. После cleanup
 сохранённое действие не регенерируется и не исполняется.
 
 Confirm продолжает исходный native call/history через тот же loop и Desktop verifier.
@@ -794,7 +824,8 @@ checkpoint. Перед resume owning HTTP runtime проверяет exact princ
 Следующее approval переносит тот же binding. Typed result после resume переводит исходный run
 в `result_submitted` до UI/text projection, без нового admission. Это volatile checkpoint binding,
 не durable continuation/recovery и не terminal acceptance. Store submission fault после tool effect
-оставляет run unresolved; single-use checkpoint не разрешает implicit повтор execution. Project, Desktop и Act admission остаются непокрытыми.
+оставляет run unresolved; single-use checkpoint не разрешает implicit повтор execution. Project и Act admission остаются непокрытыми; owner-scoped ordinary local Desktop
+admission и local cleanup описаны выше (volatile checkpoint, без restart resume).
 Для `/v1` session grants читаются и применяются только под owning Agent lock перед
 dispatch; ошибка context installation останавливает запрос без вызова Agent.
 `/v1/chat/completions` теперь использует Ask по умолчанию, а не наследует прежний Agent mode.
@@ -923,7 +954,7 @@ lifecycle даёт typed 409; отказ DB — typed 503, не empty-success.
 Если корреляции нет, возвращается
 `{correlation: "unknown", task_run_id: null, state: null, version: null}`.
 Она может отсутствовать до durable admission, в legacy/command
-Plan/Act/Desktop paths, либо при отсутствии исходного client key.
+Plan/Act и legacy/non-admitted Desktop paths, либо при отсутствии исходного client key.
 Unknown не подтверждает, что эффекта или работы не было, не разрешает
 автоматический повтор, STOP по guessed UUID или принятие результата.
 Reopen/recovery сохраняет исходную запись и ID, порядок/idempotency

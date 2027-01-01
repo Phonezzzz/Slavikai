@@ -471,6 +471,7 @@ class BrowserService:
         # Stranded leases keep their profile key: the state projection
         # must answer per profile without revealing other principals.
         self._unconfirmed_leases: list[tuple[tuple[str, str], BrowserProfileLease]] = []
+        self._unconfirmed_close_profiles: set[tuple[str, str]] = set()
         # Guards the session map and the stranded list only; backend
         # operations never run under it.
         self._lock = threading.Lock()
@@ -661,6 +662,18 @@ class BrowserService:
                 finally:
                     self._end_transition(key)
 
+    def close_confirmed(self, profile: BrowserProfile) -> bool:
+        """Close this service's exact profile, refusing a stale no-op proof."""
+        key = self._key(profile)
+        with self._creation_lock(key):
+            self.close(profile)
+            with self._lock:
+                return (
+                    key not in self._unconfirmed_close_profiles
+                    and key not in self._sessions
+                    and key not in self._transitions
+                )
+
     def close_all(self) -> None:
         with self._lock:
             keys = list(self._sessions)
@@ -718,6 +731,7 @@ class BrowserService:
         # reporting unconfirmed; clearing the record on any later
         # close would invent a confirmation that never happened.
         with self._lock:
+            self._unconfirmed_close_profiles.add(key)
             if lease is not None:
                 self._unconfirmed_leases.append((key, lease))
         if lease is not None or slot is not None:

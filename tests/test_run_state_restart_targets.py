@@ -385,6 +385,7 @@ def test_v10_settlement_is_backfilled_into_reconciliation_history(tmp_path: Path
 
     # Simulate a v10 store: only the settlement table exists.
     with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         conn.execute("DROP TRIGGER immutable_run_target_reconciliation_update")

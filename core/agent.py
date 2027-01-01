@@ -1018,8 +1018,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
 
     def close_desktop_resources(self) -> None:
-        self.desktop_browser_tool.close()
-        self.desktop_gui_tool.close()
+        try:
+            if not self.desktop_browser_tool.close_confirmed():
+                raise RuntimeError("desktop_browser_close_unconfirmed")
+        finally:
+            self.desktop_gui_tool.close()
 
     def close(self) -> None:
         # Closing is not a rejection: clear in-process approval state without

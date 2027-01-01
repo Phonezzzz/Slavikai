@@ -502,6 +502,7 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
     path = tmp_path / "task_runs.db"
     run_id, _ = _filled(path)
     with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         conn.execute("DROP TRIGGER immutable_run_state_update")
@@ -533,7 +534,7 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
     assert upgraded.get(SCOPE, run_id).task_run_id == run_id
     assert upgraded.run_state(SCOPE, run_id).policy is None
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
         assert (
             conn.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='trigger' "

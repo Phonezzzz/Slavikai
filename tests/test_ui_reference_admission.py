@@ -260,6 +260,7 @@ def test_v13_migration_preserves_existing_reference_unknown_origin_and_legacy_be
         references=proof.for_run(legacy, "b" * 64),
     )
     with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         for (name,) in conn.execute(
@@ -275,7 +276,7 @@ def test_v13_migration_preserves_existing_reference_unknown_origin_and_legacy_be
     store = TaskRunStore(store.path)
     assert store.ui_reference_origin(legacy.scope, legacy.task_run_id) is False
     with sqlite3.connect(store.path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (15,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (16,)
         assert data == {n: conn.execute(f"SELECT * FROM {n}").fetchall() for n in data}
     with pytest.raises(RunConflictError):
         _admit(store, proof, require_new=False)
@@ -312,6 +313,7 @@ def test_v14_upgrade_interruption_leaves_v13_unchanged(tmp_path, monkeypatch):
         request_fingerprint="a" * 64,
     )
     with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         for (name,) in conn.execute(

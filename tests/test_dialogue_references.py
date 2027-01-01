@@ -189,6 +189,7 @@ def test_migration_preserves_receipt_stop_and_no_backfill(tmp_path):
     )
     store.request_run_stop(run.scope.principal_id, run.task_run_id)
     with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         for (name,) in conn.execute(
@@ -204,7 +205,7 @@ def test_migration_preserves_receipt_stop_and_no_backfill(tmp_path):
         before = {name: conn.execute(f"SELECT * FROM {name}").fetchall() for name in table_names}
     store = TaskRunStore(store.path)
     with sqlite3.connect(store.path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
         assert before == {
             name: conn.execute(f"SELECT * FROM {name}").fetchall() for name in table_names
         }
@@ -218,6 +219,7 @@ def test_migration_preserves_receipt_stop_and_no_backfill(tmp_path):
 def test_incompatible_v13_refused(tmp_path):
     store = TaskRunStore(tmp_path / "runs.db")
     with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         for (name,) in conn.execute(
@@ -287,6 +289,7 @@ def test_additive_migration_rolls_back_if_interrupted(tmp_path, monkeypatch):
     store = TaskRunStore(tmp_path / "runs.db")
     run, _ = _reference(store)
     with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE run_desktop_local_settlements")
         conn.execute("DROP TABLE run_provider_attempts")
         conn.execute("DROP TABLE run_provider_budgets")
         for (name,) in conn.execute(

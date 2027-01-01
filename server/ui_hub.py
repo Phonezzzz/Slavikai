@@ -1107,6 +1107,31 @@ def _normalize_run_stop(value: object) -> dict[str, JSONValue] | None:
         bounded_workspace = _bounded_workspace_processes(workspace)
         if bounded_workspace is not None:
             fact["workspace_processes"] = bounded_workspace
+    local = value.get("local_desktop_cleanup")
+    if isinstance(local, dict):
+        status = local.get("state")
+        resources = local.get("resources")
+        rollback = local.get("rollback")
+        if (
+            status in ("pending", "confirmed", "unknown", "not_started")
+            and resources in ("not_attempted", "confirmed", "unknown")
+            and rollback in ("not_applicable", "confirmed", "unknown")
+        ):
+            fact["local_desktop_cleanup"] = {
+                "state": status,
+                "resources": resources,
+                "rollback": rollback,
+            }
+    if covers is not None and "local_desktop_cleanup" in covers:
+        local_fact = fact.get("local_desktop_cleanup")
+        if (
+            covers != ["local_desktop_cleanup"]
+            or not isinstance(local_fact, dict)
+            or local_fact.get("state") != "confirmed"
+            or local_fact.get("resources") != "confirmed"
+            or local_fact.get("rollback") not in ("confirmed", "not_applicable")
+        ) and fact.get("settled") is True:
+            fact.pop("settled", None)
     _settlement_text(
         fact, "stream_id", value.get("stream_id", _UNSET), MAX_SETTLEMENT_ID_CHARS, nullable=True
     )

@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from core.auto_preset import AutoRunOutcome
     from core.decision.handler import DecisionHandler
     from core.decision.models import DecisionPacket
-    from core.desktop_runtime import DesktopRunOutcome, DesktopRuntime
+    from core.desktop_runtime import DesktopRunAdmission, DesktopRunOutcome, DesktopRuntime
     from core.mwv.models import VerificationResult
     from core.rule_engine import PolicyApplication
     from core.run_contract import RunBudget
@@ -306,7 +306,11 @@ class AgentRoutingMixin:
     )
 
     def respond(
-        self, messages: list[LLMMessage], *, auto_capture: CaptureBinding | None = None
+        self,
+        messages: list[LLMMessage],
+        *,
+        auto_capture: CaptureBinding | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> AgentResponse:
         if not messages:
             return AgentResponse("[Пустое сообщение]")
@@ -393,7 +397,9 @@ class AgentRoutingMixin:
                     self._append_short_term([LLMMessage(role="assistant", content=result)])
                 return AgentResponse.from_auto(outcome)
             if runtime_mode == "desktop":
-                return self._run_desktop_response(messages, last_content, record_in_history)
+                return self._run_desktop_response(
+                    messages, last_content, record_in_history, desktop_admission=desktop_admission
+                )
 
             # E01-T08: legacy classifier/MWV routing удалён. Любой режим
             # кроме ask/auto/desktop — fail-closed в обычный chat loop:
@@ -480,8 +486,13 @@ class AgentRoutingMixin:
         cancellation_token: asyncio.Event | None = None,
         *,
         auto_capture: CaptureBinding | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> Iterator[StreamEvent]:
         if cancellation_requested(cancellation_token):
+            if desktop_admission is not None:
+                desktop_admission.store.record_desktop_not_started(
+                    desktop_admission.run, session_incarnation=desktop_admission.session_incarnation
+                )
             yield Done(finish_reason="cancelled")
             return
         if not messages:
@@ -608,6 +619,7 @@ class AgentRoutingMixin:
                     last_content,
                     record_in_history,
                     cancellation_token=cancellation_token,
+                    desktop_admission=desktop_admission,
                 )
                 self.last_stream_response_raw = desktop_response.text
                 if desktop_response.failure is not None:
@@ -917,16 +929,22 @@ class AgentRoutingMixin:
         record_in_history: bool,
         *,
         cancellation_token: asyncio.Event | None = None,
+        desktop_admission: DesktopRunAdmission | None = None,
     ) -> AgentResponse:
         # E02-T09: каждый desktop-run (sync и stream сходятся здесь)
         # получает свежую identity; editing-грант прошлого run не
         # наследуется. Пауза переносит её через PendingChatApproval.
-        self._active_desktop_run_id = uuid.uuid4().hex
+        self._active_desktop_run_id = (
+            desktop_admission.run.task_run_id if desktop_admission is not None else uuid.uuid4().hex
+        )
         # #362 review P1: publish the identity into the generation's
         # own binding at mint time; cancel never reads the field above.
         self._bind_generation_run(self._active_desktop_run_id)
         outcome = self.desktop_runtime.run(
-            goal, messages=messages, cancellation_token=cancellation_token
+            goal,
+            messages=messages,
+            cancellation_token=cancellation_token,
+            desktop_admission=desktop_admission,
         )
         return self._finalize_desktop_response(outcome, goal, record_in_history)
 
@@ -1013,6 +1031,10 @@ class AgentRoutingMixin:
                 # в пользовательской проекции.
                 if outcome.cleanup_failure is not None:
                     text += f"; desktop_cleanup_failed: {outcome.cleanup_failure}"
+        if outcome.local_cleanup is not None and not outcome.local_cleanup.confirmed:
+            warning = "Local Desktop cleanup is unconfirmed; host lease retained."
+            if warning not in text:
+                text += f" {warning}"
         self.last_execution_summary = (
             f"tool_calls={len(outcome.loop_result.tool_calls)}, "
             f"iterations={outcome.loop_result.iterations}, "

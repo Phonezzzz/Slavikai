@@ -591,6 +591,9 @@ class DesktopBrowserTool:
     def close(self) -> None:
         self._service.close(self._profile)
 
+    def close_confirmed(self) -> bool:
+        return self._service.close_confirmed(self._profile)
+
 
 _CDP_CALL = TypeVar("_CDP_CALL")
 # Driver tasks a strict-masking CDP wait can block in. The sync API

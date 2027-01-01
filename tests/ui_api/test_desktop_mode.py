@@ -361,6 +361,24 @@ def test_desktop_chat_approval_resumes_same_pipeline(tmp_path: Path, monkeypatch
             decision_id = decision.get("id")
             assert isinstance(decision_id, str)
             current_decision = await client.server.app["ui_hub"].get_session_decision(session_id)
+            from shared.task_run import RunScope, RunState
+
+            desktop_binding = decision["context"]["resume_payload"]
+            canonical_scope = RunScope(principal_id, session_id)
+            run_store = client.server.app["task_run_store"]
+            incarnation = await client.server.app["ui_hub"].capture_owned_session_incarnation(
+                session_id, principal_id
+            )
+            canonical_run = run_store.get(canonical_scope, desktop_binding["desktop_run_id"])
+            assert canonical_run.state == RunState.RUNNING
+            assert canonical_run.attempt_id == desktop_binding["desktop_attempt_id"]
+            assert agent.active_desktop_run_id == canonical_run.task_run_id
+            assert (
+                run_store.desktop_local_settlement(
+                    canonical_run, session_incarnation=incarnation
+                ).state
+                == "pending"
+            )
             assert isinstance(current_decision, dict)
             assert current_decision.get("id") == decision_id, (decision, current_decision)
 
@@ -398,6 +416,14 @@ def test_desktop_chat_approval_resumes_same_pipeline(tmp_path: Path, monkeypatch
             assert agent.brain.seen[1][-1].tool_call_id == "delete-original"
             assert agent.brain.seen[2][-1].tool_call_id == "verify-original"
             assert len(agent.brain.seen) == 3
+            current_run, cleanup = run_store.desktop_local_fact_for_identity(
+                canonical_scope,
+                canonical_run.task_run_id,
+                canonical_run.attempt_id,
+                session_incarnation=incarnation,
+            )
+            assert cleanup.state == "confirmed"
+            assert current_run.state == RunState.RESULT_SUBMITTED
             assert len(set(agent.brain.owner_threads)) == 1
             chat_messages = await client.server.app["ui_hub"].get_messages(session_id, lane="chat")
             assert payload["messages"] == chat_messages
@@ -556,6 +582,7 @@ def test_desktop_paused_run_owns_lease_until_cleanup(tmp_path, monkeypatch, term
             decision = payload["decision"]
             assert decision["context"]["source_endpoint"] == "chat.tool_continue"
             identity = agent.last_approval_resume_payload["continuation_id"]
+            continuation = agent._pending_chat_approval.continuation
             assert agent.completed == 0 and target.exists()
             assert not closed.is_set()
             assert not agent.desktop_runtime.run_coordinator.try_acquire()
@@ -585,6 +612,8 @@ def test_desktop_paused_run_owns_lease_until_cleanup(tmp_path, monkeypatch, term
                 response = await client.post("/ui/api/mode", headers=headers, json={"mode": "ask"})
                 assert response.status == 200
             assert await asyncio.to_thread(closed.wait, 2)
+            # Close callback alone precedes the durable settlement write and lease release.
+            assert not await asyncio.to_thread(agent.desktop_runtime.has_continuation, continuation)
             assert closes == (
                 agent.brain.owner_threads[:2]
                 if termination == "new_turn"
@@ -805,6 +834,27 @@ def test_desktop_compound_request_retains_exact_once_scopes(tmp_path, monkeypatc
             assert response.status == 200
             second = (await response.json())["decision"]
             assert second["id"] != first["id"] and second["status"] == "pending"
+            from shared.task_run import RunScope
+
+            first_binding = first["context"]["resume_payload"]
+            second_binding = second["context"]["resume_payload"]
+            assert first_binding["desktop_run_id"] == second_binding["desktop_run_id"]
+            assert first_binding["desktop_attempt_id"] == second_binding["desktop_attempt_id"]
+            assert first_binding["continuation_id"] != second_binding["continuation_id"]
+            hub = client.server.app["ui_hub"]
+            scope = RunScope(await hub.get_session_principal_id(session_id), session_id)
+            inc = await hub.capture_owned_session_incarnation(session_id, scope.principal_id)
+            store = client.server.app["task_run_store"]
+            _, fact = store.desktop_local_fact_for_identity(
+                scope,
+                second_binding["desktop_run_id"],
+                second_binding["desktop_attempt_id"],
+                session_incarnation=inc,
+            )
+            assert (
+                fact.decision_version == 2
+                and fact.decision_identity == second_binding["continuation_id"]
+            )
             assert calls == []
             assert len(agent._pending_chat_approval.desktop_once_rules) == 1
             response = await respond(second, "approve_once")
@@ -834,6 +884,410 @@ def test_desktop_compound_request_retains_exact_once_scopes(tmp_path, monkeypatc
             assert agent.desktop_runtime.run_coordinator.try_acquire()
             agent.desktop_runtime.run_coordinator.release()
         finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["confirmed", "failed_close", "restart"])
+def test_canonical_desktop_paused_cancel_uses_owned_local_receipt(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    from shared.task_run import RunScope, RunState
+
+    target = tmp_path / "Downloads" / "pending.iso"
+    target.parent.mkdir()
+    target.write_text("synthetic fixture")
+    agent = DesktopApprovalAgent(str(target))
+
+    async def run():
+        client = await _create_client(agent)
+        try:
+            app = client.server.app
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            sent = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "synthetic delete request"}
+            )
+            assert sent.status == 200
+            decision = (await sent.json())["decision"]
+            binding = decision["context"]["resume_payload"]
+            run_id, attempt = binding["desktop_run_id"], binding["desktop_attempt_id"]
+            scope = RunScope(await app["ui_hub"].get_session_principal_id(session), session)
+            incarnation = await app["ui_hub"].capture_owned_session_incarnation(
+                session, scope.principal_id
+            )
+            store = app["task_run_store"]
+            current, fact = store.desktop_local_fact_for_identity(
+                scope, run_id, attempt, session_incarnation=incarnation
+            )
+            assert current.state == RunState.RUNNING and fact.state == "pending"
+            if mode == "failed_close":
+
+                def fail_close():
+                    raise RuntimeError("synthetic close failure")
+
+                monkeypatch.setattr(agent, "close_desktop_resources", fail_close)
+            elif mode == "restart":
+                store._mark_unfinished_for_recovery()
+
+                async def no_existing_agent(_scope):
+                    return None
+
+                monkeypatch.setattr(
+                    app["agent_provider"], "get_existing_for_current_task", no_existing_agent
+                )
+            cancelled = await client.post("/ui/api/chat/cancel", headers=headers)
+            payload = await cancelled.json()
+            assert cancelled.status == (200 if mode == "confirmed" else 409)
+            assert payload["cancelled"] is (mode == "confirmed")
+            stop = payload["run_stop"]
+            assert stop["covers"] == ["local_desktop_cleanup"]
+            assert stop["workspace_processes"] is None and stop["desktop"] is None
+            assert stop["settled"] is (mode == "confirmed")
+            assert stop["run_id"] == run_id
+            current, fact = store.desktop_local_fact_for_identity(
+                scope, run_id, attempt, session_incarnation=incarnation
+            )
+            assert (
+                fact.state
+                == {"confirmed": "confirmed", "failed_close": "unknown", "restart": "pending"}[mode]
+            )
+            assert store.run_stop_requested(scope.principal_id, run_id)
+            assert not store.run_stop_status(scope.principal_id, run_id).stopped
+            if mode == "confirmed":
+                assert current.state == RunState.ABORTED
+            assert target.exists() and agent.completed == 0
+            repeat = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert repeat.status == cancelled.status
+            assert (await repeat.json())["run_stop"] == stop
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failed_close", [False, True])
+def test_canonical_desktop_active_stop_fences_before_local_receipt(
+    tmp_path, monkeypatch, failed_close
+):
+    monkeypatch.chdir(tmp_path)
+    from shared.task_run import RunScope, RunState
+
+    target = tmp_path / "Downloads" / "unused.iso"
+    target.parent.mkdir()
+    target.write_text("synthetic fixture")
+    agent = DesktopApprovalAgent(str(target))
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_generate(messages, config=None, tools=None):
+        started.set()
+        assert release.wait(5)
+        return LLMResult(text="synthetic cancelled generation")
+
+    monkeypatch.setattr(agent.brain, "generate", blocked_generate)
+    if failed_close:
+
+        def fail_close():
+            raise RuntimeError("synthetic close failure")
+
+        monkeypatch.setattr(agent, "close_desktop_resources", fail_close)
+
+    async def run():
+        client = await _create_client(agent)
+        send_task = None
+        try:
+            app = client.server.app
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            send_task = asyncio.create_task(
+                client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={"content": "synthetic active request"},
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 2)
+            store = app["task_run_store"]
+            scope = RunScope(await app["ui_hub"].get_session_principal_id(session), session)
+            incarnation = await app["ui_hub"].capture_owned_session_incarnation(
+                session, scope.principal_id
+            )
+            run_id = agent.active_desktop_run_id
+            assert isinstance(run_id, str)
+            run = store.get(scope, run_id)
+            assert run.state == RunState.RUNNING
+            assert (
+                store.desktop_local_settlement(run, session_incarnation=incarnation).state
+                == "pending"
+            )
+            cancel_task = asyncio.create_task(client.post("/ui/api/chat/cancel", headers=headers))
+            for _ in range(100):
+                if store.run_stop_requested(scope.principal_id, run_id):
+                    break
+                await asyncio.sleep(0.01)
+            assert store.run_stop_requested(scope.principal_id, run_id)
+            assert (
+                store.desktop_local_settlement(run, session_incarnation=incarnation).state
+                == "pending"
+            )
+            release.set()
+            cancelled = await cancel_task
+            payload = await cancelled.json()
+            assert cancelled.status == 200 and payload["cancelled"] is True
+            assert payload["run_stop"]["covers"] == ["local_desktop_cleanup"]
+            assert payload["run_stop"]["settled"] is (not failed_close)
+            current, fact = store.desktop_local_fact_for_identity(
+                scope, run_id, run.attempt_id, session_incarnation=incarnation
+            )
+            if failed_close:
+                assert fact.state == "unknown" and current.state == RunState.RUNNING
+                assert not agent.desktop_runtime.run_coordinator.try_acquire()
+            else:
+                assert fact.state == "confirmed" and current.state == RunState.ABORTED
+            assert not store.run_stop_status(scope.principal_id, run_id).stopped
+            assert target.exists() and agent.completed == 0
+        finally:
+            release.set()
+            if send_task is not None:
+                await send_task
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "identity_case", ["stale_attempt", "foreign_owner", "same_owner_other_run"]
+)
+def test_canonical_desktop_refuses_stale_or_foreign_pending_identity(
+    tmp_path, monkeypatch, identity_case
+):
+    monkeypatch.chdir(tmp_path)
+    from shared.task_run import RunScope, RunState
+
+    target = tmp_path / "Downloads" / "pending.iso"
+    target.parent.mkdir()
+    target.write_text("synthetic fixture")
+    agent = DesktopApprovalAgent(str(target))
+
+    async def run():
+        client = await _create_client(agent)
+        try:
+            app = client.server.app
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session, "Idempotency-Key": "desktop-fixture-key"}
+            await _select_local_model(client, session)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            sent = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "synthetic delete request"}
+            )
+            assert sent.status == 200
+            first = await sent.json()
+            repeated = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "synthetic delete request"}
+            )
+            assert repeated.status == 200
+            assert (await repeated.json())["decision"]["id"] == first["decision"]["id"]
+            assert len(agent.brain.seen) == 1
+            decision = first["decision"]
+            binding = decision["context"]["resume_payload"]
+            scope = RunScope(await app["ui_hub"].get_session_principal_id(session), session)
+            inc = await app["ui_hub"].capture_owned_session_incarnation(session, scope.principal_id)
+            store = app["task_run_store"]
+            actual = store.get(scope, binding["desktop_run_id"])
+            other = None
+            if identity_case != "stale_attempt":
+                other_scope = (
+                    RunScope("foreign", session) if identity_case == "foreign_owner" else scope
+                )
+                other = store.admit(
+                    other_scope,
+                    request_key="foreign-fixture",
+                    goal="synthetic",
+                    mode="desktop",
+                    request_fingerprint="a" * 64,
+                )
+                other = store.claim_desktop_run(other, session_incarnation=inc)
+                store.bind_desktop_decision(
+                    other,
+                    session_incarnation=inc,
+                    identity="other-continuation",
+                    expected_previous=None,
+                    expected_version=0,
+                )
+                binding["desktop_run_id"] = other.task_run_id
+                binding["desktop_attempt_id"] = other.attempt_id
+            else:
+                binding["desktop_attempt_id"] = "stale-attempt"
+            await app["ui_hub"].set_session_decision(
+                session, decision, principal_id=scope.principal_id, expected_incarnation=inc
+            )
+            denied = await client.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            assert denied.status == 409
+            assert target.exists() and agent.completed == 0 and len(agent.brain.seen) == 1
+            assert store.get(actual.scope, actual.task_run_id).state == RunState.RUNNING
+            assert not store.run_stop_requested(actual.scope.principal_id, actual.task_run_id)
+            cancelled = await client.post(
+                "/ui/api/chat/cancel", headers={"X-Slavik-Session": session}
+            )
+            assert cancelled.status == 409
+            assert not store.run_stop_requested(actual.scope.principal_id, actual.task_run_id)
+            if other is not None:
+                assert store.get(other.scope, other.task_run_id) == other
+                assert not store.run_stop_requested(other.scope.principal_id, other.task_run_id)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_canonical_desktop_busy_is_terminal_not_started(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    from shared.task_run import RunScope, RunState
+
+    agent = DesktopApprovalAgent(str(tmp_path / "unused"))
+    coordinator = agent.desktop_runtime.run_coordinator
+
+    async def run():
+        client = await _create_client(agent)
+        assert coordinator.try_acquire()
+        try:
+            app = client.server.app
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            sent = await client.post(
+                "/ui/api/chat/send", headers=headers, json={"content": "synthetic busy request"}
+            )
+            assert sent.status == 200
+            scope = RunScope(await app["ui_hub"].get_session_principal_id(session), session)
+            incarnation = await app["ui_hub"].capture_owned_session_incarnation(
+                session, scope.principal_id
+            )
+            store = app["task_run_store"]
+            run_id = agent.active_desktop_run_id
+            current = store.get(scope, run_id)
+            current, fact = store.desktop_local_fact_for_identity(
+                scope, run_id, current.attempt_id, session_incarnation=incarnation
+            )
+            assert current.state == RunState.ABORTED and fact.state == "not_started"
+            assert (
+                fact.receipt.resources == "not_attempted"
+                and fact.receipt.rollback == "not_applicable"
+            )
+            assert agent.brain.seen == [] and agent.completed == 0
+            assert not coordinator.try_acquire()
+        finally:
+            coordinator.release()
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("before", ["worker_stream", "runtime_lease"])
+def test_canonical_desktop_cancel_before_lease_is_not_started(tmp_path, monkeypatch, before):
+    monkeypatch.chdir(tmp_path)
+    from shared.task_run import RunScope, RunState
+
+    agent = DesktopApprovalAgent(str(tmp_path / "unused"))
+    coordinator = agent.desktop_runtime.run_coordinator
+    started = threading.Event()
+    release = threading.Event()
+    admissions = []
+    if before == "worker_stream":
+        original = agent.respond_stream
+
+        def pause(*args, **kwargs):
+            admissions.append(kwargs["desktop_admission"])
+            started.set()
+            assert release.wait(5)
+            yield from original(*args, **kwargs)
+
+        monkeypatch.setattr(agent, "respond_stream", pause)
+    else:
+        original_run = agent.desktop_runtime.run
+
+        def pause_runtime(*args, **kwargs):
+            admissions.append(kwargs["desktop_admission"])
+            started.set()
+            assert release.wait(5)
+            return original_run(*args, **kwargs)
+
+        monkeypatch.setattr(agent.desktop_runtime, "run", pause_runtime)
+
+    async def run():
+        client = await _create_client(agent)
+        send_task = None
+        try:
+            app = client.server.app
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session}
+            await _select_local_model(client, session)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            send_task = asyncio.create_task(
+                client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={"content": "synthetic cancelled request"},
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 2)
+            admission = admissions[0]
+            scope = RunScope(await app["ui_hub"].get_session_principal_id(session), session)
+            assert admission.run.scope == scope
+            store = app["task_run_store"]
+            run_id = admission.run.task_run_id
+            assert coordinator.try_acquire()
+            coordinator.release()
+            cancel_task = asyncio.create_task(client.post("/ui/api/chat/cancel", headers=headers))
+            for _ in range(100):
+                if store.run_stop_requested(scope.principal_id, run_id):
+                    break
+                await asyncio.sleep(0.01)
+            assert store.run_stop_requested(scope.principal_id, run_id)
+            release.set()
+            cancelled = await cancel_task
+            payload = await cancelled.json()
+            assert cancelled.status == 200 and payload["cancelled"] is True
+            stop = payload["run_stop"]
+            assert stop["local_desktop_cleanup"] == {
+                "state": "not_started",
+                "resources": "not_attempted",
+                "rollback": "not_applicable",
+            }
+            assert (
+                stop["attempted"] is False
+                and stop["settled"] is False
+                and stop["unconfirmed"] is False
+            )
+            current, fact = store.desktop_local_fact_for_identity(
+                scope,
+                run_id,
+                admission.run.attempt_id,
+                session_incarnation=admission.session_incarnation,
+            )
+            assert current.state == RunState.ABORTED and fact.state == "not_started"
+            assert not store.run_stop_status(scope.principal_id, run_id).stopped
+            assert agent.brain.seen == [] and agent.completed == 0
+            assert coordinator.try_acquire()
+            coordinator.release()
+        finally:
+            release.set()
+            if send_task is not None:
+                await send_task
             await client.close()
 
     asyncio.run(run())

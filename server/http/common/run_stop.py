@@ -118,9 +118,11 @@ class RunStopOutcome:
     workspace-process census target is confirmed. A complete empty
     workspace census has no targets to stop and never turns a confirmed
     bridge result unconfirmed. It is still not proof that the whole Run
-    stopped — locally launched Desktop processes are out of the
-    bridge's sight, and their cleanup is reported by
-    ``DesktopRunOutcome.cleanup_failure`` in the run's own response.
+    stopped. A canonical local Desktop cancellation speaks only about
+    ``local_desktop_cleanup``: the exact owned resource close and tracked
+    unverified-launch rollback receipt, not committed effects or any
+    Host Bridge/workspace process census. The scopes are never combined
+    by assuming an absent census confirms local cleanup.
     """
 
     run_id: str | None
@@ -136,6 +138,7 @@ class RunStopOutcome:
     # and WorkspaceProcessRegistry); None when no registry/store is wired.
     workspace_processes: dict[str, JSONValue] | None = None
     covers: tuple[str, ...] = (BRIDGE_STOP_SCOPE,)
+    local_desktop_cleanup: dict[str, JSONValue] | None = None
 
     def to_payload(self) -> dict[str, JSONValue]:
         return {
@@ -151,6 +154,11 @@ class RunStopOutcome:
             "effect_outcome": self.effect_outcome,
             "workspace_processes": (
                 dict(self.workspace_processes) if self.workspace_processes is not None else None
+            ),
+            **(
+                {"local_desktop_cleanup": dict(self.local_desktop_cleanup)}
+                if self.local_desktop_cleanup is not None
+                else {}
             ),
         }
 

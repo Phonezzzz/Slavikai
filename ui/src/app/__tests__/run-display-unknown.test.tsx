@@ -154,6 +154,14 @@ describe('honest unknown parsers (E06)', () => {
     expect(classifyHostStop({ attempted: true, settled: false, unconfirmed: false }))
       .toBe('unknown');
     expect(classifyHostStop({ attempted: true })).toBe('unknown');
+    const local = { attempted: true, settled: true, unconfirmed: false, covers: ['local_desktop_cleanup'] };
+    expect(classifyHostStop(local)).toBe('unknown');
+    expect(classifyHostStop({ ...local, local_desktop_cleanup: { state: 'unknown', resources: 'confirmed', rollback: 'unknown' } })).toBe('unknown');
+    expect(classifyHostStop({ ...local, local_desktop_cleanup: { state: 'confirmed', resources: 'confirmed', rollback: 'not_applicable' } })).toBe('settled');
+    expect(classifyHostStop({ ...local, covers: ['local_desktop_cleanup', 'workspace_processes'], local_desktop_cleanup: { state: 'confirmed', resources: 'confirmed', rollback: 'not_applicable' } })).toBe('unknown');
+    const noStart = { state: 'not_started', resources: 'not_attempted', rollback: 'not_applicable' };
+    expect(classifyHostStop({ ...local, attempted: false, settled: false, local_desktop_cleanup: noStart })).toBe('not_attempted');
+    expect(classifyHostStop({ ...local, local_desktop_cleanup: noStart })).toBe('unknown');
     // The cancel outcome carries the host fact beside the generation fact.
     expect(parseChatCancelOutcome({
       cancelled: true,

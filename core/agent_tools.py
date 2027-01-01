@@ -513,10 +513,19 @@ class AgentToolsMixin:
         self.validate_chat_approval(identity)
         pending = self._pending_chat_approval
         assert pending is not None
-        if pending.mode not in {"ask", "auto"} or run.scope.session_id != pending.session_id:
+        if pending.mode == "desktop":
+            if (
+                not session_incarnation
+                or pending.desktop_run_id != run.task_run_id
+                or run.scope.principal_id != self.user_id
+                or run.scope.session_id != pending.session_id
+                or run.state != RunState.RUNNING
+            ):
+                raise ChatApprovalUnavailable("approval_continuation_unavailable")
+        elif pending.mode not in {"ask", "auto"} or run.scope.session_id != pending.session_id:
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
         if session_incarnation is not None and (
-            pending.mode != "ask"
+            pending.mode not in {"ask", "desktop"}
             or run.scope.principal_id != self.user_id
             or pending.session_incarnation not in {None, session_incarnation}
         ):
@@ -587,7 +596,8 @@ class AgentToolsMixin:
         pending = self._pending_chat_approval
         assert pending is not None
         if expected_incarnation is not None and (
-            pending.mode != "ask" or pending.session_incarnation != expected_incarnation
+            pending.mode not in {"ask", "desktop"}
+            or pending.session_incarnation != expected_incarnation
         ):
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
         return pending.task_run
@@ -877,6 +887,7 @@ class AgentToolsMixin:
             self.last_approval_source_endpoint,
             self.last_approval_resume_payload,
         )
+        user_auth_snapshot = self.last_user_auth_request
         self._reset_approval_state(cancel_runtime=False)
         # E02-T09: resume того же run сохраняет его identity — editing-
         # грант этого run продолжает действовать после перевалидации.
@@ -915,6 +926,7 @@ class AgentToolsMixin:
                     pending.continuation,
                     cancellation_token=cancellation_token,
                     user_auth=user_auth,
+                    desktop_decision_identity=identity if pending.task_run is not None else None,
                 )
                 runtime_result = outcome
                 return self._finalize_desktop_response(
@@ -962,7 +974,26 @@ class AgentToolsMixin:
             )
             raise ChatApprovalUnavailable(code) from exc
         except DesktopContinuationUnavailable as exc:
-            if str(exc) in _USER_AUTH_REFUSALS:
+            if (
+                pending.mode == "desktop"
+                and pending.task_run is not None
+                and self.desktop_runtime.has_continuation(pending.continuation)
+                and str(exc) == "approval_continuation_unavailable"
+            ):
+                # A canonical STOP or durable mismatch won before consumption.
+                # Keep the exact pause addressable for cancellation, never carry
+                # one-time rules from the refused approval into another attempt.
+                self.desktop_policy_runtime.consume_once_rule_ids(
+                    {rule.rule_id for rule in pending.desktop_once_rules}
+                )
+                self._pending_chat_approval = replace(pending, desktop_once_rules=())
+                (
+                    self.last_approval_request,
+                    self.last_approval_source_endpoint,
+                    self.last_approval_resume_payload,
+                ) = approval_snapshot
+                self.last_user_auth_request = user_auth_snapshot
+            elif str(exc) in _USER_AUTH_REFUSALS:
                 # Пауза в runtime осталась на месте (истекла между проверкой и
                 # resume): run продолжает ждать, восстанавливаем pending.
                 self._pending_chat_approval = pending

@@ -23,6 +23,7 @@ from core.desktop_policy import (
     DesktopApprovalScope,
     DesktopPolicyStore,
 )
+from core.desktop_runtime import DesktopRunAdmission
 from core.response_preferences import ResponsePreferences
 from core.run_outcome import TerminalReason
 from core.skills.index import SkillIndex
@@ -37,6 +38,7 @@ from server.http.common.auth import (
     _extract_ui_session_id,
     _key_access_for_request,
     _request_principal_id,
+    _require_owner,
 )
 from server.http.common.auto_rejection_settlement import (
     claimed_approval_rejection_response,
@@ -156,6 +158,7 @@ from server.ui_hub import (
 )
 from server.ui_session_storage import TranscriptMessageErasedError
 from shared.auto_models import AutoRunStatus
+from shared.desktop_cleanup import DesktopLocalSettlement
 from shared.models import JSONValue, LLMMessage
 from shared.task_run import ResolvedAutoGoal, RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -692,6 +695,7 @@ async def _handle_ui_send_impl(
     idempotency_active = False
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
+    desktop_dispatch_started = False
     regeneration: dict[str, str] | None = None
     regeneration_history: list[dict[str, JSONValue]] | None = None
     regeneration_dispatched = False
@@ -1699,7 +1703,31 @@ async def _handle_ui_send_impl(
                     error_type="invalid_request_error",
                     code="task_run_context_changed",
                 )
-            if mode in {"ask", "auto"} and not await admission_context_current():
+            command_lane = content_raw.strip().startswith("/")
+            memory_request = getattr(agent, "is_explicit_memory_request", None)
+            canonical_desktop = (
+                mode == "desktop"
+                and not command_lane
+                and not (callable(memory_request) and memory_request(content_raw.strip()))
+            )
+            if canonical_desktop:
+                owner_error = _require_owner(request)
+                if owner_error is not None:
+                    return owner_error
+                if (
+                    lane != "chat"
+                    or incarnation is None
+                    or hub.connected_project_pin_now(bound_principal_id, session_id) is not None
+                ):
+                    return error_response(
+                        status=409,
+                        message="Local Desktop admission unavailable.",
+                        error_type="invalid_request_error",
+                        code="task_run_continuation_unavailable",
+                    )
+            if (
+                mode in {"ask", "auto"} or canonical_desktop
+            ) and not await admission_context_current():
                 await _abort_idempotency()
                 return error_response(
                     status=409,
@@ -1707,7 +1735,6 @@ async def _handle_ui_send_impl(
                     error_type="invalid_request_error",
                     code="task_run_context_changed",
                 )
-            command_lane = content_raw.strip().startswith("/")
             if legacy_durable_request_key is not None and (
                 run_store.find_by_request(run_scope, legacy_durable_request_key) is not None
             ):
@@ -1727,7 +1754,7 @@ async def _handle_ui_send_impl(
                         error_type="invalid_request_error",
                         code="idempotency_key_reused",
                     )
-            if mode in {"ask", "auto"} and not command_lane:
+            if (mode in {"ask", "auto"} or canonical_desktop) and not command_lane:
                 if regeneration is not None:
                     accepted_history = await _capture_regeneration()
                     if getattr(agent, "last_approval_resume_payload", None) is not None:
@@ -1800,14 +1827,25 @@ async def _handle_ui_send_impl(
                     )
                 await _recheck()
                 try:
-                    admitted_run = run_store.transition(
-                        run_scope,
-                        admitted_run.task_run_id,
-                        expected_version=admitted_run.version,
-                        state=RunState.RUNNING,
-                        authority=TransitionAuthority.RUNTIME,
-                        reason_code="execution_claimed",
-                    )
+                    if canonical_desktop:
+                        assert incarnation is not None
+                        if active_generation.token.is_set():
+                            raise RunConflictError("Desktop admission cancelled")
+                        admitted_run = run_store.claim_desktop_run(
+                            admitted_run, session_incarnation=incarnation
+                        )
+                        active_generation.run_binding.bind_desktop(
+                            DesktopRunAdmission(run_store, admitted_run, incarnation)
+                        )
+                    else:
+                        admitted_run = run_store.transition(
+                            run_scope,
+                            admitted_run.task_run_id,
+                            expected_version=admitted_run.version,
+                            state=RunState.RUNNING,
+                            authority=TransitionAuthority.RUNTIME,
+                            reason_code="execution_claimed",
+                        )
                 except RunConflictError:
                     await _abort_idempotency()
                     return error_response(
@@ -2103,6 +2141,11 @@ async def _handle_ui_send_impl(
                 if mode == "auto" and admitted_run is not None
                 else {}
             )
+            desktop_admission_args = (
+                {"desktop_admission": active_generation.run_binding.desktop_admission}
+                if canonical_desktop
+                else {}
+            )
             respond_stream_method = getattr(agent, "respond_stream", None)
             if callable(respond_stream_method):
                 stream_text = ""
@@ -2125,11 +2168,13 @@ async def _handle_ui_send_impl(
                     stream_error_code: str | None = None
                     stream_typed_error: dict[str, JSONValue] | None = None
                     stream_done_received = False
+                    desktop_dispatch_started = canonical_desktop
                     stream_iterator = iter(
                         respond_stream_method(
                             llm_messages,
                             cancellation_token=active_generation.token,
                             **auto_capture_args,
+                            **desktop_admission_args,
                         )
                     )
                     async for stream_item in _iterate_stream_in_thread(
@@ -2455,7 +2500,19 @@ async def _handle_ui_send_impl(
                         expected_incarnation=incarnation,
                     )
             else:
-                agent_response = agent.respond(llm_messages, **auto_capture_args)
+                if canonical_desktop:
+                    desktop_dispatch_started = True
+                    agent_response = agent.respond(
+                        llm_messages,
+                        desktop_admission=active_generation.run_binding.desktop_admission,
+                    )
+                elif mode == "auto" and admitted_run is not None:
+                    agent_response = agent.respond(
+                        llm_messages,
+                        auto_capture=CaptureBinding(run_store, admitted_run, auto_goal_reference),
+                    )
+                else:
+                    agent_response = agent.respond(llm_messages)
                 response_raw = agent_response.text
                 if agent_response.failure is not None and generation_error is None:
                     generation_error = {
@@ -2532,14 +2589,32 @@ async def _handle_ui_send_impl(
                             identity,
                             admitted_run,
                             approved_categories=approved_categories,
-                            session_incarnation=incarnation if mode == "ask" else None,
+                            session_incarnation=incarnation if mode in {"ask", "desktop"} else None,
                             security_fingerprint=fingerprint_json_payload(
                                 {"tools": execution_security[0], "policy": execution_security[1]}
                             ),
                         )
+                        if canonical_desktop:
+                            assert incarnation is not None
+                            run_store.bind_desktop_decision(
+                                admitted_run,
+                                session_incarnation=incarnation,
+                                identity=identity,
+                                expected_previous=None,
+                                expected_version=0,
+                            )
             submitted_report = None
             if admitted_run is not None and agent_response is not None:
-                if agent_response.runtime_result is not None:
+                if agent_response.runtime_result is not None and (
+                    not canonical_desktop
+                    or (
+                        incarnation is not None
+                        and run_store.desktop_local_settlement(
+                            admitted_run, session_incarnation=incarnation
+                        ).state
+                        == "confirmed"
+                    )
+                ):
                     submitted_report = agent_response.producer_report()
                     admitted_run = run_store.submit_result(
                         run_scope,
@@ -2818,6 +2893,16 @@ async def _handle_ui_send_impl(
                     _publish_ask_run_binding(
                         approval_resume_payload, agent, run_store, admitted_run, incarnation
                     )
+                if canonical_desktop and admitted_run is not None and incarnation is not None:
+                    identity = approval_resume_payload.get("continuation_id")
+                    if (
+                        isinstance(identity, str)
+                        and agent.chat_approval_run(identity, expected_incarnation=incarnation)
+                        == admitted_run
+                    ):
+                        approval_resume_payload["desktop_run_id"] = admitted_run.task_run_id
+                        approval_resume_payload["desktop_attempt_id"] = admitted_run.attempt_id
+                        approval_resume_payload.pop("durable_run_id", None)
                 approval_resume_payload["workspace_root_snapshot"] = str(session_root)
                 approval_resume_payload["user_message_id"] = user_message_id
                 approval_resume_payload["selected_model_snapshot"] = dict(selected_model)
@@ -2879,6 +2964,15 @@ async def _handle_ui_send_impl(
             ):
                 # E02-T04: run ждёт ручного входа (WAITING_USER_INPUT / NEEDS_USER_AUTH).
                 user_auth_payload = dict(user_auth_payload_raw)
+                if canonical_desktop and admitted_run is not None and incarnation is not None:
+                    identity = user_auth_payload.get("continuation_id")
+                    if (
+                        isinstance(identity, str)
+                        and agent.chat_approval_run(identity, expected_incarnation=incarnation)
+                        == admitted_run
+                    ):
+                        user_auth_payload["desktop_run_id"] = admitted_run.task_run_id
+                        user_auth_payload["desktop_attempt_id"] = admitted_run.attempt_id
                 user_auth_payload["workspace_root_snapshot"] = str(session_root)
                 user_auth_payload["user_message_id"] = user_message_id
                 user_auth_payload["selected_model_snapshot"] = dict(selected_model)
@@ -3334,7 +3428,9 @@ async def _handle_ui_send_impl(
         # mutated or published, and the idempotency entry this
         # request created is aborted so the refusal itself records
         # nothing under the session id.
-        if admitted_run is not None:
+        if admitted_run is not None and (
+            active_generation is None or active_generation.run_binding.desktop_admission is None
+        ):
             # The durable run was admitted (and claimed RUNNING) on
             # the captured incarnation, but the agent never
             # dispatched: the incarnation it belongs to is gone, so
@@ -3401,6 +3497,16 @@ async def _handle_ui_send_impl(
     finally:
         set_runtime_workspace_root(None)
         try:
+            if active_generation is not None and not desktop_dispatch_started:
+                desktop = active_generation.run_binding.desktop_admission
+                if desktop is not None:
+                    try:
+                        desktop.store.record_desktop_not_started(
+                            desktop.run, session_incarnation=desktop.session_incarnation
+                        )
+                    except (LookupError, RunConflictError, ValueError, RuntimeError, sqlite3.Error):
+                        # A missing/currently ambiguous proof must remain unresolved.
+                        pass
             if regeneration_dispatched:
                 # Also clean up on storage/projection errors before the normal
                 # result branch could settle the Ask's local continuation.
@@ -3500,6 +3606,97 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
     return await _handle_ui_send_impl(request, payload=payload, lane="chat")
 
 
+def _desktop_local_stop_outcome(
+    run_id: str | None, fact: DesktopLocalSettlement | None, *, attempted: bool = True
+) -> RunStopOutcome:
+    confirmed = fact is not None and fact.state == "confirmed"
+    not_started = fact is not None and fact.state == "not_started"
+    return RunStopOutcome(
+        run_id=run_id,
+        attempted=attempted and not not_started,
+        settled=confirmed,
+        unconfirmed=not confirmed and not not_started,
+        reason="desktop_not_started" if not_started else "settled" if confirmed else "unconfirmed",
+        covers=("local_desktop_cleanup",),
+        local_desktop_cleanup={
+            "state": fact.state if fact is not None else "unknown",
+            "resources": fact.receipt.resources if fact is not None else "unknown",
+            "rollback": fact.receipt.rollback if fact is not None else "unknown",
+        },
+    )
+
+
+async def cancel_bound_local_desktop(
+    request: web.Request,
+    *,
+    hub: UIHub,
+    session_id: str,
+    principal_id: str,
+    incarnation: str,
+    payload: dict[str, JSONValue],
+) -> RunStopOutcome:
+    """Only a current owned Desktop decision may fence its exact local attempt."""
+    run_id, attempt, identity = (
+        payload.get(key) for key in ("desktop_run_id", "desktop_attempt_id", "continuation_id")
+    )
+    if not isinstance(run_id, str) or not isinstance(attempt, str) or not isinstance(identity, str):
+        return _desktop_local_stop_outcome(None, None, attempted=False)
+    store = cast(TaskRunStore, request.app["task_run_store"])
+    scope = RunScope(principal_id, session_id)
+    if (
+        _require_owner(request) is not None
+        or _request_principal_id(request) != principal_id
+        or await hub.capture_owned_session_incarnation(session_id, principal_id) != incarnation
+    ):
+        return _desktop_local_stop_outcome(run_id, None, attempted=False)
+    attempted = False
+    try:
+        current, fact = store.desktop_local_fact_for_identity(
+            scope, run_id, attempt, session_incarnation=incarnation
+        )
+        if fact.decision_identity != identity:
+            return _desktop_local_stop_outcome(run_id, None, attempted=False)
+        # Never settle a successor or recover a volatile browser from stored metadata.
+        if current.state not in {RunState.RUNNING, RunState.RECOVERY_REQUIRED, RunState.ABORTED}:
+            return _desktop_local_stop_outcome(run_id, None, attempted=False)
+        store.request_run_stop(principal_id, run_id)
+        attempted = True
+        if fact.state == "pending" and current.state == RunState.RUNNING:
+            provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
+            agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
+            if (
+                agent is not None
+                and await hub.capture_owned_session_incarnation(session_id, principal_id)
+                == incarnation
+            ):
+                try:
+                    if (
+                        agent.chat_approval_run(identity, expected_incarnation=incarnation)
+                        == current
+                    ):
+                        await asyncio.to_thread(agent.cancel_chat_approval, identity)
+                except ChatApprovalUnavailable:
+                    pass
+            current, fact = store.desktop_local_fact_for_identity(
+                scope, run_id, attempt, session_incarnation=incarnation
+            )
+        if fact.state == "confirmed" and current.state in {
+            RunState.RUNNING,
+            RunState.RECOVERY_REQUIRED,
+        }:
+            store.transition(
+                scope,
+                run_id,
+                expected_version=current.version,
+                state=RunState.ABORTED,
+                authority=TransitionAuthority.USER,
+                reason_code="desktop_local_cancelled",
+            )
+        return _desktop_local_stop_outcome(run_id, fact)
+    except (LookupError, RunConflictError, ValueError, RuntimeError, sqlite3.Error):
+        return _desktop_local_stop_outcome(run_id, None, attempted=attempted)
+
+
 async def _cancel_run_stop(
     request: web.Request,
     generation: ActiveChatGeneration,
@@ -3524,6 +3721,32 @@ async def _cancel_run_stop(
     fact of the run's own outcome and must not be read as a confirmed
     Run stop here.
     """
+    admission = generation.run_binding.desktop_admission
+    if admission is not None:
+        try:
+            if admission.run.scope.principal_id != _request_principal_id(request):
+                return _desktop_local_stop_outcome(admission.run.task_run_id, None)
+            current, fact = admission.store.desktop_local_fact_for_identity(
+                admission.run.scope,
+                admission.run.task_run_id,
+                admission.run.attempt_id,
+                session_incarnation=admission.session_incarnation,
+            )
+            if fact.state == "confirmed" and current.state in {
+                RunState.RUNNING,
+                RunState.RESULT_SUBMITTED,
+            }:
+                admission.store.transition(
+                    current.scope,
+                    current.task_run_id,
+                    expected_version=current.version,
+                    state=RunState.ABORTED,
+                    authority=TransitionAuthority.USER,
+                    reason_code="desktop_local_cancelled",
+                )
+            return _desktop_local_stop_outcome(admission.run.task_run_id, fact)
+        except (LookupError, RunConflictError, ValueError, RuntimeError, sqlite3.Error):
+            return _desktop_local_stop_outcome(admission.run.task_run_id, None)
     caller: RunStopCaller | None = request.app.get("run_stop_caller")
     if caller is None:
         return not_attempted(None, REASON_NOT_CONFIGURED)
@@ -3698,6 +3921,26 @@ async def _complete_decision_cancel_cleanup(
     if tool_decision is None:
         return False
     decision_id, identity, payload = tool_decision
+    if payload.get("execution_mode") == "desktop":
+        outcome = await cancel_bound_local_desktop(
+            request,
+            hub=hub,
+            session_id=session_id,
+            principal_id=principal_id,
+            incarnation=incarnation,
+            payload=payload,
+        )
+        response = json_response(
+            {
+                "session_id": session_id,
+                "stream_id": None,
+                "cancelled": outcome.settled,
+                "run_stop": {**outcome.to_payload(), "stream_id": None},
+            },
+            status=200 if outcome.settled else 409,
+        )
+        response.headers[UI_SESSION_HEADER] = session_id
+        return response
     if _decision_cancel_cleanup_done(decision):
         return True
     # A successor installed after admission must not lend its
@@ -3905,6 +4148,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                 and ask_binding_payload(decision) is None
                 and _durable_auto_payload(decision) is None
                 and _decision_cancel_cleanup_done(decision)
+                and tool_decision[2].get("execution_mode") != "desktop"
             ):
                 return _decision_cancel_response(resolved_session_id)
             if decision.get("status") in {"pending", "rejected"}:
@@ -4030,6 +4274,22 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="chat_generation_not_active",
         )
+    admission = result.generation.run_binding.desktop_admission
+    if admission is not None:
+        if (
+            admission.run.scope != RunScope(principal_id, resolved_session_id)
+            or admission.session_incarnation != incarnation
+        ):
+            return _session_replaced_response()
+        try:
+            admission.store.request_run_stop(principal_id, admission.run.task_run_id)
+        except (ValueError, RuntimeError, sqlite3.Error):
+            return error_response(
+                status=409,
+                message="Local Desktop STOP unavailable.",
+                error_type="server_error",
+                code="desktop_stop_unconfirmed",
+            )
     for _close_error in result.close_errors:
         log_event(
             logger,
@@ -4276,6 +4536,16 @@ async def _handle_ui_approval_continue_impl(
     mode = resume_payload.get("execution_mode", "ask")
     if mode not in {"ask", "desktop", "auto"} or workflow.get("mode") != mode:
         return not_started("approval_continuation_unavailable")
+    canonical_desktop = mode == "desktop"
+    if canonical_desktop and (
+        _require_owner(request) is not None
+        or expected_incarnation is None
+        or not isinstance(resume_payload.get("desktop_run_id"), str)
+        or not isinstance(resume_payload.get("desktop_attempt_id"), str)
+        or "durable_run_id" in resume_payload
+        or hub.connected_project_pin_now(bound_principal_id, session_id) is not None
+    ):
+        return not_started("approval_continuation_unavailable")
     selected = await _sandwich(hub.get_session_model(session_id))
     if selected != resume_payload.get("selected_model_snapshot"):
         return not_started("approval_continuation_unavailable")
@@ -4441,7 +4711,7 @@ async def _handle_ui_approval_continue_impl(
                 return not_started("approval_continuation_unavailable")
             resume_security = None
             accepted_categories = await _sandwich(session_store.get_categories(scope))
-            if mode in {"ask", "auto"}:
+            if mode in {"ask", "auto"} or canonical_desktop:
                 resume_security = await _sandwich(
                     _load_effective_session_security(hub=hub, session_id=session_id)
                 )
@@ -4475,6 +4745,7 @@ async def _handle_ui_approval_continue_impl(
             )
             await _recheck()
             accepted_run: TaskRun | None = None
+            desktop_decision_version: int | None = None
             if restart_run_id is not None:
                 # The run is named by its durable record; the store enforces
                 # ownership, so a run of another principal or session is
@@ -4490,6 +4761,42 @@ async def _handle_ui_approval_continue_impl(
                     accepted_run.state not in {RunState.RUNNING, RunState.RECOVERY_REQUIRED}
                     or accepted_run.scope != run_scope
                 ):
+                    return not_started("approval_continuation_unavailable")
+            elif canonical_desktop:
+                try:
+                    assert expected_incarnation is not None
+                    accepted_run = agent.chat_approval_run(
+                        identity, expected_incarnation=expected_incarnation
+                    )
+                    if (
+                        accepted_run is None
+                        or accepted_run.scope != run_scope
+                        or accepted_run.state != RunState.RUNNING
+                        or resume_payload.get("desktop_run_id") != accepted_run.task_run_id
+                        or resume_payload.get("desktop_attempt_id") != accepted_run.attempt_id
+                        or run_store.get(run_scope, accepted_run.task_run_id) != accepted_run
+                        or run_store.run_stop_requested(
+                            run_scope.principal_id, accepted_run.task_run_id
+                        )
+                        or not run_store.desktop_live_run_ready(
+                            accepted_run, session_incarnation=expected_incarnation
+                        )
+                        or run_store.desktop_local_settlement(
+                            accepted_run, session_incarnation=expected_incarnation
+                        ).state
+                        != "pending"
+                    ):
+                        return not_started("approval_continuation_unavailable")
+                    fact = run_store.desktop_local_settlement(
+                        accepted_run, session_incarnation=expected_incarnation
+                    )
+                    if fact.decision_identity != identity:
+                        return not_started("approval_continuation_unavailable")
+                    desktop_decision_version = fact.decision_version
+                    generation.run_binding.bind_desktop(
+                        DesktopRunAdmission(run_store, accepted_run, expected_incarnation)
+                    )
+                except (ChatApprovalUnavailable, LookupError, RunConflictError):
                     return not_started("approval_continuation_unavailable")
             elif mode in {"ask", "auto"}:
                 try:
@@ -4678,6 +4985,14 @@ async def _handle_ui_approval_continue_impl(
                     )
                 ):
                     return not_started("approval_continuation_unavailable")
+                if canonical_desktop and (
+                    accepted_run is None
+                    or expected_incarnation is None
+                    or not run_store.desktop_live_run_ready(
+                        accepted_run, session_incarnation=expected_incarnation
+                    )
+                ):
+                    return not_started("approval_continuation_unavailable")
                 with workspace_root_context(session_root):
                     if mode == "auto":
                         source_digest = resume_payload.get("auto_source_digest")
@@ -4830,6 +5145,20 @@ async def _handle_ui_approval_continue_impl(
                     if restart_run_id is not None and response.task_run is not None
                     else accepted_run
                 )
+                if (
+                    submit_run is not None
+                    and response.runtime_result is not None
+                    and canonical_desktop
+                    and (
+                        expected_incarnation is None
+                        or run_store.desktop_local_settlement(
+                            submit_run, session_incarnation=expected_incarnation
+                        ).state
+                        != "confirmed"
+                    )
+                ):
+                    result_recorded = False
+                    submit_run = None
                 if submit_run is not None and response.runtime_result is not None:
                     # A restart claim already moved the run to RUNNING in its own
                     # write, so the result goes to the run row that claim returned;
@@ -4885,7 +5214,7 @@ async def _handle_ui_approval_continue_impl(
                     )
                 if (
                     next_decision is not None
-                    and mode in {"ask", "auto"}
+                    and (mode in {"ask", "auto"} or canonical_desktop)
                     and resume_security is not None
                     and getattr(agent, "last_approval_source_endpoint", None)
                     == "chat.tool_continue"
@@ -4910,7 +5239,9 @@ async def _handle_ui_approval_continue_impl(
                                 # The pause is created after this resume applied
                                 # its categories, including a session grant.
                                 approved_categories=set(categories),
-                                session_incarnation=expected_incarnation if mode == "ask" else None,
+                                session_incarnation=expected_incarnation
+                                if mode in {"ask", "desktop"}
+                                else None,
                                 security_fingerprint=fingerprint_json_payload(
                                     {
                                         "tools": resume_security[0],
@@ -4918,6 +5249,20 @@ async def _handle_ui_approval_continue_impl(
                                     }
                                 ),
                             )
+                            if canonical_desktop and next_payload is not None:
+                                assert (
+                                    expected_incarnation is not None
+                                    and desktop_decision_version is not None
+                                )
+                                run_store.bind_desktop_decision(
+                                    bind_run,
+                                    session_incarnation=expected_incarnation,
+                                    identity=next_identity,
+                                    expected_previous=identity,
+                                    expected_version=desktop_decision_version,
+                                )
+                                next_payload["desktop_run_id"] = bind_run.task_run_id
+                                next_payload["desktop_attempt_id"] = bind_run.attempt_id
                             if mode == "ask" and next_payload is not None and expected_incarnation:
                                 _publish_ask_run_binding(
                                     next_payload, agent, run_store, bind_run, expected_incarnation
@@ -4942,6 +5287,33 @@ async def _handle_ui_approval_continue_impl(
                 if next_decision is None and user_auth is not None:
                     # Явный retry открыл новую попытку входа: снова NEEDS_USER_AUTH.
                     retry_payload = dict(agent.last_approval_resume_payload or {})
+                    if (
+                        canonical_desktop
+                        and accepted_run is not None
+                        and expected_incarnation is not None
+                        and resume_security is not None
+                    ):
+                        retry_identity = retry_payload.get("continuation_id")
+                        if isinstance(retry_identity, str):
+                            agent.bind_chat_approval_run(
+                                retry_identity,
+                                accepted_run,
+                                session_incarnation=expected_incarnation,
+                                approved_categories=set(categories),
+                                security_fingerprint=fingerprint_json_payload(
+                                    {"tools": resume_security[0], "policy": resume_security[1]}
+                                ),
+                            )
+                            assert desktop_decision_version is not None
+                            run_store.bind_desktop_decision(
+                                accepted_run,
+                                session_incarnation=expected_incarnation,
+                                identity=retry_identity,
+                                expected_previous=identity,
+                                expected_version=desktop_decision_version,
+                            )
+                            retry_payload["desktop_run_id"] = accepted_run.task_run_id
+                            retry_payload["desktop_attempt_id"] = accepted_run.attempt_id
                     retry_payload["workspace_root_snapshot"] = str(session_root)
                     retry_payload["user_message_id"] = parent
                     retry_payload["selected_model_snapshot"] = selected

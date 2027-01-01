@@ -261,3 +261,14 @@ def test_real_playwright_backend_works_through_service(tmp_path: Path) -> None:
     assert snapshot.ok and snapshot.data["title"] == "Example page"
     assert read.ok and read.data["text"] == "content"
     assert service.is_active(_profile())
+
+
+def test_failed_close_does_not_become_confirmed_after_session_removed() -> None:
+    profile = _profile("disposable-close-failure")
+    service = BrowserService(lambda _profile: FailingCloseBackend())
+    service.handle(profile, _request())
+    with pytest.raises(RuntimeError, match="injected close failure"):
+        service.close(profile)
+    assert not service.is_active(profile)
+    assert not service.close_confirmed(profile)
+    assert service.close_confirmed(_profile("unrelated"))
