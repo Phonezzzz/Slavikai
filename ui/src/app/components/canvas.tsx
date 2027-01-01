@@ -282,7 +282,7 @@ function MessageActions({
     "rounded-md p-1 text-zinc-500 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40";
 
   return (
-    <div className={`mt-1 flex items-center gap-1 transition-opacity duration-150 ${isUser ? "justify-end" : "justify-start"} ${copied || feedbackRating ? "opacity-100" : "opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-60"}`}>
+    <div className={`mt-1 flex items-center gap-1 transition-opacity duration-150 ${isUser ? "justify-end" : "justify-start"} ${copied || feedbackRating ? "opacity-100" : "opacity-60 group-hover/message:opacity-100 focus-within:opacity-100"}`}>
       <button
         type="button"
         onClick={onCopy}
@@ -1026,6 +1026,7 @@ export function Canvas({
                     onClick={handleOpenFilePicker}
                     className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-zinc-300 transition-colors hover:bg-zinc-800"
                     title={t("Add file")}
+                    aria-label={t("Add file")}
                   >
                     <Paperclip className="h-4 w-4 text-zinc-400" />
                     <span>{t("Add file")}</span>
@@ -1142,6 +1143,15 @@ export function Canvas({
                       : "text-zinc-500 hover:text-zinc-400"
               }`}
               title={t(
+                !canUseMediaRecorder
+                  ? "Microphone unavailable"
+                : isRecording
+                  ? "Stop recording"
+                  : isTranscribing
+                    ? "Transcribing..."
+                    : "Start recording",
+              )}
+              aria-label={t(
                 !canUseMediaRecorder
                   ? "Microphone unavailable"
                 : isRecording
