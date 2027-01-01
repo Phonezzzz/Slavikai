@@ -1,6 +1,9 @@
-import { ArrowLeft, FolderGit2, Monitor, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, FolderGit2, Monitor, SlidersHorizontal, SquareTerminal } from 'lucide-react';
+import { useLanguage } from '../../app/language';
 
 import { compactPath } from './workspace-helpers';
+
+export type WorkspaceView = 'overview' | 'files' | 'changes' | 'terminal';
 
 type WorkspaceToolbarProps = {
   modelLabel: string;
@@ -14,7 +17,8 @@ type WorkspaceToolbarProps = {
   onOpenSessionDrawer: () => void;
   onOpenProjectPicker: () => void;
   onReindex: () => void;
-  onSwitchToFiles: () => void;
+  view: WorkspaceView;
+  onViewChange: (view: WorkspaceView) => void;
   onOpenRepositoryPanel: () => void;
 };
 
@@ -29,9 +33,11 @@ export function WorkspaceToolbar({
   onOpenSessionDrawer,
   onOpenProjectPicker,
   onReindex,
-  onSwitchToFiles,
+  view,
+  onViewChange,
   onOpenRepositoryPanel,
 }: WorkspaceToolbarProps) {
+  const { t } = useLanguage();
   const policyBadge = `Session policy: ${sessionPolicyLabel}`;
   const policyClass = sessionPolicyLabel === 'YOLO' ? 'text-red-300' : 'text-zinc-400';
   const toolbarButtonClass =
@@ -72,11 +78,19 @@ export function WorkspaceToolbar({
               {workspaceRoot ? compactPath(workspaceRoot, 40) : 'Open Project'}
             </span>
           </button>
-          <button
-            onClick={onSwitchToFiles}
-            className={toolbarButtonClass}
-          >
-            Files
+          <select aria-label={t('Workspace view')} value={view}
+            onChange={(event) => {
+              const next = event.target.value;
+              if (next === 'overview' || next === 'files' || next === 'changes') onViewChange(next);
+            }} className={toolbarButtonClass}>
+            <option value="overview">{t('Overview')}</option>
+            <option value="files">{t('Files')}</option>
+            <option value="changes">{t('Changes')}</option>
+            {view === 'terminal' ? <option value="terminal" hidden>{t('Terminal')}</option> : null}
+          </select>
+          <button type="button" aria-pressed={view === 'terminal'} onClick={() => onViewChange('terminal')}
+            className={toolbarButtonClass}>
+            <SquareTerminal className="h-3.5 w-3.5" />{t('Terminal')}
           </button>
           <button
             onClick={onReindex}

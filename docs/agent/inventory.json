@@ -3104,7 +3104,7 @@
     "ui/src/app/__tests__/mobile-navigation-panel.test.tsx": "271a389a4243d5434c9855f8146c8832d7ead57bce1902c16e3ca1bf0798f619",
     "ui/src/app/__tests__/session-transport-delivery.test.ts": "68fb02fbe2b51bba19ad1009140f59170959a9e92adc4b5d3e260134cd6dee56",
     "ui/src/app/__tests__/settings-access.test.tsx": "5692779efdb3cc3901d36fe4b313b858a1283b03516f6bb6d4313612798e1a45",
-    "ui/src/app/__tests__/workspace-ide-root-invalidation.test.tsx": "4a5523262618c171118164493c16a6b1651007544b944305147805123712be73",
+    "ui/src/app/__tests__/workspace-ide-root-invalidation.test.tsx": "e4c2a509671509ec62d99e45f9af8f2151c88ec764b54e6739cfc05e7e0cad45",
     "ui/src/app/client-send-request.ts": "ce2d52bba275c25a2766c36bdbaf48ade129603d65388c8eb8aa7e2b09d79675",
     "ui/src/app/components/Settings.tsx": "b9a21fc510a71083a0d6543c7f0aad05a8202c131e140ec4ed2db30fa453e6fd",
     "ui/src/app/components/canvas.tsx": "221b1f0227a1240a8e362fdf7a771184fe29cf3c7b5ad8b99b382a181fb19bac",
@@ -3118,7 +3118,7 @@
     "ui/src/features/composer/attachment-utils.ts": "65e0d7099f9d86eaabaea6510009233c4000d8bbb682ce0003751063c8c6ca5d",
     "ui/src/features/desktop/desktop-approvals-panel.tsx": "d686c48a31414b32be50019efc5e9a8e77ab5e3d98d1b668f44ec44925fcaeae",
     "ui/src/features/workspace/workspace-api.ts": "0da73c609d319778286badc7347e11cef1105323d727d3af5d429261602decb0",
-    "ui/src/features/workspace/workspace-editor-pane.tsx": "b067bca0bd184141301812d52875e7890963649e6c3affdcc24605cec57c1ad8",
+    "ui/src/features/workspace/workspace-editor-pane.tsx": "62fd8f7d81078794ba14c1be433d9861b1531134c12b91fc034fd415443d8532",
     "ui/src/main.tsx": "4bcdbd2b5b2d60c021dadfc9881e7c57fdb15f842d497c7fb6106edc5e1ad5eb"
   },
   "capabilities": [

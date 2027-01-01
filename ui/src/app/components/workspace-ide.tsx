@@ -40,7 +40,7 @@ import {
   nextRecentWorkspacePaths,
   type QuickOpenIndexCache,
 } from '../../features/workspace/workspace-quick-open-index';
-import { WorkspaceToolbar } from '../../features/workspace/workspace-toolbar';
+import { WorkspaceToolbar, type WorkspaceView } from '../../features/workspace/workspace-toolbar';
 import { ProjectPicker } from '../../features/workspace/project-picker';
 import { GitPanel } from '../../features/workspace/git-panel';
 import { useWorkspaceLayout } from '../../features/workspace/use-workspace-layout';
@@ -160,16 +160,14 @@ export function WorkspaceIde({
   const [quickOpenPartial, setQuickOpenPartial] = useState(false);
   const [quickOpenItems, setQuickOpenItems] = useState<WorkspaceQuickOpenItem[]>([]);
   const [recentPaths, setRecentPaths] = useState<string[]>([]);
-  const [computerTab, setComputerTab] = useState<
-    'overview' | 'files' | 'changes' | 'terminal'
-  >('overview');
+  const [computerTab, setComputerTab] = useState<WorkspaceView>('overview');
+  const computerTabRef = useRef(computerTab);
+  computerTabRef.current = computerTab;
 
   const {
-    terminalHeight,
     filesTabColumns,
     workspaceGridRef,
     startExplorerResize,
-    startTerminalResize,
   } = useWorkspaceLayout({ explorerVisible });
 
   const terminalEndRef = useRef<HTMLDivElement>(null);
@@ -219,7 +217,7 @@ export function WorkspaceIde({
 
   useEffect(() => {
     terminalEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
-  }, [terminalLines]);
+  }, [terminalLines, computerTab]);
 
   const resetRootScopedState = () => {
     rootScopeGenerationRef.current += 1;
@@ -273,9 +271,6 @@ export function WorkspaceIde({
     }
     workspaceScopeKeyRef.current = scopeKey;
     resetRootScopedState();
-    if (sessionId) {
-      requestTreeLoad(undefined, 'root_change');
-    }
   }, [sessionId, workspaceRoot]);
 
   useEffect(() => {
@@ -499,6 +494,9 @@ export function WorkspaceIde({
   };
 
   const requestTreeLoad = (path?: string, reason?: string): void => {
+    // File inspection is on demand. A stale asynchronous callback may
+    // finish after the user leaves Files, but must not start a new tree read.
+    if (computerTabRef.current !== 'files') return;
     const normalizedPath = path?.trim() ?? '';
     const requestKey = treePathKey(normalizedPath);
     const delay = normalizedPath ? CHILD_TREE_DEBOUNCE_MS : ROOT_TREE_DEBOUNCE_MS;
@@ -508,7 +506,7 @@ export function WorkspaceIde({
     }
     const timerId = window.setTimeout(() => {
       treeDebounceTimersRef.current.delete(requestKey);
-      void loadTreeNow(normalizedPath, reason);
+      if (computerTabRef.current === 'files') void loadTreeNow(normalizedPath, reason);
     }, delay);
     treeDebounceTimersRef.current.set(requestKey, timerId);
   };
@@ -591,14 +589,15 @@ export function WorkspaceIde({
   };
 
   const handleQuickOpenSelect = (path: string) => {
+    setComputerTab('files');
     void openFileInTab(path);
     setQuickOpenOpen(false);
   };
 
 
   useEffect(() => {
-    requestTreeLoad(undefined, 'session_init');
-  }, [refreshToken, sessionId]);
+    if (computerTab === 'files') requestTreeLoad(undefined, 'files_view');
+  }, [computerTab, refreshToken, sessionId, workspaceRoot]);
 
   useEffect(() => {
     const isEditableTarget = (target: EventTarget | null): boolean => {
@@ -825,6 +824,7 @@ export function WorkspaceIde({
       return;
     }
     const scope = rootScopeGenerationRef.current;
+    setComputerTab('terminal');
     setTerminalBusy(true);
     setTerminalLines((prev) => [...prev, `[${terminalTimestamp()}] run: ${activeTab.path}`]);
     try {
@@ -1116,19 +1116,6 @@ export function WorkspaceIde({
   const terminalPendingText = isDecisionBlocking
     ? 'Ожидает подтверждения решения. Отправка временно заблокирована.'
     : null;
-  const COMPUTER_TABS = [
-    { id: 'overview' as const, label: 'Overview' },
-    { id: 'files' as const, label: 'Files' },
-    { id: 'changes' as const, label: 'Changes' },
-    { id: 'terminal' as const, label: 'Terminal' },
-  ];
-
-  const tabBtnClass = (id: typeof computerTab) =>
-    `px-3 py-1 text-xs rounded-md transition-colors border ${
-      computerTab === id
-        ? 'border-zinc-700 bg-zinc-800 text-zinc-100'
-        : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
-    }`;
 
   return (
     <div className="h-full min-h-0 flex flex-col bg-zinc-950 text-zinc-300">
@@ -1146,23 +1133,10 @@ export function WorkspaceIde({
         onReindex={() => {
           void handleReindex();
         }}
-        onSwitchToFiles={() => setComputerTab('files')}
+        view={computerTab}
+        onViewChange={setComputerTab}
         onOpenRepositoryPanel={onOpenRepositoryPanel}
       />
-
-      <div className="h-9 border-b border-zinc-800/80 flex items-center px-2 gap-1 shrink-0 overflow-x-auto">
-        {COMPUTER_TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setComputerTab(tab.id)}
-            className={tabBtnClass(tab.id)}
-            data-computer-tab={tab.id}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
 
       <div className="flex-1 min-h-0">
         {computerTab === 'overview' && (
@@ -1315,11 +1289,6 @@ export function WorkspaceIde({
               editorSaving={editorSaving}
               terminalBusy={terminalBusy}
               isDecisionBlocking={isDecisionBlocking}
-              terminalHeight={terminalHeight}
-              terminalLines={terminalLines}
-              terminalInput={terminalInput}
-              terminalInputDisabled={!sessionId || terminalBusy || isDecisionBlocking || generationActive || terminalModeReadOnly}
-              terminalEndRef={terminalEndRef}
               readOnly={!sessionYoloActive}
               onSelectTab={setActiveFileId}
               onCloseTab={closeTab}
@@ -1331,11 +1300,6 @@ export function WorkspaceIde({
               }}
               onEditorMount={handleEditorMount}
               onEditorChange={updateActiveContent}
-              onTerminalResizeStart={startTerminalResize}
-              onTerminalInputChange={setTerminalInput}
-              onTerminalSubmit={() => {
-                void handleTerminalSubmit();
-              }}
             />
             </Suspense>
           </div>
