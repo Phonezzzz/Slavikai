@@ -152,6 +152,7 @@ from server.ui_hub import (
     SessionReplacedError,
     UIHub,
 )
+from server.ui_session_storage import TranscriptMessageErasedError
 from shared.models import JSONValue, LLMMessage
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -990,6 +991,12 @@ async def _handle_ui_send_impl(
                     "lane": lane,
                     "attachments": attachments,
                     "bypass_root_gate": bypass_root_gate,
+                    # Cached live receipts are bound to the originally
+                    # admitted owner and incarnation for ordinary sends too.
+                    "receipt_scope": {
+                        "principal_id": bound_principal_id,
+                        "incarnation": incarnation,
+                    },
                     **(
                         {
                             "regenerate": regeneration,
@@ -1079,9 +1086,14 @@ async def _handle_ui_send_impl(
                     replay_payload["trace_id"] = None
                     replay_payload["approval_request"] = None
                     replay_payload["mwv_report"] = None
-                elif "artifacts" in replay_payload and replay_payload.get("lane") in (
-                    None,
-                    "chat",
+                if (
+                    regeneration is None
+                    and "artifacts" in replay_payload
+                    and replay_payload.get("lane")
+                    in (
+                        None,
+                        "chat",
+                    )
                 ):
                     current_artifacts = await _sandwich(hub.get_session_artifacts(session_id)) or []
                     replay_payload["artifacts"] = current_artifacts
@@ -1096,6 +1108,27 @@ async def _handle_ui_send_impl(
                                 "target": "chat",
                                 "artifact_id": None,
                             }
+                if regeneration is None and incarnation is not None:
+                    # An ordinary receipt is historical, not authority to
+                    # re-display explicitly erased messages. Do not refresh
+                    # the original attempt or retry it under a new ID.
+                    replay_ids = {
+                        value
+                        for field in ("messages", "workspace_messages")
+                        if isinstance(items := replay_payload.get(field), list)
+                        for item in items
+                        if isinstance(item, dict)
+                        for key in ("message_id", "parent_user_message_id")
+                        if isinstance(value := item.get(key), str) and value
+                    }
+                    await _bound(
+                        hub.assert_replay_not_erased(
+                            session_id,
+                            replay_ids,
+                            principal_id=bound_principal_id,
+                            expected_incarnation=incarnation,
+                        )
+                    )
                 response = json_response(replay_payload, status=replay.status)
                 response.headers[UI_SESSION_HEADER] = session_id
                 return response
@@ -3130,6 +3163,15 @@ async def _handle_ui_send_impl(
         response = json_response(response_payload_cancelled)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
+    except TranscriptMessageErasedError:
+        # Keep a completed receipt claimed; a stale attempt must not be
+        # made executable by aborting its idempotency record.
+        return error_response(
+            status=409,
+            message="This message was erased; refresh the conversation.",
+            error_type="conflict_error",
+            code="transcript_message_erased",
+        )
     except MessageHistoryConflictError:
         await _abort_idempotency()
         return error_response(

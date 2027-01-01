@@ -99,7 +99,11 @@ from server.ui_hub import (
     SessionTitleTooLongError,
     UIHub,
 )
-from server.ui_session_storage import PersistedSession
+from server.ui_session_storage import (
+    PersistedSession,
+    TranscriptExportChangedError,
+    TranscriptExportIncompleteError,
+)
 from shared.models import JSONValue
 from tools.terminal_tool import TerminalTool
 
@@ -118,7 +122,23 @@ async def handle_ui_chats_export(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="unauthorized",
         )
-    sessions = await hub.export_sessions(principal_id)
+    try:
+        sessions = await hub.export_sessions(principal_id)
+    except TranscriptExportIncompleteError:
+        return error_response(
+            status=409,
+            message="Export paused: saved chat history includes older messages that this "
+            "export format cannot include. Originals remain stored; no partial export was created.",
+            error_type="invalid_request_error",
+            code="transcript_export_incomplete",
+        )
+    except TranscriptExportChangedError:
+        return error_response(
+            status=409,
+            message="Chat history changed; no export was created.",
+            error_type="invalid_request_error",
+            code="transcript_export_changed",
+        )
     payload_sessions = [_serialize_persisted_session(item) for item in sessions]
     return json_response(
         {

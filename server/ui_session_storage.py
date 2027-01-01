@@ -28,6 +28,22 @@ MessageLane = Literal["chat", "workspace"]
 # v4 adds route_options_json (session route options, nullable).
 SCHEMA_VERSION_CURRENT = 4
 _MESSAGE_SEQ_KEY = "message_seq"
+_NO_TRANSCRIPT_CAS = object()
+MAX_ORIGINAL_HISTORY_PAGE = 100
+# Bound bytes as well as row count before original content is loaded into Python.
+MAX_ORIGINAL_HISTORY_PAGE_BYTES = 8 * 1024 * 1024
+_TRANSCRIPT_ROW_BYTES = " + ".join(
+    f"COALESCE(length(CAST({field} AS BLOB)), 0)"
+    for field in (
+        "message_id",
+        "role",
+        "content",
+        "created_at",
+        "trace_id",
+        "parent_user_message_id",
+        "attachments_json",
+    )
+)
 
 
 def _plan_quota_lock_key(principal_id: str, provider: str) -> str:
@@ -40,6 +56,25 @@ def _plan_quota_lock_key(principal_id: str, provider: str) -> str:
     """
     digest = hashlib.sha256(f"{principal_id}\0{provider}".encode()).hexdigest()
     return f"plan_quota_lock:{digest}"
+
+
+def _transcript_revision_key(session_id: str, principal_id: str | None) -> str:
+    # The key includes both identities (including a distinct JSON null for
+    # legacy records). The authoritative owner is still checked in SQL.
+    raw = json.dumps([session_id, principal_id], ensure_ascii=False)
+    return f"transcript_revision:{hashlib.sha256(raw.encode()).hexdigest()}"
+
+
+def _erased_message_prefix(session_id: str, principal_id: str | None) -> str:
+    scope = _transcript_revision_key(session_id, principal_id).split(":", 1)[1]
+    return f"transcript_erased:{scope}:"
+
+
+def _erased_message_key(session_id: str, principal_id: str | None, message_id: str) -> str:
+    return (
+        _erased_message_prefix(session_id, principal_id)
+        + hashlib.sha256(message_id.encode()).hexdigest()
+    )
 
 
 _V1_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -218,6 +253,18 @@ def bounded_tools_state(value: object) -> dict[str, bool] | None:
     return dict(entries) or None
 
 
+class TranscriptMessageErasedError(RuntimeError):
+    """An accepted message identity or its parent was explicitly erased."""
+
+
+class TranscriptExportIncompleteError(RuntimeError):
+    """The legacy export cannot include all durable originals."""
+
+
+class TranscriptExportChangedError(RuntimeError):
+    """The in-memory snapshot no longer represents the owned archive."""
+
+
 class _UnsupportedSchemaError(RuntimeError):
     """UI session schema cannot be adopted or migrated automatically.
 
@@ -259,6 +306,35 @@ class PersistedSession:
     auto_state: dict[str, JSONValue] | None = None
     run_stop: dict[str, JSONValue] | None = None
     plan_cancel: dict[str, JSONValue] | None = None
+
+
+@dataclass(frozen=True)
+class TranscriptDelta:
+    """Explicit mutations of durable history; omission is not erasure.
+
+    Callers must supply accepted, original messages only. The hot snapshot
+    on PersistedSession is not authoritative for this operation. Existing
+    messages are immutable; erase their IDs explicitly for replacement.
+    """
+
+    accepted_messages: tuple[dict[str, JSONValue], ...] = ()
+    erased_message_ids: tuple[str, ...] = ()
+    # Explicit regen: replace one erased original with a new accepted
+    # message in the same lane and chronological slot.
+    replacement_ids: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class TranscriptCommit:
+    revision: str
+    hot_messages: tuple[dict[str, JSONValue], ...] = ()
+
+
+@dataclass(frozen=True)
+class OriginalHistoryPage:
+    messages: tuple[dict[str, JSONValue], ...]
+    revision: str | None
+    next_after_seq: int | None
 
 
 @dataclass(frozen=True)
@@ -644,6 +720,7 @@ class SQLiteUISessionStorage:
         if not sources:
             return
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             migrated = conn.execute(
                 "SELECT 1 FROM ui_storage_migrations WHERE migration_id = ?",
                 (migration_id,),
@@ -652,10 +729,20 @@ class SQLiteUISessionStorage:
                 return
             placeholders = ", ".join("?" for _ in sources)
             parameters = (target_principal_id, *sources)
+            affected = conn.execute(
+                "SELECT session_id, principal_id FROM ui_sessions "
+                f"WHERE principal_id IN ({placeholders})",
+                tuple(sources),
+            ).fetchall()
             conn.execute(
                 f"UPDATE ui_sessions SET principal_id = ? WHERE principal_id IN ({placeholders})",
                 parameters,
             )
+            for row in affected:
+                self._move_transcript_scope(
+                    conn, row["session_id"], row["principal_id"], target_principal_id
+                )
+                self._rotate_transcript_revision(conn, row["session_id"], target_principal_id)
             conn.execute(
                 f"UPDATE ui_folders SET principal_id = ? WHERE principal_id IN ({placeholders})",
                 parameters,
@@ -667,61 +754,91 @@ class SQLiteUISessionStorage:
             conn.commit()
 
     def load_sessions(self) -> list[PersistedSession]:
-        sessions: list[PersistedSession] = []
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT session_id, created_at, updated_at, status, decision_json
-                    , principal_id
-                    , model_provider, model_id, title_override, folder_id
-                    , output_text, output_updated_at, files_json, artifacts_json
-                    , workspace_root, policy_profile, yolo_armed, yolo_armed_at
-                    , tools_state_json, security_revision
-                    , mode, active_plan_json, active_task_json, auto_state_json
-                    , run_stop_json, plan_cancel_json, artifact_tombstones_json, route_options_json
-                FROM ui_sessions
-                """,
-            ).fetchall()
-            # DB-03: one batched message load (two SELECTs, one per lane)
-            # instead of one _load_messages call per session.
-            session_ids = [str(row["session_id"]) for row in rows]
-            messages_by_session = self._load_messages_for_sessions(conn, session_ids)
-            for row in rows:
-                session_id = str(row["session_id"])
-                messages = messages_by_session.get(session_id, [])
-                sessions.append(
-                    PersistedSession(
-                        session_id=session_id,
-                        principal_id=row["principal_id"],
-                        created_at=str(row["created_at"]),
-                        updated_at=str(row["updated_at"]),
-                        status=str(row["status"]),
-                        decision=self._decode_decision(row["decision_json"]),
-                        messages=messages,
-                        model_provider=_optional_str(row["model_provider"]),
-                        model_id=_optional_str(row["model_id"]),
-                        route_options=self._decode_route_options(row["route_options_json"]),
-                        title_override=_optional_str(row["title_override"]),
-                        folder_id=_optional_str(row["folder_id"]),
-                        output_text=_optional_str(row["output_text"]),
-                        output_updated_at=_optional_str(row["output_updated_at"]),
-                        files=self._decode_files(row["files_json"]),
-                        artifacts=self._decode_artifacts(row["artifacts_json"]),
-                        artifact_tombstones=self._decode_artifacts(row["artifact_tombstones_json"]),
-                        workspace_root=_optional_str(row["workspace_root"]),
-                        policy_profile=_optional_str(row["policy_profile"]),
-                        yolo_armed=bool(int(row["yolo_armed"] or 0)),
-                        yolo_armed_at=_optional_str(row["yolo_armed_at"]),
-                        tools_state=self._decode_tools_state(row["tools_state_json"]),
-                        security_revision=str(row["security_revision"]),
-                        mode=self._decode_mode(row["mode"]),
-                        active_plan=self._decode_json_object(row["active_plan_json"]),
-                        active_task=self._decode_json_object(row["active_task_json"]),
-                        auto_state=self._decode_json_object(row["auto_state_json"]),
-                        run_stop=self._decode_json_object(row["run_stop_json"]),
-                        plan_cancel=self._decode_json_object(row["plan_cancel_json"]),
+            return self._load_sessions(conn)
+
+    def load_hot_sessions_with_revisions(
+        self, hot_limit: int
+    ) -> list[tuple[PersistedSession, str | None]]:
+        """Read session hot tails and durable revisions in the same DB snapshot."""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            sessions = self._load_sessions(conn, hot_limit=hot_limit if hot_limit > 0 else None)
+            revisions = {
+                str(row["key"]): str(row["value"])
+                for row in conn.execute(
+                    "SELECT key, value FROM ui_storage_meta WHERE key LIKE 'transcript_revision:%'"
+                )
+            }
+            return [
+                (
+                    session,
+                    revisions.get(
+                        _transcript_revision_key(session.session_id, session.principal_id)
                     ),
                 )
+                for session in sessions
+            ]
+
+    def _load_sessions(
+        self, conn: sqlite3.Connection, *, hot_limit: int | None = None
+    ) -> list[PersistedSession]:
+        sessions: list[PersistedSession] = []
+        rows = conn.execute(
+            """
+            SELECT session_id, created_at, updated_at, status, decision_json
+                , principal_id
+                , model_provider, model_id, title_override, folder_id
+                , output_text, output_updated_at, files_json, artifacts_json
+                , workspace_root, policy_profile, yolo_armed, yolo_armed_at
+                , tools_state_json, security_revision
+                , mode, active_plan_json, active_task_json, auto_state_json
+                , run_stop_json, plan_cancel_json, artifact_tombstones_json, route_options_json
+            FROM ui_sessions
+            """,
+        ).fetchall()
+        # DB-03: one batched message load (two SELECTs, one per lane)
+        # instead of one _load_messages call per session.
+        session_ids = [str(row["session_id"]) for row in rows]
+        messages_by_session = self._load_messages_for_sessions(
+            conn, session_ids, hot_limit=hot_limit
+        )
+        for row in rows:
+            session_id = str(row["session_id"])
+            messages = messages_by_session.get(session_id, [])
+            sessions.append(
+                PersistedSession(
+                    session_id=session_id,
+                    principal_id=row["principal_id"],
+                    created_at=str(row["created_at"]),
+                    updated_at=str(row["updated_at"]),
+                    status=str(row["status"]),
+                    decision=self._decode_decision(row["decision_json"]),
+                    messages=messages,
+                    model_provider=_optional_str(row["model_provider"]),
+                    model_id=_optional_str(row["model_id"]),
+                    route_options=self._decode_route_options(row["route_options_json"]),
+                    title_override=_optional_str(row["title_override"]),
+                    folder_id=_optional_str(row["folder_id"]),
+                    output_text=_optional_str(row["output_text"]),
+                    output_updated_at=_optional_str(row["output_updated_at"]),
+                    files=self._decode_files(row["files_json"]),
+                    artifacts=self._decode_artifacts(row["artifacts_json"]),
+                    artifact_tombstones=self._decode_artifacts(row["artifact_tombstones_json"]),
+                    workspace_root=_optional_str(row["workspace_root"]),
+                    policy_profile=_optional_str(row["policy_profile"]),
+                    yolo_armed=bool(int(row["yolo_armed"] or 0)),
+                    yolo_armed_at=_optional_str(row["yolo_armed_at"]),
+                    tools_state=self._decode_tools_state(row["tools_state_json"]),
+                    security_revision=str(row["security_revision"]),
+                    mode=self._decode_mode(row["mode"]),
+                    active_plan=self._decode_json_object(row["active_plan_json"]),
+                    active_task=self._decode_json_object(row["active_task_json"]),
+                    auto_state=self._decode_json_object(row["auto_state_json"]),
+                    run_stop=self._decode_json_object(row["run_stop_json"]),
+                    plan_cancel=self._decode_json_object(row["plan_cancel_json"]),
+                ),
+            )
         return sessions
 
     def save_session(
@@ -731,6 +848,310 @@ class SQLiteUISessionStorage:
         expected_security_revision: str | None = None,
         restore_owner_principal_id: str | None = None,
     ) -> None:
+        """Legacy authoritative snapshot replacement (including explicit omissions)."""
+        self._save_session(
+            session,
+            expected_security_revision=expected_security_revision,
+            restore_owner_principal_id=restore_owner_principal_id,
+        )
+
+    def save_session_snapshot_with_revision(
+        self,
+        session: PersistedSession,
+        *,
+        expected_security_revision: str | None = None,
+        expected_transcript_revision: object = _NO_TRANSCRIPT_CAS,
+    ) -> str:
+        """Explicit full replacement, returning the token assigned inside its transaction."""
+        return self._save_session(
+            session,
+            expected_security_revision=expected_security_revision,
+            expected_transcript_revision=expected_transcript_revision,
+        ).revision
+
+    def restore_session_hot_delta(
+        self,
+        session: PersistedSession,
+        delta: TranscriptDelta,
+        *,
+        restore_owner_principal_id: str,
+        expected_transcript_revision: str | None,
+    ) -> str:
+        """Startup-only principal normalization using the existing restore-owner check."""
+        if not isinstance(delta, TranscriptDelta):
+            raise TypeError("TranscriptDelta required")
+        return self._save_session(
+            session,
+            expected_security_revision=session.security_revision,
+            restore_owner_principal_id=restore_owner_principal_id,
+            transcript_delta=delta,
+            expected_transcript_revision=expected_transcript_revision,
+        ).revision
+
+    def get_transcript_revision(self, session_id: str, principal_id: str) -> str | None:
+        """Return the scoped optimistic token; None means an unversioned legacy row."""
+        if not principal_id:
+            raise PermissionError("Session unavailable")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT m.value FROM ui_sessions s "
+                "LEFT JOIN ui_storage_meta m ON m.key = ? "
+                "WHERE s.session_id = ? AND s.principal_id = ?",
+                (_transcript_revision_key(session_id, principal_id), session_id, principal_id),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("Session unavailable")
+            return str(row["value"]) if row["value"] is not None else None
+
+    def _check_transcript_read(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        principal_id: str,
+        expected_transcript_revision: str | None,
+    ) -> None:
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            raise PermissionError("Session unavailable")
+        row = conn.execute(
+            "SELECT m.value FROM ui_sessions s "
+            "LEFT JOIN ui_storage_meta m ON m.key = ? "
+            "WHERE s.session_id = ? AND s.principal_id = ?",
+            (_transcript_revision_key(session_id, principal_id), session_id, principal_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("Session unavailable")
+        current = str(row["value"]) if row["value"] is not None else None
+        if current != expected_transcript_revision:
+            raise ValueError("Session transcript revision conflict")
+
+    def assert_complete_export(
+        self,
+        principal_id: str,
+        snapshots: dict[str, tuple[str | None, list[dict[str, JSONValue]]]],
+    ) -> None:
+        """Verify the complete legacy export without loading cold content.
+
+        A single read transaction binds all owned sessions and transcript
+        revisions. Refuse rather than return an ordinary partial export.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            owned = conn.execute(
+                "SELECT session_id FROM ui_sessions WHERE principal_id=? LIMIT ?",
+                (principal_id, len(snapshots) + 1),
+            ).fetchall()
+            if {str(row["session_id"]) for row in owned} != snapshots.keys():
+                raise TranscriptExportChangedError("Export archive changed")
+            for session_id, (revision, messages) in snapshots.items():
+                try:
+                    self._check_transcript_read(conn, session_id, principal_id, revision)
+                except (PermissionError, ValueError) as exc:
+                    raise TranscriptExportChangedError("Export archive changed") from exc
+                for table in ("chat_messages", "workspace_messages"):
+                    expected = [
+                        message["message_id"]
+                        for message in messages
+                        if self._message_table_for_lane(message.get("lane")) == table
+                    ]
+                    rows = conn.execute(
+                        f"SELECT message_id FROM {table} WHERE session_id=? LIMIT ?",
+                        (session_id, len(expected) + 1),
+                    ).fetchall()
+                    if len(rows) != len(expected) or {
+                        str(row["message_id"]) for row in rows
+                    } != set(expected):
+                        raise TranscriptExportIncompleteError("Export archive incomplete")
+
+    def _assert_not_erased(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        principal_id: str | None,
+        message_ids: Collection[str],
+    ) -> None:
+        for message_id in message_ids:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM ui_storage_meta WHERE key=?",
+                    (_erased_message_key(session_id, principal_id, message_id),),
+                ).fetchone()
+                is not None
+            ):
+                raise TranscriptMessageErasedError("Transcript message erased")
+
+    def assert_replay_not_erased(
+        self,
+        session_id: str,
+        principal_id: str,
+        message_ids: Collection[str],
+        *,
+        expected_transcript_revision: str | None,
+    ) -> None:
+        """Check only hashed IDs; do not load or retain any erased content."""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._check_transcript_read(
+                conn, session_id, principal_id, expected_transcript_revision
+            )
+            self._assert_not_erased(conn, session_id, principal_id, message_ids)
+
+    def find_original_message(
+        self,
+        session_id: str,
+        principal_id: str,
+        message_id: str,
+        *,
+        expected_transcript_revision: str | None,
+    ) -> dict[str, JSONValue] | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._check_transcript_read(
+                conn, session_id, principal_id, expected_transcript_revision
+            )
+            found = []
+            for table, lane in (("chat_messages", "chat"), ("workspace_messages", "workspace")):
+                size = conn.execute(
+                    f"SELECT {_TRANSCRIPT_ROW_BYTES} AS row_bytes FROM {table} "
+                    "WHERE session_id=? AND message_id=?",
+                    (session_id, message_id),
+                ).fetchone()
+                if size is None:
+                    continue
+                if size["row_bytes"] > MAX_ORIGINAL_HISTORY_PAGE_BYTES:
+                    raise ValueError("Original history row exceeds page byte limit")
+                row = conn.execute(
+                    f"SELECT *, '{lane}' AS lane FROM {table} WHERE session_id=? AND message_id=?",
+                    (session_id, message_id),
+                ).fetchone()
+                if row is not None:
+                    found.append(self._decode_message_row(row))
+            if len(found) > 1:
+                raise ValueError("Transcript message conflict")
+            return found[0] if found else None
+
+    def get_original_history_page(
+        self,
+        session_id: str,
+        principal_id: str,
+        *,
+        lane: MessageLane,
+        after_seq: int = 0,
+        limit: int = MAX_ORIGINAL_HISTORY_PAGE,
+        expected_transcript_revision: str | None,
+    ) -> OriginalHistoryPage:
+        if lane not in ("chat", "workspace"):
+            raise ValueError("Invalid history lane")
+        if type(after_seq) is not int or not 0 <= after_seq <= 2**63 - 1:
+            raise ValueError("Invalid history cursor")
+        if type(limit) is not int or not 1 <= limit <= MAX_ORIGINAL_HISTORY_PAGE:
+            raise ValueError("Invalid history page limit")
+        table = self._message_table_for_lane(lane)
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._check_transcript_read(
+                conn, session_id, principal_id, expected_transcript_revision
+            )
+            sizes = conn.execute(
+                f"SELECT seq, {_TRANSCRIPT_ROW_BYTES} AS row_bytes FROM {table} "
+                "WHERE session_id=? AND seq>? ORDER BY seq ASC LIMIT ?",
+                (session_id, after_seq, limit + 1),
+            ).fetchall()
+            if any(
+                later["seq"] <= earlier["seq"]
+                for earlier, later in zip(sizes, sizes[1:], strict=False)
+            ):
+                raise ValueError("Invalid history sequence")
+            count, total = 0, 0
+            for row in sizes[:limit]:
+                if total + row["row_bytes"] > MAX_ORIGINAL_HISTORY_PAGE_BYTES:
+                    if count == 0:
+                        raise ValueError("Original history row exceeds page byte limit")
+                    break
+                total += row["row_bytes"]
+                count += 1
+            if not count:
+                return OriginalHistoryPage((), expected_transcript_revision, None)
+            last_seq = int(sizes[count - 1]["seq"])
+            rows = conn.execute(
+                f"SELECT *, '{lane}' AS lane FROM {table} WHERE session_id=? AND seq>? AND seq<=? "
+                "ORDER BY seq ASC LIMIT ?",
+                (session_id, after_seq, last_seq, count),
+            ).fetchall()
+            messages = tuple(self._decode_message_row(row) for row in rows)
+            return OriginalHistoryPage(
+                messages, expected_transcript_revision, last_seq if count < len(sizes) else None
+            )
+
+    def save_session_hot_delta(
+        self,
+        session: PersistedSession,
+        delta: TranscriptDelta,
+        *,
+        expected_security_revision: str,
+        expected_transcript_revision: str | None,
+    ) -> str:
+        """Persist metadata and explicit transcript changes in one checked transaction.
+
+        This store-level API is not the UIHub save path. The caller must bind
+        the operation to the owned session and the observed transcript token.
+        An immutable duplicate is a no-op; stale or conflicting writes fail.
+        """
+        self._validate_hot_delta(session, delta, expected_security_revision)
+        return self._save_session(
+            session,
+            expected_security_revision=expected_security_revision,
+            transcript_delta=delta,
+            expected_transcript_revision=expected_transcript_revision,
+        ).revision
+
+    @staticmethod
+    def _validate_hot_delta(
+        session: PersistedSession, delta: TranscriptDelta, expected_security_revision: str
+    ) -> None:
+        if not session.principal_id:
+            raise PermissionError("Session unavailable")
+        if not isinstance(delta, TranscriptDelta):
+            raise TypeError("TranscriptDelta required")
+        if not isinstance(expected_security_revision, str) or not expected_security_revision:
+            raise ValueError("Session security revision conflict")
+
+    def erase_with_hot_refill(
+        self,
+        session: PersistedSession,
+        delta: TranscriptDelta,
+        *,
+        expected_security_revision: str,
+        expected_transcript_revision: str | None,
+        hot_limit: int,
+    ) -> TranscriptCommit:
+        """Return the committed post-erase projection from the same write transaction."""
+        self._validate_hot_delta(session, delta, expected_security_revision)
+        if (
+            type(hot_limit) is not int
+            or hot_limit <= 0
+            or not delta.erased_message_ids
+            or delta.accepted_messages
+            or delta.replacement_ids
+        ):
+            raise ValueError("Invalid erase refill")
+        return self._save_session(
+            session,
+            expected_security_revision=expected_security_revision,
+            transcript_delta=delta,
+            expected_transcript_revision=expected_transcript_revision,
+            refill_hot_limit=hot_limit,
+        )
+
+    def _save_session(
+        self,
+        session: PersistedSession,
+        *,
+        expected_security_revision: str | None = None,
+        restore_owner_principal_id: str | None = None,
+        transcript_delta: TranscriptDelta | None = None,
+        expected_transcript_revision: object = _NO_TRANSCRIPT_CAS,
+        refill_hot_limit: int | None = None,
+    ) -> TranscriptCommit:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
@@ -738,6 +1159,14 @@ class SQLiteUISessionStorage:
                 "FROM ui_sessions WHERE session_id = ?",
                 (session.session_id,),
             ).fetchone()
+            if transcript_delta is not None and (
+                current is None
+                or (
+                    current["principal_id"] != session.principal_id
+                    and restore_owner_principal_id is None
+                )
+            ):
+                raise PermissionError("Session unavailable")
             _check_security_revision(
                 session,
                 (
@@ -751,6 +1180,26 @@ class SQLiteUISessionStorage:
                 expected_security_revision,
                 restore_owner_principal_id,
             )
+            if (
+                transcript_delta is not None
+                or expected_transcript_revision is not _NO_TRANSCRIPT_CAS
+            ):
+                if current is None:
+                    raise ValueError("Session transcript revision conflict")
+                row = conn.execute(
+                    "SELECT value FROM ui_storage_meta WHERE key = ?",
+                    (_transcript_revision_key(session.session_id, current["principal_id"]),),
+                ).fetchone()
+                current_token = str(row["value"]) if row is not None else None
+                if current_token != expected_transcript_revision:
+                    raise ValueError("Session transcript revision conflict")
+            if current is not None and current["principal_id"] != session.principal_id:
+                # The ownership and transcript CAS checks have succeeded.
+                # Carry erasures forward before validating/applying any delta
+                # under the new scope, in the same rollback-safe transaction.
+                self._move_transcript_scope(
+                    conn, session.session_id, current["principal_id"], session.principal_id
+                )
             conn.execute(
                 """
                 INSERT INTO ui_sessions (
@@ -856,9 +1305,214 @@ class SQLiteUISessionStorage:
             # disagrees with their stored seq order (a merge-import of a
             # fuller history), the history is renumbered in incoming order
             # — see _persist_messages_delta.
-            prepared_messages = [self._message_for_write(message) for message in session.messages]
-            self._persist_messages_delta(conn, session.session_id, prepared_messages)
+            if transcript_delta is None:
+                prepared_messages = [
+                    self._message_for_write(message) for message in session.messages
+                ]
+                self._persist_messages_delta(conn, session.session_id, prepared_messages)
+                # An intentional full snapshot may explicitly restore an erased
+                # ID. Clear only these restored identities, not other erasures.
+                conn.executemany(
+                    "DELETE FROM ui_storage_meta WHERE key=?",
+                    [
+                        (
+                            _erased_message_key(
+                                session.session_id, session.principal_id, str(message["message_id"])
+                            ),
+                        )
+                        for message in prepared_messages
+                    ],
+                )
+            else:
+                self._persist_hot_transcript_delta(
+                    conn, session.session_id, session.principal_id, transcript_delta
+                )
+            token = self._rotate_transcript_revision(conn, session.session_id, session.principal_id)
+            hot_messages = (
+                self._load_refill_hot_messages(conn, session.session_id, refill_hot_limit)
+                if refill_hot_limit is not None
+                else ()
+            )
             conn.commit()
+            return TranscriptCommit(token, hot_messages)
+
+    def _move_transcript_scope(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        source_principal_id: str | None,
+        target_principal_id: str | None,
+    ) -> None:
+        """Transfer only hashed erasure identities during authorized owner normalization."""
+        if source_principal_id == target_principal_id:
+            return
+        old_prefix = _erased_message_prefix(session_id, source_principal_id)
+        new_prefix = _erased_message_prefix(session_id, target_principal_id)
+        # The suffix is already a message-id hash, not the original content.
+        # Keep any existing target marker; absence cannot erase a tombstone.
+        conn.execute(
+            "INSERT INTO ui_storage_meta (key, value) "
+            "SELECT ? || substr(key, ?), value FROM ui_storage_meta "
+            "WHERE key >= ? AND key < ? ON CONFLICT(key) DO NOTHING",
+            (new_prefix, len(old_prefix) + 1, old_prefix, old_prefix[:-1] + ";"),
+        )
+        self._delete_transcript_revision(conn, session_id, source_principal_id)
+
+    def _delete_transcript_revision(
+        self, conn: sqlite3.Connection, session_id: str, principal_id: str | None
+    ) -> None:
+        conn.execute(
+            "DELETE FROM ui_storage_meta WHERE key = ?",
+            (_transcript_revision_key(session_id, principal_id),),
+        )
+        prefix = _erased_message_prefix(session_id, principal_id)
+        conn.execute(
+            "DELETE FROM ui_storage_meta WHERE key >= ? AND key < ?",
+            (prefix, prefix[:-1] + ";"),
+        )
+
+    def _rotate_transcript_revision(
+        self, conn: sqlite3.Connection, session_id: str, principal_id: str | None
+    ) -> str:
+        # INTEGER affinity would coerce numeric-only UUID hex to a number.
+        # A nonnumeric prefix preserves the opaque token byte-for-byte.
+        token = f"rev:{uuid.uuid4().hex}"
+        conn.execute(
+            "INSERT INTO ui_storage_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_transcript_revision_key(session_id, principal_id), token),
+        )
+        return token
+
+    def _persist_hot_transcript_delta(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        principal_id: str | None,
+        delta: TranscriptDelta,
+    ) -> None:
+        prepared = [self._message_for_write(message) for message in delta.accepted_messages]
+        inserted_ids = [str(message["message_id"]) for message in prepared]
+        erased_ids: set[str] = set()
+        for message_id in delta.erased_message_ids:
+            if not isinstance(message_id, str) or not message_id.strip():
+                raise ValueError("message_id required")
+            erased_ids.add(message_id.strip())
+        if len(set(inserted_ids)) != len(inserted_ids) or erased_ids.intersection(inserted_ids):
+            raise ValueError("Transcript message conflict")
+        tables = ("chat_messages", "workspace_messages")
+        replacement_seqs: dict[str, tuple[str, int]] = {}
+        replacement_old_ids: set[str] = set()
+        for old_id, new_id in delta.replacement_ids:
+            if (
+                old_id not in erased_ids
+                or new_id not in inserted_ids
+                or old_id in replacement_old_ids
+                or new_id in replacement_seqs
+            ):
+                raise ValueError("Transcript message conflict")
+            replacement_old_ids.add(old_id)
+            for table in tables:
+                row = conn.execute(
+                    f"SELECT seq FROM {table} WHERE session_id=? AND message_id=?",
+                    (session_id, old_id),
+                ).fetchone()
+                if row is not None:
+                    if new_id in replacement_seqs:
+                        raise ValueError("Transcript message conflict")
+                    replacement_seqs[new_id] = (table, int(row["seq"]))
+            if new_id not in replacement_seqs:
+                raise ValueError("Transcript message conflict")
+        # No late accepted identity or child of an erased parent can be
+        # re-admitted, including after process restart. The write-side check
+        # is in the same transaction as the existing owner/revision CAS.
+        self._assert_not_erased(
+            conn,
+            session_id,
+            principal_id,
+            {
+                value
+                for message in prepared
+                for field in ("message_id", "parent_user_message_id")
+                if isinstance(value := message[field], str) and value
+            },
+        )
+        for message_id in erased_ids:
+            # Older full snapshots could contain the same ID in both lanes.
+            # An ambiguous identity must not erase a second unrelated row.
+            matches = [
+                table
+                for table in tables
+                if conn.execute(
+                    f"SELECT 1 FROM {table} WHERE session_id=? AND message_id=?",
+                    (session_id, message_id),
+                ).fetchone()
+                is not None
+            ]
+            if len(matches) > 1:
+                raise ValueError("Transcript message conflict")
+            for table in matches:
+                conn.execute(
+                    f"DELETE FROM {table} WHERE session_id = ? AND message_id = ?",
+                    (session_id, message_id),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO ui_storage_meta (key, value) VALUES (?, ?)",
+                    (_erased_message_key(session_id, principal_id, message_id), "1"),
+                )
+        next_seq: int | None = None
+        for message in prepared:
+            message_id = str(message["message_id"])
+            target_table = self._message_table_for_lane(message["lane"])
+            fields = (
+                "role",
+                "content",
+                "created_at",
+                "trace_id",
+                "parent_user_message_id",
+                "attachments_json",
+            )
+            fingerprint = tuple(message[field] for field in fields)
+            existing = False
+            for table in tables:
+                row = conn.execute(
+                    f"SELECT session_id, {', '.join(fields)} FROM {table} WHERE message_id = ?",
+                    (message_id,),
+                ).fetchone()
+                if row is None:
+                    continue
+                if (
+                    existing
+                    or row["session_id"] != session_id
+                    or table != target_table
+                    or tuple(row[field] for field in fields) != fingerprint
+                ):
+                    raise ValueError("Transcript message conflict")
+                existing = True
+            replacement = replacement_seqs.get(message_id)
+            if replacement is not None:
+                if existing or replacement[0] != target_table:
+                    raise ValueError("Transcript message conflict")
+                seq = replacement[1]
+            else:
+                if existing:
+                    continue
+                if next_seq is None:
+                    next_seq = self._next_message_seq(conn)
+                seq = next_seq
+                next_seq += 1
+            conn.execute(
+                f"INSERT INTO {target_table} (message_id, session_id, role, content, "
+                "created_at, trace_id, parent_user_message_id, attachments_json, seq) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (message_id, session_id, *fingerprint, seq),
+            )
+        if next_seq is not None:
+            conn.execute(
+                "INSERT INTO ui_storage_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (_MESSAGE_SEQ_KEY, next_seq - 1),
+            )
 
     def _persist_messages_delta(
         self,
@@ -1008,6 +1662,14 @@ class SQLiteUISessionStorage:
             return
         placeholders = ", ".join("?" for _ in session_ids)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            affected = conn.execute(
+                "SELECT session_id, principal_id FROM ui_sessions "
+                f"WHERE session_id IN ({placeholders})",
+                tuple(session_ids),
+            ).fetchall()
+            for row in affected:
+                self._delete_transcript_revision(conn, row["session_id"], row["principal_id"])
             conn.execute(
                 f"DELETE FROM chat_messages WHERE session_id IN ({placeholders})",
                 tuple(session_ids),
@@ -1538,6 +2200,40 @@ class SQLiteUISessionStorage:
         }
         return "ui_messages" in existing_tables
 
+    def _load_refill_hot_messages(
+        self, conn: sqlite3.Connection, session_id: str, hot_limit: int
+    ) -> tuple[dict[str, JSONValue], ...]:
+        """Transaction-local latest rows; reject giant legacy rows before decoding.
+
+        At most hot_limit selected messages across both lanes, with a
+        per-record byte guard; the complete original archive is untouched.
+        """
+        candidates: list[tuple[int, str, int, int]] = []
+        for table, lane in (("chat_messages", "chat"), ("workspace_messages", "workspace")):
+            for row in conn.execute(
+                f"SELECT seq, rowid, {_TRANSCRIPT_ROW_BYTES} AS row_bytes "
+                f"FROM {table} WHERE session_id=? ORDER BY seq DESC LIMIT ?",
+                (session_id, hot_limit),
+            ):
+                candidates.append((int(row["seq"]), lane, int(row["rowid"]), int(row["row_bytes"])))
+        candidates.sort(key=lambda item: item[0])
+        messages = []
+        for _, lane, rowid, row_bytes in candidates[-hot_limit:]:
+            if row_bytes > MAX_ORIGINAL_HISTORY_PAGE_BYTES:
+                # Match restore's deliberate filter semantics: do not
+                # erase an oversized original or pull deeper history in
+                # its place. Unlike restore, avoid loading its content.
+                continue
+            table = self._message_table_for_lane(lane)
+            row = conn.execute(
+                f"SELECT *, '{lane}' AS lane FROM {table} WHERE session_id=? AND rowid=?",
+                (session_id, rowid),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Transcript refill snapshot changed")
+            messages.append(self._decode_message_row(row))
+        return tuple(messages)
+
     def _load_messages(
         self,
         conn: sqlite3.Connection,
@@ -1549,6 +2245,8 @@ class SQLiteUISessionStorage:
         self,
         conn: sqlite3.Connection,
         session_ids: list[str],
+        *,
+        hot_limit: int | None = None,
     ) -> dict[str, list[dict[str, JSONValue]]]:
         """Load messages for many sessions with two SELECTs (DB-03).
 
@@ -1564,29 +2262,42 @@ class SQLiteUISessionStorage:
             return by_session
         placeholders = ", ".join("?" for _ in session_ids)
         for table_name, lane in (("chat_messages", "chat"), ("workspace_messages", "workspace")):
-            rows = conn.execute(
-                f"""
-                SELECT
-                    message_id,
-                    session_id,
-                    '{lane}' AS lane,
-                    role,
-                    content,
-                    created_at,
-                    trace_id,
-                    parent_user_message_id,
-                    attachments_json,
-                    seq
-                FROM {table_name}
-                WHERE session_id IN ({placeholders})
-                ORDER BY seq ASC
-                """,
-                tuple(session_ids),
-            ).fetchall()
+            if hot_limit is None:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        message_id,
+                        session_id,
+                        '{lane}' AS lane,
+                        role,
+                        content,
+                        created_at,
+                        trace_id,
+                        parent_user_message_id,
+                        attachments_json,
+                        seq
+                    FROM {table_name}
+                    WHERE session_id IN ({placeholders})
+                    ORDER BY seq ASC
+                    """,
+                    tuple(session_ids),
+                ).fetchall()
+            else:
+                # The limit applies before any content is materialized in Python.
+                rows = conn.execute(
+                    f"SELECT t.*, '{lane}' AS lane FROM {table_name} t JOIN ("
+                    "SELECT message_id, ROW_NUMBER() OVER (PARTITION BY session_id "
+                    "ORDER BY seq DESC) AS rn "
+                    f"FROM {table_name} WHERE session_id IN ({placeholders})) hot "
+                    "ON t.message_id = hot.message_id WHERE hot.rn <= ? ORDER BY t.seq ASC",
+                    (*session_ids, hot_limit),
+                ).fetchall()
             for row in rows:
                 by_session[str(row["session_id"])].append(self._decode_message_row(row))
-        for messages in by_session.values():
+        for session_id, messages in by_session.items():
             messages.sort(key=_message_seq_key)
+            if hot_limit is not None:
+                by_session[session_id] = messages[-hot_limit:]
         return by_session
 
     def _decode_message_row(self, row: sqlite3.Row) -> dict[str, JSONValue]:
