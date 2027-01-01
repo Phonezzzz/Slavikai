@@ -46,7 +46,7 @@ frozenlist==1.8.0
     #   aiosignal
 greenlet==3.5.5
     # via playwright
-idna==3.11
+idna==3.21
     # via
     #   -r requirements.in
     #   requests
@@ -91,13 +91,13 @@ pydantic-core==2.41.5
     # via pydantic
 pyee==13.0.1
     # via playwright
-pygments==2.19.2
+pygments==2.21.0
     # via
     #   -r requirements.in
     #   rich
 python-dateutil==2.9.0.post0
     # via -r requirements.in
-python-dotenv==1.2.1
+python-dotenv==1.2.4
     # via -r requirements.in
 pytz==2025.2
     # via -r requirements.in

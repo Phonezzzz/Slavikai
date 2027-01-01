@@ -2910,7 +2910,7 @@
     "memory/management.py": "e4b7f0856dad24aa2a77d88a667e9114db791b4a490a06fbb5ed95d9d4d4deb5",
     "memory/memory_retrieval.py": "302b265ae9c9dd73f683f83d7014073e823eb466467d1124226f9091129f2cc5",
     "memory/vector_index.py": "34e8e3069c1a92230c853533bf64cd17895b08316a36f4f93746b2bea1d64a5f",
-    "requirements.in": "7fb23bfbf4e10b8434d5bca3584a42b53371e54b13ffd218aaefd9cb66df63ec",
+    "requirements.in": "d19a97a0063e73d22a54703a7165c27e7d8626f5840070b45caeaa649f0c374c",
     "scripts/state_backup.py": "559c2180bb3e574403f939edd153597269aa5114fc1d80d4cf67695213162840",
     "server/__main__.py": "62745ac5b0d15a9c4d016905b5b094424f74d6c285f4c480d831430c55b7692d",
     "server/artifact_records.py": "39613ade9ac4c1f608bf65d4ee930e86de0b38e4299fdd8bbb17980e1fa61903",
