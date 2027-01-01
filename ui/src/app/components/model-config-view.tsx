@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useLanguage } from '../language';
 
 const options = [
@@ -34,5 +35,79 @@ export function ModelConfigView({ snapshot }: { snapshot: unknown }) {
     </tbody></table>
     <p className="mt-3 text-xs text-zinc-500">{t('Presence flags describe the saved configuration, not active credential precedence. Credential, endpoint, header and prompt contents are not displayed. Change these options in the server configuration.')}</p>
     <p className="mt-2 text-xs text-zinc-500">{t('The saved web-search request does not report an executed search. Actual use depends on the selected model and runtime policy.')}</p>
+  </section>;
+}
+
+
+type GenerationField = 'temperature' | 'top_p';
+export type GenerationOptionsPatch = Partial<Record<GenerationField, number | null>>;
+export type GenerationTarget = { provider: string; model: string };
+const generationFields = [
+  { key: 'temperature', label: 'Temperature', min: 0, max: 2, nullable: false },
+  { key: 'top_p', label: 'Top P', min: 0, max: 1, nullable: true },
+] as const;
+
+type EditableField = typeof generationFields[number] & { saved: number | null };
+export function readGenerationOptions(snapshot: unknown): { target: GenerationTarget; fields: EditableField[] } | null {
+  if (!record(snapshot) || snapshot.state !== 'available' || snapshot.basis !== 'loaded_default_model_at_refresh'
+    || !record(snapshot.identity) || !record(snapshot.values) || !record(snapshot.editable_generation_options)
+    || snapshot.editable_generation_options.basis !== 'adapter_serialization' || !record(snapshot.editable_generation_options.fields)) return null;
+  const { provider, model } = snapshot.identity;
+  if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model) return null;
+  const advertised = snapshot.editable_generation_options.fields;
+  const values = snapshot.values;
+  const unavailable = Array.isArray(snapshot.unavailable_fields) ? snapshot.unavailable_fields : [];
+  const fields: EditableField[] = [];
+  for (const field of generationFields) {
+    const spec = advertised[field.key], saved = values[field.key];
+    if (!record(spec) || spec.min !== field.min || spec.max !== field.max || spec.nullable !== field.nullable
+      || unavailable.includes(field.key)) continue;
+    if (saved === null && field.nullable) fields.push({ ...field, saved });
+    else if (typeof saved === 'number' && Number.isFinite(saved) && saved >= field.min && saved <= field.max) fields.push({ ...field, saved });
+  }
+  return fields.length ? { target: { provider, model }, fields } : null;
+}
+
+export function GenerationOptionsEditor({ snapshot, disabled, onSave }: {
+  snapshot: unknown; disabled: boolean; onSave: (target: GenerationTarget, patch: GenerationOptionsPatch) => void;
+}) {
+  const editable = readGenerationOptions(snapshot);
+  if (!editable) return null;
+  return <GenerationOptionsForm key={JSON.stringify(editable)} {...editable} disabled={disabled} onSave={onSave} />;
+}
+
+function GenerationOptionsForm({ target, fields, disabled, onSave }: {
+  target: GenerationTarget; fields: EditableField[]; disabled: boolean;
+  onSave: (target: GenerationTarget, patch: GenerationOptionsPatch) => void;
+}) {
+  const { t } = useLanguage();
+  const [draft, setDraft] = useState<Partial<Record<GenerationField, string>>>(() => Object.fromEntries(fields.map(field => [field.key, field.saved === null ? '' : String(field.saved)])));
+  const patch: GenerationOptionsPatch = {};
+  let valid = true;
+  for (const field of fields) {
+    const raw = draft[field.key] ?? '';
+    const value = raw === '' ? null : Number(raw);
+    if (value === null ? !field.nullable : !Number.isFinite(value) || value < field.min || value > field.max) valid = false;
+    if (value !== field.saved) patch[field.key] = value;
+  }
+  return <section aria-label={t('Editable generation options')} className="mt-4 border-t border-zinc-800 pt-4">
+    <h4 className="text-sm font-medium text-zinc-200">{t('Editable generation options')}</h4>
+    <p className="mt-2 text-xs text-zinc-400">{target.provider} / {target.model}</p>
+    <p className="mt-2 text-xs text-zinc-500">{t('Saved default only. Active runs and explicit chat overrides are unchanged; chats using this default may use new values on their next request. Adapter support is not a live compatibility check.')}</p>
+    <div className="mt-3 grid gap-3 md:grid-cols-2">
+      {fields.map(field => <label key={field.key} className="text-sm text-zinc-300">
+        <span className="mb-1 block">{t(field.label)}</span>
+        <input aria-label={t(field.label)} type="number" min={field.min} max={field.max} step="any" disabled={disabled}
+          value={draft[field.key] ?? ''} onChange={event => {
+            // A malformed numeric value must not be interpreted as a nullable reset.
+            const value = event.currentTarget.validity.badInput ? 'invalid' : event.currentTarget.value;
+            setDraft(current => ({ ...current, [field.key]: value }));
+          }} className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100 disabled:opacity-50" />
+        <span className="text-xs text-zinc-500">{field.min}–{field.max}{field.nullable ? ` · ${t('Leave empty to use provider default')}` : ''}</span>
+      </label>)}
+    </div>
+    <button type="button" disabled={disabled || !valid || Object.keys(patch).length === 0}
+      onClick={() => { if (!disabled && valid && Object.keys(patch).length) onSave(target, patch); }}
+      className="mt-3 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 disabled:opacity-50">{t('Save generation options')}</button>
   </section>;
 }
