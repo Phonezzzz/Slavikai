@@ -501,14 +501,102 @@ def _parse_models_payload(payload: object, *, discovery_only: bool = False) -> l
     return models
 
 
-def _fetch_provider_models(
+# Capability metadata is preserved only for the exact official
+# DeepSeek Flash model and only from the fixed DeepSeek catalog
+# endpoint (see _fetch_provider_catalog). A legacy alias entry, a
+# custom/local endpoint, or a documented list never qualifies by
+# analogy: without provider evidence every field stays "unknown"
+# instead of an invented context/output/nonthinking claim.
+DEEPSEEK_FLASH_MODEL_ID: Final[str] = "deepseek-flash"
+_CATALOG_CONTEXT_KEYS: Final[tuple[str, ...]] = (
+    "context_limit_tokens",
+    "context_length",
+    "max_context_length",
+)
+_CATALOG_OUTPUT_KEYS: Final[tuple[str, ...]] = (
+    "output_limit_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+)
+_CATALOG_NONTHINKING_KEYS: Final[tuple[str, ...]] = (
+    "supports_nonthinking",
+    "nonthinking_supported",
+)
+
+
+def _catalog_int_field(sources: list[dict[str, object]], keys: tuple[str, ...]) -> int | str:
+    values: set[int] = set()
+    for source in sources:
+        for key in keys:
+            if key not in source:
+                continue
+            value = source[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2**53 - 1:
+                return "unknown"
+            values.add(value)
+    # Conflicting aliases are not evidence for either value.
+    return values.pop() if len(values) == 1 else "unknown"
+
+
+def _catalog_nonthinking_field(sources: list[dict[str, object]]) -> str:
+    values: set[bool] = set()
+    for source in sources:
+        for key in _CATALOG_NONTHINKING_KEYS:
+            if key not in source:
+                continue
+            value = source[key]
+            if not isinstance(value, bool):
+                return "unknown"
+            values.add(value)
+    if len(values) != 1:
+        return "unknown"
+    return "supported" if values.pop() else "unsupported"
+
+
+def _parse_model_capabilities(payload: object, *, provider: str) -> dict[str, dict[str, JSONValue]]:
+    """Bounded capability metadata from a trusted catalog answer.
+
+    Only the exact ``deepseek-flash`` entry of the official DeepSeek
+    provider is preserved; any other provider/model (including legacy
+    aliases) yields no entry at all rather than a substituted claim.
+    """
+    if provider != "deepseek" or not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    if not isinstance(data, list) or len(data) > MODELS_CATALOG_MAX_MODELS:
+        return {}
+    for item in data:
+        if not isinstance(item, dict) or item.get("id") != DEEPSEEK_FLASH_MODEL_ID:
+            continue
+        sources: list[dict[str, object]] = [item]
+        nested = item.get("capabilities")
+        if isinstance(nested, dict):
+            sources.append(nested)
+        return {
+            DEEPSEEK_FLASH_MODEL_ID: {
+                "basis": "provider_catalog",
+                "context_limit_tokens": _catalog_int_field(sources, _CATALOG_CONTEXT_KEYS),
+                "output_limit_tokens": _catalog_int_field(sources, _CATALOG_OUTPUT_KEYS),
+                "nonthinking": _catalog_nonthinking_field(sources),
+            }
+        }
+    return {}
+
+
+def _fetch_provider_catalog(
     provider: str,
     *,
     access: KeyAccessContext,
     api_keys_path: Path = API_KEYS_PATH,
     allow_local_fallback: bool = True,
     discovery_only: bool = False,
-) -> tuple[list[str], str | None]:
+) -> tuple[list[str], dict[str, dict[str, JSONValue]], str | None]:
+    """Models plus preserved capability metadata for one provider.
+
+    Metadata is non-empty only on the fixed official DeepSeek
+    endpoint path below; custom instances, documented lists and the
+    local fallback return no capability claim.
+    """
     instance = _load_provider_instance(provider)
     if instance is not None:
         try:
@@ -518,28 +606,28 @@ def _fetch_provider_models(
         except ProviderKeyDelegationRequired:
             # Catalog use of the owner key needs its own grant; the row
             # error stays explicit without revealing key configuration.
-            return [], "Каталог провайдера недоступен без делегирования ключа владельца."
+            return [], {}, "Каталог провайдера недоступен без делегирования ключа владельца."
         if not key:
-            return [], "Для провайдера не сохранён API-ключ."
+            return [], {}, "Для провайдера не сохранён API-ключ."
         models, status, error = _probe_openai_models(
             instance["base_url"], key, discovery_only=discovery_only
         )
-        return models, error if status != "ready" else None
+        return models, {}, error if status != "ready" else None
     if provider == "inception" and not discovery_only:
-        return list(INCEPTION_DOCS_MODELS), None
+        return list(INCEPTION_DOCS_MODELS), {}, None
 
     try:
         url = _provider_models_endpoint(provider)
     except ValueError as exc:
-        return [], str(exc)
+        return [], {}, str(exc)
     try:
         headers, auth_error = _provider_auth_headers(
             provider, access=access, api_keys_path=api_keys_path
         )
     except ProviderKeyDelegationRequired:
-        return [], "Каталог провайдера недоступен без делегирования ключа владельца."
+        return [], {}, "Каталог провайдера недоступен без делегирования ключа владельца."
     if auth_error:
-        return [], auth_error
+        return [], {}, auth_error
     try:
         response = requests.get(url, headers=headers, timeout=MODEL_FETCH_TIMEOUT, stream=True)
         try:
@@ -557,24 +645,45 @@ def _fetch_provider_models(
         # response.json() ValueError had below.
         if not discovery_only:
             raise
-        return [], f"Некорректный каталог моделей провайдера {provider}."
+        return [], {}, f"Некорректный каталог моделей провайдера {provider}."
     except Exception as exc:  # noqa: BLE001
         if provider == "local" and allow_local_fallback and not discovery_only:
             fallback = os.getenv("LOCAL_LLM_DEFAULT_MODEL", "local-default").strip()
             if fallback:
-                return [fallback], None
-        return [], f"Не удалось получить список моделей провайдера {provider}: {exc}"
+                return [fallback], {}, None
+        return [], {}, f"Не удалось получить список моделей провайдера {provider}: {exc}"
     try:
         models = _parse_models_payload(payload, discovery_only=discovery_only)
     except ValueError:
         if not discovery_only:
             raise
-        return [], f"Некорректный каталог моделей провайдера {provider}."
+        return [], {}, f"Некорректный каталог моделей провайдера {provider}."
     if not models and provider == "local" and allow_local_fallback and not discovery_only:
         fallback = os.getenv("LOCAL_LLM_DEFAULT_MODEL", "local-default").strip()
         if fallback:
             models = [fallback]
-    return models, None
+    # Trusted path only: this branch fetched the fixed provider
+    # endpoint; the parser itself gates provider + exact model ID.
+    capabilities = _parse_model_capabilities(payload, provider=provider) if models else {}
+    return models, capabilities, None
+
+
+def _fetch_provider_models(
+    provider: str,
+    *,
+    access: KeyAccessContext,
+    api_keys_path: Path = API_KEYS_PATH,
+    allow_local_fallback: bool = True,
+    discovery_only: bool = False,
+) -> tuple[list[str], str | None]:
+    models, _capabilities, error = _fetch_provider_catalog(
+        provider,
+        access=access,
+        api_keys_path=api_keys_path,
+        allow_local_fallback=allow_local_fallback,
+        discovery_only=discovery_only,
+    )
+    return models, error
 
 
 def _load_ui_settings_blob(
