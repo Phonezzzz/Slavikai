@@ -8,7 +8,7 @@ import sqlite3
 import stat
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -46,6 +46,12 @@ from core.run_state_targets import (
     TargetSettlement,
     plan_restart_targets,
     validate_target_evidence,
+)
+from shared.dialogue_references import (
+    MAX_REFERENCE_BYTES,
+    DialogueReferences,
+    InputReference,
+    UIGoalReference,
 )
 from shared.models import JSONValue
 from shared.task_run import (
@@ -196,6 +202,108 @@ _RUN_DISPATCH_SCHEMA = (
         OR OLD.admitted_at != NEW.admitted_at
     BEGIN SELECT RAISE(ABORT, 'immutable dispatch evidence'); END;""",
 )
+
+# Dormant admission metadata only. No UI resolver or raw-goal migration here.
+_DIALOGUE_REFERENCE_SCHEMA = (
+    f"""CREATE TABLE run_dialogue_references (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(task_run_id),
+        payload TEXT NOT NULL CHECK (length(CAST(payload AS BLOB)) <= {MAX_REFERENCE_BYTES}),
+        payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64)
+    )""",
+    """CREATE TRIGGER immutable_dialogue_reference_update
+    BEFORE UPDATE ON run_dialogue_references
+    BEGIN SELECT RAISE(ABORT, 'immutable dialogue reference'); END""",
+    """CREATE TRIGGER immutable_dialogue_reference_delete
+    BEFORE DELETE ON run_dialogue_references
+    BEGIN SELECT RAISE(ABORT, 'immutable dialogue reference'); END""",
+)
+
+# Explicit origin marker, separate from legacy raw task_revisions. Absence is
+# unknown provenance, including v13 dormant metadata attached to raw goals.
+# The immutable marker and empty legacy goal are both safety fences. These
+# storage-only guards are intentionally not an execution route or permission.
+_UI_REFERENCE_ORIGIN_SCHEMA = (
+    """CREATE TABLE run_ui_goal_origins (
+        task_run_id TEXT PRIMARY KEY NOT NULL REFERENCES run_dialogue_references(task_run_id),
+        kind TEXT NOT NULL CHECK (kind = 'ui_reference')
+    )""",
+    """CREATE TRIGGER immutable_ui_goal_origin_update
+    BEFORE UPDATE ON run_ui_goal_origins
+    BEGIN SELECT RAISE(ABORT, 'immutable UI goal origin'); END""",
+    """CREATE TRIGGER immutable_ui_goal_origin_delete
+    BEFORE DELETE ON run_ui_goal_origins
+    BEGIN SELECT RAISE(ABORT, 'immutable UI goal origin'); END""",
+    """CREATE TRIGGER fresh_ui_goal_origin BEFORE INSERT ON run_ui_goal_origins
+    WHEN NOT EXISTS (SELECT 1 FROM task_runs r JOIN task_revisions t
+        ON t.task_id=r.task_id AND t.revision=r.task_revision
+        WHERE r.task_run_id=NEW.task_run_id AND r.version=0 AND r.state='admitted'
+        AND t.goal='')
+    BEGIN SELECT RAISE(ABORT, 'UI goal requires fresh reference-only admission'); END""",
+)
+
+
+def _dormant_ui_guard(run_id: str) -> str:
+    # run_id expression is a fixed source constant, never caller input.
+    return f"""EXISTS (SELECT 1 FROM task_runs r JOIN task_revisions t
+        ON t.task_id=r.task_id AND t.revision=r.task_revision
+        LEFT JOIN run_ui_goal_origins o ON o.task_run_id=r.task_run_id
+        WHERE r.task_run_id={run_id} AND (o.task_run_id IS NOT NULL OR t.goal=''))"""
+
+
+_UI_REFERENCE_DORMANT_GUARDS = (
+    f"""CREATE TRIGGER dormant_ui_run_transition BEFORE UPDATE ON task_runs
+    WHEN NEW.state NOT IN ('admitted','recovery_required','aborted')
+        AND {_dormant_ui_guard("OLD.task_run_id")}
+    BEGIN SELECT RAISE(ABORT, 'UI reference execution not enabled'); END""",
+    f"""CREATE TRIGGER dormant_ui_run_event BEFORE INSERT ON run_transitions
+    WHEN NEW.state NOT IN ('admitted','recovery_required','aborted')
+        AND {_dormant_ui_guard("NEW.task_run_id")}
+    BEGIN SELECT RAISE(ABORT, 'UI reference execution not enabled'); END""",
+    *(
+        f"""CREATE TRIGGER dormant_ui_{table} BEFORE INSERT ON {table}
+    WHEN {_dormant_ui_guard(run_id)}
+    BEGIN SELECT RAISE(ABORT, 'UI reference execution not enabled'); END"""
+        for table, run_id in (
+            ("run_state_records", "NEW.task_run_id"),
+            ("run_approval_grants", "NEW.task_run_id"),
+            ("run_submissions", "NEW.task_run_id"),
+            ("tool_operations", "NEW.task_run_id"),
+            ("run_dispatch_evidence", "NEW.run_id"),
+        )
+    ),
+)
+
+
+@dataclass(frozen=True)
+class UIReferenceAdmission:
+    """Trusted internal snapshot only; no text, attachments, or asserted UI ownership.
+
+    This is not authorization. A future caller must resolve actual surviving owned
+    originals and current lineage/transaction revision before constructing it.
+    """
+
+    scope: RunScope
+    session_lineage_id: str
+    admission_transcript_cas: str
+    inputs: tuple[InputReference, ...]
+    ui_goal: UIGoalReference
+
+    def for_run(self, run: TaskRun, request_fingerprint: str) -> DialogueReferences:
+        if type(self.ui_goal) is not UIGoalReference or self.scope != run.scope:
+            raise RunConflictError("Explicit source-bound UI goal required")
+        return DialogueReferences(
+            scope=self.scope,
+            task_run_id=run.task_run_id,
+            task_id=run.task_id,
+            task_revision=run.task_revision,
+            attempt_id=run.attempt_id,
+            session_lineage_id=self.session_lineage_id,
+            admission_transcript_cas=self.admission_transcript_cas,
+            admission_request_fingerprint=request_fingerprint,
+            inputs=self.inputs,
+            ui_goal=self.ui_goal,
+        )
+
 
 _RUN_APPROVAL_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_approval_grants (
@@ -421,7 +529,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -433,6 +541,8 @@ class TaskRunStore:
                     target_settlements=version >= 10,
                     target_reconciliations=version >= 11,
                     dispatch=version >= 12,
+                    dialogue_references=version >= 13,
+                    ui_reference_origins=version >= 14,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -452,6 +562,10 @@ class TaskRunStore:
                     self._upgrade_target_reconciliations(conn)
                 if version < 12:
                     self._upgrade_run_dispatch(conn)
+                if version < 13:
+                    self._upgrade_dialogue_references(conn)
+                if version < 14:
+                    self._upgrade_ui_reference_origins(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -465,6 +579,8 @@ class TaskRunStore:
                 self._upgrade_target_settlements(conn)
                 self._upgrade_target_reconciliations(conn)
                 self._upgrade_run_dispatch(conn)
+                self._upgrade_dialogue_references(conn)
+                self._upgrade_ui_reference_origins(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -484,6 +600,8 @@ class TaskRunStore:
             self._upgrade_target_settlements(conn)
             self._upgrade_target_reconciliations(conn)
             self._upgrade_run_dispatch(conn)
+            self._upgrade_dialogue_references(conn)
+            self._upgrade_ui_reference_origins(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -528,6 +646,8 @@ class TaskRunStore:
         target_settlements: bool = False,
         target_reconciliations: bool = False,
         dispatch: bool = False,
+        dialogue_references: bool = False,
+        ui_reference_origins: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -686,6 +806,33 @@ class TaskRunStore:
                 "admitted_at",
                 "settled_at",
             )
+        if dialogue_references:
+            columns["run_dialogue_references"] = ("task_run_id", "payload", "payload_sha256")
+
+            def normalize(sql: str) -> str:
+                return " ".join(sql.rstrip(";").split())
+
+            actual = {
+                normalize(row[0])
+                for row in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE tbl_name='run_dialogue_references' "
+                    "AND sql IS NOT NULL"
+                )
+            }
+            if actual != {normalize(sql) for sql in _DIALOGUE_REFERENCE_SCHEMA}:
+                raise RuntimeError("Unsupported task/run v13 dialogue reference schema")
+        if ui_reference_origins:
+            columns["run_ui_goal_origins"] = ("task_run_id", "kind")
+            expected = _UI_REFERENCE_ORIGIN_SCHEMA + _UI_REFERENCE_DORMANT_GUARDS
+            origin_objects = {
+                " ".join(row[0].rstrip(";").split())
+                for row in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND "
+                    "(tbl_name='run_ui_goal_origins' OR name LIKE 'dormant_ui_%')"
+                )
+            }
+            if origin_objects != {" ".join(sql.rstrip(";").split()) for sql in expected}:
+                raise RuntimeError("Unsupported task/run v14 UI reference origin schema")
         tables = {
             row[0]
             for row in conn.execute(
@@ -907,6 +1054,123 @@ class TaskRunStore:
         for statement in _RUN_DISPATCH_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 12")
+
+    @staticmethod
+    def _upgrade_dialogue_references(conn: sqlite3.Connection) -> None:
+        for statement in _DIALOGUE_REFERENCE_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 13")
+
+    @staticmethod
+    def _upgrade_ui_reference_origins(conn: sqlite3.Connection) -> None:
+        for statement in _UI_REFERENCE_ORIGIN_SCHEMA + _UI_REFERENCE_DORMANT_GUARDS:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 14")
+
+    @staticmethod
+    def _check_dialogue_reference_binding(
+        conn: sqlite3.Connection, scope: RunScope, run_id: str, references: DialogueReferences
+    ) -> sqlite3.Row:
+        row = TaskRunStore._owned_row(conn, scope, run_id)
+        revision = conn.execute(
+            "SELECT request_fingerprint FROM task_revisions WHERE task_id=? AND revision=?",
+            (row["task_id"], row["task_revision"]),
+        ).fetchone()
+        if revision is None or (
+            references.scope,
+            references.task_run_id,
+            references.task_id,
+            references.task_revision,
+            references.attempt_id,
+            references.admission_request_fingerprint,
+        ) != (scope, run_id, row["task_id"], row["task_revision"], row["attempt_id"], revision[0]):
+            raise RunConflictError("Dialogue reference admission binding mismatch")
+        return row
+
+    def bind_dialogue_references(
+        self,
+        scope: RunScope,
+        run_id: str,
+        *,
+        expected_version: int,
+        expected_transcript_revision: str,
+        expected_session_lineage_id: str,
+        expected_ui_goal: UIGoalReference | None,
+        references: DialogueReferences,
+    ) -> None:
+        """Dormant trusted-only storage seam, never a UI transcript CAS operation.
+
+        Caller must provide the independently verified UI admission revision. This
+        store compares the supplied snapshot identity and exact fresh Run binding;
+        it cannot lock another database or prove that UI originals still survive.
+        Existing raw goal storage remains unchanged: do not activate this seam until
+        typed UI-origin admission and live resolver/erase coordination are complete.
+        """
+        if type(references) is not DialogueReferences:
+            raise ValueError("Typed dialogue references required")
+        if type(expected_version) is not int or expected_version != 0:
+            raise RunConflictError("Fresh Run admission required")
+        if references.admission_transcript_cas != expected_transcript_revision:
+            raise RunConflictError("Dialogue reference transcript snapshot mismatch")
+        if references.session_lineage_id != expected_session_lineage_id:
+            raise RunConflictError("Dialogue reference session lineage mismatch")
+        if expected_ui_goal is not None and type(expected_ui_goal) is not UIGoalReference:
+            raise ValueError("Typed expected UI goal reference required")
+        if references.ui_goal != expected_ui_goal:
+            raise RunConflictError("Dialogue reference explicit UI goal mismatch")
+        payload = references.to_json()
+        # Roundtrip even trusted constructed values: no ambiguous storage encoding.
+        if DialogueReferences.from_json(payload) != references:
+            raise ValueError("Invalid dialogue references")
+        checksum = sha256_hex(payload)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._check_dialogue_reference_binding(conn, scope, run_id, references)
+            if conn.execute(
+                "SELECT 1 FROM run_ui_goal_origins WHERE task_run_id=?", (run_id,)
+            ).fetchone():
+                raise RunConflictError("UI-origin metadata must be bound at admission")
+            if row["version"] != expected_version or row["state"] != RunState.ADMITTED:
+                raise RunConflictError("Fresh Run admission required")
+            if (
+                conn.execute(
+                    "SELECT 1 FROM run_stop_requests WHERE principal_id=? AND run_id=?",
+                    (scope.principal_id, run_id),
+                ).fetchone()
+                is not None
+            ):
+                raise RunConflictError("Stopped Run cannot bind dialogue references")
+            existing = conn.execute(
+                "SELECT payload, payload_sha256 FROM run_dialogue_references WHERE task_run_id=?",
+                (run_id,),
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing) != (payload, checksum):
+                    raise RunConflictError("Immutable dialogue reference mismatch")
+                return
+            conn.execute(
+                "INSERT INTO run_dialogue_references VALUES (?, ?, ?)", (run_id, payload, checksum)
+            )
+
+    def get_dialogue_references(self, scope: RunScope, run_id: str) -> DialogueReferences | None:
+        """Read exact metadata only; missing means unknown, never empty dialogue."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._owned_row(conn, scope, run_id)
+            row = conn.execute(
+                "SELECT payload, payload_sha256 FROM run_dialogue_references WHERE task_run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                references = DialogueReferences.from_json(row["payload"])
+                if sha256_hex(row["payload"]) != row["payload_sha256"]:
+                    raise ValueError("Dialogue reference digest mismatch")
+                self._check_dialogue_reference_binding(conn, scope, run_id, references)
+            except (ValueError, TypeError) as exc:
+                raise RunStateCorruptError("Invalid stored dialogue reference metadata") from exc
+            return references
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1353,6 +1617,161 @@ class TaskRunStore:
                 (run_id, RunState.ADMITTED, TransitionAuthority.RUNTIME, "request_accepted", now),
             )
             return self._record(scope, self._owned_row(conn, scope, run_id))
+
+    def admit_ui_reference(
+        self,
+        scope: RunScope,
+        *,
+        request_key: str,
+        mode: str,
+        request_fingerprint: str,
+        proof: UIReferenceAdmission,
+        expected_transcript_revision: str,
+        expected_session_lineage_id: str,
+        expected_ui_goal: UIGoalReference,
+        require_new: bool = True,
+    ) -> TaskRun:
+        """Dormant trusted-only admission. No raw goal, no cross-DB CAS or execution.
+
+        UI source proof must be obtained independently from current owned durable
+        originals. This store checks its supplied identity and binds references to
+        the new Run transaction; it cannot protect a different database from erase.
+        """
+        if (
+            type(proof) is not UIReferenceAdmission
+            or type(proof.scope) is not RunScope
+            or proof.scope != scope
+            or type(expected_ui_goal) is not UIGoalReference
+            or proof.ui_goal != expected_ui_goal
+            or proof.admission_transcript_cas != expected_transcript_revision
+            or proof.session_lineage_id != expected_session_lineage_id
+        ):
+            raise RunConflictError("UI admission snapshot mismatch")
+        if type(require_new) is not bool:
+            raise ValueError("Invalid admission replay choice")
+        if (
+            type(request_key) is not str
+            or len(request_key) != 64
+            or any(c not in "0123456789abcdef" for c in request_key)
+            or type(mode) is not str
+            or mode not in {"ask", "auto"}
+            or type(request_fingerprint) is not str
+            or len(request_fingerprint) != 64
+            or any(c not in "0123456789abcdef" for c in request_fingerprint)
+        ):
+            raise ValueError("Invalid UI reference admission")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM task_revisions WHERE principal_id=? AND request_key=?",
+                (scope.principal_id, request_key),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["session_id"],
+                    existing["goal"],
+                    existing["mode"],
+                    existing["request_fingerprint"],
+                ) != (scope.session_id, "", mode, request_fingerprint):
+                    raise RunConflictError("Admission key already belongs to a different request")
+                row = conn.execute(
+                    "SELECT task_run_id FROM task_runs WHERE task_id=? AND task_revision=?",
+                    (existing["task_id"], existing["revision"]),
+                ).fetchone()
+                if row is None:
+                    raise RunStateCorruptError("UI admission has no Run")
+                run = self._record(scope, self._owned_row(conn, scope, row[0]))
+                expected = proof.for_run(run, request_fingerprint).to_json()
+                stored = conn.execute(
+                    "SELECT d.payload, d.payload_sha256, o.kind FROM run_dialogue_references d "
+                    "JOIN run_ui_goal_origins o ON d.task_run_id=o.task_run_id "
+                    "WHERE d.task_run_id=?",
+                    (run.task_run_id,),
+                ).fetchone()
+                if stored is None or tuple(stored) != (
+                    expected,
+                    sha256_hex(expected),
+                    "ui_reference",
+                ):
+                    raise RunConflictError("UI reference admission binding mismatch")
+                if require_new:
+                    raise RunAlreadyAdmittedError(
+                        "Admission already exists; context recovery required"
+                    )
+                return run
+            task_id, run_id, attempt_id = (str(uuid4()) for _ in range(3))
+            now = datetime.now(UTC).isoformat()
+            candidate = TaskRun(
+                task_id, 1, run_id, attempt_id, scope, RunState.ADMITTED, 0, now, None
+            )
+            references = proof.for_run(candidate, request_fingerprint)
+            payload = references.to_json()
+            if DialogueReferences.from_json(payload) != references:
+                raise ValueError("Invalid UI reference admission metadata")
+            conn.execute(
+                "INSERT INTO task_revisions VALUES (?, 1, ?, ?, ?, '', ?, ?)",
+                (
+                    task_id,
+                    scope.principal_id,
+                    scope.session_id,
+                    request_key,
+                    mode,
+                    request_fingerprint,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO task_runs VALUES (?, ?, 1, ?, ?, 0, ?, NULL)",
+                (run_id, task_id, attempt_id, RunState.ADMITTED, now),
+            )
+            conn.execute(
+                "INSERT INTO run_transitions "
+                "(task_run_id, version, prior_state, state, authority, reason_code, occurred_at) "
+                "VALUES (?, 0, NULL, ?, ?, ?, ?)",
+                (run_id, RunState.ADMITTED, TransitionAuthority.RUNTIME, "request_accepted", now),
+            )
+            conn.execute(
+                "INSERT INTO run_dialogue_references VALUES (?, ?, ?)",
+                (run_id, payload, sha256_hex(payload)),
+            )
+            conn.execute("INSERT INTO run_ui_goal_origins VALUES (?, 'ui_reference')", (run_id,))
+            return self._record(scope, self._owned_row(conn, scope, run_id))
+
+    def ui_reference_origin(self, scope: RunScope, run_id: str) -> bool:
+        """Only an explicit marker proves UI origin. False means unknown, not non-UI."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            current = self._owned_row(conn, scope, run_id)
+            row = conn.execute(
+                "SELECT t.goal, o.kind FROM task_revisions t JOIN task_runs r "
+                "ON t.task_id=r.task_id AND t.revision=r.task_revision "
+                "LEFT JOIN run_ui_goal_origins o ON o.task_run_id=r.task_run_id "
+                "WHERE r.task_run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None or (row["kind"] == "ui_reference") != (row["goal"] == ""):
+                raise RunStateCorruptError("Invalid explicit UI origin")
+            if row["kind"] == "ui_reference":
+                metadata = conn.execute(
+                    "SELECT payload, payload_sha256 FROM run_dialogue_references "
+                    "WHERE task_run_id=?",
+                    (run_id,),
+                ).fetchone()
+                try:
+                    if (
+                        metadata is None
+                        or sha256_hex(metadata["payload"]) != metadata["payload_sha256"]
+                    ):
+                        raise ValueError("Missing UI origin reference")
+                    refs = DialogueReferences.from_json(metadata["payload"])
+                    self._check_dialogue_reference_binding(
+                        conn, scope, current["task_run_id"], refs
+                    )
+                    if refs.ui_goal is None:
+                        raise ValueError("Missing UI goal reference")
+                except (ValueError, TypeError) as exc:
+                    raise RunStateCorruptError("Invalid explicit UI origin") from exc
+                return True
+            return False
 
     def transition(
         self,

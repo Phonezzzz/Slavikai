@@ -518,6 +518,12 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
         conn.execute("DROP TRIGGER immutable_run_target_reconciliation_delete")
         conn.execute("DROP TABLE run_target_reconciliations")
         conn.execute("DROP TABLE run_dispatch_evidence")
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'dormant_ui_%'"
+        ).fetchall():
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("DROP TABLE run_ui_goal_origins")
+        conn.execute("DROP TABLE run_dialogue_references")
         conn.execute("PRAGMA user_version = 6")
         conn.commit()
 
@@ -525,7 +531,7 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
     assert upgraded.get(SCOPE, run_id).task_run_id == run_id
     assert upgraded.run_state(SCOPE, run_id).policy is None
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
         assert (
             conn.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='trigger' "
