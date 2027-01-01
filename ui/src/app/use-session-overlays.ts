@@ -12,14 +12,12 @@ export type SessionOverlaysResult = {
   searchOpen: boolean;
   settingsOpen: boolean;
   sessionDrawerOpen: boolean;
-  repositoryPanelOpen: boolean;
   forceCanvasNext: boolean;
   setArtifactPanelOpen: (value: boolean) => void;
   setArtifactViewerArtifactId: (value: string | null) => void;
   setSearchOpen: (value: boolean) => void;
   setSettingsOpen: (value: boolean) => void;
   setSessionDrawerOpen: (value: boolean) => void;
-  setRepositoryPanelOpen: (value: boolean) => void;
   setForceCanvasNext: Dispatch<SetStateAction<boolean>>;
   consumeForceCanvasNext: () => void;
   openStreamedArtifact: (artifactId: string) => void;
@@ -34,14 +32,11 @@ export function useSessionOverlays({
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false);
-  const [repositoryPanelOpen, setRepositoryPanelOpen] = useState(false);
   const [forceCanvasNext, setForceCanvasNext] = useState(false);
 
   useEffect(() => {
     if (activeView === 'workspace') {
       setArtifactPanelOpen(false);
-    } else {
-      setRepositoryPanelOpen(false);
     }
   }, [activeView]);
 
@@ -65,14 +60,12 @@ export function useSessionOverlays({
     searchOpen,
     settingsOpen,
     sessionDrawerOpen,
-    repositoryPanelOpen,
     forceCanvasNext,
     setArtifactPanelOpen,
     setArtifactViewerArtifactId,
     setSearchOpen,
     setSettingsOpen,
     setSessionDrawerOpen,
-    setRepositoryPanelOpen,
     setForceCanvasNext,
     consumeForceCanvasNext,
     openStreamedArtifact,

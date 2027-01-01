@@ -93,7 +93,6 @@ const baseProps: React.ComponentProps<typeof WorkspaceIde> = {
   statusMessage: null,
   onBackToChat: () => {},
   onOpenSessionDrawer: () => {},
-  onOpenRepositoryPanel: () => {},
   onApplyWorkspaceRoot: () => {},
   mode: 'ask',
   activePlan: null,

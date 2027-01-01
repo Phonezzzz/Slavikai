@@ -10,6 +10,7 @@ import {
   Code2,
   RefreshCcw,
   Upload,
+  Plug,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { ChangeEvent, ReactNode } from 'react';
@@ -17,6 +18,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { DesktopApprovalsPanel } from '../../features/desktop/desktop-approvals-panel';
 import { ChatGptPlanAccounts } from './chatgpt-plan-accounts';
+import { GithubImportForm, type GithubImportContext } from './repository-panel';
 import { ModelConfigView } from './model-config-view';
 import { ShellNumericDefaultsView } from './shell-numeric-defaults-view';
 import { SpeechToolDefaultsView } from './speech-tool-defaults-view';
@@ -41,10 +43,11 @@ interface SettingsProps {
   onSaved?: () => void;
   onRefreshModels?: () => Promise<unknown>;
   initialTab?: 'access' | null;
+  githubImport?: GithubImportContext;
 }
 
 type SettingsMessage = string | { en: string; ru: string };
-type SettingsTab = 'api' | 'personal' | 'appearance' | 'input' | 'memory' | 'data' | 'access' | 'developer';
+type SettingsTab = 'api' | 'connectors' | 'personal' | 'appearance' | 'input' | 'memory' | 'data' | 'access' | 'developer';
 type ApiKeyProvider = 'xai' | 'openrouter' | 'local' | 'inception' | 'openai' | 'deepseek';
 type ModelProvider = string;
 type ApiKeySource = 'env' | 'file' | 'missing';
@@ -217,6 +220,7 @@ const RESPONSE_STYLE_OPTIONS = [
 
 const TAB_ITEMS: Array<{ id: SettingsTab; title: string }> = [
   { id: 'api', title: 'Models and connections' },
+  { id: 'connectors', title: 'Connectors' },
   { id: 'personal', title: 'Personalization' },
   { id: 'appearance', title: 'Appearance' },
   { id: 'input', title: 'Message input' },
@@ -228,6 +232,7 @@ const TAB_ITEMS: Array<{ id: SettingsTab; title: string }> = [
 
 const TAB_ICONS: Record<SettingsTab, typeof KeyRound> = {
   api: KeyRound,
+  connectors: Plug,
   personal: Bot,
   appearance: Palette,
   input: Keyboard,
@@ -941,6 +946,7 @@ export function Settings({
   onSaved,
   onRefreshModels,
   initialTab = null,
+  githubImport,
 }: SettingsProps) {
   const { language, t } = useLanguage();
   const [temporaryLanguage, setTemporaryLanguage] = useState(false);
@@ -1999,6 +2005,18 @@ export function Settings({
                     <div className="text-sm text-zinc-400">{t("Loading settings...")}</div>
                   ) : null}
 
+                  {settingsReady && !loading && activeTab === 'connectors' ? (
+                    <>
+                      <SectionCard title="GitHub" description={t('A repository import request belongs to the current chat; it does not connect a GitHub account.')}>
+                        {githubImport?.state === 'available' ? <>
+                          <p className="mb-3 text-xs text-zinc-400">{t('The default clone executor is unavailable in this build. A request does not confirm a clone; the server reports the result.')}</p>
+                          <GithubImportForm key={githubImport.sessionId} {...githubImport} />
+                        </> : <p className="text-xs text-zinc-400">{t(githubImport?.state === 'connected_only'
+                          ? 'GitHub import is unavailable in connected mode.'
+                          : 'Select a compatible chat and model to request an import.')}</p>}
+                      </SectionCard>
+                    </>
+                  ) : null}
                   {settingsReady && !loading && activeTab === 'access' ? (
                     <>
                     <SectionCard title={t("Chat access and environment")} description={t("Permissions belong to the selected chat and its execution environment.")} scope={t("Current chat")}>
