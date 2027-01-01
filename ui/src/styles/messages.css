@@ -54,7 +54,7 @@
 
 .message-renderer--user .message-card {
   background: var(--user-message-bg, #303030);
-  color: var(--foreground, #ECECEC);
+  color: var(--user-message-fg, #ECECEC);
   padding: 0.55rem 0.7rem;
   border-radius: 10px;
 }
@@ -63,7 +63,7 @@
   max-width: min(88%, 42rem);
   padding: 0.7rem 1rem;
   background: var(--user-message-bg, #303030);
-  color: var(--foreground, #ECECEC);
+  color: var(--user-message-fg, #ECECEC);
   border-radius: 1.25rem;
   text-align: left;
   overflow-wrap: anywhere;
@@ -460,4 +460,29 @@
 
 .message-decision-block {
   width: 100%;
+}
+
+/* User bubble text follows the exact RGB contrast, independent of the
+ * surrounding theme; embedded code and table headers keep their own surfaces. */
+.message-renderer--user .message-markdown :is(p, li, td, h1, h2, h3, h4, blockquote, a),
+.message-renderer--user .message-user-expand,
+.message-renderer--user .message-user-expand:hover {
+  color: var(--user-message-fg, #ECECEC);
+}
+
+.message-renderer--user .message-markdown li::marker {
+  color: var(--user-message-fg, #ECECEC);
+}
+
+.message-renderer--user .message-markdown a {
+  text-decoration-color: currentColor;
+}
+
+.message-renderer--user .message-markdown blockquote {
+  border-left-color: currentColor;
+}
+
+.message-renderer--user .message-markdown th {
+  /* Table headings retain their independent theme-colored background. */
+  --user-message-fg: var(--foreground, #ECECEC);
 }

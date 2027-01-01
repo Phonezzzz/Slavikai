@@ -65,6 +65,7 @@ const russian: Readonly<Record<string, string>> = {
   "Olive": "Оливковый",
   "Burgundy": "Бордовый",
   "Your message": "Ваше сообщение",
+  "Custom RGB color": "Свой цвет RGB",
   "Route options": "Опции маршрута",
   "Options": "Параметры",
   "Effort": "Усилие",

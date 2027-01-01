@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Mapping
@@ -16,8 +17,7 @@ from shared.models import JSONValue
 PERSONAL_FIELDS = frozenset({"personalization", "appearance", "composer", "reset_preferences"})
 
 APPEARANCE_THEMES = ("default", "oled", "warm")
-# Curated dark bubble tones for the user's own messages; the UI maps
-# each name to its hex value and exposes it as --user-message-bg.
+# Legacy named bubble tones remain valid alongside exact RGB colors.
 USER_MESSAGE_COLORS = ("graphite", "brown", "warm-gray", "olive", "burgundy")
 DEFAULT_USER_MESSAGE_COLOR = "graphite"
 
@@ -116,13 +116,14 @@ class Preferences:
                         raise ValueError("theme должен быть default, oled или warm.")
                     result = replace(result, theme=cast(str, item))
                 elif name == "user_message_color":
-                    if item not in USER_MESSAGE_COLORS:
+                    if not isinstance(item, str) or (
+                        item not in USER_MESSAGE_COLORS
+                        and re.fullmatch(r"#[0-9A-Fa-f]{6}", item) is None
+                    ):
                         raise ValueError(
-                            "user_message_color должен быть одним из: "
-                            + ", ".join(USER_MESSAGE_COLORS)
-                            + "."
+                            "user_message_color должен быть допустимым цветом или #RRGGBB."
                         )
-                    result = replace(result, user_message_color=cast(str, item))
+                    result = replace(result, user_message_color=item)
                 elif name == "long_paste_to_file_enabled":
                     if not isinstance(item, bool):
                         raise ValueError("long_paste_to_file_enabled должен быть bool.")

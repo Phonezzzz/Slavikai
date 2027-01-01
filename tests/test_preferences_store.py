@@ -104,12 +104,24 @@ def test_appearance_theme_and_user_message_color(tmp_path: Path) -> None:
     assert recolored.value.user_message_color == "olive"
     for payload in (
         {"appearance": {"theme": "sepia"}},
-        {"appearance": {"user_message_color": "#3A2A20"}},
+        {"appearance": {"user_message_color": "#3A2A2"}},
+        {"appearance": {"user_message_color": "#00000000"}},
+        {"appearance": {"user_message_color": "#123456\n"}},
+        {"appearance": {"user_message_color": ["#123456"]}},
         {"appearance": {"user_message_color": "blue"}},
     ):
         with pytest.raises(ValueError):
             store.update("owner", expected_etag=recolored.etag, payload=payload)
     assert store.get("owner") == recolored
+    custom = store.update(
+        "owner",
+        expected_etag=recolored.etag,
+        payload={"appearance": {"user_message_color": "#fE019A"}},
+    )
+    assert custom.value.user_message_color == "#fE019A"
+    assert custom.value.theme == "warm"
+    assert PreferencesStore(tmp_path / "preferences.db").get("owner") == custom
+    assert store.get("another").value.user_message_color == "graphite"
 
 
 def test_legacy_payload_without_user_message_color_is_readable(tmp_path: Path) -> None:

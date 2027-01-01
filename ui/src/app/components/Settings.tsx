@@ -29,7 +29,8 @@ import { StatusBadge, type StatusTone } from './ui/status-badge';
 import { ToggleSwitch } from './ui/toggle-switch';
 import { useFocusTrap } from '../use-focus-trap';
 import {
-  USER_MESSAGE_COLOR_HEX,
+  resolveUserMessageColor,
+  userMessageForeground,
   isUserMessageColor,
   type UserMessageColor,
 } from '../session-payload';
@@ -280,7 +281,8 @@ const applyAppearancePreview = (theme: AppearanceTheme, color: UserMessageColor)
   const root = document.querySelector('[data-ui-theme]');
   if (root instanceof HTMLElement) {
     root.dataset.uiTheme = theme;
-    root.style.setProperty('--user-message-bg', USER_MESSAGE_COLOR_HEX[color]);
+    root.style.setProperty('--user-message-bg', resolveUserMessageColor(color));
+    root.style.setProperty('--user-message-fg', userMessageForeground(color));
   }
 };
 const DEFAULT_EMBEDDINGS_PROVIDER: EmbeddingsProvider = 'local';
@@ -2460,7 +2462,7 @@ export function Settings({
                                 previewApplied.current = true;
                                 applyAppearancePreview(appearanceTheme, option.value);
                               }}
-                              style={{ backgroundColor: USER_MESSAGE_COLOR_HEX[option.value] }}
+                              style={{ backgroundColor: resolveUserMessageColor(option.value) }}
                               className={`h-9 w-9 rounded-full transition-shadow ${
                                 userMessageColor === option.value
                                   ? 'ring-2 ring-zinc-200 ring-offset-2 ring-offset-zinc-950'
@@ -2471,14 +2473,32 @@ export function Settings({
                           <span className="ml-1 text-[13px] text-zinc-400">
                             {t(USER_MESSAGE_COLOR_OPTIONS.find(
                               (option) => option.value === userMessageColor,
-                            )?.label ?? '')}
+                            )?.label ?? resolveUserMessageColor(userMessageColor))}
                           </span>
+                        </div>
+                        <div className="mt-3 flex items-center gap-3">
+                          <label htmlFor="custom-user-message-color" className="text-sm text-zinc-300">{t("Custom RGB color")}</label>
+                          <input
+                            id="custom-user-message-color"
+                            type="color"
+                            data-settings-field="userMessageColor"
+                            value={resolveUserMessageColor(userMessageColor).toLowerCase()}
+                            onChange={(event) => {
+                              const color = event.target.value.toUpperCase();
+                              if (!isUserMessageColor(color)) return;
+                              setUserMessageColor(color);
+                              previewApplied.current = true;
+                              applyAppearancePreview(appearanceTheme, color);
+                            }}
+                            className="h-9 w-12 cursor-pointer rounded bg-zinc-900"
+                          />
+                          <span className="font-mono text-xs text-zinc-400">{resolveUserMessageColor(userMessageColor)}</span>
                         </div>
                         <div
                           className="mt-4 w-fit max-w-full rounded-2xl px-4 py-2.5 text-sm"
                           style={{
-                            backgroundColor: USER_MESSAGE_COLOR_HEX[userMessageColor],
-                            color: '#ECECEC',
+                            backgroundColor: resolveUserMessageColor(userMessageColor),
+                            color: userMessageForeground(userMessageColor),
                           }}
                         >
                           {t("Your message")}

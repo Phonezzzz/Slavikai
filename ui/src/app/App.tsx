@@ -35,7 +35,8 @@ import {
   parseUserMessageColor,
   sortSessionsByUpdated,
   triggerBrowserDownload,
-  USER_MESSAGE_COLOR_HEX,
+  resolveUserMessageColor,
+  userMessageForeground,
   type ComposerUiSettings,
   type UiTheme,
   type UserMessageColor,
@@ -658,7 +659,7 @@ export default function App() {
       // warm: #161310), so theme preview needs no class swap.
       className="flex h-screen overflow-hidden text-foreground bg-zinc-950"
       data-ui-theme={uiTheme}
-      style={{ '--user-message-bg': USER_MESSAGE_COLOR_HEX[userMessageColor] } as CSSProperties}
+      style={{ '--user-message-bg': resolveUserMessageColor(userMessageColor), '--user-message-fg': userMessageForeground(userMessageColor) } as CSSProperties}
     >
       <MobileNavigationPanel open={mobileSidebarOpen} onClose={() => setMobileSidebarOpen(false)}>
       <HistorySidebar
