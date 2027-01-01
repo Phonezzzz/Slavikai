@@ -31,6 +31,13 @@ def test_busy_model_switch_conflicts_without_waiting_or_mutation(monkeypatch, tm
                 timeout=0.5,
             )
             assert response.status == 409
+            error = (await response.json())["error"]
+            assert error["code"] == "model_change_busy"
+            assert "выполняет запрос" in error["message"]
+            assert error["details"]["selected_model"] == {
+                "provider": config.provider,
+                "model": config.model,
+            }
             assert await app["runtime_model_resolver"].resolve_main(session) == config
             assert calls == []
         finally:
@@ -91,6 +98,10 @@ def test_pending_decision_blocks_model_switch(monkeypatch, tmp_path, status):
                 headers={"Cf-Access-Jwt-Assertion": "owner", api.UI_SESSION_HEADER: session},
             )
             assert response.status == 409
+            error = (await response.json())["error"]
+            assert error["code"] == "model_change_pending_execution"
+            assert "ожидающее решение" in error["message"]
+            assert error["details"]["selected_model"]["model"] == config.model
             assert await app["runtime_model_resolver"].resolve_main(session) == config
             assert (await app["ui_hub"].get_session_decision(session))["id"] == "fixture"
         finally:

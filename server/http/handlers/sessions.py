@@ -639,6 +639,18 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         return _session_replaced_response()
     if existing_state is None:
         return _session_not_found_response()
+    # Refusals carry the exact current selection so Web can keep
+    # showing it instead of guessing after a rejected switch. The
+    # effective route may be the runtime default, not a persisted
+    # session selection.
+    resolved_current = await _resolve_runtime_main_for_session(request, session_id)
+    current_selected: dict[str, JSONValue] = {
+        "selected_model": (
+            {"provider": resolved_current.provider, "model": resolved_current.model}
+            if resolved_current is not None
+            else existing_state[0]
+        )
+    }
     effective_options = (
         requested_options if options_present else options_from_dict(existing_state[1])
     )
@@ -652,6 +664,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             message="Сессия выполняет запрос. Дождитесь завершения или отмените его.",
             error_type="conflict_error",
             code="model_change_busy",
+            details=current_selected,
         )
     runtime_model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
     expected_revision = await runtime_model_state.get_session_revision(session_id)
@@ -717,6 +730,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             "model": model_raw,
             "suggestion": suggestion,
             "available_count": len(models),
+            "selected_model": current_selected["selected_model"],
         }
         message = (
             f"Модель '{model_raw}' не найдена у провайдера '{provider}'. "
@@ -744,6 +758,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             message="Сессия выполняет запрос. Дождитесь завершения или отмените его.",
             error_type="conflict_error",
             code="model_change_busy",
+            details=current_selected,
         )
     async with model_lock:
         current_incarnation = await hub.capture_owned_session_incarnation(session_id, principal_id)
@@ -764,6 +779,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                 message="Дождитесь завершения запроса или его отмены.",
                 error_type="conflict_error",
                 code="model_change_busy",
+                details=current_selected,
             )
         decision = await hub.get_session_decision(session_id)
         workflow = await hub.get_session_workflow(session_id)
@@ -786,6 +802,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                 message="Сначала завершите выполнение или ожидающее решение в этой сессии.",
                 error_type="conflict_error",
                 code="model_change_pending_execution",
+                details=current_selected,
             )
         agents = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
         selected = await _resolve_runtime_main_for_session(request, session_id)
@@ -798,6 +815,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                     message="Сначала завершите ожидающее подтверждение.",
                     error_type="conflict_error",
                     code="model_change_pending_approval",
+                    details=current_selected,
                 )
         if plan_context is not None:
             plan, principal = plan_context

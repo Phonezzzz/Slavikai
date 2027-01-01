@@ -197,7 +197,16 @@ const setSessionModelRemote = async (
   });
   const payload: unknown = await response.json();
   if (!response.ok) {
-    throw new Error(extractErrorMessage(payload, 'Failed to set model.'));
+    // A refusal carries the exact current selection; keep showing
+    // it (never the rejected model) alongside the honest reason.
+    const details = (payload as { error?: { details?: { selected_model?: unknown } } })
+      .error?.details;
+    const refusal = new Error(extractErrorMessage(payload, 'Failed to set model.')) as
+      Error & { selectedModel?: SelectedModel | null };
+    if (details && 'selected_model' in details) {
+      refusal.selectedModel = parseSelectedModel(details.selected_model);
+    }
+    throw refusal;
   }
   const parsed = parseSelectedModel((payload as { selected_model?: unknown }).selected_model);
   return {
@@ -1120,6 +1129,8 @@ export function useSessionRuntimeController({
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
+      const refusal = error as { selectedModel?: SelectedModel | null };
+      if (refusal.selectedModel !== undefined) setSelectedModel(refusal.selectedModel);
       const message = error instanceof Error ? error.message : 'Failed to set model.';
       onStatusMessage(message);
       return false;
@@ -1509,6 +1520,8 @@ export function useSessionRuntimeController({
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
+      const refusal = error as { selectedModel?: SelectedModel | null };
+      if (refusal.selectedModel !== undefined) setSelectedModel(refusal.selectedModel);
       onStatusMessage(error instanceof Error ? error.message : 'Failed to set route options.');
       return false;
     } finally {

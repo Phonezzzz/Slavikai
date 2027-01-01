@@ -483,6 +483,31 @@ describe('useSessionRuntimeController root reconciliation', () => {
     expect(harness.result.current.selectedModel).toBeNull();
   });
 
+  it('shows the refusal reason and keeps the exact current model', async () => {
+    const harness = createHarness();
+    await waitFor(() => expect(harness.result.current.selectedConversation).toBe('C'));
+    const pending = deferred<Response>();
+    harness.modelRequests.set('C', pending);
+    let request: Promise<boolean>;
+    act(() => { request = harness.result.current.handleSetModel('local', 'other'); });
+    harness.onStatusMessage.mockClear();
+    await act(async () => {
+      pending.resolve({ ok: false, status: 409, json: async () => ({
+        error: {
+          code: 'model_change_busy',
+          message: 'Сессия выполняет запрос. Дождитесь завершения или отмените его.',
+          details: { selected_model: { provider: 'local', model: 'current' } },
+        },
+      }) } as Response);
+      expect(await request!).toBe(false);
+    });
+    expect(harness.onStatusMessage).toHaveBeenCalledWith(
+      'Сессия выполняет запрос. Дождитесь завершения или отмените его.',
+    );
+    expect(harness.result.current.selectedModel).toEqual({ provider: 'local', model: 'current' });
+    expect(harness.result.current.savingModel).toBe(false);
+  });
+
   it('does not submit the same model action twice before React renders', async () => {
     const harness = createHarness();
     await waitFor(() => expect(harness.result.current.selectedConversation).toBe('C'));
