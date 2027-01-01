@@ -328,3 +328,101 @@ def test_reference_auto_goal_cold_source_is_not_silently_substituted(tmp_path: P
         assert called is False
 
     asyncio.run(run())
+
+
+def test_auto_current_pointer_exact_cas_and_scope_replacement(tmp_path: Path) -> None:
+    import uuid
+    from dataclasses import replace
+
+    from server.ui_session_storage import AutoCurrentRunPointer, TranscriptRevisionConflictError
+
+    async def run() -> None:
+        store = SQLiteUISessionStorage(tmp_path / "auto-current.db")
+        hub = UIHub(storage=store, legacy_principal_id="owner")
+        sid = await hub.create_session("owner")
+        goal = hub.create_message(role="user", content="synthetic source")
+        await hub.append_message(sid, goal)
+        mid = goal["message_id"]
+        assert isinstance(mid, str)
+        lineage = assert_lineage(await hub.capture_owned_session_lineage(sid, "owner"))
+        revision = store.get_transcript_revision(sid, "owner")
+        one = AutoCurrentRunPointer(
+            uuid.uuid4().hex,
+            lineage,
+            str(uuid.uuid4()),
+            str(uuid.uuid4()),
+            mid,
+            "a" * 64,
+            uuid.uuid4().hex,
+        )
+        store.write_auto_current_pointer(
+            sid, "owner", one, expected_revision=None, expected_transcript_revision=revision
+        )
+        assert (
+            store.read_auto_current_pointer(
+                sid, "owner", expected_lineage=lineage, expected_transcript_revision=revision
+            )
+            == one
+        )
+        two = replace(
+            one,
+            revision=uuid.uuid4().hex,
+            run_id=str(uuid.uuid4()),
+            attempt_id=str(uuid.uuid4()),
+            stream_id=uuid.uuid4().hex,
+        )
+        store.write_auto_current_pointer(
+            sid, "owner", two, expected_revision=one.revision, expected_transcript_revision=revision
+        )
+        with pytest.raises(TranscriptRevisionConflictError):
+            store.write_auto_current_pointer(
+                sid,
+                "owner",
+                one,
+                expected_revision=one.revision,
+                expected_transcript_revision=revision,
+            )
+        assert not store.clear_auto_current_pointer(
+            sid,
+            "owner",
+            expected_lineage=lineage,
+            run_id=one.run_id,
+            attempt_id=one.attempt_id,
+            stream_id=one.stream_id,
+        )
+        assert (
+            store.read_auto_current_pointer(
+                sid, "owner", expected_lineage=lineage, expected_transcript_revision=revision
+            )
+            == two
+        )
+        with pytest.raises((PermissionError, TranscriptRevisionConflictError)):
+            store.read_auto_current_pointer(
+                sid, "foreign", expected_lineage=lineage, expected_transcript_revision=revision
+            )
+        snapshot = store.load_sessions()[0]
+        exported = await hub.export_sessions("owner")
+        assert "auto_current" not in json.dumps(_serialize_persisted_session(exported[0]))
+        assert await hub.import_sessions([snapshot], principal_id="owner", mode="merge") == 1
+        replacement = assert_lineage(await hub.capture_owned_session_lineage(sid, "owner"))
+        assert replacement != lineage
+        assert (
+            store.read_auto_current_pointer(
+                sid,
+                "owner",
+                expected_lineage=replacement,
+                expected_transcript_revision=store.get_transcript_revision(sid, "owner"),
+            )
+            is None
+        )
+        with pytest.raises(TranscriptRevisionConflictError):
+            store.clear_auto_current_pointer(
+                sid,
+                "owner",
+                expected_lineage=lineage,
+                run_id=two.run_id,
+                attempt_id=two.attempt_id,
+                stream_id=two.stream_id,
+            )
+
+    asyncio.run(run())

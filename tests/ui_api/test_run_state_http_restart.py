@@ -653,6 +653,15 @@ def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypat
             # The session rows come back from disk: model and workflow survive.
             carried = await hub2.get_session_decision(session)
             assert carried is not None and carried["id"] == decision["id"]
+            current = await (
+                await second.get("/ui/api/status", headers={"X-Slavik-Session": session})
+            ).json()
+            task = current["active_auto_task"]
+            assert task["availability"] == "verified" and task["task_run_id"] == run_id
+            assert (
+                task["run_state"] == "recovery_required" and task["activity"] == "waiting_approval"
+            )
+            assert task["goal"] == goal and task["stream_id"] is None
 
             response = await second.post(
                 "/ui/api/decision/respond",
@@ -1511,7 +1520,153 @@ def test_auto_goal_capture_rechecks_accepted_context_before_dispatch(tmp_path, m
             assert payload["error"]["code"] == "task_run_context_changed"
             assert brain.calls == 0
             assert executed == []
+            storage = SQLiteUISessionStorage(tmp_path / "ui.db")
+            owner = _principal_id_from_token(TEST_API_TOKEN)
+            lineage = storage.get_owned_session_lineage(session, owner)
+            assert lineage is not None
+            assert (
+                storage.read_auto_current_pointer(
+                    session,
+                    owner,
+                    expected_lineage=lineage,
+                    expected_transcript_revision=storage.get_transcript_revision(session, owner),
+                )
+                is None
+            )
         finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", ["approve", "stop", "ambiguous", "read_race"])
+def test_current_auto_run_actual_live_pause_and_terminal_readback(
+    tmp_path, monkeypatch, finish
+) -> None:
+    import threading
+
+    monkeypatch.chdir(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    executed: list[str] = []
+
+    class HeldBrain(_ApprovalBrain):
+        def generate(self, messages, config=None, tools=None):
+            if self.calls == 0:
+                started.set()
+                assert release.wait(5)
+            return super().generate(messages, config=config, tools=tools)
+
+    async def run() -> None:
+        db = tmp_path / "runs.db"
+        client = await _start_server(
+            _agent_with_counter(tmp_path, HeldBrain(), executed),
+            SQLiteUISessionStorage(tmp_path / "ui.db"),
+            TaskRunStore(db),
+        )
+        sending = None
+        try:
+            hub = client.app["ui_hub"]
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session)
+            await hub.set_session_workflow(session, mode="auto")
+            headers = {"X-Slavik-Session": session}
+            sending = asyncio.create_task(
+                client.post(
+                    "/ui/api/chat/send", headers=headers, json={"content": "synthetic active goal"}
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 5)
+            live = await (await client.get("/ui/api/status", headers=headers)).json()
+            task = live["active_auto_task"]
+            assert task["availability"] == "verified", live
+            assert task["activity"] == "generation_active"
+            assert task["goal"] == "synthetic active goal"
+            assert task["recorded_limits"] is None and task["permission_status"] == "unknown"
+            assert task["stream_id"] == live["active_generation"]["stream_id"]
+            run_id = task["task_run_id"]
+            assert run_id != (live.get("auto_state") or {}).get("run_id")
+            if finish == "read_race":
+                store = client.app["task_run_store"]
+                original_readback = store.auto_current_readback
+                calls = 0
+
+                def moving_run(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    return original_readback(*args, **kwargs) if calls == 1 else None
+
+                monkeypatch.setattr(store, "auto_current_readback", moving_run)
+                raced = await (await client.get("/ui/api/status", headers=headers)).json()
+                assert calls == 2 and raced["active_auto_task"] is None
+                monkeypatch.setattr(store, "auto_current_readback", original_readback)
+            if finish == "ambiguous":
+                import uuid
+
+                owner = _principal_id_from_token(TEST_API_TOKEN)
+                current_incarnation = await hub.capture_owned_session_incarnation(session, owner)
+                assert current_incarnation is not None
+                original = (await hub.get_messages(session, lane="chat"))[-1]
+                await hub.capture_auto_goal_reference(
+                    session,
+                    owner,
+                    current_incarnation,
+                    original,
+                    (str(uuid.uuid4()), str(uuid.uuid4())),
+                    stream_id=task["stream_id"],
+                )
+                ambiguous = await (await client.get("/ui/api/status", headers=headers)).json()
+                assert ambiguous["active_auto_task"] == {"availability": "unknown"}
+            release.set()
+            assert (await sending).status == 200
+            sending = None
+            paused = await (await client.get("/ui/api/status", headers=headers)).json()
+            task = paused["active_auto_task"]
+            if finish == "ambiguous":
+                assert task == {"availability": "unknown"}
+            else:
+                assert task["availability"] == "verified", paused
+                assert task["task_run_id"] == run_id and task["activity"] == "waiting_approval"
+                assert task["stream_id"] is None and task["decision_id"] == paused["decision"]["id"]
+                assert task["recorded_limits"]["tool_calls_used"] == 0
+                assert task["permission_status"] == "unknown" and executed == []
+            if finish in {"approve", "ambiguous", "read_race"}:
+                response = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session,
+                        "decision_id": paused["decision"]["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                assert response.status == 200, await response.json()
+                assert executed == ["pending_network"]
+            else:
+                response = await client.post(
+                    "/ui/api/chat/cancel", headers=headers, json={"session_id": session}
+                )
+                assert response.status == 200, await response.json()
+                assert executed == []
+            after = await (await client.get("/ui/api/status", headers=headers)).json()
+            assert after["active_auto_task"] is None, after
+            storage = SQLiteUISessionStorage(tmp_path / "ui.db")
+            owner = _principal_id_from_token(TEST_API_TOKEN)
+            lineage = storage.get_owned_session_lineage(session, owner)
+            assert lineage is not None
+            assert (
+                storage.read_auto_current_pointer(
+                    session,
+                    owner,
+                    expected_lineage=lineage,
+                    expected_transcript_revision=storage.get_transcript_revision(session, owner),
+                )
+                is None
+            )
+        finally:
+            release.set()
+            if sending is not None:
+                await sending
             await client.close()
 
     asyncio.run(run())

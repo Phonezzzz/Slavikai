@@ -729,11 +729,13 @@ export default function App() {
               error={runtime.modeError}
               onDraft={runtime.handlePlanDraft} onApprove={runtime.handlePlanApprove}
               onExecute={runtime.handlePlanExecute} onCancel={runtime.handlePlanCancel}
-            /> : runtime.autoState && runtime.autoState.status !== 'idle' ? <RunStatusStrip
+            /> : runtime.sessionMode === 'auto' || (runtime.autoState && runtime.autoState.status !== 'idle') ? <RunStatusStrip
               key={runtime.selectedConversation}
               mode={runtime.sessionMode} activePlan={runtime.activePlan}
               activeTask={runtime.activeTask} autoState={runtime.autoState}
               decision={runtime.pendingDecision}
+              sessionId={runtime.selectedConversation} sessionHeader={SESSION_HEADER}
+              generationActive={transport.generationActive} generationCancelling={transport.generationCancelling}
             /> : null}
             composerControls={
               <div>

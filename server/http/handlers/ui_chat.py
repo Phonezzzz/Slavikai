@@ -2052,6 +2052,7 @@ async def _handle_ui_send_impl(
                         incarnation,
                         user_message,
                         (admitted_run.task_run_id, admitted_run.attempt_id),
+                        stream_id=active_generation.stream_id,
                     )
                 )
             await _activity("agent.respond.start", lane)
@@ -2060,6 +2061,14 @@ async def _handle_ui_send_impl(
                 or await _sandwich(hub.get_messages(session_id, lane=lane))
                 != (accepted_history if regeneration is not None else dispatch_history)
             ):
+                if auto_goal_reference is not None and incarnation is not None:
+                    await hub.clear_auto_current_pointer(
+                        session_id,
+                        bound_principal_id,
+                        incarnation,
+                        (admitted_run.task_run_id, admitted_run.attempt_id),
+                        active_generation.stream_id,
+                    )
                 await _abort_idempotency()
                 return error_response(
                     status=409,
@@ -2539,6 +2548,14 @@ async def _handle_ui_send_impl(
                         report=submitted_report,
                         reason_code="runtime_result_submitted",
                     )
+                    if mode == "auto" and incarnation is not None:
+                        await hub.clear_auto_current_pointer(
+                            session_id,
+                            bound_principal_id,
+                            incarnation,
+                            (admitted_run.task_run_id, admitted_run.attempt_id),
+                            active_generation.stream_id,
+                        )
             drain_consumed_rules = getattr(agent, "drain_consumed_desktop_rule_ids", None)
             if callable(drain_consumed_rules):
                 consumed_raw = drain_consumed_rules()
@@ -4720,6 +4737,7 @@ async def _handle_ui_approval_continue_impl(
                                     source_digest,
                                     (accepted_run.task_run_id, accepted_run.attempt_id),
                                     enqueue_if_current,
+                                    stream_id=generation.stream_id,
                                 )
                             )
                         except MessageHistoryConflictError:
@@ -4818,13 +4836,20 @@ async def _handle_ui_approval_continue_impl(
                     # the pre-claim snapshot would be a stale version.
                     producer_report = response.producer_report()
                     try:
-                        run_store.submit_result(
+                        settled_run = run_store.submit_result(
                             run_scope,
                             submit_run.task_run_id,
                             expected_version=submit_run.version,
                             report=producer_report,
                             reason_code="approval_result_submitted",
                         )
+                        if mode == "auto" and expected_incarnation is not None:
+                            await hub.clear_terminal_auto_pointer(
+                                session_id,
+                                bound_principal_id,
+                                expected_incarnation,
+                                settled_run,
+                            )
                     except RunConflictError:
                         # The row moved under the claim, and a RUNNING revision
                         # does not prove it belongs to this execution. Never write

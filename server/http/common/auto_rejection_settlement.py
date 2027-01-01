@@ -126,6 +126,7 @@ async def finish_auto_rejection(
             error_type="conflict_error",
             code="approval_rejection_failed",
         )
+    await hub.clear_terminal_auto_pointer(session_id, principal_id, incarnation, settled)
     # Agent cleanup drops only the matching continuation. It is not
     # the projection authority, including after a cold restart.
     if (refusal := await incarnation_refusal()) is not None:

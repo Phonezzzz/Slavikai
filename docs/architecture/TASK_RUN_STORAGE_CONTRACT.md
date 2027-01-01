@@ -658,6 +658,28 @@ Run revision, workflow или старые decision records raw-free. Это у�
 `tests/ui_api/test_auto_native_approval.py`, `tests/ui_api/test_run_state_http_restart.py`.
 
 
+### Current Auto readback correlation
+
+Для свежего durable text-only Auto существующий source capture также может
+публиковать private versioned pointer в `ui_storage_meta`, привязанный к owner/session,
+lineage, точному Run/attempt, original source digest и текущей generation. Текст
+цели в pointer не хранится и pointer не экспортируется. Запись и замена требуют
+текущий generation и CAS; конфликт identity внутри одной generation означает
+unknown, а старый generation не может заменить/очистить новый Run. Import,
+смена владельца или удаление сессии инвалидируют соответствующий pointer.
+
+`/ui/api/status` и workflow GET показывают `active_auto_task` только после
+проверки текущего источника и canonical Run. Активная generation — факт
+регистрации, не доказательство dispatch; durable pause limits — сохранённый
+checkpoint, не текущие разрешения или остаток бюджета. STOP не означает
+completed. Terminal/non-active canonical Run не отображается как active;
+settled result и durable Auto rejection очищают точный pointer. Legacy,
+foreign, stale, unavailable, cold или ambiguous source не порождает новый Run.
+Web RunStatusStrip читает эту проекцию, явно отличая неизвестный статус,
+recorded limits и source-verified goal; readback никогда не управляет STOP,
+resume, tool dispatch, grants или model selection.
+
+
 ## Volatile Act packet approval continuation — foundation
 
 `Agent.run_task_packet` при остановке сохраняет Agent-owned `MWVWorkerCheckpoint`:

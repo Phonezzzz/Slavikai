@@ -77,6 +77,11 @@ def _transcript_revision_key(session_id: str, principal_id: str | None) -> str:
     return f"transcript_revision:{hashlib.sha256(raw.encode()).hexdigest()}"
 
 
+def _auto_current_key(session_id: str, principal_id: str | None) -> str:
+    scope = _transcript_revision_key(session_id, principal_id).split(":", 1)[1]
+    return f"auto_current_run:{scope}"
+
+
 _PRIMARY_PREFIX = "primary_session:"
 
 
@@ -371,6 +376,85 @@ class PersistedSession:
     plan_cancel: dict[str, JSONValue] | None = None
     connected_pin: ProjectPin | None = None
     lineage_id: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class AutoCurrentRunPointer:
+    """Private readback correlation only, never an execution grant."""
+
+    revision: str
+    lineage: str
+    run_id: str
+    attempt_id: str
+    message_id: str
+    source_digest: str
+    stream_id: str
+    ambiguous: bool = False
+
+    def __post_init__(self) -> None:
+        _checked_lineage_id(self.lineage)
+        if type(self.ambiguous) is not bool:
+            raise ValueError("Invalid Auto current pointer")
+        for value in (self.revision, self.message_id, self.stream_id):
+            if type(value) is not str or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+                raise ValueError("Invalid Auto current pointer")
+        for value in (self.run_id, self.attempt_id):
+            if (
+                type(value) is not str
+                or re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value
+                )
+                is None
+            ):
+                raise ValueError("Invalid Auto current pointer")
+        if (
+            type(self.source_digest) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", self.source_digest) is None
+        ):
+            raise ValueError("Invalid Auto current pointer")
+
+    def encode(self) -> str:
+        return json.dumps(
+            {
+                "revision": self.revision,
+                "lineage": self.lineage,
+                "run_id": self.run_id,
+                "attempt_id": self.attempt_id,
+                "message_id": self.message_id,
+                "source_digest": self.source_digest,
+                "stream_id": self.stream_id,
+                "ambiguous": self.ambiguous,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def decode(cls, raw: object) -> AutoCurrentRunPointer:
+        def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("Invalid Auto current pointer")
+            return result
+
+        if type(raw) is not str or len(raw) > 1024:
+            raise ValueError("Invalid Auto current pointer")
+        value = json.loads(raw, object_pairs_hook=unique_object)
+        if type(value) is not dict or set(value) != {
+            "revision",
+            "lineage",
+            "run_id",
+            "attempt_id",
+            "message_id",
+            "source_digest",
+            "stream_id",
+            "ambiguous",
+        }:
+            raise ValueError("Invalid Auto current pointer")
+        pointer = cls(**value)
+        if pointer.encode() != raw:
+            raise ValueError("Invalid Auto current pointer")
+        return pointer
 
 
 @dataclass(frozen=True)
@@ -1418,6 +1502,107 @@ class SQLiteUISessionStorage:
                 references_digest=reference_digest,
             )
 
+    def _auto_pointer_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        principal_id: str,
+        expected_lineage: str,
+    ) -> AutoCurrentRunPointer | None:
+        owner = conn.execute(
+            "SELECT lineage_id FROM ui_sessions WHERE session_id=? AND principal_id=?",
+            (session_id, principal_id),
+        ).fetchone()
+        if owner is None or _checked_lineage_id(owner[0]) != _checked_lineage_id(expected_lineage):
+            raise TranscriptRevisionConflictError("Auto current task unavailable")
+        row = conn.execute(
+            "SELECT value FROM ui_storage_meta WHERE key=?",
+            (_auto_current_key(session_id, principal_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        pointer = AutoCurrentRunPointer.decode(row[0])
+        if pointer.lineage != expected_lineage:
+            raise TranscriptRevisionConflictError("Auto current task unavailable")
+        return pointer
+
+    def read_auto_current_pointer(
+        self,
+        session_id: str,
+        principal_id: str,
+        *,
+        expected_lineage: str,
+        expected_transcript_revision: str | None,
+    ) -> AutoCurrentRunPointer | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._check_transcript_read(
+                conn, session_id, principal_id, expected_transcript_revision
+            )
+            return self._auto_pointer_in_tx(conn, session_id, principal_id, expected_lineage)
+
+    def write_auto_current_pointer(
+        self,
+        session_id: str,
+        principal_id: str,
+        pointer: AutoCurrentRunPointer,
+        *,
+        expected_revision: str | None,
+        expected_transcript_revision: str | None,
+    ) -> None:
+        # A generation-bound caller has already checked the exact original.
+        # Require the same owned lineage and unchanged transcript in this write.
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_transcript_read(
+                conn, session_id, principal_id, expected_transcript_revision
+            )
+            current = self._auto_pointer_in_tx(conn, session_id, principal_id, pointer.lineage)
+            if (current.revision if current is not None else None) != expected_revision:
+                raise TranscriptRevisionConflictError("Auto current task unavailable")
+            self._assert_not_erased(conn, session_id, principal_id, {pointer.message_id})
+            if (
+                conn.execute(
+                    "SELECT 1 FROM chat_messages WHERE session_id=? AND message_id=? "
+                    "AND role='user'",
+                    (session_id, pointer.message_id),
+                ).fetchone()
+                is None
+            ):
+                raise TranscriptRevisionConflictError("Auto current task unavailable")
+            conn.execute(
+                "INSERT INTO ui_storage_meta(key,value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_auto_current_key(session_id, principal_id), pointer.encode()),
+            )
+
+    def clear_auto_current_pointer(
+        self,
+        session_id: str,
+        principal_id: str,
+        *,
+        expected_lineage: str,
+        run_id: str,
+        attempt_id: str,
+        stream_id: str,
+    ) -> bool:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._auto_pointer_in_tx(conn, session_id, principal_id, expected_lineage)
+            if current is None or (current.run_id, current.attempt_id, current.stream_id) != (
+                run_id,
+                attempt_id,
+                stream_id,
+            ):
+                return False
+            return (
+                conn.execute(
+                    "DELETE FROM ui_storage_meta WHERE key=? AND value=?",
+                    (_auto_current_key(session_id, principal_id), current.encode()),
+                ).rowcount
+                == 1
+            )
+
     def find_original_message(
         self,
         session_id: str,
@@ -1653,6 +1838,11 @@ class SQLiteUISessionStorage:
                 # Authoritative creation/replacement always mints identity here,
                 # never using a caller/import-supplied lineage, even on identical text.
                 lineage_id = _new_lineage_id()
+                if current is not None:
+                    conn.execute(
+                        "DELETE FROM ui_storage_meta WHERE key=?",
+                        (_auto_current_key(session.session_id, current["principal_id"]),),
+                    )
             if current is not None and current["principal_id"] != session.principal_id:
                 # The ownership and transcript CAS checks have succeeded.
                 # Carry erasures forward before validating/applying any delta
@@ -1834,10 +2024,18 @@ class SQLiteUISessionStorage:
             (new_prefix, len(old_prefix) + 1, old_prefix, old_prefix[:-1] + ";"),
         )
         self._delete_transcript_revision(conn, session_id, source_principal_id)
+        conn.execute(
+            "DELETE FROM ui_storage_meta WHERE key=?",
+            (_auto_current_key(session_id, target_principal_id),),
+        )
 
     def _delete_transcript_revision(
         self, conn: sqlite3.Connection, session_id: str, principal_id: str | None
     ) -> None:
+        conn.execute(
+            "DELETE FROM ui_storage_meta WHERE key=?",
+            (_auto_current_key(session_id, principal_id),),
+        )
         conn.execute(
             "DELETE FROM ui_storage_meta WHERE key = ?",
             (_transcript_revision_key(session_id, principal_id),),

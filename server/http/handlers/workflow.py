@@ -6,6 +6,7 @@ from typing import TypedDict
 from aiohttp import web
 
 from core.mwv.verifier_runtime import has_canonical_repo_verifier
+from core.task_run_storage import TaskRunStore
 from server.http.common.auth import _request_principal_id, _require_owner
 from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
@@ -108,6 +109,59 @@ async def _incarnation_refusal(
     return None
 
 
+async def _read_current_auto_task(
+    request: web.Request,
+    hub: UIHub,
+    session_id: str,
+    principal_id: str | None,
+    incarnation: str | None,
+) -> dict[str, JSONValue] | None:
+    if principal_id is None or incarnation is None:
+        return None
+    store = request.app["task_run_store"]
+    if not isinstance(store, TaskRunStore):
+        return None
+    try:
+        return await hub.read_auto_current_task(
+            session_id, principal_id, incarnation, store.auto_current_readback
+        )
+    except (KeyError, SessionReplacedError):
+        # The existing final incarnation guard withholds the mixed snapshot.
+        return None
+
+
+def _align_current_auto_task(
+    task: dict[str, JSONValue] | None,
+    workflow: dict[str, JSONValue],
+    decision: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue] | None:
+    if task is None or task.get("availability") != "verified":
+        return task
+    active = workflow.get("active_generation")
+    stream = active.get("stream_id") if isinstance(active, dict) else None
+    if (
+        workflow.get("mode") != "auto"
+        or stream != task.get("stream_id")
+        or (
+            task.get("activity") in {"generation_active", "cancelling"}
+            and (
+                not isinstance(active, dict)
+                or active.get("cancelling") is not (task.get("activity") == "cancelling")
+            )
+        )
+        or (
+            task.get("decision_id") is not None
+            and (
+                not isinstance(decision, dict)
+                or decision.get("id") != task.get("decision_id")
+                or decision.get("status") != "pending"
+            )
+        )
+    ):
+        return {"availability": "unknown"}
+    return task
+
+
 async def handle_ui_status(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
@@ -126,6 +180,9 @@ async def handle_ui_status(request: web.Request) -> web.Response:
         session_id=session_id,
     )
     selected_model = await hub.get_session_model(session_id)
+    active_auto_task = await _read_current_auto_task(
+        request, hub, session_id, principal_id, incarnation
+    )
     # The reads above are by id over several awaits: a successor
     # installed between them would lend its decision/model/root
     # to this response (foreign principal included). The final
@@ -153,6 +210,7 @@ async def handle_ui_status(request: web.Request) -> web.Response:
             "active_plan": active_plan,
             "active_task": active_task,
             "auto_state": auto_state,
+            "active_auto_task": _align_current_auto_task(active_auto_task, workflow, decision),
             "auto_state_revision": workflow.get("auto_state_revision", 0),
             "run_stop": workflow.get("run_stop"),
             "plan_cancel": workflow.get("plan_cancel"),
@@ -188,6 +246,9 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         await hub.get_session_decision(session_id),
         session_id=session_id,
     )
+    active_auto_task = await _read_current_auto_task(
+        request, hub, session_id, principal_id, incarnation
+    )
     # Same mixed-snapshot guard as status: withhold the response
     # if a successor landed between the by-id reads.
     if (
@@ -205,6 +266,7 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         "active_plan": active_plan,
         "active_task": active_task,
         "auto_state": auto_state,
+        "active_auto_task": _align_current_auto_task(active_auto_task, workflow, decision),
         "auto_state_revision": workflow.get("auto_state_revision", 0),
         "run_stop": workflow.get("run_stop"),
         "plan_cancel": workflow.get("plan_cancel"),

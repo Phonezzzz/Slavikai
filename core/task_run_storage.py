@@ -3516,6 +3516,56 @@ class TaskRunStore:
                 state = replace(state, outcome=RunOutcomeState.from_payload(payload))
         return state
 
+    def auto_current_readback(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        attempt_id: str,
+        source_digest: str,
+    ) -> dict[str, JSONValue] | None:
+        """Current canonical Auto facts, not raw goal, policy grants or dispatch authority."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            run = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            mode = conn.execute(
+                "SELECT mode FROM task_revisions WHERE task_id=? AND revision=?",
+                (run.task_id, run.task_revision),
+            ).fetchone()
+            if mode is None or mode[0] != "auto" or run.attempt_id != attempt_id:
+                raise LookupError("Auto current task unavailable")
+            if run.state not in {RunState.RUNNING, RunState.RECOVERY_REQUIRED}:
+                return None
+            state = self._operating_state(self._latest_records(conn, task_run_id))
+            continuation = state.continuation
+            if continuation is not None and (
+                continuation.goal_reference is None
+                or continuation.goal_reference.source_digest != source_digest
+            ):
+                raise LookupError("Auto current task unavailable")
+            pause = continuation if continuation is not None and not continuation.claimed else None
+            return {
+                "task_run_id": run.task_run_id,
+                "run_version": run.version,
+                "run_state": run.state.value,
+                "stop_requested": self._provider_stop_requested(conn, run),
+                "pause_pending": pause is not None and pause.paused_call is not None,
+                "recorded_limits": (
+                    {
+                        "iteration": pause.iteration,
+                        "max_iterations": pause.max_iterations,
+                        "tool_calls_used": pause.tool_calls_used,
+                        "max_tool_calls": pause.max_tool_calls,
+                        "max_model_tokens": pause.max_model_tokens,
+                        "max_files_touched": pause.max_files_touched,
+                        "deadline_seconds": pause.deadline_seconds,
+                    }
+                    if pause is not None
+                    else None
+                ),
+                "permission_status": "unknown",
+            }
+
     def interaction_projection(
         self,
         scope: RunScope,

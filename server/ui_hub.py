@@ -35,6 +35,7 @@ from server.http.common.mode_transitions import auto_run_active, build_mode_tran
 from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
     KNOWN_TOOLS_STATE_KEYS,
+    AutoCurrentRunPointer,
     InMemoryUISessionStorage,
     OriginalHistoryPage,
     PersistedFolder,
@@ -62,7 +63,14 @@ from shared.session_domain import (
     legacy_messages_for_lane,
     normalize_session_mode,
 )
-from shared.task_run import AutoGoalReference, ResolvedAutoGoal, sha256_hex
+from shared.task_run import (
+    AutoGoalReference,
+    ResolvedAutoGoal,
+    RunScope,
+    RunState,
+    TaskRun,
+    sha256_hex,
+)
 
 
 def _utc_iso_now() -> str:
@@ -2227,6 +2235,8 @@ class UIHub:
         expected_incarnation: str,
         expected_source: dict[str, JSONValue],
         run_identity: tuple[str, str],
+        *,
+        stream_id: str | None = None,
     ) -> AutoGoalReference | None:
         """Optional v3 pause qualification: durable exact text-only original."""
         if not isinstance(self._storage, SQLiteUISessionStorage):
@@ -2249,7 +2259,321 @@ class UIHub:
                 run_identity,
                 expected_source=expected_source,
             )
+            if proof is not None and stream_id is not None:
+                await self._set_auto_current_locked(
+                    state,
+                    session_id,
+                    message_id,
+                    proof.reference.source_digest,
+                    run_identity,
+                    stream_id,
+                    existing_only=False,
+                )
+                _, confirmed = await self._auto_source_digest_locked(
+                    state,
+                    session_id,
+                    message_id,
+                    run_identity,
+                    expected_source=expected_source,
+                )
+                if confirmed != proof:
+                    raise MessageHistoryConflictError("Auto source unavailable")
             return proof.reference if proof is not None else None
+
+    async def _set_auto_current_locked(
+        self,
+        state: _SessionState,
+        session_id: str,
+        message_id: str,
+        source_digest: str,
+        run_identity: tuple[str, str],
+        stream_id: str,
+        *,
+        existing_only: bool,
+    ) -> None:
+        """Best-effort readback pointer, bound to the exact live generation and CAS."""
+        if (
+            not isinstance(self._storage, SQLiteUISessionStorage)
+            or not state.lineage_id
+            or not state.transcript_revision
+            or state.mode != "auto"
+            or self._active_generation_provider is None
+        ):
+            return
+        live = self._active_generation_provider(session_id)
+        if (
+            not isinstance(live, dict)
+            or live.get("stream_id") != stream_id
+            or live.get("cancelling") is not False
+        ):
+            return
+        try:
+            current = await asyncio.to_thread(
+                self._storage.read_auto_current_pointer,
+                session_id,
+                state.principal_id,
+                expected_lineage=state.lineage_id,
+                expected_transcript_revision=state.transcript_revision,
+            )
+            if existing_only and (
+                current is None
+                or current.ambiguous
+                or (current.run_id, current.attempt_id, current.message_id, current.source_digest)
+                != (*run_identity, message_id, source_digest)
+            ):
+                return
+            if (
+                current is not None
+                and current.stream_id == stream_id
+                and (
+                    current.ambiguous
+                    or (
+                        current.run_id,
+                        current.attempt_id,
+                        current.message_id,
+                        current.source_digest,
+                    )
+                    != (*run_identity, message_id, source_digest)
+                )
+            ):
+                # Contradictory claims for the same generation carry no new
+                # identity. Keep its exact mapping but mark readback unknown;
+                # an older callback never overwrites or clears a newer Run.
+                if not current.ambiguous:
+                    await asyncio.to_thread(
+                        self._storage.write_auto_current_pointer,
+                        session_id,
+                        state.principal_id,
+                        replace(current, revision=uuid.uuid4().hex, ambiguous=True),
+                        expected_revision=current.revision,
+                        expected_transcript_revision=state.transcript_revision,
+                    )
+                return
+            pointer = AutoCurrentRunPointer(
+                uuid.uuid4().hex,
+                state.lineage_id,
+                *run_identity,
+                message_id,
+                source_digest,
+                stream_id,
+            )
+            await asyncio.to_thread(
+                self._storage.write_auto_current_pointer,
+                session_id,
+                state.principal_id,
+                pointer,
+                expected_revision=current.revision if current is not None else None,
+                expected_transcript_revision=state.transcript_revision,
+            )
+        except (
+            ValueError,
+            PermissionError,
+            TranscriptMessageErasedError,
+            sqlite3.Error,
+            RecursionError,
+        ):
+            # Unavailable readback must not create or revoke runtime authority.
+            return
+
+    async def clear_auto_current_pointer(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        run_identity: tuple[str, str],
+        stream_id: str,
+    ) -> None:
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if (
+                state is None
+                or state.principal_id != principal_id
+                or state.incarnation_id != expected_incarnation
+                or not state.lineage_id
+                or not isinstance(self._storage, SQLiteUISessionStorage)
+            ):
+                return
+            try:
+                await asyncio.to_thread(
+                    self._storage.clear_auto_current_pointer,
+                    session_id,
+                    principal_id,
+                    expected_lineage=state.lineage_id,
+                    run_id=run_identity[0],
+                    attempt_id=run_identity[1],
+                    stream_id=stream_id,
+                )
+            except (ValueError, PermissionError, sqlite3.Error, RecursionError):
+                return
+
+    async def clear_terminal_auto_pointer(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        settled: TaskRun,
+    ) -> None:
+        """Clear only exact already-proven terminal Run; never a decision-only STOP."""
+        if settled.scope != RunScope(principal_id, session_id) or settled.state not in {
+            RunState.RESULT_SUBMITTED,
+            RunState.ACCEPTED,
+            RunState.COMPLETED,
+            RunState.ABORTED,
+        }:
+            return
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if (
+                state is None
+                or state.principal_id != principal_id
+                or state.incarnation_id != expected_incarnation
+                or not state.lineage_id
+                or not isinstance(self._storage, SQLiteUISessionStorage)
+            ):
+                return
+            try:
+                pointer = await asyncio.to_thread(
+                    self._storage.read_auto_current_pointer,
+                    session_id,
+                    principal_id,
+                    expected_lineage=state.lineage_id,
+                    expected_transcript_revision=state.transcript_revision,
+                )
+                if pointer is not None and (pointer.run_id, pointer.attempt_id) == (
+                    settled.task_run_id,
+                    settled.attempt_id,
+                ):
+                    await asyncio.to_thread(
+                        self._storage.clear_auto_current_pointer,
+                        session_id,
+                        principal_id,
+                        expected_lineage=state.lineage_id,
+                        run_id=pointer.run_id,
+                        attempt_id=pointer.attempt_id,
+                        stream_id=pointer.stream_id,
+                    )
+            except (ValueError, PermissionError, sqlite3.Error, RecursionError):
+                return
+
+    async def read_auto_current_task(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        read_run: Callable[[RunScope, str, str, str], dict[str, JSONValue] | None],
+    ) -> dict[str, JSONValue] | None:
+        """Read exact current Auto correlation; unknown is not a permission or progress claim."""
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                raise KeyError(session_id)
+            if state.mode != "auto":
+                return None
+            live = (
+                self._active_generation_provider(session_id)
+                if self._active_generation_provider is not None
+                else None
+            )
+            unknown: dict[str, JSONValue] | None = (
+                {"availability": "unknown"}
+                if isinstance(live, dict) or auto_run_active(state.auto_state)
+                else None
+            )
+            if (
+                not isinstance(self._storage, SQLiteUISessionStorage)
+                or not state.lineage_id
+                or not state.transcript_revision
+            ):
+                return unknown
+            try:
+                pointer = await asyncio.to_thread(
+                    self._storage.read_auto_current_pointer,
+                    session_id,
+                    principal_id,
+                    expected_lineage=state.lineage_id,
+                    expected_transcript_revision=state.transcript_revision,
+                )
+                if pointer is None:
+                    return unknown
+                if isinstance(live, dict) and live.get("stream_id") != pointer.stream_id:
+                    return {"availability": "unknown"}
+                result = await asyncio.to_thread(
+                    read_run,
+                    RunScope(principal_id, session_id),
+                    pointer.run_id,
+                    pointer.attempt_id,
+                    pointer.source_digest,
+                )
+                if result is None:
+                    return None  # canonical terminal/non-active; never resurrect a pointer
+                if pointer.ambiguous:
+                    return {"availability": "unknown"}
+                digest, proof = await self._auto_source_digest_locked(
+                    state,
+                    session_id,
+                    pointer.message_id,
+                    (pointer.run_id, pointer.attempt_id),
+                )
+                if digest != pointer.source_digest or proof is None:
+                    return {"availability": "unknown"}
+                confirmed_run = await asyncio.to_thread(
+                    read_run,
+                    RunScope(principal_id, session_id),
+                    pointer.run_id,
+                    pointer.attempt_id,
+                    pointer.source_digest,
+                )
+                if confirmed_run is None:
+                    return None
+                if confirmed_run != result:
+                    return {"availability": "unknown"}
+                confirmed_digest, confirmed_proof = await self._auto_source_digest_locked(
+                    state,
+                    session_id,
+                    pointer.message_id,
+                    (pointer.run_id, pointer.attempt_id),
+                )
+                if confirmed_digest != digest or confirmed_proof != proof:
+                    return {"availability": "unknown"}
+            except (LookupError, RuntimeError, ValueError, sqlite3.Error, RecursionError):
+                return {"availability": "unknown"}
+            decision = state.decision_packet
+            context = decision.get("context") if isinstance(decision, dict) else None
+            resume = context.get("resume_payload") if isinstance(context, dict) else None
+            waiting = (
+                result.get("pause_pending") is True
+                and isinstance(decision, dict)
+                and decision.get("status") == "pending"
+                and isinstance(context, dict)
+                and context.get("source_endpoint") == "chat.tool_continue"
+                and isinstance(resume, dict)
+                and resume.get("durable_run_id") == pointer.run_id
+                and resume.get("auto_source_digest") == pointer.source_digest
+            )
+            activity = "unknown"
+            if result.get("stop_requested") is True:
+                activity = "stop_requested"
+            elif isinstance(live, dict):
+                activity = "cancelling" if live.get("cancelling") is True else "generation_active"
+            elif waiting:
+                activity = "waiting_approval"
+            elif result.get("run_state") == "recovery_required":
+                activity = "recovery_required"
+            result.pop("pause_pending", None)
+            if not waiting:
+                result["recorded_limits"] = None  # not a live budget fact
+            return {
+                "availability": "verified",
+                "activity": activity,
+                "goal": proof.text,
+                "stream_id": live.get("stream_id") if isinstance(live, dict) else None,
+                "decision_id": decision.get("id")
+                if waiting and isinstance(decision, dict)
+                else None,
+                **result,
+            }
 
     async def claim_auto_approval_source(
         self,
@@ -2260,6 +2584,8 @@ class UIHub:
         expected_digest: str,
         run_identity: tuple[str, str],
         action: Callable[[ResolvedAutoGoal | None], _ActionResult],
+        *,
+        stream_id: str | None = None,
     ) -> _ActionResult:
         """Linearize source validation and the existing synchronous worker enqueue.
 
@@ -2281,6 +2607,24 @@ class UIHub:
             )
             if digest != expected_digest:
                 raise MessageHistoryConflictError("Auto source unavailable")
+            if proof is not None and stream_id is not None:
+                await self._set_auto_current_locked(
+                    state,
+                    session_id,
+                    message_id,
+                    digest,
+                    run_identity,
+                    stream_id,
+                    existing_only=True,
+                )
+                current_digest, current_proof = await self._auto_source_digest_locked(
+                    state,
+                    session_id,
+                    message_id,
+                    run_identity,
+                )
+                if current_digest != digest or current_proof != proof:
+                    raise MessageHistoryConflictError("Auto source unavailable")
             return action(proof)
 
     async def delete_owned_session_incarnation(
