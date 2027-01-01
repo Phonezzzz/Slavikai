@@ -95,6 +95,7 @@ from shared.tool_capture import (
     MAX_VIEW_BYTES,
     ProcessObservation,
     StoredToolObservation,
+    ToolObservationFragment,
     ToolOperation,
     WorkspacePublicationEvidence,
     WorkspacePublicationMarker,
@@ -1459,6 +1460,66 @@ class TaskRunStore:
                 self._read_publication(
                     row["published_cleanup_warning"], row["published_snapshot_sha256"]
                 ),
+            )
+
+    def read_tool_observation_fragment(
+        self,
+        run: TaskRun,
+        result_id: str,
+        *,
+        stream: str,
+        offset: int,
+        max_bytes: int,
+    ) -> ToolObservationFragment:
+        """Bounded slice of a stored capture for the owning run only.
+
+        Scope is the trusted run binding (principal + session + task
+        run), never tool arguments: another run/principal addressing
+        the same result_id gets the same LookupError as a missing id.
+        SQL substr keeps the read itself bounded to max_bytes.
+        """
+        if stream not in ("stdout", "stderr"):
+            raise ValueError("Invalid capture stream")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid capture offset")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_VIEW_BYTES:
+            raise ValueError("Invalid capture fragment size")
+        column = stream  # validated literal, safe as identifier
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                f"SELECT substr(e.{column}, ?, ?) AS fragment, "
+                f"length(e.{column}) AS retained, e.{column}_seen AS seen, "
+                f"e.{column}_eof AS eof "
+                "FROM tool_observations e "
+                "JOIN tool_operations o ON o.operation_id=e.operation_id "
+                "JOIN task_runs r ON r.task_run_id=o.task_run_id "
+                "AND r.attempt_id=o.run_attempt_id "
+                "JOIN task_revisions t ON t.task_id=r.task_id "
+                "AND t.revision=r.task_revision "
+                "WHERE e.result_id=? AND o.task_run_id=? "
+                "AND t.principal_id=? AND t.session_id=?",
+                (
+                    offset + 1,
+                    max_bytes,
+                    result_id,
+                    run.task_run_id,
+                    run.scope.principal_id,
+                    run.scope.session_id,
+                ),
+            ).fetchone()
+            if row is None:
+                raise LookupError("Tool capture unavailable in this scope")
+            if offset > row["retained"]:
+                raise ValueError("Capture offset out of range")
+            return ToolObservationFragment(
+                result_id=result_id,
+                stream=stream,  # type: ignore[arg-type]
+                offset=offset,
+                data=bytes(row["fragment"] or b""),
+                retained_bytes=row["retained"],
+                seen_bytes=row["seen"],
+                eof=bool(row["eof"]),
             )
 
     def submit_result(

@@ -62,6 +62,8 @@ _REASON_MESSAGES: Final[dict[str, str]] = {
     "invalid_offset": "Смещение должно быть неотрицательным целым.",
     "invalid_process_id": "Не указан корректный process_id.",
     "invalid_stream": "Поток должен быть stdout или stderr.",
+    "invalid_result_id": "Не указан корректный result_id.",
+    "result_not_found": "Сохранённый результат не найден в этом прогоне.",
 }
 
 
@@ -217,7 +219,68 @@ class WorkspaceProcessLogTool:
     def __init__(self, service: WorkspaceProcessService | None) -> None:
         self._service = service
 
+    def _handle_result_readback(self, request: ToolRequest) -> ToolResult:
+        """Addressed fragment of a stored workspace_run capture.
+
+        The brief view (32 KiB) carries capture.result_id; this reads
+        the retained capture (up to 1 MiB) in bounded slices without
+        re-running or re-emitting the whole output. Scope comes only
+        from the trusted capture binding (principal/session/run).
+        """
+        capture = request.capture
+        if not isinstance(capture, ToolCaptureContext):
+            return trusted_context_failure()
+        result_id = request.args.get("result_id")
+        if (
+            not isinstance(result_id, str)
+            or not result_id
+            or len(result_id) > 128
+            or "\x00" in result_id
+        ):
+            return _failure("invalid_result_id")
+        stream = request.args.get("stream")
+        if stream not in ("stdout", "stderr"):
+            return _failure("invalid_stream")
+        offset = _parse_offset(request, "offset")
+        if offset is None:
+            return _failure("invalid_offset")
+        max_bytes = _parse_max_bytes(request)
+        if max_bytes is None:
+            return _failure("invalid_max_bytes")
+        try:
+            fragment = capture.binding.store.read_tool_observation_fragment(
+                capture.binding.run,
+                result_id,
+                stream=stream,
+                offset=offset,
+                max_bytes=max_bytes,
+            )
+        except LookupError:
+            return _failure("result_not_found")
+        except ValueError:
+            return _failure("offset_out_of_range")
+        data: dict[str, JSONValue] = {
+            "result_id": result_id,
+            "stream": stream,
+            "offset": fragment.offset,
+            "next_offset": fragment.next_offset,
+            "retained_bytes": fragment.retained_bytes,
+            "seen_bytes": fragment.seen_bytes,
+            "data": fragment.data.decode("utf-8", errors="replace"),
+            "bytes": len(fragment.data),
+            "eof": fragment.eof,
+            "complete": fragment.complete,
+            "truncated": fragment.next_offset < fragment.retained_bytes or not fragment.complete,
+            "limits": _LIMITS,
+        }
+        result = ToolResult.success(data, meta={"max_bytes": max_bytes})
+        if not _response_within_budget(result):
+            return _failure("process_log_invalid")
+        return result
+
     def handle(self, request: ToolRequest) -> ToolResult:
+        if "result_id" in request.args:
+            return self._handle_result_readback(request)
         service = self._service
         if not isinstance(service, WorkspaceProcessService):
             return _failure("workspace_process_registry_unavailable")

@@ -304,3 +304,79 @@ def test_publication_migration_preserves_legacy_observation_and_rolls_back(tmp_p
     assert stored.observation == observation
     assert stored.publication is None
     assert reopened.get(scope, run.task_run_id) == run
+
+
+def _running_run(store, scope, key="frag"):
+    admitted = store.admit(
+        scope, request_key=key, goal="synthetic", mode="auto", request_fingerprint="d" * 64
+    )
+    return store.transition(
+        scope,
+        admitted.task_run_id,
+        expected_version=0,
+        state=RunState.RUNNING,
+        authority=TransitionAuthority.RUNTIME,
+        reason_code="started",
+    )
+
+
+def test_readback_fragment_bounded_and_scoped_to_run(tmp_path):
+    from shared.tool_capture import ProcessObservation
+
+    store = TaskRunStore(tmp_path / "runs.db")
+    scope = RunScope("synthetic-alice", "session")
+    run = _running_run(store, scope)
+    operation = store.begin_tool_operation(run, model_call_id="m", request_path="emit.py")
+    payload = b"0123456789" * 100
+    result_id = store.record_tool_observation(
+        operation, ProcessObservation(payload, b"err", len(payload), 3, True, True, 0, False)
+    )
+    fragment = store.read_tool_observation_fragment(
+        run, result_id, stream="stdout", offset=990, max_bytes=2048
+    )
+    assert fragment.data == payload[990:]
+    assert fragment.next_offset == len(payload)
+    assert fragment.retained_bytes == len(payload)
+    assert fragment.complete
+    head = store.read_tool_observation_fragment(
+        run, result_id, stream="stdout", offset=0, max_bytes=10
+    )
+    assert head.data == payload[:10]
+    # Foreign principal and another run of same principal: same miss.
+    other_run = _running_run(store, scope, key="frag2")
+    with pytest.raises(LookupError):
+        store.read_tool_observation_fragment(
+            other_run, result_id, stream="stdout", offset=0, max_bytes=10
+        )
+    with pytest.raises(ValueError):
+        store.read_tool_observation_fragment(
+            run, result_id, stream="stdout", offset=len(payload) + 1, max_bytes=10
+        )
+
+
+def test_workspace_log_result_id_readback(tmp_path):
+    from shared.models import ToolRequest
+    from shared.tool_capture import CaptureBinding, ProcessObservation, ToolCaptureContext
+    from tools.workspace_process_tools import WorkspaceProcessLogTool
+
+    store = TaskRunStore(tmp_path / "runs.db")
+    scope = RunScope("synthetic-alice", "session")
+    run = _running_run(store, scope, key="tool")
+    operation = store.begin_tool_operation(run, model_call_id="m", request_path="emit.py")
+    payload = ("line\n" * 20000).encode()
+    result_id = store.record_tool_observation(
+        operation, ProcessObservation(payload, b"", len(payload), 0, True, True, 0, False)
+    )
+    request = ToolRequest(
+        "workspace_log",
+        {"result_id": result_id, "stream": "stdout", "offset": 99990, "max_bytes": 2048},
+        capture=ToolCaptureContext(CaptureBinding(store, run), "call-1"),
+    )
+    result = WorkspaceProcessLogTool(None).handle(request)
+    assert result.ok
+    assert result.data["data"] == payload[99990:].decode()
+    assert result.data["next_offset"] == len(payload)
+    assert result.data["truncated"] is False
+    # No trusted capture context: no readback by guessing result_id.
+    bare = ToolRequest("workspace_log", {"result_id": result_id, "stream": "stdout", "offset": 0})
+    assert not WorkspaceProcessLogTool(None).handle(bare).ok

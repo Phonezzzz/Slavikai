@@ -159,6 +159,27 @@ class StoredToolObservation:
     publication: WorkspacePublicationEvidence | None = None
 
 
+@dataclass(frozen=True)
+class ToolObservationFragment:
+    """One bounded slice of a stored capture, addressed by result_id."""
+
+    result_id: str
+    stream: Literal["stdout", "stderr"]
+    offset: int
+    data: bytes = field(repr=False)
+    retained_bytes: int
+    seen_bytes: int
+    eof: bool
+
+    @property
+    def next_offset(self) -> int:
+        return self.offset + len(self.data)
+
+    @property
+    def complete(self) -> bool:
+        return self.eof and self.seen_bytes == self.retained_bytes
+
+
 class ToolCaptureStore(Protocol):
     def begin_tool_operation(
         self, run: TaskRun, *, model_call_id: str, request_path: str
@@ -171,6 +192,16 @@ class ToolCaptureStore(Protocol):
         *,
         publication: WorkspacePublicationEvidence | None = None,
     ) -> str: ...
+
+    def read_tool_observation_fragment(
+        self,
+        run: TaskRun,
+        result_id: str,
+        *,
+        stream: Literal["stdout", "stderr"],
+        offset: int,
+        max_bytes: int,
+    ) -> ToolObservationFragment: ...
 
 
 @dataclass(frozen=True)
