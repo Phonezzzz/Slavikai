@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -94,6 +95,7 @@ from server.http_api import (
 )
 from server.ui_hub import (
     MAX_FOLDER_NAME_LENGTH,
+    MAX_SESSION_ID_LENGTH,
     MAX_SESSION_MODEL_ID_LENGTH,
     MAX_SESSION_TITLE_LENGTH,
     DurableHistoryUnavailableError,
@@ -113,6 +115,8 @@ from server.ui_session_storage import (
     OriginalHistoryPageTooLargeError,
     OriginalHistorySequenceError,
     PersistedSession,
+    PrimarySessionConflictError,
+    PrimarySessionUnavailableError,
     TranscriptExportChangedError,
     TranscriptExportIncompleteError,
 )
@@ -1299,6 +1303,99 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
             "history_revision": messages.revision,
         }
     )
+
+
+async def handle_ui_primary_session_get(request: web.Request) -> web.Response:
+    hub: UIHub = request.app["ui_hub"]
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    try:
+        pointer = await hub.get_primary_session(principal_id)
+    except PrimarySessionUnavailableError:
+        return error_response(
+            status=503,
+            message="Primary session unavailable.",
+            error_type="configuration_error",
+            code="primary_session_unavailable",
+        )
+    return json_response({"session_id": pointer.session_id, "revision": pointer.revision})
+
+
+async def handle_ui_primary_session_put(request: web.Request) -> web.Response:
+    hub: UIHub = request.app["ui_hub"]
+    principal_id = _request_principal_id(request)
+    if principal_id is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
+    session_id, revision = payload.get("session_id"), payload.get("expected_revision")
+    target_revision = payload.get("expected_target_history_revision")
+    if (
+        set(payload) != {"session_id", "expected_revision", "expected_target_history_revision"}
+        or (session_id is None and target_revision is not None)
+        or (
+            session_id is not None
+            and (
+                not isinstance(target_revision, str)
+                or re.fullmatch(r"[0-9a-f]{32}", target_revision) is None
+            )
+        )
+        or (
+            session_id is not None
+            and (
+                not isinstance(session_id, str)
+                or not 1 <= len(session_id) <= MAX_SESSION_ID_LENGTH
+                or session_id.strip() != session_id
+            )
+        )
+        or (
+            revision is not None
+            and (not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{32}", revision) is None)
+        )
+    ):
+        return error_response(
+            status=400,
+            message="Invalid primary session designation.",
+            error_type="invalid_request_error",
+            code="primary_session_invalid",
+        )
+    try:
+        pointer = await hub.set_primary_session(
+            principal_id,
+            session_id,
+            expected_revision=revision,
+            expected_target_history_revision=cast(str | None, target_revision),
+        )
+    except PermissionError:
+        return _session_not_found_response()
+    except PrimarySessionConflictError:
+        return error_response(
+            status=409,
+            message="Primary session changed; refresh the selection.",
+            error_type="conflict_error",
+            code="primary_session_conflict",
+        )
+    except PrimarySessionUnavailableError:
+        return error_response(
+            status=503,
+            message="Primary session unavailable.",
+            error_type="configuration_error",
+            code="primary_session_unavailable",
+        )
+    return json_response({"session_id": pointer.session_id, "revision": pointer.revision})
 
 
 async def handle_ui_session_original_history_get(request: web.Request) -> web.Response:

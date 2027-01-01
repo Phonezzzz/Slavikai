@@ -84,6 +84,7 @@ BODYLESS_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/ui/api/local/ollama/start"),
         ("GET", "/ui/api/folders"),
         ("DELETE", "/ui/api/folders/{folder_id}"),
+        ("GET", "/ui/api/primary-session"),
         ("GET", "/ui/api/sessions"),
         ("POST", "/ui/api/sessions"),
         ("GET", "/ui/api/sessions/{session_id}/runs/recovery"),

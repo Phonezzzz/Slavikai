@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -38,6 +39,9 @@ from server.ui_session_storage import (
     OriginalHistoryPage,
     PersistedFolder,
     PersistedSession,
+    PrimarySessionConflictError,
+    PrimarySessionState,
+    PrimarySessionUnavailableError,
     SQLiteUISessionStorage,
     TranscriptDelta,
     TranscriptRevisionConflictError,
@@ -1693,6 +1697,24 @@ class UIHub:
             raise SessionIdTooLongError(f"session id exceeds {MAX_SESSION_ID_LENGTH} characters")
 
     def _check_session_admission_locked(self, principal_id: str) -> None:
+        try:
+            primary_id = (
+                self._storage.get_primary_session(principal_id).session_id
+                if isinstance(self._storage, SQLiteUISessionStorage)
+                else None
+            )
+        except (PrimarySessionUnavailableError, sqlite3.Error) as exc:
+            raise SessionCapacityError("Protected session capacity unavailable") from exc
+        protected = sum(
+            1
+            for session_id, state in self._sessions.items()
+            if state.principal_id == principal_id
+            and (state.connected_pin is not None or session_id == primary_id)
+        )
+        if self._max_sessions > 0 and protected >= self._max_sessions:
+            raise SessionCapacityError(
+                "Protected session capacity exceeded; explicitly archive or redesignate first"
+            )
         if self._max_total_sessions <= 0 or len(self._sessions) < self._max_total_sessions:
             return
         # Rotating within the caller's own quota keeps the total flat:
@@ -1749,6 +1771,63 @@ class UIHub:
                 raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=new_id)
             return new_id
+
+    async def get_primary_session(self, principal_id: str) -> PrimarySessionState:
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            raise PermissionError("Session unavailable")
+        async with self._lock:
+            if not isinstance(self._storage, SQLiteUISessionStorage):
+                raise PrimarySessionUnavailableError("Primary session storage unavailable")
+            return await asyncio.to_thread(
+                self._storage.get_primary_session, self._normalize_principal_id(principal_id)
+            )
+
+    async def set_primary_session(
+        self,
+        principal_id: str,
+        session_id: str | None,
+        *,
+        expected_revision: str | None,
+        expected_target_history_revision: str | None,
+    ) -> PrimarySessionState:
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            raise PermissionError("Session unavailable")
+        normalized = self._normalize_principal_id(principal_id)
+        async with self._lock:
+            if self._read_only or not isinstance(self._storage, SQLiteUISessionStorage):
+                raise PrimarySessionUnavailableError("Primary session storage unavailable")
+            state = self._sessions.get(session_id) if session_id is not None else None
+            if session_id is not None and (
+                state is None or state.principal_id != normalized or state.connected_pin is not None
+            ):
+                raise PermissionError("Session unavailable")
+            if (
+                state is not None and state.history_revision != expected_target_history_revision
+            ) or (state is None and expected_target_history_revision is not None):
+                raise PrimarySessionConflictError("Primary target changed")
+            # No pin or execution state is touched. Store rechecks owner
+            # and the currently observed transcript revision atomically.
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    self._storage.set_primary_session,
+                    normalized,
+                    session_id,
+                    expected_revision=expected_revision,
+                    expected_transcript_revision=state.transcript_revision if state else None,
+                )
+            )
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # A cancelled HTTP request has no authority to release
+                # the hub lock while its designation is still committing.
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                task.result()
+                raise
 
     async def create_session(
         self, principal_id: str, *, connected_pin: ProjectPin | None = None
@@ -6679,12 +6758,37 @@ class UIHub:
             # TTL/capacity eviction deletes restored sessions; the
             # verification boot must show the restored set as-is.
             return
+        primary_ids: set[str] = set()
+        if isinstance(self._storage, SQLiteUISessionStorage):
+            try:
+                pointers = self._storage.get_retention_primary_sessions(
+                    {state.principal_id for state in self._sessions.values()}
+                )
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning(
+                    "Session retention skipped: pointer storage unavailable"
+                )
+                return
+            primary_ids = {
+                pointer.session_id
+                for pointer in pointers.values()
+                if pointer is not None and pointer.session_id is not None
+            }
+            primary_ids.update(
+                session_id
+                for session_id, state in self._sessions.items()
+                if pointers[state.principal_id] is None
+            )
         to_remove: set[str] = set()
         now = datetime.now(timezone.utc)  # noqa: UP017
         if self._session_ttl_seconds > 0:
             cutoff = now - timedelta(seconds=self._session_ttl_seconds)
             for session_id, state in self._sessions.items():
-                if session_id == keep_session_id:
+                if (
+                    session_id == keep_session_id
+                    or state.connected_pin is not None
+                    or session_id in primary_ids
+                ):
                     continue
                 updated_at = self._parse_session_timestamp(state.updated_at)
                 if updated_at < cutoff:
@@ -6699,19 +6803,46 @@ class UIHub:
             for owned in by_principal.values():
                 owned_sorted = sorted(
                     owned,
-                    key=lambda item: self._parse_session_timestamp(item[1].updated_at),
+                    key=lambda item: (
+                        item[1].connected_pin is not None or item[0] in primary_ids,
+                        self._parse_session_timestamp(item[1].updated_at),
+                    ),
                     reverse=True,
                 )
                 keep_ids.update(session_id for session_id, _ in owned_sorted[: self._max_sessions])
             if keep_session_id is not None:
                 keep_ids.add(keep_session_id)
-            for session_id in self._sessions:
-                if session_id not in keep_ids:
+            for session_id, state in self._sessions.items():
+                if (
+                    session_id not in keep_ids
+                    and state.connected_pin is None
+                    and session_id not in primary_ids
+                ):
                     to_remove.add(session_id)
-        self._drop_sessions_locked(to_remove)
+        self._drop_sessions_locked(to_remove, automatic=True)
 
-    def _drop_sessions_locked(self, session_ids: Iterable[str]) -> None:
+    def _drop_sessions_locked(self, session_ids: Iterable[str], *, automatic: bool = False) -> None:
         to_remove = [session_id for session_id in session_ids if session_id in self._sessions]
+        if not to_remove:
+            return
+        if automatic and isinstance(self._storage, SQLiteUISessionStorage):
+            try:
+                to_remove = self._storage.prune_sessions(
+                    {
+                        session_id: (
+                            self._sessions[session_id].principal_id,
+                            self._sessions[session_id].transcript_revision,
+                        )
+                        for session_id in to_remove
+                    }
+                )
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning(
+                    "Session retention skipped: prune transaction unavailable"
+                )
+                return
+        else:
+            self._storage.delete_sessions(to_remove)
         if not to_remove:
             return
         removed_scopes = [
@@ -6729,7 +6860,6 @@ class UIHub:
             # task must not fire against a successor incarnation.
             self._generation_snapshot_by_session.pop(session_id, None)
             self._schedule_decision_expiry(session_id, None)
-        self._storage.delete_sessions(to_remove)
         if self._on_session_pruned is not None:
             for principal_id, session_id in removed_scopes:
                 self._on_session_pruned(principal_id, session_id)

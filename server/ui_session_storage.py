@@ -77,6 +77,13 @@ def _transcript_revision_key(session_id: str, principal_id: str | None) -> str:
     return f"transcript_revision:{hashlib.sha256(raw.encode()).hexdigest()}"
 
 
+_PRIMARY_PREFIX = "primary_session:"
+
+
+def _primary_key(principal_id: str) -> str:
+    return _PRIMARY_PREFIX + hashlib.sha256(principal_id.encode()).hexdigest()
+
+
 def _erased_message_prefix(session_id: str, principal_id: str | None) -> str:
     scope = _transcript_revision_key(session_id, principal_id).split(":", 1)[1]
     return f"transcript_erased:{scope}:"
@@ -289,6 +296,14 @@ def bounded_tools_state(value: object) -> dict[str, bool] | None:
     return dict(entries) or None
 
 
+class PrimarySessionConflictError(ValueError):
+    """The observed primary pointer or target has changed."""
+
+
+class PrimarySessionUnavailableError(RuntimeError):
+    """A primary pointer is not backed by a valid scoped session."""
+
+
 class TranscriptRevisionConflictError(ValueError):
     """The observed transcript revision no longer matches storage."""
 
@@ -356,6 +371,12 @@ class PersistedSession:
     plan_cancel: dict[str, JSONValue] | None = None
     connected_pin: ProjectPin | None = None
     lineage_id: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class PrimarySessionState:
+    session_id: str | None = None
+    revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -801,6 +822,15 @@ class SQLiteUISessionStorage:
                 parameters,
             )
             for row in affected:
+                if row["principal_id"] != target_principal_id:
+                    self._clear_primary_session_if_target(
+                        conn, row["principal_id"], row["session_id"]
+                    )
+                    # A formerly foreign/dangling target pointer is not a
+                    # designation of this incoming session incarnation.
+                    self._clear_primary_session_if_target(
+                        conn, target_principal_id, row["session_id"]
+                    )
                 self._move_transcript_scope(
                     conn, row["session_id"], row["principal_id"], target_principal_id
                 )
@@ -814,6 +844,178 @@ class SQLiteUISessionStorage:
                 (migration_id,),
             )
             conn.commit()
+
+    def _read_primary_session(
+        self, conn: sqlite3.Connection, principal_id: str
+    ) -> PrimarySessionState:
+        row = conn.execute(
+            "SELECT value FROM ui_storage_meta WHERE key=?", (_primary_key(principal_id),)
+        ).fetchone()
+        return (
+            self._decode_primary_session(row["value"]) if row is not None else PrimarySessionState()
+        )
+
+    @staticmethod
+    def _decode_primary_session(raw: object) -> PrimarySessionState:
+        def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("Invalid pointer")
+            return result
+
+        try:
+            if not isinstance(raw, str) or len(raw) > 2048:
+                raise ValueError("Invalid pointer")
+            obj = json.loads(raw, object_pairs_hook=unique_object)
+            if not isinstance(obj, dict) or set(obj) != {"session_id", "revision"}:
+                raise ValueError("Invalid pointer")
+            session_id = obj["session_id"]
+            revision = obj["revision"]
+            if (
+                (
+                    session_id is not None
+                    and (
+                        not isinstance(session_id, str)
+                        or not 1 <= len(session_id) <= 256
+                        or session_id.strip() != session_id
+                    )
+                )
+                or not isinstance(revision, str)
+                or re.fullmatch(r"[0-9a-f]{32}", revision) is None
+            ):
+                raise ValueError("Invalid pointer")
+            if session_id is not None:
+                # Reject JSON-escaped unpaired surrogates before SQLite binding.
+                session_id.encode("utf-8")
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise PrimarySessionUnavailableError("Primary session unavailable") from exc
+        return PrimarySessionState(session_id, revision)
+
+    def _write_primary_session(
+        self, conn: sqlite3.Connection, principal_id: str, session_id: str | None
+    ) -> PrimarySessionState:
+        pointer = PrimarySessionState(session_id, uuid.uuid4().hex)
+        conn.execute(
+            "INSERT INTO ui_storage_meta(key,value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (
+                _primary_key(principal_id),
+                json.dumps(
+                    {"session_id": pointer.session_id, "revision": pointer.revision},
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        return pointer
+
+    def _clear_primary_session_if_target(
+        self, conn: sqlite3.Connection, principal_id: str | None, session_id: str
+    ) -> None:
+        if principal_id and self._read_primary_session(conn, principal_id).session_id == session_id:
+            # Empty pointer carries a fresh CAS revision, not the erased ID.
+            self._write_primary_session(conn, principal_id, None)
+
+    @staticmethod
+    def _check_primary_scope(
+        conn: sqlite3.Connection, principal_id: str, pointer: PrimarySessionState
+    ) -> None:
+        if (
+            pointer.session_id is not None
+            and conn.execute(
+                "SELECT 1 FROM ui_sessions WHERE session_id=? AND principal_id=? "
+                "AND connected_pin_json IS NULL",
+                (pointer.session_id, principal_id),
+            ).fetchone()
+            is None
+        ):
+            raise PrimarySessionUnavailableError("Primary session unavailable")
+
+    def get_retention_primary_sessions(
+        self, principal_ids: Collection[str]
+    ) -> dict[str, PrimarySessionState | None]:
+        """Return None for an uncertain principal: protect all its sessions from retention.
+
+        A database-wide failure is not an empty pointer set and must propagate.
+        An absent pointer instead returns the ordinary empty PrimarySessionState.
+        """
+        by_key = {_primary_key(principal): principal for principal in principal_ids}
+        result: dict[str, PrimarySessionState | None] = {
+            principal: PrimarySessionState() for principal in principal_ids
+        }
+        keys = tuple(by_key)
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            # Bound SQL variables on SQLite installations with low limits.
+            for start in range(0, len(keys), 250):
+                batch = keys[start : start + 250]
+                placeholders = ", ".join("?" for _ in batch)
+                for row in conn.execute(
+                    f"SELECT key,value FROM ui_storage_meta WHERE key IN ({placeholders})", batch
+                ):
+                    principal_id = by_key[str(row["key"])]
+                    try:
+                        pointer = self._decode_primary_session(row["value"])
+                        self._check_primary_scope(conn, principal_id, pointer)
+                    except PrimarySessionUnavailableError:
+                        result[principal_id] = None
+                    else:
+                        result[principal_id] = pointer
+        return result
+
+    def get_primary_sessions(
+        self, principal_ids: Collection[str]
+    ) -> dict[str, PrimarySessionState]:
+        result = self.get_retention_primary_sessions(principal_ids)
+        if any(pointer is None for pointer in result.values()):
+            raise PrimarySessionUnavailableError("Primary session unavailable")
+        return {principal: pointer for principal, pointer in result.items() if pointer is not None}
+
+    def get_primary_session(self, principal_id: str) -> PrimarySessionState:
+        return self.get_primary_sessions([principal_id])[principal_id]
+
+    def set_primary_session(
+        self,
+        principal_id: str,
+        session_id: str | None,
+        *,
+        expected_revision: str | None,
+        expected_transcript_revision: str | None,
+    ) -> PrimarySessionState:
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            raise PermissionError("Session unavailable")
+        if session_id is not None and (
+            not isinstance(session_id, str)
+            or not 1 <= len(session_id) <= 256
+            or session_id.strip() != session_id
+        ):
+            raise ValueError("Invalid primary session")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if session_id is not None:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM ui_sessions WHERE session_id=? AND principal_id=? "
+                        "AND connected_pin_json IS NULL",
+                        (session_id, principal_id),
+                    ).fetchone()
+                    is None
+                ):
+                    raise PermissionError("Session unavailable")
+                try:
+                    self._check_transcript_read(
+                        conn, session_id, principal_id, expected_transcript_revision
+                    )
+                except TranscriptRevisionConflictError as exc:
+                    raise PrimarySessionConflictError("Primary target changed") from exc
+            current = self._read_primary_session(conn, principal_id)
+            self._check_primary_scope(conn, principal_id, current)
+            if current.revision != expected_revision:
+                raise PrimarySessionConflictError("Primary pointer changed")
+            if current.session_id == session_id:
+                return current
+            pointer = self._write_primary_session(conn, principal_id, session_id)
+            conn.commit()
+            return pointer
 
     def load_sessions(self) -> list[PersistedSession]:
         with self._connect() as conn:
@@ -1577,6 +1779,18 @@ class SQLiteUISessionStorage:
                 self._persist_hot_transcript_delta(
                     conn, session.session_id, session.principal_id, transcript_delta
                 )
+            if current is not None and (
+                transcript_delta is None or current["principal_id"] != session.principal_id
+            ):
+                self._clear_primary_session_if_target(
+                    conn, current["principal_id"], session.session_id
+                )
+            if current is None or current["principal_id"] != session.principal_id:
+                # Explicit import or ownership normalization must never turn
+                # a dangling/foreign pointer into a designation of a new identity.
+                self._clear_primary_session_if_target(
+                    conn, session.principal_id, session.session_id
+                )
             token = self._rotate_transcript_revision(conn, session.session_id, session.principal_id)
             hot_messages = (
                 self._load_refill_hot_messages(conn, session.session_id, refill_hot_limit)
@@ -1907,32 +2121,65 @@ class SQLiteUISessionStorage:
         current = int(row["value"]) if row is not None and row["value"] is not None else 0
         return current + 1
 
-    def delete_sessions(self, session_ids: Sequence[str]) -> None:
+    def _delete_sessions_in_tx(self, conn: sqlite3.Connection, session_ids: Sequence[str]) -> None:
         if not session_ids:
             return
         placeholders = ", ".join("?" for _ in session_ids)
+        affected = conn.execute(
+            "SELECT session_id, principal_id FROM ui_sessions "
+            f"WHERE session_id IN ({placeholders})",
+            tuple(session_ids),
+        ).fetchall()
+        for row in affected:
+            self._clear_primary_session_if_target(conn, row["principal_id"], row["session_id"])
+            self._delete_transcript_revision(conn, row["session_id"], row["principal_id"])
+        for table in ("chat_messages", "workspace_messages", "ui_sessions"):
+            conn.execute(
+                f"DELETE FROM {table} WHERE session_id IN ({placeholders})",
+                tuple(session_ids),
+            )
+
+    def delete_sessions(self, session_ids: Sequence[str]) -> None:
+        if not session_ids:
+            return
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            affected = conn.execute(
-                "SELECT session_id, principal_id FROM ui_sessions "
-                f"WHERE session_id IN ({placeholders})",
-                tuple(session_ids),
-            ).fetchall()
-            for row in affected:
-                self._delete_transcript_revision(conn, row["session_id"], row["principal_id"])
-            conn.execute(
-                f"DELETE FROM chat_messages WHERE session_id IN ({placeholders})",
-                tuple(session_ids),
-            )
-            conn.execute(
-                f"DELETE FROM workspace_messages WHERE session_id IN ({placeholders})",
-                tuple(session_ids),
-            )
-            conn.execute(
-                f"DELETE FROM ui_sessions WHERE session_id IN ({placeholders})",
-                tuple(session_ids),
-            )
+            self._delete_sessions_in_tx(conn, session_ids)
             conn.commit()
+
+    def prune_sessions(self, candidates: dict[str, tuple[str, str | None]]) -> list[str]:
+        """Automatic retention cannot erase a newly designated or replaced session."""
+        removed = []
+        primary_by_principal: dict[str, PrimarySessionState | None] = {}
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for session_id, (principal_id, revision) in candidates.items():
+                if principal_id not in primary_by_principal:
+                    try:
+                        pointer = self._read_primary_session(conn, principal_id)
+                        self._check_primary_scope(conn, principal_id, pointer)
+                    except PrimarySessionUnavailableError:
+                        primary_by_principal[principal_id] = None
+                    else:
+                        primary_by_principal[principal_id] = pointer
+                current_primary = primary_by_principal[principal_id]
+                if current_primary is None or current_primary.session_id == session_id:
+                    continue
+                target = conn.execute(
+                    "SELECT connected_pin_json FROM ui_sessions "
+                    "WHERE session_id=? AND principal_id=?",
+                    (session_id, principal_id),
+                ).fetchone()
+                if target is None or target["connected_pin_json"] is not None:
+                    continue
+                try:
+                    self._check_transcript_read(conn, session_id, principal_id, revision)
+                except (PermissionError, TranscriptRevisionConflictError):
+                    continue
+                removed.append(session_id)
+            self._delete_sessions_in_tx(conn, removed)
+            conn.commit()
+        return removed
 
     def load_folders(self) -> list[PersistedFolder]:
         folders: list[PersistedFolder] = []

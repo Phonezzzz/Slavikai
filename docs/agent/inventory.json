@@ -1138,6 +1138,18 @@
         "source": "server/http/routes.py:68"
       },
       {
+        "method": "GET",
+        "path": "/ui/api/primary-session",
+        "handler": "sessions.handle_ui_primary_session_get",
+        "source": "server/http/routes.py:237"
+      },
+      {
+        "method": "PUT",
+        "path": "/ui/api/primary-session",
+        "handler": "sessions.handle_ui_primary_session_put",
+        "source": "server/http/routes.py:238"
+      },
+      {
         "method": "POST",
         "path": "/ui/api/provider-instances",
         "handler": "settings.handle_ui_provider_create",
@@ -2334,6 +2346,12 @@
     "GET /workspace": [
       "client-surfaces",
       "workspace-files"
+    ],
+    "GET /ui/api/primary-session": [
+      "session-history"
+    ],
+    "PUT /ui/api/primary-session": [
+      "session-history"
     ]
   },
   "bridge_document_map": {
@@ -2880,7 +2898,7 @@
     "server/dialogue_survivors.py": "2217052834af37b1ee82a3ce641b71e1784b274238017132cb91ccc4bf1ee92d",
     "server/embedding_download.py": "dceb339203ad78ccc633c267e0c669503e983bf68ec873c3dd52b33df6c9b59b",
     "server/http/app.py": "df0ad76641258452e894681d59737ae8029dd11453e081c60b09bb18cbb88e5d",
-    "server/http/body_gate.py": "3d2a5495757fb832ecd07034966470b6cb5f291bc0566b8f9547edd5df626cfc",
+    "server/http/body_gate.py": "8b41ac9a3cace9b259928c554984ef277cc319f1c0aea7bfdc72a2de98764087",
     "server/http/common/ask_approval_binding.py": "035338cc821b3342c09b5f25fa17eba0481711f29240daf8c7943e73bb9c68eb",
     "server/http/common/auth.py": "240992c3ec433557c3b22564392c8709040a6295a92175af7b0c835d2155e1c1",
     "server/http/common/auto_rejection_settlement.py": "085b685d6cdf24d7c6dd96630d299e9fe080130c4f30c6062961ec9181c7f16f",
@@ -2901,8 +2919,8 @@
     "server/http/common/workspace_index.py": "b19db094cb11254891f81a1c022368d04f75919fa4af299176dfdffff805e2b2",
     "server/http/common/workspace_runtime.py": "8dd3517d211846a9ac04f8e97a259134500ab8cca7fdf11558b69cd0f0864d2a",
     "server/http/common/workspace_target.py": "79e89555d9547eddf3bf23eb0618dbb96ea48c1dd960d3089b527328cc064bf6",
-    "server/http/effects_gate.py": "b0087412c005c498854a552e92aca416d5c226642761a5a926fa03b297f82dae",
-    "server/http/handler_admission.py": "9bfd40b8f9dc27e12162943a10540ce4443e4da27fdb2248b9d53a07b12eee14",
+    "server/http/effects_gate.py": "0118646fdf4925c6d2335fa5556619d6ff0ca29d0d92ec753cb5bff299c6853b",
+    "server/http/handler_admission.py": "fb5e8ab492d78730cc768a016cabf008573cc70723ba4919b05cb32ddef801a0",
     "server/http/handlers/auth.py": "d0f804adb1dab77ec3b03333880c5c77037dc6158c90c1091dd490d19bb214c9",
     "server/http/handlers/chat.py": "1bd60c870f37f2f66c403118477b372a63962ac5f79644c0326a7e4cc712cb77",
     "server/http/handlers/chatgpt_plan.py": "4e959defc9f9c723df6e80c99a2b321fc6d065152a5a0b7376347a73c8c111bb",
@@ -2919,19 +2937,19 @@
     "server/http/handlers/project.py": "067241019fb23ba23acbc38a0dbaaa5bd072d12d5c94071999943056fe6bb7e9",
     "server/http/handlers/qualification.py": "a5c06380ca59f69788e06177e59171eb89086d753b71250e809216927083a3f9",
     "server/http/handlers/recovery.py": "885bab17067945b6ee44f5dc4e83aba88bcc56340e7fd0a6931486c638cd0635",
-    "server/http/handlers/sessions.py": "5b69079d0b6dc163c0101fd315b4ea7580e940eadeb039c4066f6df1e4747616",
+    "server/http/handlers/sessions.py": "3f53b34ef53b9d2f9dea957adbf9364b136d8a23b678c49e93f8d646066b1418",
     "server/http/handlers/settings.py": "641e817caf24738894d59a7f22e3b644ff91bed3bd28df709987720aae56a308",
     "server/http/handlers/slavik.py": "fc8e85851aecd08db00560cd990806d0ed11bebafdb54b7a59ec130941915f90",
     "server/http/handlers/terminal.py": "5f748350d78bd1b6dfcf37e3036b968d8f70f4b3eaf5d5eeff66c621a8d03107",
     "server/http/handlers/ui_chat.py": "6bbe0658af6d264d74b9f6fc568493a68f2631604db28af57df32177493db503",
     "server/http/handlers/workflow.py": "b20a732d0baca5b2eaa0c993593af9994e35320c9a14ce831a33e2d31a41b6bc",
     "server/http/handlers/workspace.py": "71430b0d29a4de31d7d9171199762d87b57408c099d2b54e00abbed4ad7573bb",
-    "server/http/query_gate.py": "4288895667e62a7e3224ba15a3dfcb9371f1d304879175f2f5eea52f9698a5d4",
-    "server/http/routes.py": "0d5eb2671a940349acb0d9903dba4ea5a8c960cf21db468eaaee25221051d8bb",
+    "server/http/query_gate.py": "c849908e57288cf92075f6f94a0b3d29eaa95877a96f3618b6e74f7c08e6044e",
+    "server/http/routes.py": "9a322458da9807ea5aac024c35ae64dfe58b85a042bb54632d863803b49ddf1d",
     "server/http_api.py": "87d5d0e91a1eacea72e7ae3368401aa2bd79bbfd8ebeb0fdb31db438b8d2fceb",
     "server/preferences_store.py": "bc3e706c4432dadfafd78757cb927837a2096ce2b13e85d43b8c33e9e88cc450",
-    "server/ui_hub.py": "ffb5a1ff655fb1d1d398801d70cd76e8b777564ce4a526ad8f4b793b954b5026",
-    "server/ui_session_storage.py": "3e74a16bf9192ed842f854514594de4b0075b1f4a01563e78dc800bf67537b14",
+    "server/ui_hub.py": "286554ae593ee4cd4dd4cb4de909a0c83b092b0af9fdaf11f89d7bcb1f16e191",
+    "server/ui_session_storage.py": "502156c2fe5a19936fa5456b608d4febecaf1d47043ff289799bbf12a3f59b3a",
     "setup.py": "455a03c50984550ff1a1271c4066bb7692262fc239ff3bd6c5ee05d0f689f461",
     "shared/dialogue_references.py": "7490d945eb321ff1f9c77d8275eab7ef52a480ecb8e65abd2379243ac95900c3",
     "shared/project_pin.py": "51c7b0f390c7bf30e0aa984e3177236dc6a7390157d5b645769e894c9d142d91",
@@ -3149,7 +3167,8 @@
     "ui/src/features/desktop/desktop-approvals-panel.tsx": "d686c48a31414b32be50019efc5e9a8e77ab5e3d98d1b668f44ec44925fcaeae",
     "ui/src/features/workspace/workspace-api.ts": "0da73c609d319778286badc7347e11cef1105323d727d3af5d429261602decb0",
     "ui/src/features/workspace/workspace-editor-pane.tsx": "62fd8f7d81078794ba14c1be433d9861b1531134c12b91fc034fd415443d8532",
-    "ui/src/main.tsx": "4bcdbd2b5b2d60c021dadfc9881e7c57fdb15f842d497c7fb6106edc5e1ad5eb"
+    "ui/src/main.tsx": "4bcdbd2b5b2d60c021dadfc9881e7c57fdb15f842d497c7fb6106edc5e1ad5eb",
+    "tests/ui_api/test_primary_session.py": "0e4380de782955b7b2948c59ab4c0b481c3b2f593a167866f2c4209ae0be104f"
   },
   "capabilities": [
     {
@@ -3678,7 +3697,9 @@
         "sessions.handle_ui_session_original_history_get",
         "sessions.handle_ui_session_messages_last_delete",
         "sessions.handle_ui_session_delete",
-        "sessions.handle_ui_session_title_update"
+        "sessions.handle_ui_session_title_update",
+        "sessions.handle_ui_primary_session_get",
+        "sessions.handle_ui_primary_session_put"
       ],
       "dependencies": [
         "browser-auth"
@@ -3699,7 +3720,9 @@
           "server/ui_hub.py",
           "ui/src/app/use-session-transport.ts:1826",
           "server/http/handlers/ui_chat.py:_handle_ui_send_impl",
-          "server/http/common/history_cursor.py"
+          "server/http/common/history_cursor.py",
+          "server/http/handlers/sessions.py:handle_ui_primary_session_get",
+          "server/http/handlers/sessions.py:handle_ui_primary_session_put"
         ],
         "tests": [
           "tests/ui_api/test_auth_and_session.py:test_ui_sessions_api_create_send_get_history",
@@ -3708,7 +3731,8 @@
           "tests/test_incarnation_session_reads.py",
           "tests/ui_api/test_atomic_regeneration.py",
           "tests/test_session_drop_cleanup.py",
-          "tests/ui_api/test_original_history.py"
+          "tests/ui_api/test_original_history.py",
+          "tests/ui_api/test_primary_session.py"
         ],
         "executed": []
       },
@@ -3738,7 +3762,9 @@
         "GET /ui/api/sessions/{session_id}/history",
         "GET /ui/api/sessions/{session_id}/history/originals",
         "DELETE /ui/api/sessions/{session_id}/messages/last",
-        "PATCH /ui/api/sessions/{session_id}/title"
+        "PATCH /ui/api/sessions/{session_id}/title",
+        "GET /ui/api/primary-session",
+        "PUT /ui/api/primary-session"
       ],
       "documentation": "covered",
       "verification_level": "synthetic_scenario",

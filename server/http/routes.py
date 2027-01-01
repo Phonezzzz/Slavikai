@@ -234,3 +234,5 @@ def register_routes(app: web.Application) -> None:
         "/ui/api/sessions/{session_id}/history/originals",
         sessions.handle_ui_session_original_history_get,
     )
+    app.router.add_get("/ui/api/primary-session", sessions.handle_ui_primary_session_get)
+    app.router.add_put("/ui/api/primary-session", sessions.handle_ui_primary_session_put)
