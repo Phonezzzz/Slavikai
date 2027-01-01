@@ -2934,7 +2934,7 @@
     "server/http/common/run_stop.py": "74fc18670314d9edfaaf9e817643b50834200289e04564a65fc9c92afaa65da7",
     "server/http/common/settings_runtime.py": "6beea839ef7c94e5efb72585c64f916646468fbe14561c08785390c03adaa2b0",
     "server/http/common/ui_artifacts.py": "330e1fc5244f94bb050654ee3f64015b79e65335b6d8d3b199692dac7f681cfc",
-    "server/http/common/ui_settings.py": "a398738f729b9f703782cd9ced70230f7783b19c1d04b3d3ef319b6f87566cf2",
+    "server/http/common/ui_settings.py": "5ccbfbb957d837f707e14c6392725c04d6693ae5fd80a4d71b87e8d681ce5faa",
     "server/http/common/workspace_git.py": "2d033e569a6aa33eb6958bb135070c335a1ff346dcf07efcc2d71fbf80078bc9",
     "server/http/common/workspace_index.py": "c87901fd7d3a4de57d2f0f1ac89de23fbe9014a20db674c025c793a239d2b3f4",
     "server/http/common/workspace_runtime.py": "8dd3517d211846a9ac04f8e97a259134500ab8cca7fdf11558b69cd0f0864d2a",

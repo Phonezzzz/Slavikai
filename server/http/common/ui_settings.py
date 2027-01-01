@@ -54,6 +54,7 @@ from llm.types import (
 from llm.types import (
     CUSTOM_PROVIDER_PREFIX as CUSTOM_PROVIDER_PREFIX,
 )
+from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
     KeyPurpose,
@@ -446,8 +447,7 @@ def _build_model_config(
             model_id == DEEPSEEK_FLASH_MODEL_ID
             and isinstance(entry, dict)
             and entry.get("basis") == "provider_catalog"
-            and isinstance(context, int)
-            and not isinstance(context, bool)
+            and is_json_int(context)
             and context > 0
         ):
             return ModelConfig(
@@ -490,7 +490,7 @@ def _apply_fresh_catalog_context(
     if not isinstance(entry, dict) or entry.get("basis") != "provider_catalog":
         return config
     context = entry.get("context_limit_tokens")
-    if isinstance(context, int) and not isinstance(context, bool) and context > 0:
+    if is_json_int(context) and context > 0:
         if config.context_limit_source == "route_configuration":
             return config
         return replace(
@@ -671,7 +671,7 @@ def _catalog_int_field(sources: list[dict[str, object]], keys: tuple[str, ...]) 
             if key not in source:
                 continue
             value = source[key]
-            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2**53 - 1:
+            if not is_json_int(value) or not 0 < value <= 2**53 - 1:
                 return "unknown"
             values.add(value)
     # Conflicting aliases are not evidence for either value.
