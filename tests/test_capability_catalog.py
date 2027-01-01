@@ -513,3 +513,31 @@ def test_shrink_to_budget_includes_stale_diagnostics() -> None:
     assert len(rendered) <= 4_000
     assert "Excluded as stale" in rendered
     assert "budget excerpt" in shrunk[0].text
+
+
+def test_excerpt_notice_never_directs_to_unpublished_lookup_tool() -> None:
+    """The excerpt notice is an instruction to the model: it may name
+    capability_lookup only when this run's published snapshot contains
+    it. On main the tool is not registered, so the notice must state
+    the excerpt boundary honestly instead of inviting an invented
+    call; with the tool published, exact-ID pagination is the path."""
+    from llm.capability_catalog import CapabilitySelection, SelectedDocument
+
+    catalog = load_catalog()
+    entry = catalog.by_id["workspace-files"]
+    doc = SelectedDocument(
+        entry=entry, score=10, text="## Section\npartial", sha256="0" * 64, excerpt=True
+    )
+    for snapshot in (frozenset(entry.related_tools), None):
+        rendered = CapabilitySelection(
+            documents=(doc,), state="selected", _available_tools=snapshot
+        ).system_instruction()
+        assert "Use capability_lookup" not in rendered
+        assert "complete text is not available in this run" in rendered
+        assert "do not invent" in rendered
+    rendered = CapabilitySelection(
+        documents=(doc,),
+        state="selected",
+        _available_tools=frozenset({*entry.related_tools, "capability_lookup"}),
+    ).system_instruction()
+    assert "Use capability_lookup with the exact capability_id" in rendered

@@ -387,11 +387,27 @@ class CapabilitySelection:
                     + "."
                 )
             if doc.excerpt:
-                lines.append(
-                    "Budget excerpt of the full document below; omitted sections "
-                    "are not shown. Use capability lookup with the exact "
-                    "capability_id and pagination for the complete text."
-                )
+                # Only direct the model to the lookup tool when this
+                # run's published snapshot actually contains it; on
+                # main the tool is not registered yet, and an
+                # instruction to call an unpublished tool invites an
+                # invented call instead of honest partial reference.
+                if (
+                    self._available_tools is not None
+                    and "capability_lookup" in self._available_tools
+                ):
+                    lines.append(
+                        "Budget excerpt of the full document below; omitted sections "
+                        "are not shown. Use capability_lookup with the exact "
+                        "capability_id and pagination for the complete text."
+                    )
+                else:
+                    lines.append(
+                        "Budget excerpt of the full document below; omitted sections "
+                        "are not shown and the complete text is not available in "
+                        "this run. Work from this excerpt; do not invent the "
+                        "omitted sections or a lookup tool."
+                    )
             lines.append(doc.text.strip())
         return "\n".join(lines).strip()
 
