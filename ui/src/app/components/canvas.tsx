@@ -935,7 +935,6 @@ export function Canvas({
               </button>
             </div>
           ) : null}
-          {composerControls ? <div className="mb-2 px-1">{composerControls}</div> : null}
           <input
             ref={fileInputRef}
             type="file"
@@ -1203,6 +1202,9 @@ export function Canvas({
               )}
             </button>
             </div>
+            {composerControls ? (
+              <div className="border-t border-zinc-800/70 px-1 pt-2">{composerControls}</div>
+            ) : null}
           </div>
 
 

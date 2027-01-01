@@ -35,6 +35,7 @@ const state = (patch: Partial<RouteOptionsState> = {}): RouteOptionsState => ({
 it('effort select and toggle pills emit explicit options', () => {
   const onChange = vi.fn();
   render(<RouteOptionsControl state={state()} busy={false} hasModel onChange={onChange} />);
+  fireEvent.click(document.querySelector("[aria-expanded]")!);
   fireEvent.change(screen.getByRole('combobox', { name: 'Reasoning effort' }),
     { target: { value: 'high' } });
   expect(onChange).toHaveBeenCalledWith({
@@ -60,6 +61,7 @@ it('DeepSeek Flash enables documented effort and reports real thinking state', (
     },
   });
   render(<RouteOptionsControl state={deepseek} busy={false} hasModel onChange={onChange} />);
+  fireEvent.click(document.querySelector("[aria-expanded]")!);
   const select = screen.getByRole('combobox', { name: 'Reasoning effort' }) as HTMLSelectElement;
   expect(select.disabled).toBe(false);
   expect(Array.from(select.options).map(option => option.value)).toEqual(['', 'low', 'medium', 'high', 'max']);
@@ -86,6 +88,7 @@ it('not_sent disables enabling but shows discrepancy and allows clearing', () =>
     matchesRequest: false,
   });
   render(<RouteOptionsControl state={deepseek} busy={false} hasModel onChange={onChange} />);
+  fireEvent.click(document.querySelector("[aria-expanded]")!);
   expect(screen.getByText(/Effort is requested but not sent/)).toBeTruthy();
   expect(screen.getByText(/Effective:/)).toBeTruthy();
   const select = screen.getByRole('combobox', { name: 'Reasoning effort' }) as HTMLSelectElement;
@@ -113,6 +116,7 @@ it('unknown capability is labelled unknown, busy disables controls', () => {
   const { rerender } = render(
     <RouteOptionsControl state={unknown} busy={false} hasModel onChange={onChange} />,
   );
+  fireEvent.click(document.querySelector("[aria-expanded]")!);
   expect(screen.getAllByText('unknown').length).toBeGreaterThan(0);
   rerender(<RouteOptionsControl state={unknown} busy hasModel onChange={onChange} />);
   expect((screen.getByRole('combobox', { name: 'Reasoning effort' }) as HTMLSelectElement)
@@ -167,6 +171,7 @@ it('appearance and control strings have Russian translations', () => {
     expect(translate(text, 'ru'), text).not.toBe(text);
   }
   render(<RouteOptionsControl state={state()} busy={false} hasModel onChange={vi.fn()} />);
+  fireEvent.click(document.querySelector("[aria-expanded]")!);
   act(() => { setLanguage('ru'); });
   expect(screen.getByRole('combobox', { name: 'Усилие рассуждения' })).toBeTruthy();
   expect(screen.getByRole('button', { name: /Мышление/ })).toBeTruthy();

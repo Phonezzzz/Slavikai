@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useLanguage } from '../language';
 import type {
   ReasoningEffort,
@@ -57,6 +58,7 @@ export function RouteOptionsControl({
   onChange,
 }: RouteOptionsControlProps) {
   const { t } = useLanguage();
+  const [open, setOpen] = useState(false);
   const requested = state?.requested ?? EMPTY;
   const capabilities = state?.capabilities ?? {
     effort: 'unknown' as RouteOptionState,
@@ -139,8 +141,21 @@ export function RouteOptionsControl({
     ].join(' · ')
     : null;
 
+  const summaryParts = [
+    requested.reasoning_effort ? t(EFFORTS.find((o) => o.value === requested.reasoning_effort)?.label ?? requested.reasoning_effort) : null,
+    requested.thinking_enabled !== null ? `${t('Thinking')} ${toggleLabel(requested.thinking_enabled, t)}` : null,
+    requested.reasoning_summary !== null ? `${t('Summary')} ${toggleLabel(requested.reasoning_summary, t)}` : null,
+  ].filter(Boolean);
+  const hasDiscrepancy = Boolean(state && !state.matchesRequest && state.discrepancies.length > 0);
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label={t('Route options')}>
+      <button type="button" aria-expanded={open} disabled={!hasModel}
+        title={!hasModel ? t('Select a model first') : undefined}
+        onClick={() => setOpen((v) => !v)}
+        className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${summaryParts.length || hasDiscrepancy ? 'bg-zinc-800 text-zinc-100' : 'bg-zinc-900 text-zinc-400 hover:text-zinc-100'} disabled:opacity-50`}>
+        {summaryParts.length ? summaryParts.join(' · ') : t('Options')}{hasDiscrepancy ? ' !' : ''}
+      </button>
+      {open ? <>
       <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
         <span>{t('Effort')}</span>
         <select
@@ -176,9 +191,6 @@ export function RouteOptionsControl({
         (next) => emit({ thinking_enabled: next }))}
       {pill('Summary', requested.reasoning_summary, capabilities.summary, summaryBlocked,
         (next) => emit({ reasoning_summary: next }))}
-      {!hasModel ? (
-        <span className="text-[11px] text-zinc-500">{t('Select a model first')}</span>
-      ) : null}
       {state && !state.matchesRequest && state.discrepancies.length > 0 ? (
         <span role="status" className="w-full text-[11px] leading-4 text-amber-200">
           {state.discrepancies
@@ -199,6 +211,11 @@ export function RouteOptionsControl({
           {t('Fallback')}: {state.fallbackRoutes
             .map((route) => `${route.provider}/${route.model}`)
             .join(' → ')}
+        </span>
+      ) : null}
+      </> : hasDiscrepancy ? (
+        <span role="status" className="text-[11px] text-amber-200">
+          {state!.discrepancies.map((item) => t(DISCREPANCY_LABELS[item] ?? item)).join(' ')}
         </span>
       ) : null}
     </div>

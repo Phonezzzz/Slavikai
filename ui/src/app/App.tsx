@@ -739,7 +739,7 @@ export default function App() {
               decision={runtime.pendingDecision}
             /> : null}
             composerControls={
-              <div className="mb-2">
+              <div>
                 <PlanQuotaBanner
                   lockedProviders={providerModels.filter((item) => item.quotaLocked)}
                   onClearLock={(provider) => { void clearPlanQuotaLock(provider); }}
@@ -779,15 +779,6 @@ export default function App() {
                     onChangeMode={runtime.handleChangeMode}
                   />
                 </div>
-                {transport.lastUsage ? (
-                  <span role="status" className="text-xs text-zinc-500">
-                    {t('Tokens')}: {transport.lastUsage.totalTokens ?? '—'}
-                    {transport.lastUsage.promptTokens !== null || transport.lastUsage.completionTokens !== null
-                      ? ` (${transport.lastUsage.promptTokens ?? '—'} + ${transport.lastUsage.completionTokens ?? '—'})`
-                      : ''}
-                    {' · '}{t(runtime.routeOptionsState?.quota === 'exhausted' || providerModels.some((item) => item.quotaLocked) ? 'Quota exhausted' : 'Quota unknown')}
-                  </span>
-                ) : null}
               </div>
               </div>
             }

@@ -66,6 +66,7 @@ const russian: Readonly<Record<string, string>> = {
   "Burgundy": "Бордовый",
   "Your message": "Ваше сообщение",
   "Route options": "Опции маршрута",
+  "Options": "Параметры",
   "Effort": "Усилие",
   "Reasoning effort": "Усилие рассуждения",
   "Auto": "Авто",
