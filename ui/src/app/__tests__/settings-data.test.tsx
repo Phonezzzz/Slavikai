@@ -45,7 +45,7 @@ describe('Memory and data settings', () => {
     render(<Settings isOpen onClose={() => undefined} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
     await screen.findByText('Memory and privacy');
-    expect(screen.getByText('Remote embeddings: OpenAI')).toBeTruthy();
+    expect(screen.getByText('Remote embeddings: OpenAI · fixture')).toBeTruthy();
     expect(screen.getByText(/41 days.*inbox entries/)).toBeTruthy();
     expect(screen.getByText(/Sends text for indexing and search queries to OpenAI/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Local' })).toBeNull();

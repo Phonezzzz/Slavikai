@@ -25,6 +25,13 @@ function settings(prompt = 'saved instructions') {
   return { settings: { preferences_etag: '"preferences-fixture-0"', preferences_subject: 'fixture', can_manage_installation: true, personalization: { tone: 'balanced', system_prompt: prompt }, providers: [] } };
 }
 
+function embeddingSettings(model = 'local') {
+  return { settings: { ...settings().settings, memory: { inbox_max_items: 100, inbox_ttl_days: 30, inbox_writes_per_minute: 10, embeddings: { provider: 'local', local_model: model, openai_model: 'remote' } } } };
+}
+function embeddingStatus(model = 'local', state = 'ready', flags: Record<string, unknown> = {}) {
+  return { provider: 'local', model, state, runtime_ready: state === 'ready', can_download: state === 'missing', can_activate: false, ...flags };
+}
+
 async function editInstructions(value: string): Promise<HTMLTextAreaElement> {
   await screen.findByRole('textbox', { name: 'Custom instructions' });
   const input = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' });
@@ -40,36 +47,37 @@ afterEach(() => {
 describe('Settings loading isolation', () => {
   it('offers manual server setup instead of an unusable model download when the package is missing', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === SETTINGS_URL) return json(settings());
-      if (url === EMBEDDINGS_URL) return json({ model: 'local', state: 'package_missing' });
+      if (url === SETTINGS_URL) return json(embeddingSettings());
+      if (url === EMBEDDINGS_URL) return json(embeddingStatus('local','package_missing',{ can_download: false }));
       throw new Error(`Unexpected URL: ${url}`);
     }));
     render(<Settings isOpen onClose={() => undefined} />);
     await screen.findByRole('textbox', { name: 'Custom instructions' });
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
     await screen.findByText(/Local embeddings library is missing/);
-    expect(screen.queryByRole('button', { name: 'Download model' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Download model|Install and download/ })).toBeNull();
   });
 
   it('replaces ready badge with the runtime error after cached activation fails', async () => {
+    let failed = false;
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === SETTINGS_URL) return json(settings());
-      if (url === EMBEDDINGS_URL) return json({ model: 'local', state: 'ready' });
-      if (url === '/ui/api/embeddings/download') return json({ error: {
+      if (url === SETTINGS_URL) return json(embeddingSettings());
+      if (url === EMBEDDINGS_URL) return json(failed ? embeddingStatus('local','error',{error:'cached files invalid'}) : embeddingStatus('local','ready',{runtime_ready:false,can_activate:true}));
+      if (url === '/ui/api/embeddings/download') { failed = true; return json({ error: {
         message: 'Activation failed', code: 'embeddings_model_load_failed',
         details: { model: 'local', state: 'error', error: 'cached files invalid' },
-      } }, 503);
+      } }, 503); }
       throw new Error(`Unexpected URL: ${url}`);
     }));
     render(<Settings isOpen onClose={() => undefined} />);
     await screen.findByRole('textbox', { name: 'Custom instructions' });
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    await screen.findByText('local is available locally.');
-    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await screen.findByText(/has not been activated/);
+    fireEvent.click(screen.getByRole('button', { name: 'Activate local model' }));
     await screen.findByText('cached files invalid');
-    expect(screen.queryByText('local is available locally.')).toBeNull();
-    expect(screen.queryByText('ready', { exact: true })).toBeNull();
-    expect(screen.getByText('error', { exact: true })).toBeTruthy();
+    expect(screen.queryByText(/has not been activated/)).toBeNull();
+    expect(screen.queryByText('Local semantic model is loaded.')).toBeNull();
+    expect(screen.queryByRole('button', {name:'Activate local model'})).toBeNull();
   });
 
   it('loads and saves preferences while embedding status is pending, without probing providers', async () => {
@@ -258,7 +266,7 @@ describe('Settings loading isolation', () => {
     const signals: AbortSignal[] = [];
     let checks = 0;
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-      if (url === SETTINGS_URL) return json(settings());
+      if (url === SETTINGS_URL) return json(embeddingSettings('fresh-model'));
       if (url === MODELS_URL) return json({ providers: [] });
       if (url === EMBEDDINGS_URL) {
         checks += 1;
@@ -268,7 +276,7 @@ describe('Settings loading isolation', () => {
           vi.spyOn(response, 'json').mockReturnValue(oldBody.promise);
           return response;
         }
-        return json({ model: 'fresh-model', state: 'ready' });
+        return json(embeddingStatus('fresh-model'));
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
@@ -277,10 +285,10 @@ describe('Settings loading isolation', () => {
     rerender(<Settings isOpen={false} onClose={() => undefined} />);
     rerender(<Settings isOpen onClose={() => undefined} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
-    await screen.findByText('fresh-model is available locally.');
+    await screen.findByText('Local semantic model is loaded.');
     expect(signals[0]?.aborted).toBe(true);
     await act(async () => { oldBody.resolve({ error: { message: 'Old embedding check failed' } }); });
-    expect(screen.getByText('fresh-model is available locally.')).toBeTruthy();
+    expect(screen.getByText('Local semantic model is loaded.')).toBeTruthy();
     expect(screen.queryByText(/Old embedding check failed/)).toBeNull();
   });
 
@@ -289,7 +297,7 @@ describe('Settings loading isolation', () => {
     const signals: AbortSignal[] = [];
     let checks = 0;
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-      if (url === SETTINGS_URL) return json(settings());
+      if (url === SETTINGS_URL) return json(embeddingSettings('rechecked-model'));
       if (url === MODELS_URL) return json({ providers: [] });
       if (url === EMBEDDINGS_URL) {
         checks += 1;
@@ -299,7 +307,7 @@ describe('Settings loading isolation', () => {
           vi.spyOn(response, 'json').mockReturnValue(oldBody.promise);
           return response;
         }
-        return json({ model: 'rechecked-model', state: 'ready' });
+        return json(embeddingStatus('rechecked-model'));
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
@@ -308,10 +316,10 @@ describe('Settings loading isolation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Models and connections' }));
     fireEvent.click(screen.getByRole('button', { name: 'Recheck connections' }));
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    await screen.findByText('rechecked-model is available locally.');
+    await screen.findByText('Local semantic model is loaded.');
     expect(signals[0]?.aborted).toBe(true);
-    await act(async () => { oldBody.resolve({ model: 'stale-model', state: 'missing' }); });
-    expect(screen.getByText('rechecked-model is available locally.')).toBeTruthy();
+    await act(async () => { oldBody.resolve(embeddingStatus('stale-model','missing')); });
+    expect(screen.getByText('Local semantic model is loaded.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('keep draft during retry');
   });
@@ -506,7 +514,7 @@ describe('Settings loading isolation', () => {
           vi.spyOn(response, 'json').mockReturnValue(oldBody.promise);
           return response;
         }
-        return json({ model, state: 'ready' });
+        return json(embeddingStatus(model));
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
@@ -516,11 +524,11 @@ describe('Settings loading isolation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Advanced memory settings' }));
     fireEvent.change(screen.getByDisplayValue('old-model'), { target: { value: 'new-model' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-    await screen.findByText('new-model is available locally.');
+    await screen.findByText('Local semantic model is loaded.');
     expect(signals[0]?.aborted).toBe(true);
-    await act(async () => { oldBody.resolve({ model: 'old-model', state: 'ready' }); });
-    expect(screen.getByText('new-model is available locally.')).toBeTruthy();
-    expect(screen.queryByText('old-model is available locally.')).toBeNull();
+    await act(async () => { oldBody.resolve(embeddingStatus('old-model')); });
+    expect(screen.getByText('Local semantic model is loaded.')).toBeTruthy();
+    expect(screen.queryByText('Local embeddings · old-model')).toBeNull();
   });
 
   it.each(['Save changes', 'Load models'])('reopens the form during %s without applying the old write response', async (action) => {
@@ -699,8 +707,8 @@ describe('Settings loading isolation', () => {
     let downloading = false;
     let reads = 0;
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === SETTINGS_URL) return json(settings());
-      if (url === EMBEDDINGS_URL) { reads += 1; return json({ model: 'local', state: downloading ? 'downloading' : 'missing' }); }
+      if (url === SETTINGS_URL) return json(embeddingSettings());
+      if (url === EMBEDDINGS_URL) { reads += 1; return json(embeddingStatus('local', downloading ? 'downloading' : 'missing')); }
       if (url === '/ui/api/embeddings/download') return download.promise;
       if (url === MODELS_URL) return json({ providers: [] });
       throw new Error(`Unexpected URL: ${url}`);
@@ -708,7 +716,7 @@ describe('Settings loading isolation', () => {
     render(<Settings isOpen onClose={() => undefined} />);
     await screen.findByRole('textbox', { name: 'Custom instructions' });
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Download model' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Download model' }));
     const readsBeforeRecheck = reads;
     fireEvent.click(screen.getByRole('button', { name: 'Models and connections' }));
     fireEvent.click(screen.getByRole('button', { name: 'Recheck connections' }));
@@ -720,7 +728,7 @@ describe('Settings loading isolation', () => {
     });
     await vi.waitFor(() => expect(reads).toBe(readsBeforeRecheck + 1));
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    await screen.findByText('downloading');
+    await screen.findByText('Semantic search model files are downloading.');
   });
 
   it.each(['provider', 'import'])('does not treat %s controls as persisted preference edits', async (control) => {

@@ -12,7 +12,7 @@ const setup = (owner: boolean) => {
   } };
   const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url === '/ui/api/settings') return new Response(JSON.stringify(value));
-    if (url === '/ui/api/embeddings/status') return new Response(JSON.stringify({ state: 'missing', model: 'fixture-saved-custom' }));
+    if (url === '/ui/api/embeddings/status') return new Response(JSON.stringify({ provider: 'local', state: 'missing', model: 'fixture-saved-custom', runtime_ready: false, can_download: owner, can_activate: false }));
     throw new Error(`Unexpected URL: ${url}`);
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -62,7 +62,7 @@ describe('Settings access and developer presentation', () => {
     render(<Settings isOpen onClose={() => undefined} />);
     await screen.findByRole('textbox', { name: 'Custom instructions' });
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    expect(screen.getByRole('button', { name: 'Download model' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Download model' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Local' })).toBeTruthy();
     expect(screen.queryByRole('spinbutton', { name: 'Inbox size' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Advanced memory settings' }));

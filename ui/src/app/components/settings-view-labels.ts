@@ -1,4 +1,13 @@
 export const settingsViewLabels = {
+  "Local model files are available; runtime readiness is unknown.": "Файлы локальной модели доступны; состояние загрузки неизвестно.",
+  "Local embedding model files are missing.": "Файлы локальной модели embeddings отсутствуют.",
+  "Saved configuration and local runtime status.": "Сохранённая конфигурация и состояние локальной модели.",
+  "Saved embedding configuration unavailable.": "Сохранённая конфигурация embeddings недоступна.",
+  "Remote availability has not been checked. The local model status does not apply to OpenAI.": "Доступность удалённой модели не проверялась. Состояние локальной модели не относится к OpenAI.",
+  "Status does not match the saved embedding configuration. Refresh Settings.": "Статус не соответствует сохранённой конфигурации embeddings. Обновите настройки.",
+  "Embedding runtime status is unavailable.": "Состояние модели embeddings недоступно.",
+  "Local semantic model is loaded.": "Локальная модель семантического поиска загружена.",
+  "Embedding setup requested. Check the saved status below.": "Запрошена настройка embeddings. Проверьте обновлённый статус ниже.",
   "Attachments per message": "Вложений в сообщении",
   "Content per attachment": "Объём одного вложения",
   "Total attachment content": "Общий объём вложений",

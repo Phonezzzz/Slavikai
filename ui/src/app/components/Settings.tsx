@@ -125,13 +125,20 @@ type ParsedSettings = {
   memoryInboxTtlDays: number;
   memoryInboxWritesPerMinute: number;
   embeddingsProvider: EmbeddingsProvider;
+  savedEmbeddingConfig: SavedEmbeddingConfig | null;
   embeddingsLocalModel: string;
   embeddingsOpenaiModel: string;
   defaultModelProvider: ModelProvider;
   defaultModelId: string;
 };
 
+type SavedEmbeddingConfig = { provider: EmbeddingsProvider; model: string };
+
 type EmbeddingRuntime = {
+  provider: EmbeddingsProvider;
+  runtimeReady: boolean | null;
+  canDownload: boolean;
+  canActivate: boolean;
   model: string;
   state: EmbeddingDownloadState;
   error: string | null;
@@ -460,6 +467,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     memoryInboxTtlDays: DEFAULT_MEMORY_INBOX_TTL_DAYS,
     memoryInboxWritesPerMinute: DEFAULT_MEMORY_INBOX_WRITES_PER_MINUTE,
     embeddingsProvider: DEFAULT_EMBEDDINGS_PROVIDER,
+    savedEmbeddingConfig: null,
     embeddingsLocalModel: DEFAULT_EMBEDDINGS_LOCAL_MODEL,
     embeddingsOpenaiModel: DEFAULT_EMBEDDINGS_OPENAI_MODEL,
     defaultModelProvider: 'deepseek',
@@ -534,6 +542,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
   let memoryInboxTtlDays = defaults.memoryInboxTtlDays;
   let memoryInboxWritesPerMinute = defaults.memoryInboxWritesPerMinute;
   let embeddingsProvider = defaults.embeddingsProvider;
+  let savedEmbeddingConfig: SavedEmbeddingConfig | null = null;
   let embeddingsLocalModel = defaults.embeddingsLocalModel;
   let embeddingsOpenaiModel = defaults.embeddingsOpenaiModel;
   const memory = (settings as { memory?: unknown }).memory;
@@ -558,6 +567,8 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
       const openaiModelRaw = (embeddingsRaw as { openai_model?: unknown }).openai_model;
       if (isEmbeddingsProvider(providerRaw)) {
         embeddingsProvider = providerRaw;
+        const savedModel = providerRaw === 'local' ? localModelRaw : openaiModelRaw;
+        if (typeof savedModel === 'string' && savedModel.trim()) savedEmbeddingConfig = { provider: providerRaw, model: savedModel.trim() };
         memorySettingsProvided = typeof inboxTtlDaysRaw === 'number' && Number.isFinite(inboxTtlDaysRaw) && inboxTtlDaysRaw > 0;
       }
       if (typeof localModelRaw === 'string' && localModelRaw.trim()) {
@@ -700,6 +711,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     memoryInboxTtlDays,
     memoryInboxWritesPerMinute,
     embeddingsProvider,
+    savedEmbeddingConfig,
     embeddingsLocalModel,
     embeddingsOpenaiModel,
     defaultModelProvider,
@@ -708,33 +720,15 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
 };
 
 const parseEmbeddingRuntime = (payload: unknown): EmbeddingRuntime => {
-  const fallback: EmbeddingRuntime = {
-    model: DEFAULT_EMBEDDINGS_LOCAL_MODEL,
-    state: 'missing',
-    error: null,
-    phase: 'idle',
-    errorCode: null,
-  };
-  if (!payload || typeof payload !== 'object') {
-    return fallback;
+  if (!payload || typeof payload !== 'object') throw new Error('Incomplete embedding status.');
+  const { provider, model, state, error, phase, error_code, runtime_ready, can_download, can_activate } = payload as Record<string, unknown>;
+  if (!isEmbeddingsProvider(provider) || typeof model !== 'string' || !model.trim()
+    || (state !== 'missing' && state !== 'package_missing' && state !== 'downloading' && state !== 'ready' && state !== 'error')) {
+    throw new Error('Unknown embedding status.');
   }
-  const model = (payload as { model?: unknown }).model;
-  const state = (payload as { state?: unknown }).state;
-  const error = (payload as { error?: unknown }).error;
-  const phase = (payload as { phase?: unknown }).phase;
-  const errorCode = (payload as { error_code?: unknown }).error_code;
-  const validState = state === 'missing'
-    || state === 'package_missing'
-    || state === 'downloading'
-    || state === 'ready'
-    || state === 'error';
-  return {
-    model: typeof model === 'string' && model.trim() ? model : fallback.model,
-    state: validState ? state : fallback.state,
-    error: typeof error === 'string' ? error : null,
-    phase: typeof phase === 'string' ? phase : fallback.phase,
-    errorCode: typeof errorCode === 'string' ? errorCode : null,
-  };
+  return { provider, model, state, runtimeReady: typeof runtime_ready === 'boolean' ? runtime_ready : null, canDownload: can_download === true,
+    canActivate: can_activate === true, error: typeof error === 'string' ? error : null,
+    phase: typeof phase === 'string' ? phase : 'idle', errorCode: typeof error_code === 'string' ? error_code : null };
 };
 
 const parseProviderRuntimePayload = (payload: unknown): ProviderRuntimeByModel => {
@@ -1016,13 +1010,8 @@ export function Settings({
   const [embeddingsProvider, setEmbeddingsProvider] = useState<EmbeddingsProvider>(DEFAULT_EMBEDDINGS_PROVIDER);
   const [embeddingsLocalModel, setEmbeddingsLocalModel] = useState(DEFAULT_EMBEDDINGS_LOCAL_MODEL);
   const [embeddingsOpenaiModel, setEmbeddingsOpenaiModel] = useState(DEFAULT_EMBEDDINGS_OPENAI_MODEL);
-  const [embeddingRuntime, setEmbeddingRuntime] = useState<EmbeddingRuntime>({
-    model: DEFAULT_EMBEDDINGS_LOCAL_MODEL,
-    state: 'missing',
-    error: null,
-    phase: 'idle',
-    errorCode: null,
-  });
+  const [savedEmbeddingConfig, setSavedEmbeddingConfig] = useState<SavedEmbeddingConfig | null>(null);
+  const [embeddingRuntime, setEmbeddingRuntime] = useState<EmbeddingRuntime | null>(null);
   const [embeddingRuntimeLoading, setEmbeddingRuntimeLoading] = useState(false);
   const [embeddingRuntimeError, setEmbeddingRuntimeError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1076,6 +1065,7 @@ export function Settings({
       setProviderRuntimeError(null);
     }
     embeddingStatusRequest.current?.abort();
+    setEmbeddingRuntime(null);
     setEmbeddingRuntimeLoading(false);
     setEmbeddingRuntimeError(null);
   };
@@ -1119,6 +1109,8 @@ export function Settings({
     }
     setSettingsReady(true);
     setMemorySettingsProvided(parsed.memorySettingsProvided);
+    setSavedEmbeddingConfig(parsed.savedEmbeddingConfig);
+    if (subjectChanged) void refreshEmbeddingRuntime(true);
     setContextBudgetSnapshot(parsed.contextBudgetSnapshot);
     setModelConfigSnapshot(parsed.modelConfigSnapshot);
     setAttachmentLimitsSnapshot(parsed.attachmentLimitsSnapshot);
@@ -1190,6 +1182,7 @@ export function Settings({
       setEmbeddingRuntime(parseEmbeddingRuntime(payload));
     } catch (error) {
       if (controller.signal.aborted) return;
+      setEmbeddingRuntime(null);
       setEmbeddingRuntimeError(error instanceof Error ? error.message : 'Failed to load embedding model status.');
     } finally {
       if (!controller.signal.aborted) {
@@ -1335,6 +1328,8 @@ export function Settings({
   useEffect(() => {
     if (!isOpen) {
       setSettingsReady(false);
+      setSavedEmbeddingConfig(null);
+      setEmbeddingRuntime(null);
       setContextBudgetSnapshot(null);
       setModelConfigSnapshot(null);
       setDeveloperView(false);
@@ -1397,14 +1392,14 @@ export function Settings({
   }, [isOpen, onClose]);
 
   useEffect(() => {
-    if (!isOpen || embeddingRuntime.state !== 'downloading') {
+    if (!isOpen || embeddingRuntime?.state !== 'downloading') {
       return undefined;
     }
     const timer = window.setInterval(() => {
       void refreshEmbeddingRuntime();
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [embeddingRuntime.state, isOpen]);
+  }, [embeddingRuntime?.state, isOpen]);
 
   const handleLoadDefaultModels = async (): Promise<void> => {
     if (defaultModelsLoading) {
@@ -1595,9 +1590,22 @@ export function Settings({
     }
   };
 
+  const embeddingStatusMatches = savedEmbeddingConfig !== null && embeddingRuntime !== null
+    && embeddingRuntime.provider === savedEmbeddingConfig.provider
+    && (savedEmbeddingConfig.provider === 'openai' || embeddingRuntime.model === savedEmbeddingConfig.model);
+  // The status endpoint describes local files even when OpenAI is saved. It
+  // does not probe the remote provider. Never turn its local flags into remote readiness.
+  const localStatus = embeddingStatusMatches && savedEmbeddingConfig?.provider === 'local' ? embeddingRuntime : null;
+  const embeddingDraftMatches = savedEmbeddingConfig?.provider === embeddingsProvider && savedEmbeddingConfig?.model === (
+    embeddingsProvider === 'local' ? embeddingsLocalModel.trim() : embeddingsOpenaiModel.trim());
+  const setupPermitted = canManageInstallation && embeddingDraftMatches && !embeddingRuntimeLoading && !embeddingRuntimeError
+    && !!localStatus && ((localStatus.canDownload && ['missing', 'error', 'package_missing'].includes(localStatus.state))
+      || (localStatus.canActivate && localStatus.state === 'ready' && localStatus.runtimeReady === false));
+
   const handleDownloadEmbeddings = async (): Promise<void> => {
+    if (!setupPermitted || !localStatus || pendingEmbeddingWrites.current.size || pendingSettingsWrites.current.size) return;
     embeddingStatusRequest.current?.abort();
-    setEmbeddingRuntimeLoading(false);
+    setEmbeddingRuntimeLoading(true);
     setEmbeddingRuntimeError(null);
     setStatus(null);
     const epoch = onboardingEpoch.current;
@@ -1606,32 +1614,22 @@ export function Settings({
     pendingEmbeddingWrites.current.add(pending);
     try {
       const response = await fetch('/ui/api/embeddings/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: true, model: embeddingsLocalModel.trim() }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true, model: localStatus.model }),
       });
       const payload: unknown = await response.json();
       if (epoch !== onboardingEpoch.current) return;
-      if (!response.ok) {
-        if (payload && typeof payload === 'object' && 'error' in payload) {
-          const error = payload.error;
-          if (error && typeof error === 'object' && 'details' in error) {
-            const details = error.details;
-            if (details && typeof details === 'object' && 'state' in details && details.state === 'error') {
-              setEmbeddingRuntime(parseEmbeddingRuntime(details));
-            }
-          }
-        }
-        throw new Error(extractErrorMessage(payload, 'Failed to download embedding model.'));
-      }
-      const parsed = parseEmbeddingRuntime(payload);
-      setEmbeddingRuntime(parsed);
-      setStatus(parsed.state === 'ready' ? 'Embedding model is ready.' : 'Embedding model download started.');
+      if (!response.ok) throw new Error(extractErrorMessage(payload, 'Failed to download embedding model.'));
+      setStatus('Embedding setup requested. Check the saved status below.');
     } catch (error) {
       if (epoch === onboardingEpoch.current) setStatus(error instanceof Error ? error.message : 'Failed to download embedding model.');
     } finally {
       pendingEmbeddingWrites.current.delete(pending);
       finish();
+      if (epoch === onboardingEpoch.current) {
+        setEmbeddingRuntime(null);
+        void refreshEmbeddingRuntime(true);
+      }
     }
   };
 
@@ -2566,15 +2564,41 @@ export function Settings({
                       <p className="mb-2 text-xs text-zinc-400">{t("Memory writes require a preview and a separate explicit confirmation in the chat.")}</p>
                       {memorySettingsProvided ? (
                         <div className="space-y-2 text-xs text-zinc-400">
-                          <div>{t(embeddingsProvider === 'local' ? 'Local embeddings' : 'Remote embeddings: OpenAI')}</div>
-                          <div>{embeddingsProvider === 'local'
-                            ? t('Processes embeddings locally using downloaded model files. Chat remains available without semantic search.')
-                            : t('Sends text for indexing and search queries to OpenAI.')}</div>
                           <div>{language === 'ru' ? <>Срок хранения входящих записей в днях — {memoryInboxTtlDays}. История чатов и сохранённая память этим сроком не ограничены.</> : <>{memoryInboxTtlDays} days applies only to inbox entries, not chat history, confirmed Memory, or vectors.</>}</div>
                           {canManageInstallation ? <div>{t("Selections below take effect after saving.")}</div>
                             : <div>{t("The owner manages installation settings. Use Chat data to export or import your chats.")}</div>}
                         </div>
                       ) : <p className="text-xs text-zinc-400">{t("Memory processing settings are unavailable.")}</p>}
+                    </SectionCard>
+                  ) : null}
+
+                  {settingsReady && !loading && activeTab === 'memory' ? (
+                    <SectionCard title={t('Semantic search availability')} description={t('Saved configuration and local runtime status.')} scope={t('Installation')}>
+                      <section aria-label={t('Semantic search availability')} className="space-y-2 text-sm text-zinc-300">
+                        {savedEmbeddingConfig ? <p>{t(savedEmbeddingConfig.provider === 'local' ? 'Local embeddings' : 'Remote embeddings: OpenAI')} · {savedEmbeddingConfig.model}</p>
+                          : <p>{t('Saved embedding configuration unavailable.')}</p>}
+                        <p role="status" className="text-xs text-zinc-400">
+                          {savedEmbeddingConfig?.provider === 'openai' ? t('Remote availability has not been checked. The local model status does not apply to OpenAI.')
+                            : embeddingRuntimeLoading ? t('checking')
+                            : embeddingRuntimeError ? t(embeddingRuntimeError)
+                            : embeddingRuntime && !embeddingStatusMatches ? t('Status does not match the saved embedding configuration. Refresh Settings.')
+                            : !localStatus ? t('Embedding runtime status is unavailable.')
+                            : localStatus.state === 'ready' ? (localStatus.runtimeReady === true ? t('Local semantic model is loaded.') : localStatus.runtimeReady === false ? t('Model files are available, but local semantic search has not been activated in this server process.') : t('Local model files are available; runtime readiness is unknown.'))
+                            : localStatus.state === 'package_missing' ? t('Local embeddings library is missing. Download installs the pinned library and the model, then enables semantic search.')
+                            : localStatus.state === 'downloading' ? t('Semantic search model files are downloading.')
+                            : localStatus.state === 'error' ? localStatus.error || t('The local semantic search model could not be loaded.')
+                            : t('Local embedding model files are missing.')}
+                        </p>
+                        {savedEmbeddingConfig?.provider === 'openai' ? <p className="text-xs text-zinc-500">{t('Sends text for indexing and search queries to OpenAI.')}</p> : null}
+                        <p className="text-xs text-zinc-500">{t('Chat remains available.')}</p>
+                        {localStatus?.state === 'downloading' ? <p role="status" aria-label={t('Embedding setup progress')} className="text-xs text-zinc-500">{t(localStatus.phase === 'installing_package' ? 'Installing the pinned local embeddings library. This can take several minutes.' : 'Downloading and verifying the embedding model.')}</p> : null}
+                        <div className="flex flex-wrap gap-2">
+                          {setupPermitted ? <button type="button" className="rounded border border-zinc-700 px-3 py-1 text-xs" onClick={() => { void handleDownloadEmbeddings(); }}>
+                            {t(localStatus?.state === 'ready' ? 'Activate local model' : localStatus?.state === 'package_missing' ? 'Install and download' : localStatus?.state === 'error' ? 'Retry model setup' : 'Download model')}
+                          </button> : null}
+                          {savedEmbeddingConfig?.provider === 'local' ? <button type="button" className="rounded border border-zinc-700 px-3 py-1 text-xs disabled:opacity-50" disabled={embeddingRuntimeLoading} onClick={() => { void refreshEmbeddingRuntime(true); }}>{t('Recheck semantic search')}</button> : null}
+                        </div>
+                      </section>
                     </SectionCard>
                   ) : null}
 
@@ -2641,71 +2665,6 @@ export function Settings({
 
                       </SectionCard>
 
-                      {embeddingsProvider === 'local' ? (
-                        <SectionCard title={t("Local model availability")} description={t("Availability checks and explicit download remain separate from model configuration.")} scope={t("Installation")}>
-                          <Row
-                            label={t("Model files")}
-                            description={
-                              (embeddingRuntimeError && t(embeddingRuntimeError)) ||
-                                (embeddingRuntime.state === 'package_missing'
-                                  ? t("Local embeddings library is missing. Download installs the pinned library and the model, then enables semantic search.")
-                                  : embeddingRuntime.error && t(embeddingRuntime.error)) ||
-                                (embeddingRuntime.state === 'ready'
-                                  ? (language === 'ru' ? `Модель ${embeddingRuntime.model} доступна на сервере.` : `${embeddingRuntime.model} is available locally.`)
-                                  : t("Save the model name first, then download it once."))
-                            }
-                          >
-                            <StatusBadge
-                              tone={
-                                embeddingRuntimeLoading
-                                  ? 'neutral'
-                                  : embeddingRuntimeError
-                                    ? 'error'
-                                    : embeddingRuntime.state === 'ready'
-                                      ? 'success'
-                                      : embeddingRuntime.state === 'error' ||
-                                          embeddingRuntime.state === 'package_missing'
-                                        ? 'error'
-                                        : 'waiting'
-                              }
-                            >
-                              {t(embeddingRuntimeLoading
-                                ? 'checking'
-                                : embeddingRuntimeError
-                                  ? 'error'
-                                  : embeddingRuntime.state.replace('_', ' '))}
-                            </StatusBadge>
-                            {<button
-                              type="button"
-                              onClick={() => {
-                                void handleDownloadEmbeddings();
-                              }}
-                              disabled={
-                                embeddingRuntime.state === 'downloading' ||
-                                !embeddingsLocalModel.trim()
-                              }
-                              className="ml-3 inline-flex items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              {embeddingRuntime.state === 'downloading'
-                                ? t(embeddingRuntime.phase === 'installing_package' ? "Installing library..." : "Downloading...")
-                                : embeddingRuntime.state === 'ready'
-                                  ? t("Check again")
-                                  : embeddingRuntime.state === 'package_missing'
-                                    ? t("Install and download")
-                                    : t("Download model")}
-                            </button>}
-                          </Row>
-                          {embeddingRuntime.state === 'downloading' ? (
-                            <div className="mt-3" role="status" aria-label={t("Embedding setup progress")}>
-                              <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
-                                <div className="h-full w-1/3 animate-pulse rounded-full bg-zinc-400" />
-                              </div>
-                              <p className="mt-2 text-xs text-zinc-500">{t(embeddingRuntime.phase === 'installing_package' ? "Installing the pinned local embeddings library. This can take several minutes." : "Downloading and verifying the embedding model.")}</p>
-                            </div>
-                          ) : null}
-                        </SectionCard>
-                      ) : null}
                       <button type="button" aria-expanded={showMemoryAdvanced}
                         onClick={() => setShowMemoryAdvanced((current) => !current)}
                         className="mb-4 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-900"

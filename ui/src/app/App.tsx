@@ -7,7 +7,6 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { Artifact } from './components/artifacts-sidebar';
 import { ChatSessionScreen } from './components/chat-session-screen';
 import { GlobalSettingsShell } from './components/global-settings-shell';
-import { EmbeddingNotice } from './components/embedding-notice';
 import { HostStopWarningBanner } from './components/host-stop-warning';
 import { HistorySidebar } from './components/history-sidebar';
 import { MobileNavigationPanel } from './components/mobile-navigation-panel';
@@ -93,7 +92,6 @@ export default function App() {
   const [userMessageColor, setUserMessageColor] = useState<UserMessageColor>('graphite');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [streamWarning, setStreamWarning] = useState<string | null>(null);
-  const [settingsVersion, setSettingsVersion] = useState(0);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'access' | null>(null);
 
   const overlays = useSessionOverlays({ activeView });
@@ -212,7 +210,6 @@ export default function App() {
     setComposerSettings(parsed);
     setUiTheme(parseUiTheme(payload));
     setUserMessageColor(parseUserMessageColor(payload));
-    setSettingsVersion((value) => value + 1);
     return parsed;
   };
 
@@ -715,7 +712,6 @@ export default function App() {
 
       <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 flex-col">
-          <EmbeddingNotice key={settingsVersion} />
           <HostStopWarningBanner message={transport.hostStopWarning} />
           <div className="min-h-0 flex-1">
           <ChatSessionScreen
@@ -926,7 +922,6 @@ export default function App() {
         onClose={() => {
           overlays.setSettingsOpen(false);
           setSettingsInitialTab(null);
-          setSettingsVersion((value) => value + 1);
         }}
         onSaved={() => {
           void handleSettingsSaved();
