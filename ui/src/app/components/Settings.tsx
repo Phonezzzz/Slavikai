@@ -19,7 +19,7 @@ import { useEffect, useRef, useState } from 'react';
 import { DesktopApprovalsPanel } from '../../features/desktop/desktop-approvals-panel';
 import { ChatGptPlanAccounts } from './chatgpt-plan-accounts';
 import { GithubImportForm, type GithubImportContext } from './repository-panel';
-import { ModelConfigView } from './model-config-view';
+import { GenerationOptionsEditor, ModelConfigView, readGenerationOptions, type GenerationOptionsPatch, type GenerationTarget } from './model-config-view';
 import { ShellNumericDefaultsView } from './shell-numeric-defaults-view';
 import { SpeechToolDefaultsView } from './speech-tool-defaults-view';
 import { SearchBackendDefaultsView } from './search-backend-defaults-view';
@@ -1641,6 +1641,54 @@ export function Settings({
     }
   };
 
+  const handleSaveGenerationOptions = async (target: GenerationTarget, patch: GenerationOptionsPatch) => {
+    if (saving || loading || !settingsReady || !canManageInstallation || pendingSettingsWrites.current.size) return;
+    const current = readGenerationOptions(modelConfigSnapshot);
+    if (!current || current.target.provider !== target.provider || current.target.model !== target.model) return;
+    const epoch = onboardingEpoch.current;
+    const revision = providerInstancesRevision.current;
+    setSaving(true);
+    setStatus(null);
+    const finish = beginSettingsWrite(false);
+    let reconcile = true;
+    try {
+      const response = await fetch('/ui/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: { ...target, generation_options: patch } }),
+      });
+      const body: unknown = await response.json().catch(() => null);
+      if (epoch !== onboardingEpoch.current) return;
+      if (!response.ok) {
+        reconcile = response.status === 409 || response.status >= 500;
+        throw new Error(extractErrorMessage(body, response.status === 409
+          ? 'Saved default model changed. Refresh Settings before editing.' : 'Failed to save generation options.'));
+      }
+      const parsed = parseSettingsPayload(body);
+      const saved = readGenerationOptions(parsed.modelConfigSnapshot);
+      if (!parsed.canManageInstallation || !saved || saved.target.provider !== target.provider || saved.target.model !== target.model
+        || Object.entries(patch).some(([key, value]) => !saved.fields.some(field => field.key === key && field.saved === value))) {
+        reconcile = true;
+        setModelConfigSnapshot(null);
+        throw new Error('Generation options save could not be verified. Refresh Settings before retrying.');
+      }
+      applyParsedSettings(parsed, revision, true); // Preserve other unsaved settings.
+      reconcile = false;
+      // Identity is unchanged; the general onSaved callback would fetch the
+      // provider model catalog. This edit requires only Settings readback.
+      setStatus('Generation options saved.');
+    } catch (error) {
+      if (epoch !== onboardingEpoch.current) return;
+      setStatus(error instanceof Error ? error.message : 'Failed to save generation options.');
+    } finally {
+      finish();
+      if (reconcile && epoch === onboardingEpoch.current) {
+        setModelConfigSnapshot(null); // Never offer retry using stale metadata.
+        await loadSettings(true);
+      }
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     if (saving) {
       return;
@@ -2339,7 +2387,11 @@ export function Settings({
                           onClick={() => setShowModelAdvanced(current => !current)}
                           className="mt-3 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-900"
                         >{t("Advanced saved model options")}</button>
-                        {showModelAdvanced ? <ModelConfigView snapshot={modelConfigSnapshot} /> : null}
+                        {showModelAdvanced ? <>
+                          <GenerationOptionsEditor snapshot={modelConfigSnapshot} disabled={saving || loading || defaultModelsLoading || providerOnboardingBusy || !canManageInstallation}
+                            onSave={(target, patch) => { void handleSaveGenerationOptions(target, patch); }} />
+                          <ModelConfigView snapshot={modelConfigSnapshot} />
+                        </> : null}
                       </SectionCard>
                     </div>
                   ) : null}

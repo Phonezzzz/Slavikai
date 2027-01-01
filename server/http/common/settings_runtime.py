@@ -242,7 +242,11 @@ class SettingsRuntimeBindings:
             "settings": {
                 **({"model": default_model_payload} if include_installation_config else {}),
                 **(
-                    {"model_config_snapshot": build_model_config_snapshot(default_model)}
+                    {
+                        "model_config_snapshot": build_model_config_snapshot(
+                            default_model, include_generation_editability=True
+                        )
+                    }
                     if include_model_config
                     else {}
                 ),

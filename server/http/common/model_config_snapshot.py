@@ -1,18 +1,69 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from llm.types import ModelConfig
 from server.http.common.json_numbers import is_json_int, is_json_number
 from shared.models import JSONValue
 
 
-def build_model_config_snapshot(config: ModelConfig | None) -> dict[str, JSONValue]:
+def editable_generation_option_fields(config: ModelConfig | None) -> dict[str, JSONValue]:
+    """Ordinary sampling fields serialized by the supported default adapters.
+
+    This is a conservative edit surface, not a provider/model capability test.
+    Unknown routes, credential-bound custom/plan routes, DeepSeek thinking
+    mode and xAI Responses web search are not editable here. Budget fields
+    and route options are separate.
+    """
+    if config is None or config.provider not in {
+        "local",
+        "openrouter",
+        "xai",
+        "inception",
+        "deepseek",
+    }:
+        return {}
+    if config.provider == "deepseek" and config.thinking_enabled:
+        return {}
+    if config.provider == "xai" and config.web_search_enabled:
+        return {}
+    return {
+        "temperature": {"min": 0, "max": 2, "nullable": False},
+        "top_p": {"min": 0, "max": 1, "nullable": True},
+    }
+
+
+def apply_generation_options(config: ModelConfig, raw: object) -> ModelConfig:
+    """Patch only explicitly allowed sampling values on this exact config."""
+    if (
+        not isinstance(raw, dict)
+        or not raw
+        or set(raw) - editable_generation_option_fields(config).keys()
+    ):
+        raise ValueError("Invalid or noneditable generation options.")
+    temperature = raw.get("temperature", config.temperature)
+    top_p = raw.get("top_p", config.top_p)
+    if "temperature" in raw and not (is_json_number(temperature) and 0 <= temperature <= 2):
+        raise ValueError("temperature must be a number between 0 and 2.")
+    if "top_p" in raw and top_p is not None and not (is_json_number(top_p) and 0 <= top_p <= 1):
+        raise ValueError("top_p must be a number between 0 and 1 or null.")
+    return replace(config, temperature=temperature, top_p=top_p)
+
+
+def build_model_config_snapshot(
+    config: ModelConfig | None, *, include_generation_editability: bool = False
+) -> dict[str, JSONValue]:
     result: dict[str, JSONValue] = {
         "basis": "loaded_default_model_at_refresh",
         "source": "Saved default model configuration with loader defaults",
         "state": "unavailable" if config is None else "available",
     }
+    if include_generation_editability:
+        result["editable_generation_options"] = {
+            "basis": "adapter_serialization",
+            "fields": editable_generation_option_fields(config),
+        }
     if config is None:
         return result
     values: dict[str, JSONValue] = {}

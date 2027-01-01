@@ -46,6 +46,7 @@ from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
 )
+from server.http.common.model_config_snapshot import apply_generation_options
 from server.http.common.outbound_response import read_bounded_body, read_bounded_json
 from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
@@ -548,6 +549,64 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
             error_type="forbidden",
             code="security_fields_forbidden",
         )
+    model_input = payload.get("model")
+    if isinstance(model_input, dict) and "generation_options" in model_input:
+        # A sampling edit is one exact saved-route patch, not a model switch or
+        # a mixed settings transaction. Validate before any unrelated writes.
+        if set(payload) != {"model"} or set(model_input) != {
+            "provider",
+            "model",
+            "generation_options",
+        }:
+            return error_response(
+                status=400,
+                message="Generation options must be saved separately for an exact model.",
+                error_type="invalid_request_error",
+                code="invalid_generation_options",
+            )
+        runtime_model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
+        active_default = await runtime_model_state.get_global_main()
+        persisted_model = api._load_default_model()
+        if (
+            persisted_model is None
+            or (model_input["provider"], model_input["model"])
+            != (persisted_model.provider, persisted_model.model)
+            or active_default != persisted_model
+        ):
+            return error_response(
+                status=409,
+                message="Saved default model changed. Refresh Settings before editing.",
+                error_type="conflict_error",
+                code="default_model_changed",
+            )
+        try:
+            updated_model = apply_generation_options(
+                persisted_model, model_input["generation_options"]
+            )
+        except ValueError as exc:
+            return error_response(
+                status=400,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code="invalid_generation_options",
+            )
+        if updated_model != persisted_model:
+            # Keep the existing default persistence path and runtime store.
+            # Immutable configs already captured by runs and explicit session
+            # overrides are not reconfigured; inherited defaults may change
+            # only at the next resolution for the same route identity.
+            try:
+                api._save_default_model(updated_model)
+            except (OSError, ValueError):
+                return error_response(
+                    status=500,
+                    message="Could not save generation options.",
+                    error_type="internal_error",
+                    code="settings_update_failed",
+                )
+            await runtime_model_state.set_global_main(updated_model)
+        return _settings_response(request)
+
     try:
         api._drop_legacy_provider_api_keys()
     except Exception as exc:  # noqa: BLE001
