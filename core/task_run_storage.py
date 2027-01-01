@@ -47,6 +47,7 @@ from core.run_state_targets import (
     plan_restart_targets,
     validate_target_evidence,
 )
+from core.task_permission_projection import project_operation_approval
 from shared.dialogue_references import (
     MAX_REFERENCE_BYTES,
     DialogueReferences,
@@ -3631,11 +3632,15 @@ class TaskRunStore:
             ):
                 raise LookupError("Auto current task unavailable")
             pause = continuation if continuation is not None and not continuation.claimed else None
+            stop_requested = self._provider_stop_requested(conn, run)
             return {
                 "task_run_id": run.task_run_id,
                 "run_version": run.version,
                 "run_state": run.state.value,
-                "stop_requested": self._provider_stop_requested(conn, run),
+                "stop_requested": stop_requested,
+                "operation_approval": self._operation_approval_readback(
+                    conn, scope, run, state, pause, stop_requested
+                ),
                 "pause_pending": pause is not None and pause.paused_call is not None,
                 "recorded_limits": (
                     {
@@ -3652,6 +3657,73 @@ class TaskRunStore:
                 ),
                 "permission_status": "unknown",
             }
+
+    def _operation_approval_readback(
+        self,
+        conn: sqlite3.Connection,
+        scope: RunScope,
+        run: TaskRun,
+        state: RunOperatingState,
+        pause: RunContinuationState | None,
+        stop_requested: bool,
+    ) -> dict[str, JSONValue] | None:
+        """Exact current operation-approval fact, or None without a pause.
+
+        Same query-only transaction as the readback: the grant row is
+        selected in the owner/session scope for the current
+        continuation version and re-matched against the pause subject,
+        request, policy and categories.  A pending grant is a request,
+        not a permission; nothing is issued, consumed or replayed.
+        """
+        if pause is None or pause.paused_call is None:
+            return None
+        unknown: dict[str, JSONValue] = {
+            "status": "unknown",
+            "tool": None,
+            "required_categories": [],
+            "single_use": True,
+            "expires_at": None,
+            "broader_task_permissions": "unknown",
+        }
+        call = pause.paused_call
+        approval = state.approvals[-1] if state.approvals else None
+        if (
+            approval is None
+            or state.policy is None
+            or pause.pending_subject is None
+            or approval.subject != pause.pending_subject
+            or approval.subject.kind != "approval"
+            or approval.subject.subject_id != call.tool
+            or (call.session_id is not None and call.session_id != scope.session_id)
+            or (call.category is not None and call.category not in call.required_categories)
+        ):
+            return unknown
+        row = conn.execute(
+            "SELECT * FROM run_approval_grants WHERE principal_id = ? "
+            "AND session_id = ? AND task_run_id = ? AND continuation_version = ?",
+            (
+                scope.principal_id,
+                scope.session_id,
+                run.task_run_id,
+                state.continuation_version,
+            ),
+        ).fetchone()
+        grant = _approval_grant_from_row(row) if row is not None else None
+        projection = project_operation_approval(
+            grant,
+            task_run_id=run.task_run_id,
+            attempt_id=run.attempt_id,
+            continuation_version=state.continuation_version,
+            call_id=call.call_id,
+            tool=call.tool,
+            subject_digest=approval.subject.digest,
+            request_sha256=call.request_sha256,
+            policy_sha256=state.policy.sha256,
+            required_categories=tuple(call.required_categories),
+            decision=approval.decision,
+            stop_requested=stop_requested,
+        )
+        return cast("dict[str, JSONValue]", projection.to_dict())
 
     def interaction_projection(
         self,

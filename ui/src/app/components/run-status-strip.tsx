@@ -66,7 +66,20 @@ export function RunStatusStrip({
           ? `На момент паузы: цикл модели ${limits.iteration}/${limits.max_iterations}, вызовы инструментов ${limits.tool_calls_used}/${limits.max_tool_calls ?? 'неизвестно'}`
           : 'Текущие лимиты не подтверждены.'}</p>
         {limits ? <p className="text-xs text-zinc-400">{`Записанные пределы: токены ${limits.max_model_tokens ?? 'неизвестно'}, файлы ${limits.max_files_touched ?? 'неизвестно'}, время ${limits.deadline_seconds === null ? 'неизвестно' : `${limits.deadline_seconds} с (исходное)`}`}</p> : null}
-        <p className="text-xs text-zinc-500">Права и этап задачи не подтверждены.</p>
+        {canonical.operation_approval ? (
+          <p className="text-xs text-zinc-400">{{
+            pending: 'Подтверждение операции: ожидается решения владельца (разрешение ещё не выдано)',
+            expired: 'Подтверждение операции: срок запроса истёк',
+            revoked: 'Подтверждение операции: запрос отозван',
+            consumed: 'Подтверждение операции: одноразовое подтверждение использовано',
+            stop_requested: 'Подтверждение операции: запрошена остановка',
+            unknown: 'Подтверждение операции: состояние не подтверждено',
+          }[canonical.operation_approval.status]}
+            {canonical.operation_approval.tool ? ` · ${canonical.operation_approval.tool}` : ''}
+            {canonical.operation_approval.expires_at
+              ? ` · срок до ${canonical.operation_approval.expires_at}` : ''}</p>
+        ) : null}
+        <p className="text-xs text-zinc-500">Общие полномочия задачи не подтверждены.</p>
       </section>
     );
   }
