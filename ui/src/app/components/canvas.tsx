@@ -42,6 +42,7 @@ import type { ToolActivity } from "../../features/messages/types";
 import { getDecisionDisplayState } from "../decision-display";
 import type { SessionSecuritySummary } from "../session-security";
 import { DecisionPanel } from "./decision-panel";
+import { OriginalHistoryControl } from "./original-history";
 import { slavikAvatarStatusLabel, type SlavikAvatarState } from "./slavik-avatar";
 import {
   MAX_COMPOSER_ATTACHMENTS,
@@ -1264,6 +1265,7 @@ export function Canvas({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          {sessionId ? <OriginalHistoryControl key={sessionId} sessionId={sessionId} /> : null}
           {onOpenArtifactPanel ? (
             <button
               type="button"

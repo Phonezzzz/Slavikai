@@ -3134,7 +3134,7 @@
     "ui/src/app/__tests__/workspace-ide-root-invalidation.test.tsx": "953a8e6584a24e9d596c7f3655cc417930e4f87699a5b02f64347d162c376b1a",
     "ui/src/app/client-send-request.ts": "ce2d52bba275c25a2766c36bdbaf48ade129603d65388c8eb8aa7e2b09d79675",
     "ui/src/app/components/Settings.tsx": "82d9e04141bf3223f77926ef29d8d0fb0019ac35c9441d9df8e9c591a1eab355",
-    "ui/src/app/components/canvas.tsx": "847df8e424385d25c5fe995b7d43784f2622d13bd1025833b5ea7154b2272a08",
+    "ui/src/app/components/canvas.tsx": "5f718b7c8f9d3f809751e5d81060652955ce589622c214ccb19eb54e2167c4e9",
     "ui/src/app/components/chat-session-screen.tsx": "442bfe81b9e1aec9bc65d87f2f4d8b787135ca7824f519f4161d7b6c358e4f02",
     "ui/src/app/components/plan-panel.tsx": "5a73b48a272a448c0f136551f792f5375140c667ddf93c8aefdcee35b35b9b76",
     "ui/src/app/components/workspace-session-screen.tsx": "485fbbc84382926fe753c9e10e7049dedf1e14fa2cd1670c41d3989877cf59d1",
