@@ -12,8 +12,10 @@ from config.api_keys import capture_saved_deepseek_key, save_api_keys
 from config.http_server_config import HttpAuthConfig
 from llm.bounded_deepseek_enrollment import MetadataReply
 from llm.diagnostic_deepseek_auto import SyntheticReply
+from llm.types import ModelConfig
 from server.agent_provider import AgentScope
 from server.http.common import bounded_deepseek_product as product
+from server.http.common import ui_settings
 from server.http.common.auth import _principal_id_from_token
 from server.http.common.idempotency import durable_ui_request_key
 from server.http_api import create_app
@@ -413,6 +415,235 @@ def test_explicit_owned_bounded_product_route(tmp_path, monkeypatch, scenario):
             before = (len(posts), len(metadata_calls))
             await client.post("/ui/api/chat/send", headers=headers, json=body)
             assert (len(posts), len(metadata_calls)) == before
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "global_other",
+        "global_absent",
+        "global_exact_unknown",
+        "stale_endpoint",
+        "manual_global",
+        "mismatch_override",
+        "unknown_selection",
+    ],
+)
+def test_ordinary_selector_proof_survives_send_sync(tmp_path, monkeypatch, scenario):
+    """Ordinary session selector proof must not be dropped by send-time sync.
+
+    The catalog answer goes through the actual #748 parser; only the
+    network transports (catalog GET, bounded metadata, bounded POST)
+    are mocked. The global default is never the workaround: it is a
+    different route, absent, or exact-but-unproven.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("server.http.app._load_project_dotenv", lambda: None)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    key_path = tmp_path / "keys.json"
+    monkeypatch.setattr("server.http_api.API_KEYS_PATH", key_path)
+    legacy = tmp_path / "never-created.json"
+    save_api_keys({"deepseek": "synthetic-product-key"}, path=key_path)
+    metadata_calls = []
+    posts = []
+
+    def saved_key():
+        return capture_saved_deepseek_key(path=key_path, legacy_path=legacy)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ordinary credential resolution on bounded product route")
+
+    importlib.import_module("server.http.handlers.ui_chat")
+    monkeypatch.setattr(product, "capture_saved_deepseek_key", saved_key)
+    monkeypatch.setattr("server.http_api._resolve_provider_api_key", forbidden)
+    monkeypatch.setattr("server.http_api._provider_key_handle", forbidden)
+    monkeypatch.setattr("server.http.handlers.ui_chat._resolve_provider_api_key", forbidden)
+    monkeypatch.setattr("server.http.handlers.ui_chat._provider_key_handle", forbidden)
+    monkeypatch.setattr("server.http.common.runtime_contract._resolve_provider_api_key", forbidden)
+
+    class CatalogResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=8192):
+            row = {"id": "deepseek-flash"}
+            if scenario != "unknown_selection":
+                row.update({"context_limit_tokens": 1048576, "output_limit_tokens": 393216})
+            yield json.dumps({"data": [row]}).encode()
+
+        def close(self):
+            return None
+
+    def catalog_get(url, headers=None, timeout=None, stream=None):
+        assert url.startswith("https://api.deepseek.com/")
+        return CatalogResponse()
+
+    monkeypatch.setattr(ui_settings.requests, "get", catalog_get)
+
+    async def metadata(endpoint, *, api_key, current):
+        assert api_key == "synthetic-product-key" and await current()
+        metadata_calls.append(endpoint)
+        if endpoint == "models":
+            return MetadataReply(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "deepseek-flash",
+                                "context_limit_tokens": 1048576,
+                                "output_limit_tokens": 393216,
+                            }
+                        ]
+                    }
+                ).encode(),
+            )
+        return MetadataReply(
+            200,
+            json.dumps(
+                {
+                    "is_available": True,
+                    "balance_infos": [
+                        {
+                            "currency": "USD",
+                            "total_balance": "2.48",
+                            "granted_balance": "0",
+                            "topped_up_balance": "2.48",
+                        }
+                    ],
+                }
+            ).encode(),
+        )
+
+    async def sender(body, *, api_key, cancelled, **kwargs):
+        assert api_key == "synthetic-product-key" and not cancelled()
+        posts.append(json.loads(body))
+        if len(posts) == 1:
+            return reply(
+                text=None,
+                call={
+                    "id": "one",
+                    "type": "function",
+                    "function": {"name": "workspace_read", "arguments": '{"path":"note.txt"}'},
+                },
+            )
+        return reply(text="BOUNDED-FIXTURE", identity="two")
+
+    monkeypatch.setattr(product, "fetch_official_deepseek_metadata", metadata)
+    monkeypatch.setattr(product, "send_official_deepseek_auto_http_once", sender)
+
+    async def run():
+        app = create_app(
+            max_request_bytes=1_000_000,
+            ui_storage=SQLiteUISessionStorage(tmp_path / "ui.db"),
+            auth_config=HttpAuthConfig(
+                api_token=TEST_API_TOKEN, allow_unauth_local=False, browser_auth_mode="token"
+            ),
+        )
+        client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
+        await client.start_server()
+        try:
+            principal = _principal_id_from_token(TEST_API_TOKEN)
+            hub = app["ui_hub"]
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            root = app["managed_workspace_pool"].for_principal(principal).root
+            (root / "note.txt").write_text("BOUNDED-FIXTURE")
+            state = app["runtime_model_state"]
+            if scenario == "global_other":
+                await state.set_global_main(
+                    ModelConfig(provider="openrouter", model="some-other-model")
+                )
+            elif scenario == "global_exact_unknown":
+                await state.set_global_main(
+                    ModelConfig(provider="deepseek", model="deepseek-flash", max_tokens=2048)
+                )
+            # Ordinary selector: the actual session-model endpoint.
+            selected = await client.post(
+                "/ui/api/session-model",
+                headers={"X-Slavik-Session": session},
+                json={"provider": "deepseek", "model": "deepseek-flash"},
+            )
+            assert selected.status == 200, await selected.text()
+            effective = await app["runtime_model_resolver"].resolve_main(session)
+            if scenario == "unknown_selection":
+                assert effective.context_limit_tokens is None
+                assert effective.context_limit_source is None
+            else:
+                assert effective.context_limit_tokens == 1048576
+                assert effective.context_limit_source == "verified_capability"
+            if scenario == "stale_endpoint":
+                await state.set_global_main(
+                    ModelConfig(
+                        provider="deepseek",
+                        model="deepseek-flash",
+                        base_url="https://example.invalid/chat/completions",
+                    )
+                )
+            elif scenario == "manual_global":
+                await state.set_global_main(
+                    ModelConfig(
+                        provider="deepseek",
+                        model="deepseek-flash",
+                        context_limit_tokens=32768,
+                        context_limit_source="route_configuration",
+                    )
+                )
+            elif scenario == "mismatch_override":
+                # A stale override for another model must not lend its
+                # proof to the selected route.
+                await state.set_session_override(
+                    session,
+                    ModelConfig(
+                        provider="deepseek",
+                        model="deepseek-chat",
+                        context_limit_tokens=1048576,
+                        context_limit_source="verified_capability",
+                    ),
+                )
+            await hub.set_workspace_root(session, str(root))
+            await hub.set_session_workflow(session, mode="auto")
+            security = await hub.get_session_security_snapshot(session, principal_id=principal)
+            await hub.compare_and_set_session_security(
+                session,
+                principal_id=principal,
+                expected_revision=security.revision,
+                profile="sandbox",
+            )
+            res = await client.post(
+                "/ui/api/chat/send",
+                headers={"X-Slavik-Session": session, "Idempotency-Key": "selector-one"},
+                json={
+                    "content": "Read note.txt and report exact contents.",
+                    "bounded_deepseek_read": True,
+                },
+            )
+            payload = await res.json()
+            if scenario in {"global_other", "global_absent", "global_exact_unknown"}:
+                assert res.status == 200, payload
+                assert "BOUNDED-FIXTURE" in str(payload)
+                assert len(posts) == 2
+                assert metadata_calls == ["models", "balance"]
+                after = await app["runtime_model_resolver"].resolve_main(session)
+                assert after.context_limit_tokens == 1048576
+                assert after.context_limit_source == "verified_capability"
+                if scenario == "global_exact_unknown":
+                    # Operator reserve from the exact global config survives.
+                    assert after.max_tokens == 2048
+            else:
+                assert res.status == 409, payload
+                assert payload["error"]["code"] == "diagnostic_route_unavailable"
+                assert not posts and not metadata_calls
+                if scenario == "manual_global":
+                    after = await app["runtime_model_resolver"].resolve_main(session)
+                    assert after.context_limit_tokens == 32768
+                    assert after.context_limit_source == "route_configuration"
         finally:
             await client.close()
 

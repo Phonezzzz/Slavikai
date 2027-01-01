@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from typing import Protocol, cast
 
 import requests
@@ -431,13 +432,61 @@ async def _sync_session_runtime_override(
         if await hub.get_session_model(session_id) != selected_model:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
         options_state = await hub.get_session_model_and_options(session_id)
-        main_config = config_for_route_identity(
-            provider=provider,
-            model=model_id,
-            configured=await store.get_global_main(),
-            build_config=_build_model_config,
-            options=options_state[1] if options_state is not None else None,
+        options = options_state[1] if options_state is not None else None
+        global_main = await store.get_global_main()
+        # The session override is server-owned state written by the
+        # selector under the same incarnation/principal checks that
+        # gate this sync; it carries the catalog proof the selector
+        # validated in its own request. Rebuilding the selected route
+        # from an unrelated or absent global default would silently
+        # drop that proof (and any manual session limits) and refuse
+        # the send as unproven, so the exact-route override is the
+        # configured base then. When the global default IS this exact
+        # route it stays authoritative for operator fields, and only
+        # the verified context proof carries over -- never onto a
+        # manual limit, a changed endpoint/headers/key, or another
+        # route. No client evidence is accepted here.
+        existing_override = await store.get_session_override(session_id)
+        existing_exact = existing_override is not None and (
+            existing_override.provider,
+            existing_override.model,
+        ) == (provider, model_id)
+        global_exact = global_main is not None and (global_main.provider, global_main.model) == (
+            provider,
+            model_id,
         )
+        if existing_exact and not global_exact:
+            main_config = config_for_route_identity(
+                provider=provider,
+                model=model_id,
+                configured=existing_override,
+                build_config=_build_model_config,
+                options=options,
+            )
+        else:
+            main_config = config_for_route_identity(
+                provider=provider,
+                model=model_id,
+                configured=global_main,
+                build_config=_build_model_config,
+                options=options,
+            )
+            if (
+                existing_exact
+                and existing_override is not None
+                and existing_override.context_limit_source == "verified_capability"
+                and type(existing_override.context_limit_tokens) is int
+                and existing_override.context_limit_tokens > 0
+                and main_config.context_limit_source is None
+                and main_config.base_url == existing_override.base_url
+                and dict(main_config.extra_headers) == dict(existing_override.extra_headers)
+                and main_config.api_key == existing_override.api_key
+            ):
+                main_config = replace(
+                    main_config,
+                    context_limit_tokens=existing_override.context_limit_tokens,
+                    context_limit_source="verified_capability",
+                )
         # Commit the override bound to the incarnation that owns
         # the selected model now: a foreign or absent successor
         # (import takes no agent lock) must not receive an
