@@ -65,6 +65,22 @@ class SettingsRuntimeBindings:
             discovery_only=discovery_only,
         )
 
+    def fetch_provider_catalog(
+        self,
+        provider: str,
+        *,
+        access: KeyAccessContext,
+        allow_local_fallback: bool = True,
+        discovery_only: bool = False,
+    ) -> tuple[list[str], dict[str, dict[str, JSONValue]], str | None]:
+        return ui_settings._fetch_provider_catalog(
+            provider,
+            access=access,
+            api_keys_path=self._api_keys_path(),
+            allow_local_fallback=allow_local_fallback,
+            discovery_only=discovery_only,
+        )
+
     def load_memory_config_runtime(self) -> MemoryConfig:
         return self.load_memory_config_fn()
 

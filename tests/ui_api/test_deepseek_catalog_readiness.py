@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+# ruff: noqa: F403,F405
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from config.model_store import load_model_configs
+from server.http.common import ui_settings
+
+from .fakes import *
+
+
+def _isolate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("server.http_api.API_KEYS_PATH", tmp_path / "api_keys.json")
+    monkeypatch.setattr("server.http_api.UI_SETTINGS_PATH", tmp_path / "ui_settings.json")
+    monkeypatch.setattr("server.http_api.MODEL_CONFIG_PATH", tmp_path / "model_config.json")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+
+def test_catalog_metadata_preserved_only_for_exact_flash() -> None:
+    payload = {
+        "data": [
+            {"id": "deepseek-chat", "context_length": 111, "supports_nonthinking": True},
+            {
+                "id": "deepseek-flash",
+                "context_length": 222000,
+                "max_output_tokens": 8000,
+                "supports_nonthinking": True,
+            },
+        ]
+    }
+    assert ui_settings._parse_model_capabilities(payload, provider="deepseek") == {
+        "deepseek-flash": {
+            "basis": "provider_catalog",
+            "context_limit_tokens": 222000,
+            "output_limit_tokens": 8000,
+            "nonthinking": "supported",
+        }
+    }
+    # Same answer from any other provider is not trusted evidence.
+    assert ui_settings._parse_model_capabilities(payload, provider="openrouter") == {}
+    assert ui_settings._parse_model_capabilities(payload, provider="local") == {}
+
+
+def test_catalog_metadata_unknown_without_evidence_and_no_alias_substitution() -> None:
+    # Exact model present, no metadata: honest unknown, nothing invented.
+    caps = ui_settings._parse_model_capabilities(
+        {"data": [{"id": "deepseek-flash"}]}, provider="deepseek"
+    )
+    assert caps == {
+        "deepseek-flash": {
+            "basis": "provider_catalog",
+            "context_limit_tokens": "unknown",
+            "output_limit_tokens": "unknown",
+            "nonthinking": "unknown",
+        }
+    }
+    # Legacy alias alone never stands in for deepseek-flash.
+    assert (
+        ui_settings._parse_model_capabilities(
+            {"data": [{"id": "deepseek-v4-flash", "context_length": 1}]},
+            provider="deepseek",
+        )
+        == {}
+    )
+    # Invalid / conflicting values degrade to unknown, not a guess.
+    caps = ui_settings._parse_model_capabilities(
+        {
+            "data": [
+                {
+                    "id": "deepseek-flash",
+                    "context_length": 1000,
+                    "max_context_length": 2000,
+                    "max_output_tokens": True,
+                    "supports_nonthinking": "yes",
+                }
+            ]
+        },
+        provider="deepseek",
+    )
+    assert caps["deepseek-flash"]["context_limit_tokens"] == "unknown"
+    assert caps["deepseek-flash"]["output_limit_tokens"] == "unknown"
+    assert caps["deepseek-flash"]["nonthinking"] == "unknown"
+
+
+def test_models_endpoint_exposes_capabilities_from_official_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-test-key")
+    observed: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_content(self, chunk_size: int = 8192):
+            body = json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "deepseek-flash",
+                            "capabilities": {
+                                "context_limit_tokens": 333000,
+                                "output_limit_tokens": 9000,
+                                "nonthinking_supported": False,
+                            },
+                        }
+                    ]
+                }
+            ).encode()
+            yield body
+
+        def close(self) -> None:
+            return None
+
+    def fake_get(url, *, headers, timeout, stream=False):
+        observed["url"] = url
+        return FakeResponse()
+
+    monkeypatch.setattr("server.http.common.ui_settings.requests.get", fake_get)
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            response = await client.get("/ui/api/models?provider=deepseek&strict=1")
+            assert response.status == 200
+            providers = (await response.json())["providers"]
+            row = next(item for item in providers if item["provider"] == "deepseek")
+            assert row["models"] == ["deepseek-flash"]
+            assert row["catalog_source"] == "endpoint"
+            assert row["model_capabilities"] == {
+                "deepseek-flash": {
+                    "basis": "provider_catalog",
+                    "context_limit_tokens": 333000,
+                    "output_limit_tokens": 9000,
+                    "nonthinking": "unsupported",
+                }
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert observed["url"] == ui_settings.DEEPSEEK_MODELS_ENDPOINT
+
+
+def test_settings_save_exact_flash_without_invented_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_models",
+        lambda provider, **kwargs: (["deepseek-chat", "deepseek-flash"], None),
+    )
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            response = await client.post(
+                "/ui/api/settings",
+                json={"model": {"provider": "deepseek", "model": "deepseek-flash"}},
+            )
+            assert response.status == 200
+            settings = (await response.json())["settings"]
+            assert settings["model"] == {
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    persisted = json.loads((tmp_path / "model_config.json").read_text(encoding="utf-8"))
+    assert persisted["main"]["model"] == "deepseek-flash"
+    # No catalog evidence was persisted as a limit: unknown stays absent.
+    assert "context_limit_tokens" not in persisted["main"]
+    assert "input_budget_chars" not in persisted["main"]
+    assert "context_limit_source" not in persisted["main"]
+    assert "max_tokens" not in persisted["main"]
+
+
+def test_example_config_uses_exact_official_flash_id() -> None:
+    config = load_model_configs(Path("config/model_config.example.json"))
+    assert config is not None
+    assert (config.provider, config.model) == ("deepseek", "deepseek-flash")

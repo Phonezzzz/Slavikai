@@ -250,6 +250,7 @@ _closest_model_suggestion = _ui_settings._closest_model_suggestion
 _local_models_endpoint = _ui_settings._local_models_endpoint
 _provider_models_endpoint = _ui_settings._provider_models_endpoint
 _parse_models_payload = _ui_settings._parse_models_payload
+_parse_model_capabilities = _ui_settings._parse_model_capabilities
 _load_provider_env_api_key = _ui_settings._load_provider_env_api_key
 
 
@@ -269,6 +270,21 @@ _SETTINGS_RUNTIME = settings_runtime.SettingsRuntimeBindings(
 
 _provider_auth_headers = _SETTINGS_RUNTIME.provider_auth_headers
 _fetch_provider_models = _SETTINGS_RUNTIME.fetch_provider_models
+_FETCH_PROVIDER_MODELS_ORIGINAL = _fetch_provider_models
+
+
+def _fetch_provider_catalog(provider, **kwargs):
+    """Catalog fetch for the models endpoint.
+
+    A replaced ``_fetch_provider_models`` (test seam) stays the source
+    of the model list and carries no capability metadata claim.
+    """
+    if _fetch_provider_models != _FETCH_PROVIDER_MODELS_ORIGINAL:
+        models, error = _fetch_provider_models(provider, **kwargs)
+        return models, {}, error
+    return _SETTINGS_RUNTIME.fetch_provider_catalog(provider, **kwargs)
+
+
 _load_memory_config_runtime = _SETTINGS_RUNTIME.load_memory_config_runtime
 _save_memory_config_runtime = _SETTINGS_RUNTIME.save_memory_config_runtime
 _load_tools_state = _SETTINGS_RUNTIME.load_tools_state

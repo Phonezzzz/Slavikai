@@ -293,6 +293,7 @@ async def handle_ui_models(request: web.Request) -> web.Response:
                     "provider": provider,
                     "display_name": instance["display_name"] if instance else provider,
                     "models": [],
+                    "model_capabilities": {},
                     "error": None,
                     "catalog_source": "not_checked",
                 }
@@ -309,12 +310,14 @@ async def handle_ui_models(request: web.Request) -> web.Response:
                     "provider": provider,
                     "display_name": instance["display_name"],
                     "models": [],
+                    "model_capabilities": {},
                     "error": None,
                     "catalog_source": "not_checked",
                 }
             )
             continue
         catalog_status: str | None = None
+        model_capabilities: dict[str, JSONValue] = {}
         if instance is not None:
             try:
                 key = api._resolve_provider_api_key(
@@ -337,16 +340,16 @@ async def handle_ui_models(request: web.Request) -> web.Response:
                 )
         else:
             if strict or discovery_only:
-                models, error_text = await asyncio.to_thread(
-                    api._fetch_provider_models,
+                models, model_capabilities, error_text = await asyncio.to_thread(
+                    api._fetch_provider_catalog,
                     provider,
                     access=_key_access_for_request(request),
                     allow_local_fallback=False,
                     discovery_only=discovery_only,
                 )
             else:
-                models, error_text = await asyncio.to_thread(
-                    api._fetch_provider_models,
+                models, model_capabilities, error_text = await asyncio.to_thread(
+                    api._fetch_provider_catalog,
                     provider,
                     access=_key_access_for_request(request),
                 )
@@ -365,6 +368,7 @@ async def handle_ui_models(request: web.Request) -> web.Response:
                 "provider": provider,
                 "display_name": instance["display_name"] if instance else provider,
                 "models": models,
+                "model_capabilities": model_capabilities,
                 "error": error_text,
                 "status": catalog_status,
                 "catalog_source": catalog_source,
