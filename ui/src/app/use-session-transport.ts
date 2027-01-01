@@ -1817,6 +1817,7 @@ export function useSessionTransport({
       force_canvas: forceCanvasForRequest,
       attachments: normalizedAttachments.length > 0 ? normalizedAttachments : undefined,
       web_search: payload.webSearch === true ? true : undefined,
+      bounded_deepseek_read: payload.boundedDeepSeekRead === true ? true : undefined,
     });
     const snapshotBoundary = beginSnapshotLoad();
     try {
@@ -1875,6 +1876,12 @@ export function useSessionTransport({
       });
       const responsePayload: unknown = await response.json();
       if (!response.ok) {
+        if (payload.boundedDeepSeekRead === true) {
+          // Bounded refusal: keep the draft and the idempotency
+          // identity, surface the honest reason, and never offer
+          // discard/retry or silently switch to a legacy send.
+          throw new Error(extractErrorMessage(responsePayload, 'Bounded read-only request was refused.'));
+        }
         if (window.confirm('Результат предыдущего запроса недоступен. Отбросить его ключ? Следующая отправка будет новым запросом и может повторить выполненную работу.')) {
           acknowledgeClientSend(selectedConversation, pendingSend.key);
           onStatusMessage('Ключ отброшен. Проверьте историю и отправьте запрос заново, если это нужно.');
@@ -1919,6 +1926,13 @@ export function useSessionTransport({
       return true;
     } catch (error) {
       interruptRunningTools();
+      if (error instanceof PendingSendConflict && payload.boundedDeepSeekRead === true) {
+        // Bounded send against a changed pending identity: typed
+        // refusal only. Never offer to drop the previous key,
+        // never fall back to a legacy/unbounded send.
+        onStatusMessage('Bounded read-only was not sent: a previous request is still unconfirmed and its identity does not match this message. Nothing was sent; the previous request was not discarded.');
+        return false;
+      }
       if (error instanceof PendingSendConflict && window.confirm('Предыдущий запрос мог выполниться. Отбросить его перед новой отправкой? Новая отправка может повторить выполненную работу.')) {
         acknowledgeClientSend(selectedConversation, error.key);
         onStatusMessage('Предыдущий запрос отброшен. Отправьте новый запрос отдельным действием.');

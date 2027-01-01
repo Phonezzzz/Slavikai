@@ -21,6 +21,7 @@ type ChatSessionScreenProps = {
   generationCancelling: boolean;
   canCancelGeneration: boolean;
   modelProvider: string | null;
+  modelName?: string | null;
   onModelSelectionRequired: () => void;
   sessionTitle: string | null;
   statusMessage: string | null;
@@ -67,6 +68,7 @@ export function ChatSessionScreen({
   generationCancelling,
   canCancelGeneration,
   modelProvider,
+  modelName,
   onModelSelectionRequired,
   sessionTitle,
   statusMessage,
@@ -116,6 +118,7 @@ export function ChatSessionScreen({
           onCancelSend={onCancelSend}
           onSendFeedback={onSendFeedback}
           modelProvider={modelProvider}
+          modelName={modelName}
           onModelSelectionRequired={onModelSelectionRequired}
           sessionTitle={sessionTitle}
           onOpenSessionDrawer={onOpenSessionDrawer}

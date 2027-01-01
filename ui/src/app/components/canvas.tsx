@@ -77,6 +77,7 @@ export type CanvasSendPayload = {
   content: string;
   attachments?: CanvasComposerAttachment[];
   webSearch?: boolean;
+  boundedDeepSeekRead?: boolean;
   regenerateLast?: boolean;
   regenerationTargetId?: string;
 };
@@ -177,6 +178,7 @@ interface CanvasProps {
   onSendFeedback?: (interactionId: string, rating: "good" | "bad") => Promise<boolean>;
   className?: string;
   modelProvider?: string | null;
+  modelName?: string | null;
   onModelSelectionRequired?: () => void;
   sessionTitle?: string | null;
   onOpenSessionDrawer?: () => void;
@@ -368,6 +370,7 @@ export function Canvas({
   onSendFeedback,
   className = "",
   modelProvider = null,
+  modelName = null,
   onModelSelectionRequired,
   sessionTitle = null,
   onOpenSessionDrawer,
@@ -386,6 +389,7 @@ export function Canvas({
   decisionBusy = false,
   decisionError = null,
   onDecisionRespond,
+  runtimeMode,
   composerControls,
   composerDetails,
   workflowPanel,
@@ -408,6 +412,8 @@ export function Canvas({
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [sttError, setSttError] = useState<string | null>(null);
   const [webSearchNext, setWebSearchNext] = useState(false);
+  const [boundedDeepSeekReadNext, setBoundedDeepSeekReadNext] = useState(false);
+  const [boundedError, setBoundedError] = useState<string | null>(null);
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -518,6 +524,31 @@ export function Canvas({
   const decisionState = getDecisionDisplayState(decision, decisionBusy, decisionError);
   const composerBlocked = decisionState.isBlocking;
   const webSearchAvailable = modelProvider !== null && modelProvider.trim().length > 0;
+  // Per-send bounded read-only is offered only for the exact
+  // DeepSeek Flash Agent route under the Restricted profile. The
+  // client flag is a request, never an authority: the server
+  // re-checks provider/model/mode/profile and may refuse.
+  const boundedDeepSeekEligible =
+    modelProvider === "deepseek"
+    && modelName === "deepseek-flash"
+    && runtimeMode === "auto"
+    && sessionSecuritySummary?.safeMode === true
+    && !sessionSecuritySummary.yoloActive
+    && sessionSecuritySummary.policyLabel === "Sandbox";
+  const boundedDeepSeekActive = boundedDeepSeekReadNext && boundedDeepSeekEligible;
+  // Epoch of the exact send context (session/model/mode/profile).
+  // A deferred refusal restores the per-send flag only when the
+  // context never changed while the send was in flight; A->B and
+  // A->B->A both advance the epoch, so a stale restore cannot
+  // re-arm bounded read-only in a context the user moved through.
+  const boundedContextEpochRef = useRef(0);
+  useEffect(() => {
+    boundedContextEpochRef.current += 1;
+    setBoundedDeepSeekReadNext(false);
+    setBoundedError(null);
+  }, [sessionId, modelProvider, modelName, runtimeMode,
+    sessionSecuritySummary?.policyLabel, sessionSecuritySummary?.safeMode,
+    sessionSecuritySummary?.yoloActive]);
   const actionsDisabled = composerBlocked;
   const isCanvasStatus =
     typeof statusMessage === "string"
@@ -646,8 +677,17 @@ export function Canvas({
     fileInputRef.current?.click();
   };
 
+  const handleToggleBoundedDeepSeekRead = () => {
+    if (!boundedDeepSeekEligible) {
+      return;
+    }
+    setBoundedError(null);
+    setBoundedDeepSeekReadNext((prev) => !prev);
+    setActionsMenuOpen(false);
+  };
+
   const handleToggleWebSearch = () => {
-    if (!webSearchAvailable) {
+    if (!webSearchAvailable || boundedDeepSeekActive) {
       return;
     }
     setWebSearchNext((prev) => !prev);
@@ -655,6 +695,9 @@ export function Canvas({
   };
 
   const handleToggleCanvasNext = () => {
+    if (boundedDeepSeekActive && !forceCanvasNext) {
+      return;
+    }
     onToggleForceCanvasNext?.();
     setActionsMenuOpen(false);
   };
@@ -676,27 +719,52 @@ export function Canvas({
       onModelSelectionRequired();
       return;
     }
+    if (boundedDeepSeekReadNext && !boundedDeepSeekEligible) {
+      setBoundedDeepSeekReadNext(false);
+      setBoundedError("Bounded read-only is unavailable for the current model, mode or access profile. Nothing was sent.");
+      return;
+    }
+    if (boundedDeepSeekActive && trimmed.startsWith('/')) {
+      // Slash commands keep their ordinary (unbounded) path; while
+      // bounded read-only is selected they are refused locally
+      // instead of silently dropping the flag or the command.
+      setBoundedError("Bounded read-only cannot run slash commands. Remove the command or turn read-only off. Nothing was sent.");
+      return;
+    }
+    if (boundedDeepSeekActive
+      && (attachmentsPayload.length > 0 || webSearchNext || forceCanvasNext)) {
+      setBoundedError("Bounded read-only cannot be combined with files, web search or Canvas. Remove them or turn read-only off. Nothing was sent.");
+      return;
+    }
     const previousInputValue = inputValue;
     const previousAttachments = composerAttachments;
     const previousPasteUndo = pasteUndo;
     const previousWebSearchNext = webSearchNext;
+    const previousBoundedDeepSeekReadNext = boundedDeepSeekActive;
+    const sendBoundedContextEpoch = boundedContextEpochRef.current;
     setInputValue("");
     setComposerAttachments([]);
     setPasteUndo(null);
     setSttError(null);
     setWebSearchNext(false);
+    setBoundedDeepSeekReadNext(false);
+    setBoundedError(null);
     setActionsMenuOpen(false);
 
     const sent = await onSendMessage?.({
       content: trimmed,
       attachments: attachmentsPayload.length > 0 ? attachmentsPayload : undefined,
       webSearch: previousWebSearchNext && webSearchAvailable ? true : undefined,
+      boundedDeepSeekRead: previousBoundedDeepSeekReadNext ? true : undefined,
     });
     if (sent === false) {
       setInputValue((current) => (current.trim().length === 0 ? previousInputValue : current));
       setComposerAttachments((current) => (current.length === 0 ? previousAttachments : current));
       setPasteUndo((current) => current ?? previousPasteUndo);
       setWebSearchNext(previousWebSearchNext);
+      if (boundedContextEpochRef.current === sendBoundedContextEpoch) {
+        setBoundedDeepSeekReadNext(previousBoundedDeepSeekReadNext);
+      }
       return;
     }
   };
@@ -727,6 +795,10 @@ export function Canvas({
   };
 
   const handleRefreshMessage = (message: CanvasMessage) => {
+    if (boundedDeepSeekActive) {
+      setBoundedError("Bounded read-only applies to the next message only and cannot regenerate a previous answer. Nothing was sent.");
+      return;
+    }
     if (!message.parentUserMessageId) {
       return;
     }
@@ -935,6 +1007,11 @@ export function Canvas({
               {t(sttError)}
             </div>
           ) : null}
+          {boundedError ? (
+            <div role="alert" className="mb-2 rounded-lg border border-amber-700/40 bg-amber-900/20 px-3 py-2 text-[12px] text-amber-200">
+              {t(boundedError)}
+            </div>
+          ) : null}
           {pasteUndo ? (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300">
               <span>{t("Long pasted text was saved as a file.")}</span>
@@ -980,7 +1057,7 @@ export function Canvas({
               ))}
             </div>
           ) : null}
-            {(webSearchNext && webSearchAvailable) || forceCanvasNext ? (
+            {(webSearchNext && webSearchAvailable) || forceCanvasNext || boundedDeepSeekActive ? (
               <div className="flex flex-wrap gap-1.5 px-1 pt-1">
                 {webSearchNext && webSearchAvailable ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1 text-[12px] text-zinc-200">
@@ -992,6 +1069,22 @@ export function Canvas({
                       className="rounded-full p-0.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-700 hover:text-zinc-200"
                       title={t("Web search")}
                       aria-label={t("Web search")}
+                      aria-pressed={true}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </span>
+                ) : null}
+                {boundedDeepSeekActive ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1 text-[12px] text-zinc-200">
+                    <Shield className="h-3.5 w-3.5 text-zinc-400" />
+                    {t("Read-only · up to 4 API requests")}
+                    <button
+                      type="button"
+                      onClick={handleToggleBoundedDeepSeekRead}
+                      className="rounded-full p-0.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-700 hover:text-zinc-200"
+                      title={t("Bounded read-only")}
+                      aria-label={t("Bounded read-only")}
                       aria-pressed={true}
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1033,7 +1126,7 @@ export function Canvas({
                   <button
                     type="button"
                     onClick={handleToggleWebSearch}
-                    disabled={!webSearchAvailable}
+                    disabled={!webSearchAvailable || boundedDeepSeekActive}
                     className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] transition-colors disabled:cursor-not-allowed disabled:text-zinc-500 ${
                       webSearchNext && webSearchAvailable
                         ? "bg-zinc-800 text-zinc-100"
@@ -1059,6 +1152,27 @@ export function Canvas({
                     <PanelRight className="h-4 w-4 text-current" />
                     <span>{t("Canvas")}</span>
                   </button>
+                  {boundedDeepSeekEligible ? (
+                    <button
+                      type="button"
+                      onClick={handleToggleBoundedDeepSeekRead}
+                      className={`flex w-full items-start gap-2 px-3 py-2 text-left text-[13px] transition-colors ${
+                        boundedDeepSeekActive
+                          ? "bg-zinc-800 text-zinc-100"
+                          : "text-zinc-300 hover:bg-zinc-800"
+                      }`}
+                      title={t("Bounded read-only")}
+                      aria-pressed={boundedDeepSeekActive}
+                    >
+                      <Shield className="mt-0.5 h-4 w-4 shrink-0 text-current" />
+                      <span>
+                        {t("Bounded read-only")}
+                        <span className="block text-[11px] text-zinc-500">
+                          {t("Next message only · up to 4 API requests · uses API credit")}
+                        </span>
+                      </span>
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
               <button
