@@ -91,7 +91,7 @@ it('local cancel in flight shows stopping disabled', () => {
   expect(onCancelSend).not.toHaveBeenCalled();
 });
 
-it('shows the large feed placeholder before the first token even with composer controls', () => {
+it('shows textual feed status without a duplicate avatar before the first token', () => {
   render(
     <Canvas
       sessionId="C"
@@ -102,42 +102,58 @@ it('shows the large feed placeholder before the first token even with composer c
     />,
   );
   const placeholder = screen.getByTestId('slavik-generation-placeholder');
-  const avatar = placeholder.querySelector('[data-testid="slavik-avatar"]') as HTMLElement;
-  expect(avatar.style.width).toBe('64px');
-  expect(avatar.getAttribute('data-state')).toBe('thinking');
+  expect(placeholder.querySelector('[data-testid="slavik-avatar"]')).toBeNull();
   expect(placeholder.textContent).toContain('Thinking…');
   // The sidebar owns the single live status; the placeholder is not one.
   expect(screen.queryByRole('status')).toBeNull();
 });
 
-it('streaming assistant text sits beside the animated coding avatar', () => {
+it('streaming assistant text has no duplicate avatar', () => {
   const streaming = { id: 'a1', messageId: 'a1', role: 'assistant' as const, content: 'Partial answer', transient: true };
   const { container } = render(
     <Canvas sessionId="C" generationActive avatarState="thinking" messages={[]} streamingAssistantMessage={streaming} />,
   );
   expect(screen.queryByTestId('slavik-generation-placeholder')).toBeNull();
-  const avatar = screen.getByTestId('slavik-avatar');
-  expect(avatar.getAttribute('data-state')).toBe('coding');
-  expect((avatar as HTMLElement).style.width).toBe('52px');
-  expect(container.querySelector('video')).not.toBeNull();
+  expect(screen.queryByTestId('slavik-avatar')).toBeNull();
+  expect(container.querySelector('video')).toBeNull();
   expect(screen.getByText('Partial answer')).toBeTruthy();
 });
 
-it('completed assistant messages keep a still avatar, never a video', () => {
+it('completed assistant messages have neither avatars nor video', () => {
   const { container } = render(
     <Canvas
       sessionId="C"
       messages={[
         { id: 'a1', messageId: 'a1', role: 'assistant', content: 'First' },
-        { id: 'a2', messageId: 'a2', role: 'assistant', content: 'Second' },
+        { id: 'a2', messageId: 'a2', role: 'assistant', content: 'Second', attachments: [{name:'report.txt',mime:'text/plain',content:'synthetic'}] },
       ]}
     />,
   );
-  const avatars = screen.getAllByTestId('slavik-avatar');
-  expect(avatars).toHaveLength(2);
-  for (const avatar of avatars) {
-    expect(avatar.getAttribute('data-still')).toBe('true');
-    expect((avatar as HTMLElement).style.width).toBe('52px');
-  }
+  expect(screen.queryByTestId('slavik-avatar')).toBeNull();
+  expect(screen.getByText('First')).toBeTruthy();
+  expect(screen.getByText('Second')).toBeTruthy();
+  expect(screen.getByText('report.txt')).toBeTruthy();
+  expect(screen.getAllByRole('button',{name:'Listen'})).toHaveLength(2);
+  expect(screen.getAllByRole('button',{name:'Copy'})).toHaveLength(2);
   expect(container.querySelector('video')).toBeNull();
+});
+
+
+it('empty chat does not duplicate the sidebar avatar', () => {
+  render(<Canvas sessionId="C" messages={[]} />);
+  expect(screen.queryByTestId('slavik-avatar')).toBeNull();
+});
+
+it('keeps the truthful status accessible in the mobile header while navigation is closed', () => {
+  const open = vi.fn();
+  const {rerender} = render(<Canvas sessionId="C" messages={[]} avatarState="waiting" onOpenMobileSidebar={open} />);
+  const status = screen.getByRole('status');
+  expect(status.textContent).toBe('Waiting for approval');
+  expect(status.className).toContain('md:hidden');
+  fireEvent.click(screen.getByRole('button',{name:'Open navigation'}));
+  expect(open).toHaveBeenCalledOnce();
+  rerender(<Canvas sessionId="C" messages={[]} avatarState="stopping" onOpenMobileSidebar={open} />);
+  expect(screen.getByRole('status').textContent).toBe('Stopping…');
+  rerender(<Canvas sessionId="C" messages={[]} avatarState="stopping" onOpenMobileSidebar={open} mobileSidebarOpen />);
+  expect(screen.queryByRole('status')).toBeNull();
 });
