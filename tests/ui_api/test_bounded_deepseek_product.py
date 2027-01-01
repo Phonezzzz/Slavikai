@@ -42,6 +42,9 @@ from .fakes import TEST_API_TOKEN, TEST_AUTH_HEADERS
         "final_history",
         "final_submit_failure",
         "final_commit_wins",
+        "catalog_wrong_model",
+        "catalog_missing",
+        "catalog_conflict",
     ],
 )
 def test_explicit_owned_bounded_product_route(tmp_path, monkeypatch, scenario):
@@ -72,23 +75,10 @@ def test_explicit_owned_bounded_product_route(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr("server.http.handlers.ui_chat._resolve_provider_api_key", forbidden)
     monkeypatch.setattr("server.http.handlers.ui_chat._provider_key_handle", forbidden)
     monkeypatch.setattr("server.http.common.runtime_contract._resolve_provider_api_key", forbidden)
-    # Exact #748 typed interface stub on the older local composition; actual
-    # parser source is supplied independently in the subsequent rechain.
-    if scenario != "no_catalog":
-
-        def parser(payload, *, provider):
-            assert provider == "deepseek" and payload == {"data": [{"id": "deepseek-flash"}]}
-            return {
-                "deepseek-flash": {
-                    "basis": "provider_catalog",
-                    "context_limit_tokens": 1048576,
-                    "output_limit_tokens": 393216,
-                    "nonthinking": "unknown",
-                }
-            }
-
-        monkeypatch.setattr(product.ui_settings, "_parse_model_capabilities", parser, raising=False)
-    else:
+    # No parser stub: the actual #748 ui_settings parser consumes the exact
+    # synthetic catalog payload returned by the mocked metadata transport.
+    # Only no_catalog simulates the parser being absent on an older tree.
+    if scenario == "no_catalog":
         monkeypatch.delattr(product.ui_settings, "_parse_model_capabilities", raising=False)
 
     async def metadata(endpoint, *, api_key, current):
@@ -104,7 +94,20 @@ def test_explicit_owned_bounded_product_route(tmp_path, monkeypatch, scenario):
                         break
                     await asyncio.sleep(0.01)
                 assert not await current()
-            return MetadataReply(200, b'{"data":[{"id":"deepseek-flash"}]}')
+            exact = {
+                "id": "deepseek-flash",
+                "context_limit_tokens": 1048576,
+                "output_limit_tokens": 393216,
+            }
+            if scenario == "catalog_wrong_model":
+                rows = [{**exact, "id": "deepseek-other"}]
+            elif scenario == "catalog_missing":
+                rows = [{"id": "deepseek-flash"}]
+            elif scenario == "catalog_conflict":
+                rows = [exact, {**exact, "context_limit_tokens": 524288}]
+            else:
+                rows = [exact]
+            return MetadataReply(200, json.dumps({"data": rows}).encode())
         total = "0.01" if scenario == "insufficient" else "2.48"
         return MetadataReply(
             200,
@@ -396,7 +399,13 @@ def test_explicit_owned_bounded_product_route(tmp_path, monkeypatch, scenario):
                 assert run.state is RunState.ABORTED
             if scenario == "no_catalog":
                 assert not key_reads and not metadata_calls
-            elif scenario in {"stop_metadata", "scope_changed"}:
+            elif scenario in {
+                "stop_metadata",
+                "scope_changed",
+                "catalog_wrong_model",
+                "catalog_missing",
+                "catalog_conflict",
+            }:
                 assert metadata_calls == ["models"]
             else:
                 assert metadata_calls == ["models", "balance"]
