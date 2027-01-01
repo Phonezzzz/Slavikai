@@ -1088,3 +1088,32 @@ describe('personal settings grouping', () => {
     } }]);
   });
 });
+
+describe('manual read aloud consent', () => {
+  it('defaults to off and saves only explicit speech preference with CAS', async () => {
+    const writes: Array<{ body: unknown; etag: string | null }> = [];
+    let enabled = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === SETTINGS_URL) {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body));
+          writes.push({ body, etag: new Headers(init.headers).get('If-Match') });
+          enabled = body.manual_speech.listen_enabled;
+        }
+        return json({ settings: { ...settings().settings, manual_speech: { listen_enabled: enabled } } });
+      }
+      if (url === EMBEDDINGS_URL) return json({ state: 'ready' });
+      throw new Error(`Unexpected URL: ${url}`);
+    }));
+    render(<Settings isOpen onClose={() => undefined} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
+    const toggle = await screen.findByRole('checkbox', { name: 'Enable manual read aloud' }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(screen.getByText(/Provider charges may apply/)).toBeTruthy();
+    expect(writes).toEqual([]);
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await screen.findByText('Settings saved.');
+    expect(writes).toEqual([{ etag: '"preferences-fixture-0"', body: { manual_speech: { listen_enabled: true } } }]);
+  });
+});

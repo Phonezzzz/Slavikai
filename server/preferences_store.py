@@ -14,7 +14,9 @@ from typing import cast
 from shared.identity import principal_subject
 from shared.models import JSONValue
 
-PERSONAL_FIELDS = frozenset({"personalization", "appearance", "composer", "reset_preferences"})
+PERSONAL_FIELDS = frozenset(
+    {"personalization", "appearance", "composer", "manual_speech", "reset_preferences"}
+)
 
 APPEARANCE_THEMES = ("default", "oled", "warm")
 # Legacy named bubble tones remain valid alongside exact RGB colors.
@@ -70,6 +72,7 @@ class Preferences:
     user_message_color: str = DEFAULT_USER_MESSAGE_COLOR
     long_paste_to_file_enabled: bool = True
     long_paste_threshold_chars: int = 12_000
+    manual_listen_enabled: bool = False
 
     def to_dict(self) -> dict[str, JSONValue]:
         return {
@@ -78,6 +81,7 @@ class Preferences:
                 "theme": self.theme,
                 "user_message_color": self.user_message_color,
             },
+            "manual_speech": {"listen_enabled": self.manual_listen_enabled},
             "composer": {
                 "long_paste_to_file_enabled": self.long_paste_to_file_enabled,
                 "long_paste_threshold_chars": self.long_paste_threshold_chars,
@@ -99,6 +103,7 @@ class Preferences:
                 "personalization": {"tone", "system_prompt"},
                 "appearance": {"theme", "user_message_color"},
                 "composer": {"long_paste_to_file_enabled", "long_paste_threshold_chars"},
+                "manual_speech": {"listen_enabled"},
             }[group]
             if not value or set(value) - fields:
                 raise ValueError(f"Неизвестные или отсутствующие поля {group}.")
@@ -124,6 +129,10 @@ class Preferences:
                             "user_message_color должен быть допустимым цветом или #RRGGBB."
                         )
                     result = replace(result, user_message_color=item)
+                elif name == "listen_enabled":
+                    if not isinstance(item, bool):
+                        raise ValueError("listen_enabled должен быть bool.")
+                    result = replace(result, manual_listen_enabled=item)
                 elif name == "long_paste_to_file_enabled":
                     if not isinstance(item, bool):
                         raise ValueError("long_paste_to_file_enabled должен быть bool.")
@@ -335,23 +344,16 @@ def _parse_stored_payload(raw: object) -> Preferences:
     # (unstripped tone) was not written by this store.  One legacy
     # shape stays readable: profiles written before user_message_color
     # existed carry appearance without it and read back with the
-    # default; the next update rewrites them in canonical form.
-    if value.to_dict() != parsed:
-        appearance = parsed.get("appearance")
-        legacy = (
-            isinstance(appearance, dict)
-            and "user_message_color" not in appearance
-            and value.to_dict()
-            == {
-                **parsed,
-                "appearance": {
-                    **appearance,
-                    "user_message_color": DEFAULT_USER_MESSAGE_COLOR,
-                },
-            }
-        )
-        if not legacy:
-            raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+    # default. Older rows also omit manual speech, which must default off;
+    # explicit false is also accepted from earlier consent-aware writers.
+    canonical = dict(parsed)
+    if "manual_speech" not in canonical:
+        canonical["manual_speech"] = {"listen_enabled": False}
+    appearance = canonical.get("appearance")
+    if isinstance(appearance, dict) and "user_message_color" not in appearance:
+        canonical["appearance"] = {**appearance, "user_message_color": DEFAULT_USER_MESSAGE_COLOR}
+    if value.to_dict() != canonical:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
     return value
 
 
@@ -423,13 +425,18 @@ class PreferencesStore:
             updated = PreferencesSnapshot(
                 current.value.patched(dict(payload)), current.revision + 1, canonical
             )
+            # Keep disabled/revoked rows readable by pre-consent storage readers.
+            # The HTTP representation still exposes explicit false; only disk omits it.
+            stored_payload = updated.value.to_dict()
+            if not updated.value.manual_listen_enabled:
+                del stored_payload["manual_speech"]
             conn.execute(
                 "INSERT INTO preferences VALUES (?, ?, ?) ON CONFLICT(principal_id) DO UPDATE "
                 "SET revision = excluded.revision, payload = excluded.payload",
                 (
                     canonical,
                     updated.revision,
-                    json.dumps(updated.value.to_dict(), ensure_ascii=False),
+                    json.dumps(stored_payload, ensure_ascii=False),
                 ),
             )
             after = _database_bytes(conn)

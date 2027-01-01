@@ -250,6 +250,16 @@ class TtsAgent(DummyAgent):
         self.last_tts_args: dict[str, JSONValue] | None = None
         self.last_tts_run_mode: str | None = None
 
+    def fake_manual_speech(self, args: dict[str, JSONValue]) -> ToolResult:
+        self.last_tts_args = dict(args)
+        if self.fail_message is not None:
+            return ToolResult.failure(self.fail_message)
+        if self.audio_path is None:
+            return ToolResult.failure("missing test audio")
+        return ToolResult.success(
+            {"file_path": str(self.audio_path), "format": str(args.get("format") or "mp3")}
+        )
+
     def call_tool(
         self,
         name: str,
@@ -1164,3 +1174,19 @@ async def _session_security_headers(client: TestClient, headers: dict[str, str])
     response = await client.get("/ui/api/session/security", headers=headers)
     assert response.status == 200
     return {**headers, "If-Match": response.headers["ETag"]}
+
+
+async def enable_manual_speech(client, headers=None) -> None:
+    snapshot_response = await client.get("/ui/api/settings", headers=headers)
+    snapshot = (await snapshot_response.json())["settings"]
+    response = await client.post(
+        "/ui/api/settings",
+        headers={**(headers or {}), "If-Match": snapshot["preferences_etag"]},
+        json={"manual_speech": {"listen_enabled": True}},
+    )
+    assert response.status == 200, await response.text()
+
+
+def fake_manual_speech_service(request, agent, args):
+    del request
+    return agent.fake_manual_speech(args)

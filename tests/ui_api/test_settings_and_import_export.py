@@ -7,6 +7,7 @@ from shared.models import LLMMessage
 
 # ruff: noqa: F403,F405
 from .fakes import *
+from .fakes import enable_manual_speech, fake_manual_speech_service
 
 
 async def _save_preferences(client, payload):
@@ -761,6 +762,9 @@ def test_ui_stt_transcribe_html_upstream_is_typed_speech_error(monkeypatch, tmp_
 
 
 def test_ui_tts_speak_success(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     audio_path = audio_dir / "tts_test.mp3"
@@ -770,6 +774,7 @@ def test_ui_tts_speak_success(monkeypatch, tmp_path) -> None:
     async def run() -> None:
         client = await _create_client(TtsAgent(audio_path=audio_path))
         try:
+            await enable_manual_speech(client)
             response = await client.post(
                 "/ui/api/tts/speak",
                 json={"text": "Привет, мир", "voice_id": "nova"},
@@ -783,12 +788,17 @@ def test_ui_tts_speak_success(monkeypatch, tmp_path) -> None:
     asyncio.run(run())
 
 
-def test_ui_tts_speak_returns_controlled_error_on_tool_failure() -> None:
+def test_ui_tts_speak_returns_controlled_error_on_tool_failure(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
+
     async def run() -> None:
         client = await _create_client(
             TtsAgent(fail_message="OpenAI API key не задан для TTS (env OPENAI_API_KEY).")
         )
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет, мир"})
             assert response.status == 409
             payload = await response.json()
@@ -801,10 +811,15 @@ def test_ui_tts_speak_returns_controlled_error_on_tool_failure() -> None:
     asyncio.run(run())
 
 
-def test_ui_tts_speak_returns_409_when_safe_mode_blocks_tool() -> None:
+def test_ui_tts_speak_returns_409_when_service_unavailable(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
+
     async def run() -> None:
-        client = await _create_client(TtsAgent(fail_message="Safe mode: инструмент отключён"))
+        client = await _create_client(TtsAgent(fail_message="OpenAI API key не задан"))
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет, мир"})
             assert response.status == 409
             payload = await response.json()
@@ -817,10 +832,15 @@ def test_ui_tts_speak_returns_409_when_safe_mode_blocks_tool() -> None:
     asyncio.run(run())
 
 
-def test_ui_tts_speak_returns_502_on_upstream_failure() -> None:
+def test_ui_tts_speak_returns_502_on_upstream_failure(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
+
     async def run() -> None:
         client = await _create_client(TtsAgent(fail_message="Ошибка OpenAI TTS сервиса."))
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет, мир"})
             assert response.status == 502
             payload = await response.json()
@@ -834,6 +854,9 @@ def test_ui_tts_speak_returns_502_on_upstream_failure() -> None:
 
 
 def test_ui_tts_speak_works_without_approval_in_safe_mode(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     audio_path = audio_dir / "tts_test.mp3"
@@ -843,6 +866,7 @@ def test_ui_tts_speak_works_without_approval_in_safe_mode(monkeypatch, tmp_path)
     async def run() -> None:
         client = await _create_client(TtsAgent(audio_path=audio_path))
         try:
+            await enable_manual_speech(client)
             # Пользовательский Listen не должен требовать approval даже в safe mode.
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет, мир"})
             assert response.status == 200
@@ -1025,7 +1049,7 @@ def test_ui_tts_speak_works_in_default_ask_mode(monkeypatch, tmp_path) -> None:
 
     agent = Agent(
         brain=_TtsSpeakDummyBrain(),
-        enable_tools={"tts": True, "safe_mode": False},
+        enable_tools={"tts": False, "safe_mode": True},
         memory_companion_db_path=str(tmp_path / "mc.db"),
         memory_inbox_db_path=str(tmp_path / "inbox.db"),
     )
@@ -1042,11 +1066,15 @@ def test_ui_tts_speak_works_in_default_ask_mode(monkeypatch, tmp_path) -> None:
             }
         )
 
-    agent.tool_registry.register("tts", _stub_tts, enabled=True, capability="exec")
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize",
+        lambda request, agent, args: _stub_tts(ToolRequest(name="tts", args=args)),
+    )
 
     async def run() -> None:
         client = await _create_client(agent)
         try:
+            await enable_manual_speech(client)
             response = await client.post(
                 "/ui/api/tts/speak",
                 json={"text": "Привет, мир", "voice_id": "nova"},
@@ -1071,6 +1099,9 @@ def test_ui_tts_speak_success_with_relative_tool_path(monkeypatch, tmp_path) -> 
     answered 502 after a successful generation. Red on pre-fix code:
     response.status == 502 instead of 200 with the audio bytes.
     """
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     audio_path = audio_dir / "tts_test.mp3"
@@ -1081,6 +1112,7 @@ def test_ui_tts_speak_success_with_relative_tool_path(monkeypatch, tmp_path) -> 
     async def run() -> None:
         client = await _create_client(TtsAgent(audio_path=Path("sandbox/audio/tts_test.mp3")))
         try:
+            await enable_manual_speech(client)
             response = await client.post(
                 "/ui/api/tts/speak",
                 json={"text": "Привет, мир", "voice_id": "nova"},
@@ -1102,6 +1134,9 @@ def test_ui_tts_speak_readback_refuses_symlinked_audio_root(monkeypatch, tmp_pat
     instead of following the root into the foreign tree; there is no
     separate is_symlink() pathname check to race against the open.
     """
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     foreign_dir = tmp_path / "foreign" / "audio"
     foreign_dir.mkdir(parents=True)
     (foreign_dir / "tts_test.mp3").write_bytes(b"foreign-mp3")
@@ -1113,6 +1148,7 @@ def test_ui_tts_speak_readback_refuses_symlinked_audio_root(monkeypatch, tmp_pat
     async def run() -> None:
         client = await _create_client(TtsAgent(audio_path=linked_root / "tts_test.mp3"))
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
             assert response.status == 502
             payload = await response.json()
@@ -1127,6 +1163,9 @@ def test_ui_tts_speak_readback_refuses_symlinked_audio_root(monkeypatch, tmp_pat
 def test_ui_tts_speak_readback_refuses_symlinked_file_and_oversize(monkeypatch, tmp_path) -> None:
     """Planted symlink name and over-cap bytes fail on the HTTP branch,
     preserving the previous 502/tts_failed error contract."""
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True)
     foreign = tmp_path / "foreign.mp3"
@@ -1140,6 +1179,7 @@ def test_ui_tts_speak_readback_refuses_symlinked_file_and_oversize(monkeypatch, 
         for name in ("tts_link.mp3", "tts_big.mp3"):
             client = await _create_client(TtsAgent(audio_path=audio_dir / name))
             try:
+                await enable_manual_speech(client)
                 response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
                 assert response.status == 502, name
                 payload = await response.json()
@@ -1153,6 +1193,9 @@ def test_ui_tts_speak_readback_refuses_symlinked_file_and_oversize(monkeypatch, 
 def test_ui_tts_speak_readback_uses_agent_principal_root(monkeypatch, tmp_path) -> None:
     """A scoped Agent's file reads from its own audio root; a foreign
     principal's path with the same basename is not served."""
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     member_sandbox = tmp_path / "sandbox-principals" / "member-hash"
     member_audio = member_sandbox / "audio"
     member_audio.mkdir(parents=True)
@@ -1167,6 +1210,7 @@ def test_ui_tts_speak_readback_uses_agent_principal_root(monkeypatch, tmp_path) 
         agent.fallback_sandbox_root = member_sandbox  # type: ignore[attr-defined]
         client = await _create_client(agent)
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
             assert response.status == 200
             assert await response.read() == b"member-mp3"
@@ -1177,6 +1221,7 @@ def test_ui_tts_speak_readback_uses_agent_principal_root(monkeypatch, tmp_path) 
         foreign_agent.fallback_sandbox_root = member_sandbox  # type: ignore[attr-defined]
         client = await _create_client(foreign_agent)
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
             assert response.status == 502
             payload = await response.json()
@@ -1191,6 +1236,9 @@ def test_ui_tts_speak_readback_symlink_loop_is_502_not_500(monkeypatch, tmp_path
     """Gemini finding (#390): Path.resolve() on a symlink loop raises
     RuntimeError/OSError; the readback must answer its controlled
     502 tts_failed, not an unhandled 500."""
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     audio_dir = tmp_path / "sandbox" / "audio"
     audio_dir.mkdir(parents=True)
     loop = tmp_path / "loop"
@@ -1200,6 +1248,7 @@ def test_ui_tts_speak_readback_symlink_loop_is_502_not_500(monkeypatch, tmp_path
     async def run() -> None:
         client = await _create_client(TtsAgent(audio_path=loop / "tts_test.mp3"))
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
             assert response.status == 502
             payload = await response.json()
@@ -1213,6 +1262,9 @@ def test_ui_tts_speak_readback_symlink_loop_is_502_not_500(monkeypatch, tmp_path
 def test_ui_tts_speak_readback_system_error_is_502(monkeypatch, tmp_path) -> None:
     """EMFILE/EIO propagated by the fd opener is a controlled 502
     tts_failed on the HTTP branch, not a 500 and not "not found"."""
+    monkeypatch.setattr(
+        "server.http.handlers.settings._manual_tts_synthesize", fake_manual_speech_service
+    )
     import errno
 
     audio_dir = tmp_path / "sandbox" / "audio"
@@ -1229,6 +1281,7 @@ def test_ui_tts_speak_readback_system_error_is_502(monkeypatch, tmp_path) -> Non
     async def run() -> None:
         client = await _create_client(TtsAgent(audio_path=audio_dir / "tts_test.mp3"))
         try:
+            await enable_manual_speech(client)
             response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
             assert response.status == 502
             payload = await response.json()
