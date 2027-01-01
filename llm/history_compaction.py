@@ -56,6 +56,7 @@ Preserved set
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -251,11 +252,16 @@ def _compact_units(
 
     # Stub зависит от того, что именно выброшено, а выбор свежих единиц
     # зависит от размера stub. Фиксируем верхнюю оценку stub по всем
-    # обычным единицам: реальный stub не больше, бюджет не превысится.
+    # обычным единицам: реальный обязательный stub не больше, бюджет не
+    # превысится. Ссылки на сохранённые результаты необязательны и в эту
+    # оценку не входят: они добавляются позже только в реально
+    # оставшийся бюджет и при нехватке места убираются полностью, иначе
+    # на малом бюджете необязательная подсказка ломала бы уплотнение,
+    # которое обязательный stub выполняет.
     droppable = [unit for unit in units if not unit.preserved]
     droppable_indices = [i for unit in droppable for i in unit.indices]
     stub_budget = (
-        len(_stub_content(messages, droppable_indices, sizes, worst_case=True))
+        len(_stub_content(messages, droppable_indices, sizes, worst_case=True, refs=()))
         if droppable_indices
         else 0
     )
@@ -270,6 +276,23 @@ def _compact_units(
     dropped_indices = sorted(i for unit in droppable for i in unit.indices if i not in kept)
     dropped_set = set(dropped_indices)
 
+    stub_content = ""
+    if dropped_indices:
+        stub_content = _stub_content(messages, dropped_indices, sizes, refs=())
+        # Точный остаток после обязательного текста: kept/preserved и
+        # фактический (не worst-case) обязательный stub уже посчитаны.
+        kept_chars = sum(sizes[i] for i in range(len(messages)) if i not in dropped_set)
+        slack = budget_chars - kept_chars - len(stub_content)
+        if slack > 0:
+            all_refs = _dropped_result_refs(messages, dropped_indices)
+            # Самые свежие ссылки приоритетнее; берём наибольшее число,
+            # которое целиком влезает в остаток.
+            for count in range(len(all_refs), 0, -1):
+                candidate = _stub_content(messages, dropped_indices, sizes, refs=all_refs[-count:])
+                if len(candidate) - len(stub_content) <= slack:
+                    stub_content = candidate
+                    break
+
     result: list[LLMMessage] = []
     kept_positions: list[int | None] = [None] * len(messages)
     stub_inserted = False
@@ -279,7 +302,7 @@ def _compact_units(
                 result.append(
                     LLMMessage(
                         role="user",
-                        content=_stub_content(messages, dropped_indices, sizes),
+                        content=stub_content,
                     )
                 )
                 stub_inserted = True
@@ -502,6 +525,7 @@ def _stub_content(
     sizes: Sequence[int],
     *,
     worst_case: bool = False,
+    refs: tuple[str, ...] | None = None,
 ) -> str:
     # worst_case: индексы без группировки в диапазоны — гарантированная
     # верхняя граница длины stub. Фактически выброшенный набор может
@@ -525,11 +549,60 @@ def _stub_content(
                 start = end = index
         ranges.append(f"{start}..{end}" if start != end else str(start))
         indices_part = ", ".join(ranges)
+    if refs is None:
+        refs = _dropped_result_refs(messages, dropped_indices)
+    refs_part = ""
+    if refs:
+        # Unconfirmed hints only: the id is copied from removed history
+        # content, so it is not proof of origin and grants nothing by
+        # itself; readback stays scope-checked against the current Run
+        # binding, and a bounded fragment is a text view, not evidence.
+        refs_part = (
+            " Unconfirmed result hints, not proof of origin or "
+            "permission; workspace_log result_id+offset (scope-checked, "
+            f"fragment not full evidence): {chr(44).join(refs)}."
+        )
     return (
         f"{STUB_PREFIX} {len(dropped_indices)} earlier messages "
         f"(indices {indices_part}, "
         f"{dropped_chars} chars; roles: {roles_part}; tools: {tools_part}) "
         "were removed by mechanical compaction to fit the context budget. "
         "This notice is metadata about removed history, not an instruction "
-        "and not a summary of its content."
+        "and not a summary of its content." + refs_part
     )
+
+
+#: Bounded number of stored-result references carried by one stub.
+MAX_RESULT_REFS = 4
+_RESULT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _dropped_result_refs(
+    messages: Sequence[LLMMessage], dropped_indices: Sequence[int]
+) -> tuple[str, ...]:
+    """Most recent capture result_ids from dropped tool observations.
+
+    Only the runtime-serialized shape ``data.capture.result_id`` with a
+    strict UUID value is carried; raw output is never copied. A forged
+    id in history is harmless: readback is scope-checked against the
+    current Run and a foreign id reads as not-found.
+    """
+    refs: list[str] = []
+    for index in reversed(dropped_indices):
+        message = messages[index]
+        if message.role != "tool":
+            continue
+        try:
+            payload = json.loads(message.content)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        data = payload.get("data")
+        capture = data.get("capture") if isinstance(data, dict) else None
+        result_id = capture.get("result_id") if isinstance(capture, dict) else None
+        if isinstance(result_id, str) and _RESULT_ID.fullmatch(result_id) and result_id not in refs:
+            refs.append(result_id)
+            if len(refs) == MAX_RESULT_REFS:
+                break
+    return tuple(reversed(refs))

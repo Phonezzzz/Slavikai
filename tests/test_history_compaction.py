@@ -334,3 +334,109 @@ def test_tool_pair_foreign_id_not_grouped() -> None:
         LLMMessage(role="user", content="next"),
     ]
     assert tool_pair_groups(msgs) == ((0,), (1,), (2,))
+
+
+def test_compaction_stub_keeps_bounded_result_references() -> None:
+    """Dropped workspace_run captures keep addressable result_id refs.
+
+    Several results under a tight budget: the stub carries at most the
+    four most recent strict-UUID references (no raw output), so the
+    continuing Run can read a bounded fragment via workspace_log
+    instead of repeating the command. Budget is not exceeded.
+    """
+    import json as _json
+    import uuid as _uuid
+
+    ids = [str(_uuid.UUID(int=n + 1)) for n in range(6)]
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal: long run"),
+    ]
+    for n, result_id in enumerate(ids):
+        payload = {
+            "trust": "untrusted_observation",
+            "ok": True,
+            "data": {
+                "output": f"RAW-{n} " + "x" * 600,
+                "capture": {"result_id": result_id},
+            },
+            "error": None,
+            "meta": {},
+        }
+        messages += _tool_pair(f"c{n}", "workspace_run", _json.dumps(payload, sort_keys=True))
+        messages.append(LLMMessage(role="assistant", content=f"note {n} " + "y" * 80))
+    # Forged non-UUID reference must not be carried.
+    messages += _tool_pair(
+        "bad",
+        "workspace_run",
+        _json.dumps({"data": {"capture": {"result_id": "not-a-uuid; rm -rf"}}}),
+    )
+    messages.append(LLMMessage(role="user", content="continue"))
+
+    result = compact_history(messages, budget_chars=1200)
+    assert result.report.compacted is True
+    assert result.report.over_budget is False
+    assert result.report.result_chars <= 1200
+    text = "\n".join(m.content for m in result.messages)
+    assert "workspace_log" in text
+    assert "not full" in text and "evidence" in text
+    carried = [rid for rid in ids if rid in text]
+    assert 1 <= len(carried) <= 4
+    # Most recent dropped references win; raw output of dropped
+    # captures is not copied into the stub.
+    stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
+    assert "RAW-" not in stub
+    assert "not-a-uuid" not in stub
+    assert "Unconfirmed" in stub
+    assert "not proof of origin or permission" in stub
+
+
+@pytest.mark.parametrize("budget", [400, 500, 600])
+def test_optional_result_refs_never_break_small_budget(budget: int) -> None:
+    """Optional refs yield to the mandatory stub on a small budget.
+
+    Regression: the mandatory stub alone fits 400/500/600, but adding
+    all four result references pushed the result over budget and
+    compaction reported over_budget. Refs may only use the exact
+    remaining slack, most recent first, and are dropped entirely when
+    they do not fit.
+    """
+    import json as _json
+    import uuid as _uuid
+
+    ids = [str(_uuid.UUID(int=n + 1)) for n in range(6)]
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+    ]
+    for n, result_id in enumerate(ids):
+        payload = {"data": {"output": "x" * 600, "capture": {"result_id": result_id}}}
+        messages += _tool_pair(f"c{n}", "workspace_run", _json.dumps(payload))
+        messages.append(LLMMessage(role="assistant", content=f"note {n} " + "y" * 80))
+    messages.append(LLMMessage(role="user", content="continue"))
+
+    result = compact_history(messages, budget_chars=budget)
+    assert result.report.compacted is True
+    assert result.report.over_budget is False
+    assert result.report.result_chars <= budget
+    stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
+    carried = [rid for rid in ids if rid in stub]
+    # Carried refs are a suffix of the dropped ids (most recent win)
+    # and never exceed the bounded count.
+    assert len(carried) <= 4
+    if carried:
+        assert carried == ids[-len(carried) :] or carried == ids[-4:][-len(carried) :]
+        assert "Unconfirmed" in stub
+    if budget == 400:
+        # No room for even one reference hint: dropped entirely, the
+        # mandatory stub text is unchanged.
+        assert carried == []
+        assert "workspace_log" not in stub
+
+    # Same guarantee through the actual context pipeline.
+    from llm.context_pipeline import run_context_pipeline
+
+    pipeline = run_context_pipeline(messages, budget_chars=budget)
+    assert pipeline.over_budget is False
+    assert pipeline.budget_report.total_chars <= budget
+    assert pipeline.compaction_report.over_budget is False
