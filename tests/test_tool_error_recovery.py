@@ -325,3 +325,107 @@ def test_read_classification_stages(tmp_path) -> None:
     # Static safe messages: no raw exception text or host paths.
     assert all(str(workspace.root) not in o["error"] for o in obs)
     assert all("outside" not in o["error"] for o in obs)
+
+
+def _direct_write_patch(tmp_path, monkeypatch, exc, *, tool_name):
+    """Handler-level stage check: mutation raises ``exc`` mid-write."""
+    import tools.workspace_tools as workspace_tools_module
+    from shared.models import ToolRequest
+    from tools.workspace_tools import ApplyPatchTool, WriteFileTool
+
+    workspace = ManagedWorkspace.create(tmp_path, principal_id="test-principal")
+    (workspace.root / "source.txt").write_text("hello\nworld\n", encoding="utf-8")
+
+    def _boom(path, content, *, create, exclusive=False):  # noqa: ANN001, ARG001
+        raise exc
+
+    monkeypatch.setattr(workspace_tools_module, "_write_text_file", _boom)
+    with workspace_root_context(workspace.root):
+        if tool_name == "workspace_write":
+            return WriteFileTool().handle(
+                ToolRequest(name=tool_name, args={"path": "out.txt", "content": "ok\n"})
+            )
+        return ApplyPatchTool().handle(
+            ToolRequest(
+                name=tool_name,
+                args={
+                    "path": "source.txt",
+                    "patch": "@@ -1,2 +1,2 @@\n-hello\n+HELLO\n world\n",
+                },
+            )
+        )
+
+
+def test_write_execution_stage_errors_never_claim_not_started(tmp_path, monkeypatch) -> None:
+    # Once the mutation call has begun, an error may mean the file was
+    # created/truncated/partially written: never execution_started=False,
+    # never correctable, never raw exception text or host paths.
+    for exc in (
+        PermissionError("/secret/host/path denied"),
+        ValueError("/secret/host/path invalid"),
+        FileNotFoundError("/secret/host/path gone"),
+        OSError("/secret/host/path io"),
+        RuntimeError("/secret/host/path boom"),
+    ):
+        result = _direct_write_patch(tmp_path, monkeypatch, exc, tool_name="workspace_write")
+        assert result.ok is False
+        assert result.meta is not None
+        assert result.meta["correctable"] is False
+        assert result.meta["execution_started"] is None
+        assert result.meta["category"] in {"post_execution", "unknown"}
+        assert "/secret" not in (result.error or "")
+
+
+def test_patch_execution_stage_errors_never_claim_not_started(tmp_path, monkeypatch) -> None:
+    for exc in (
+        PermissionError("/secret/host/path denied"),
+        FileNotFoundError("/secret/host/path gone"),
+        OSError("/secret/host/path io"),
+    ):
+        result = _direct_write_patch(tmp_path, monkeypatch, exc, tool_name="workspace_patch")
+        assert result.ok is False
+        assert result.meta is not None
+        assert result.meta["correctable"] is False
+        assert result.meta["execution_started"] is None
+        assert result.meta["category"] in {"post_execution", "unknown"}
+        assert "/secret" not in (result.error or "")
+
+
+def test_partial_write_reports_started_with_static_message(tmp_path, monkeypatch) -> None:
+    import tools.workspace_tools as workspace_tools_module
+
+    exc = workspace_tools_module._PartialWriteError(
+        "out.txt", "Запись частично выполнена: out.txt (/secret/host/path full)"
+    )
+    result = _direct_write_patch(tmp_path, monkeypatch, exc, tool_name="workspace_write")
+    assert result.ok is False
+    assert result.meta is not None
+    assert result.meta["reason_code"] == "partial_write"
+    assert result.meta["category"] == "post_execution"
+    assert result.meta["correctable"] is False
+    assert result.meta["execution_started"] is True
+    assert result.meta["workspace_changed_paths"] == ["out.txt"]
+    assert result.data["partial_effect"] == "write"
+    assert "/secret" not in (result.error or "")
+
+
+def test_patch_missing_file_stays_preexecution_correctable(tmp_path) -> None:
+    from shared.models import ToolRequest
+    from tools.workspace_tools import ApplyPatchTool
+
+    workspace = ManagedWorkspace.create(tmp_path, principal_id="test-principal")
+    with workspace_root_context(workspace.root):
+        result = ApplyPatchTool().handle(
+            ToolRequest(
+                name="workspace_patch",
+                args={
+                    "path": "missing.txt",
+                    "patch": "@@ -1,1 +1,1 @@\n-a\n+b\n",
+                },
+            )
+        )
+    assert result.ok is False
+    assert result.meta is not None
+    assert result.meta["reason_code"] == "path_not_found"
+    assert result.meta["correctable"] is True
+    assert result.meta["execution_started"] is False

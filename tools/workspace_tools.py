@@ -1693,6 +1693,15 @@ _TYPED_FAILURE_MESSAGES = {
     "content_not_utf8": "Содержимое файла не является корректным UTF-8.",
     "file_too_large": "Файл слишком большой для чтения.",
     "read_failed": "Не удалось прочитать файл.",
+    "partial_write": (
+        "Запись выполнена частично: файл мог измениться. "
+        "Не повторяйте автоматически, проверьте текущее содержимое."
+    ),
+    "partial_rollback": "Операция отклонена, но созданные каталоги удалить полностью не удалось.",
+    "write_failed": (
+        "Запись не завершена, результат не подтверждён. "
+        "Не повторяйте автоматически, проверьте текущее содержимое."
+    ),
     "unknown": "Результат операции не подтверждён.",
 }
 _TYPED_FAILURE_CATEGORIES = {
@@ -1708,6 +1717,9 @@ _TYPED_FAILURE_CATEGORIES = {
     "content_not_utf8": "content",
     "file_too_large": "size",
     "read_failed": "post_execution",
+    "partial_write": "post_execution",
+    "partial_rollback": "post_execution",
+    "write_failed": "post_execution",
     "unknown": "unknown",
 }
 _TYPED_FAILURE_HINTS = {
@@ -1717,6 +1729,9 @@ _TYPED_FAILURE_HINTS = {
     "path_not_found": "Проверьте путь и повторите вызов.",
     "path_is_directory": "Укажите путь к файлу, а не к каталогу.",
     "path_not_directory": "Укажите путь к каталогу.",
+    "partial_write": "Проверьте текущее содержимое файла перед любым повтором.",
+    "write_failed": "Проверьте текущее содержимое файла перед любым повтором.",
+    "unknown": "Проверьте текущее состояние перед любым повтором.",
 }
 
 
@@ -1726,6 +1741,9 @@ def _typed_failure(
     *,
     correctable: bool,
     execution_started: bool | None = False,
+    category: str | None = None,
+    extra_meta: dict[str, JSONValue] | None = None,
+    data: dict[str, JSONValue] | None = None,
 ) -> ToolResult:
     # Typed observation for the next model step. Messages are static and
     # safe: raw exception text (paths, OS detail) never reaches the model.
@@ -1733,16 +1751,19 @@ def _typed_failure(
     # the same gateway/policy/budget as any other call.
     meta: dict[str, JSONValue] = {
         "reason_code": reason_code,
-        "category": _TYPED_FAILURE_CATEGORIES.get(reason_code, "unknown"),
+        "category": category or _TYPED_FAILURE_CATEGORIES.get(reason_code, "unknown"),
         "correctable": correctable,
         "execution_started": execution_started,
     }
     hint = _TYPED_FAILURE_HINTS.get(reason_code)
     if hint is not None:
         meta["hint"] = hint
+    if extra_meta:
+        meta.update(extra_meta)
     return ToolResult.failure(
         error or _TYPED_FAILURE_MESSAGES.get(reason_code, _TYPED_FAILURE_MESSAGES["unknown"]),
         meta=meta,
+        data=data,
     )
 
 
@@ -1905,6 +1926,7 @@ class WriteFileTool:
             return _typed_failure(
                 "content должен быть строкой.", "invalid_argument", correctable=True
             )
+        mutation_started = False
         try:
             path = _ensure_in_workspace(raw_path)
             if not _is_allowed_workspace_file(path):
@@ -1930,6 +1952,10 @@ class WriteFileTool:
             # before the pinned write open and could create a folder
             # outside the root on a swapped parent link — and a writer
             # refusal would not undo it.
+            # From here the mutation may create/truncate/write before it
+            # fails: an error in this stage must never claim
+            # execution_started=False or promise a safe retry.
+            mutation_started = True
             _write_text_file(path, content, create=True)
             return ToolResult.success(
                 {"output": "Файл сохранён.", "path": str(path), "existed": existed}, meta=effects
@@ -1939,37 +1965,57 @@ class WriteFileTool:
         except _PartialWriteError as exc:
             # The file was truncated (or partially written) before the
             # write failed: report the actual effect (S5, DOT FINDING
-            # 22:11) instead of pretending nothing happened.
-            return ToolResult.failure(
-                str(exc),
-                meta={
-                    "workspace_changed_paths": [exc.rel],
-                    "correctable": False,
-                    "execution_started": True,
-                },
+            # 22:11) instead of pretending nothing happened. The message
+            # is static: exc text carries paths/OS detail.
+            return _typed_failure(
+                "",
+                "partial_write",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
             )
         except _PartialRollbackError as exc:
             # The refusal left created parent directories behind:
             # report them as a remaining effect (S5, DOT FINDING
             # 22:58) instead of pretending the refusal left nothing.
-            return ToolResult.failure(
-                str(exc),
-                meta={
-                    "workspace_changed_paths": sorted(exc.remaining),
-                    "correctable": False,
-                    "execution_started": True,
-                },
+            return _typed_failure(
+                "",
+                "partial_rollback",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": sorted(exc.remaining)},
                 data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
             )
         except ValueError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
             return _typed_failure("", "path_not_allowed", correctable=False)
         except PermissionError:
-            # May surface during the write itself: never promise a safe
-            # retry once mutation may have started.
+            if mutation_started:
+                # May have surfaced after creation/truncation: outcome
+                # is unconfirmed, never a policy refusal with no effect.
+                return _typed_failure(
+                    "",
+                    "permission_denied",
+                    correctable=False,
+                    execution_started=None,
+                    category="post_execution",
+                )
             return _typed_failure("", "permission_denied", correctable=False)
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.failure(str(exc))
+        except FileNotFoundError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_not_found", correctable=True)
+        except IsADirectoryError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "path_is_directory", correctable=True)
+        except Exception:  # noqa: BLE001
+            # Static message only: raw exception text carries paths.
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "unknown", correctable=False, execution_started=None)
 
 
 class CreateFileTool:
@@ -2196,6 +2242,7 @@ class ApplyPatchTool:
         contract_error = _validate_patch_contract(diff_text)
         if contract_error is not None:
             return _typed_failure(contract_error, "invalid_patch", correctable=True)
+        mutation_started = False
         try:
             root = get_workspace_root()
             path = _ensure_in_workspace(raw_path)
@@ -2213,7 +2260,23 @@ class ApplyPatchTool:
             with _PinnedWorkspace(root) as pinned:
                 fd, _resolved_rel = pinned.open(path.relative_to(root))
                 try:
-                    original, _, _ = _read_fd_content(fd)
+                    if os.fstat(fd).st_size > MAX_FILE_BYTES:
+                        return _typed_failure(
+                            "",
+                            "file_too_large",
+                            correctable=False,
+                            execution_started=True,
+                        )
+                    try:
+                        original, _, _ = _read_fd_content(fd)
+                    except (UnicodeDecodeError, ValueError):
+                        # Size pre-checked above: this stage is content.
+                        return _typed_failure(
+                            "",
+                            "content_not_utf8",
+                            correctable=False,
+                            execution_started=True,
+                        )
                 finally:
                     os.close(fd)
             try:
@@ -2227,6 +2290,9 @@ class ApplyPatchTool:
             )
             if not dry_run:
                 effects = _admit_workspace_write(request, path, writes_bytes=True) or {}
+                # From here the file may be truncated/partially written
+                # before a failure: never claim not-started/correctable.
+                mutation_started = True
                 _write_text_file(path, patched, create=False)
             return ToolResult.success(
                 {
@@ -2242,41 +2308,54 @@ class ApplyPatchTool:
         except _PartialWriteError as exc:
             # The file was truncated (or partially written) before the
             # write failed: report the actual effect (S5, DOT FINDING
-            # 22:11) instead of pretending nothing happened.
-            return ToolResult.failure(
-                str(exc),
-                meta={
-                    "workspace_changed_paths": [exc.rel],
-                    "correctable": False,
-                    "execution_started": True,
-                },
+            # 22:11) instead of pretending nothing happened. The message
+            # is static: exc text carries paths/OS detail.
+            return _typed_failure(
+                "",
+                "partial_write",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
             )
         except _PartialRollbackError as exc:
             # The refusal left created parent directories behind:
             # report them as a remaining effect (S5, DOT FINDING
             # 22:58) instead of pretending the refusal left nothing.
-            return ToolResult.failure(
-                str(exc),
-                meta={
-                    "workspace_changed_paths": sorted(exc.remaining),
-                    "correctable": False,
-                    "execution_started": True,
-                },
+            return _typed_failure(
+                "",
+                "partial_rollback",
+                correctable=False,
+                execution_started=True,
+                extra_meta={"workspace_changed_paths": sorted(exc.remaining)},
                 data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
             )
         except FileNotFoundError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
             return _typed_failure("", "path_not_found", correctable=True)
         except IsADirectoryError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
             return _typed_failure("", "path_is_directory", correctable=True)
         except ValueError:
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
             return _typed_failure("", "path_not_allowed", correctable=False)
         except PermissionError:
-            # May surface during the write itself: never promise a safe
-            # retry once mutation may have started.
+            if mutation_started:
+                return _typed_failure(
+                    "",
+                    "permission_denied",
+                    correctable=False,
+                    execution_started=None,
+                    category="post_execution",
+                )
             return _typed_failure("", "permission_denied", correctable=False)
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.failure(str(exc))
+        except Exception:  # noqa: BLE001
+            if mutation_started:
+                return _typed_failure("", "write_failed", correctable=False, execution_started=None)
+            return _typed_failure("", "unknown", correctable=False, execution_started=None)
 
 
 MAX_SEARCH_MATCHES = 50
