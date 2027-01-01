@@ -39,7 +39,7 @@ huggingface-hub==1.16.1
     #   sentence-transformers
     #   tokenizers
     #   transformers
-idna==3.21
+idna==3.22
     # via
     #   anyio
     #   httpx
