@@ -27,10 +27,14 @@ SLAVIK_OWNER_EMAIL=owner@example.com
 DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 ```
 
-`provider` для chat-модели поддерживает: `xai`, `openrouter`, `local`, `inception`, `deepseek`.
-`openai` в runtime используется только для STT-транскрипции (не как chat provider).
+`provider` для chat-модели поддерживает: `xai`, `openrouter`, `local`, `inception`,
+`deepseek`, пользовательские OpenAI-compatible подключения (`custom-<id>`, создаются в
+Settings) и модели подписки ChatGPT (`chatgpt-plan-<id>`, только при
+`SLAVIK_CHATGPT_PLAN_LOCAL=true` в Cloudflare-режиме; `make up-cloudflare` выставляет
+это сама). `openai` как chat provider в runtime нет: OpenAI key используется для
+STT/TTS и, при явном выборе, remote embeddings.
 
-После входа выбери `Settings → API Keys → Default chat model`, загрузи live-список
+После входа выбери `Settings → Models and connections → Default chat model`, загрузи live-список
 DeepSeek models и сохрани выбранную модель. Конфиг `.run/model_config.json`
 (persistent state, переживает смену дерева деплоя) будет создан автоматически;
 новые сессии наследуют эту модель. API-ключи аналогично хранятся в
@@ -168,7 +172,8 @@ make up-cloudflare
 если на нём работает сервер разработки.
 
 Открой защищённый домен SlavikAI в браузере того же компьютера, войди как
-владелец и выбери **Settings → Models and connections → Войти через ChatGPT**.
+владелец и выбери **Settings → Models and connections → ChatGPT subscription →
+Sign in with ChatGPT**.
 Для остановки приложения используй `make down-prod`. Эта команда оставляет
 службу туннеля запущенной для её остальных маршрутов.
 
@@ -215,7 +220,8 @@ sudo systemctl status slavikai
 - Целевая модель видна в списке моделей выбранного провайдера в UI.
 - Для выбранного провайдера выставлен корректный API key.
 - Cloudflare Access email OTP открывает UI, а Bearer smoke-check проходит только для `/v1/*`.
-- Plan/Auto используют provider с native tools: `deepseek` или `local`.
+- Plan/Agent используют provider с native tools: `deepseek`, `local` или подписку
+  ChatGPT. У `openrouter`/`xai`/`inception`/custom native tools в текущем коде не заявлены.
 - Для local embeddings установлен beta bundle и модель имеет статус `ready` в UI.
 
 ## 8) Clean, backup и restore состояния
