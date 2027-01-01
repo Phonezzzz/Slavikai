@@ -25,6 +25,7 @@ it('shows saved safe values and presence flags without dirtying settings or prob
   expect(within(region).getByText('high')).toBeTruthy();
   expect(within(region).getByText(/local.*saved-fixture/)).toBeTruthy();
   expect(within(region).getByText(/Already running chats may use different options/)).toBeTruthy();
+  expect(within(region).getByText(/Actual sampling effects are unverified/)).toBeTruthy();
   expect(within(region).getByRole('row', { name: 'Web search requested Yes' })).toBeTruthy();
   expect(within(region).queryByText(/loader does not restore this field/)).toBeNull();
   expect(region.querySelector('input,textarea,select')).toBeNull();
@@ -160,4 +161,39 @@ it('refreshes after 409, discards stale editor draft and does not retry the writ
   expect((within(editor).getByRole('spinbutton', { name: 'Temperature' }) as HTMLInputElement).value).toBe('0.9');
   expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   expect(mock.mock.calls.filter(([url, init]) => url === '/ui/api/settings' && init?.method !== 'POST').length).toBeGreaterThanOrEqual(2);
+});
+
+it('separates saved Flash Top P from the documented fixed non-thinking value', async () => {
+  const mock = generationSetup({
+    ...editable,
+    identity: { provider: 'deepseek', model: 'deepseek-flash' },
+    values: { ...config.values, thinking_enabled: false },
+    editable_generation_options: { basis: 'adapter_serialization', fields: { temperature: editable.editable_generation_options.fields.temperature } },
+    documented_sampling_effects: { basis: 'provider_documentation', profile: 'deepseek_flash', thinking: false, top_p: { kind: 'fixed', value: 1 } },
+  });
+  render(<Settings isOpen onClose={() => undefined} />);
+  await advanced();
+  const view = await screen.findByRole('region', { name: 'Saved model options' });
+  expect(within(view).getByRole('row', {name: 'Top P 0.61'})).toBeTruthy();
+  expect(within(view).getByText(/Top P is fixed at 1.0 when thinking is off/)).toBeTruthy();
+  const editor = screen.getByRole('region', { name: 'Editable generation options' });
+  expect(within(editor).queryByRole('spinbutton', { name: 'Top P' })).toBeNull();
+  expect(mock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+});
+
+it('labels documented thinking behavior without claiming measured support or adding controls', async () => {
+  generationSetup({
+    ...editable,
+    identity: { provider: 'deepseek', model: 'deepseek-flash' },
+    values: { ...config.values, thinking_enabled: true },
+    editable_generation_options: { basis: 'adapter_serialization', fields: {} },
+    documented_sampling_effects: { basis: 'provider_documentation', profile: 'deepseek_flash', thinking: true, temperature: { kind: 'ignored' }, top_p: { kind: 'range', min: 0.95, max: 1 } },
+  });
+  render(<Settings isOpen onClose={() => undefined} />);
+  await advanced();
+  const view = await screen.findByRole('region', { name: 'Saved model options' });
+  expect(within(view).getByText(/Temperature has no effect in thinking mode/)).toBeTruthy();
+  expect(within(view).getByText(/0.95–1.0/)).toBeTruthy();
+  expect(within(view).getByText(/not measured/)).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Editable generation options' })).toBeNull();
 });

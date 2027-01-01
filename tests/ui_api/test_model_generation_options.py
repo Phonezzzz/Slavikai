@@ -353,3 +353,86 @@ def test_sampling_only_requests_do_not_cleanup_unrelated_legacy_settings(
             await client.close()
 
     asyncio.run(run())
+
+
+def test_direct_flash_nonthinking_top_p_is_saved_read_only_and_edit_refused(monkeypatch, tmp_path):
+    initial = ModelConfig(provider="deepseek", model="deepseek-flash", temperature=0.3, top_p=0.6)
+    path = _configure(monkeypatch, tmp_path, initial)
+    before = path.read_bytes()
+
+    async def run():
+        client = await _start()
+        try:
+            view = (await (await client.get("/ui/api/settings", headers=OWNER)).json())["settings"][
+                "model_config_snapshot"
+            ]
+            assert set(view["editable_generation_options"]["fields"]) == {"temperature"}
+            assert view["values"]["top_p"] == 0.6
+            assert view["documented_sampling_effects"] == {
+                "basis": "provider_documentation",
+                "profile": "deepseek_flash",
+                "thinking": False,
+                "top_p": {"kind": "fixed", "value": 1.0},
+            }
+            response = await client.post(
+                "/ui/api/settings", headers=OWNER, json=_body(initial, {"top_p": 1.0})
+            )
+            assert response.status == 400
+            assert path.read_bytes() == before
+            accepted = await client.post(
+                "/ui/api/settings", headers=OWNER, json=_body(initial, {"temperature": 0.4})
+            )
+            assert accepted.status == 200
+            persisted = load_model_configs(path)
+            assert persisted == replace(initial, temperature=0.4)
+            from llm.brain_factory import create_brain
+            from llm.types import LLMMessage
+
+            payload = create_brain(persisted, api_key="fixture-unused").prepare_provider_payload(
+                [LLMMessage(role="user", content="fixture")]
+            )
+            assert payload["temperature"] == 0.4 and payload["top_p"] == 0.6
+            assert payload["thinking"] == {"type": "disabled"}
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_documented_flash_thinking_effects_without_new_editability_or_wire_changes():
+    from llm.brain_factory import create_brain
+    from llm.types import LLMMessage
+    from server.http.common.model_config_snapshot import build_model_config_snapshot
+
+    saved = ModelConfig(
+        provider="deepseek",
+        model="deepseek-flash",
+        thinking_enabled=True,
+        temperature=0.21,
+        top_p=0.6,
+    )
+    view = build_model_config_snapshot(saved, include_generation_editability=True)
+    assert view["editable_generation_options"]["fields"] == {}
+    assert view["documented_sampling_effects"] == {
+        "basis": "provider_documentation",
+        "profile": "deepseek_flash",
+        "thinking": True,
+        "temperature": {"kind": "ignored"},
+        "top_p": {"kind": "range", "min": 0.95, "max": 1.0},
+    }
+    payload = create_brain(saved, api_key="fixture-unused").prepare_provider_payload(
+        [LLMMessage(role="user", content="fixture")]
+    )
+    assert payload["temperature"] == 0.21 and payload["top_p"] == 0.6
+    for other in (
+        replace(saved, model="unknown-future-model"),
+        replace(saved, provider="openrouter"),
+        replace(saved, base_url="https://fixture.invalid"),
+    ):
+        unknown = build_model_config_snapshot(other, include_generation_editability=True)
+        assert "documented_sampling_effects" not in unknown
+    assert "documented_sampling_effects" not in build_model_config_snapshot(saved)
+    unknown = replace(saved, model="unknown-future-model", thinking_enabled=False)
+    view = build_model_config_snapshot(unknown, include_generation_editability=True)
+    assert set(view["editable_generation_options"]["fields"]) == {"temperature", "top_p"}
+    assert "documented_sampling_effects" not in view

@@ -8,6 +8,34 @@ from server.http.common.json_numbers import is_json_int, is_json_number
 from shared.models import JSONValue
 
 
+def _documented_sampling_effects(config: ModelConfig | None) -> dict[str, JSONValue]:
+    """Known provider documentation, distinct from adapter serialization.
+
+    Only the exact official DeepSeek Flash route is covered here:
+    https://api-docs.deepseek.com/guides/thinking_mode/#input-and-output-parameters
+    Unknown model IDs or endpoint overrides are not qualified by analogy.
+    Not a live compatibility result, and not a runtime payload instruction.
+    """
+    if (
+        config is None
+        or config.provider != "deepseek"
+        or config.model != "deepseek-flash"
+        or config.base_url is not None
+    ):
+        return {}
+    result: dict[str, JSONValue] = {
+        "basis": "provider_documentation",
+        "profile": "deepseek_flash",
+        "thinking": config.thinking_enabled,
+    }
+    if config.thinking_enabled:
+        result["temperature"] = {"kind": "ignored"}
+        result["top_p"] = {"kind": "range", "min": 0.95, "max": 1.0}
+    else:
+        result["top_p"] = {"kind": "fixed", "value": 1.0}
+    return result
+
+
 def editable_generation_option_fields(config: ModelConfig | None) -> dict[str, JSONValue]:
     """Ordinary sampling fields serialized by the supported default adapters.
 
@@ -28,10 +56,16 @@ def editable_generation_option_fields(config: ModelConfig | None) -> dict[str, J
         return {}
     if config.provider == "xai" and config.web_search_enabled:
         return {}
-    return {
+    fields: dict[str, JSONValue] = {
         "temperature": {"min": 0, "max": 2, "nullable": False},
         "top_p": {"min": 0, "max": 1, "nullable": True},
     }
+    # Flash in the saved non-thinking mode ignores top_p. Preserve any
+    # previously stored value, but do not offer a futile new edit.
+    documented = _documented_sampling_effects(config)
+    if documented.get("top_p") == {"kind": "fixed", "value": 1.0}:
+        del fields["top_p"]
+    return fields
 
 
 def apply_generation_options(config: ModelConfig, raw: object) -> ModelConfig:
@@ -64,6 +98,9 @@ def build_model_config_snapshot(
             "basis": "adapter_serialization",
             "fields": editable_generation_option_fields(config),
         }
+        documented = _documented_sampling_effects(config)
+        if documented:
+            result["documented_sampling_effects"] = documented
     if config is None:
         return result
     values: dict[str, JSONValue] = {}

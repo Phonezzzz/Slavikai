@@ -18,6 +18,23 @@ const display = (value: unknown, kind: string): string => {
   if (kind === 'effort' && ['instant', 'low', 'medium', 'high', 'max'].includes(value as string)) return value as string;
   return 'Unavailable';
 };
+function DocumentedSamplingEffects({ snapshot }: { snapshot: Record<string, unknown> }) {
+  const { t } = useLanguage();
+  const effects = snapshot.documented_sampling_effects;
+  const values = snapshot.values;
+  if (record(effects) && effects.basis === 'provider_documentation' && effects.profile === 'deepseek_flash'
+    && record(values) && effects.thinking === values.thinking_enabled && record(effects.top_p)) {
+    if (effects.thinking === false && effects.top_p.kind === 'fixed' && effects.top_p.value === 1) {
+      return <p className="mt-2 text-xs text-zinc-400">{t('DeepSeek Flash documentation, not measured: Top P is fixed at 1.0 when thinking is off. The loaded value is still saved; it is not effective in this mode.')}</p>;
+    }
+    if (effects.thinking === true && record(effects.temperature) && effects.temperature.kind === 'ignored'
+      && effects.top_p.kind === 'range' && effects.top_p.min === 0.95 && effects.top_p.max === 1) {
+      return <p className="mt-2 text-xs text-zinc-400">{t('DeepSeek Flash documentation, not measured: Temperature has no effect in thinking mode. Top P applies in 0.95–1.0; smaller values are treated as 0.95. Changes in this mode remain read only.')}</p>;
+    }
+  }
+  return <p className="mt-2 text-xs text-zinc-500">{t('Actual sampling effects are unverified. A saved value may be ignored or limited by the provider.')}</p>;
+}
+
 export function ModelConfigView({ snapshot }: { snapshot: unknown }) {
   const { t } = useLanguage();
   if (!record(snapshot) || snapshot.state !== 'available' || snapshot.basis !== 'loaded_default_model_at_refresh'
@@ -29,6 +46,7 @@ export function ModelConfigView({ snapshot }: { snapshot: unknown }) {
     <h4 className="text-sm font-medium text-zinc-200">{t('Saved model options · Read only')}</h4>
     <p className="mt-2 text-xs text-zinc-400">{snapshot.identity.provider} / {snapshot.identity.model}</p>
     <p className="mt-2 text-xs text-zinc-500">{t('Source:')} {snapshot.source}{t('. Loaded at Settings refresh, separately from your selection draft. Already running chats may use different options. Provider support varies; this is not a capability check.')}</p>
+    <DocumentedSamplingEffects snapshot={snapshot} />
     <table className="mt-3 w-full text-left text-xs text-zinc-300"><thead><tr><th className="py-2">{t('Option')}</th><th>{t('Loaded value')}</th></tr></thead><tbody>
       {options.map(([key, label, kind]) => <tr key={key} className="border-t border-zinc-800"><th scope="row" className="py-2 font-normal">{t(label)}</th><td>{t(unavailable.includes(key) ? 'Unavailable' : display(values[key], kind))}</td></tr>)}
       {([['api_key', 'Credential override present'], ['base_url', 'Endpoint override present'], ['extra_headers', 'Additional headers present'], ['system_prompt', 'Prompt override present']] as const).map(([key, label]) => <tr key={key} className="border-t border-zinc-800"><th scope="row" className="py-2 font-normal">{t(label)}</th><td>{t(typeof presence[key] === 'boolean' ? presence[key] ? 'Yes' : 'No' : 'Unavailable')}</td></tr>)}
