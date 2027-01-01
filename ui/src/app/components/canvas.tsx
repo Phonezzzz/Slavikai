@@ -26,7 +26,7 @@ import {
   Plus,
   Check,
   PanelRight,
-  SlidersHorizontal,
+  Shield,
   LoaderCircle,
   X,
   FileText,
@@ -40,6 +40,7 @@ import { TtsAudioPlayer, useTtsAudioPlayer } from "../../features/audio";
 import type { DecisionRespondChoice, MessageRuntimeMeta, SessionMode, UiDecision } from "../types";
 import type { ToolActivity } from "../../features/messages/types";
 import { getDecisionDisplayState } from "../decision-display";
+import type { SessionSecuritySummary } from "../session-security";
 import { DecisionPanel } from "./decision-panel";
 import { slavikAvatarStatusLabel, type SlavikAvatarState } from "./slavik-avatar";
 import {
@@ -174,8 +175,11 @@ interface CanvasProps {
   onSendFeedback?: (interactionId: string, rating: "good" | "bad") => Promise<boolean>;
   className?: string;
   modelProvider?: string | null;
+  onModelSelectionRequired?: () => void;
   sessionTitle?: string | null;
   onOpenSessionDrawer?: () => void;
+  sessionDrawerOpen?: boolean;
+  sessionSecuritySummary?: SessionSecuritySummary;
   onOpenMobileSidebar?: () => void;
   mobileSidebarOpen?: boolean;
   onOpenArtifactPanel?: () => void;
@@ -362,8 +366,11 @@ export function Canvas({
   onSendFeedback,
   className = "",
   modelProvider = null,
+  onModelSelectionRequired,
   sessionTitle = null,
   onOpenSessionDrawer,
+  sessionDrawerOpen = false,
+  sessionSecuritySummary,
   onOpenMobileSidebar,
   mobileSidebarOpen = false,
   onOpenArtifactPanel,
@@ -662,6 +669,10 @@ export function Canvas({
     if (!trimmed && attachmentsPayload.length === 0) {
       return;
     }
+    if (onModelSelectionRequired && (!sessionId || !modelProvider)) {
+      onModelSelectionRequired();
+      return;
+    }
     const previousInputValue = inputValue;
     const previousAttachments = composerAttachments;
     const previousPasteUndo = pasteUndo;
@@ -724,6 +735,10 @@ export function Canvas({
         && (entry.content.trim().length > 0 || (entry.attachments?.length ?? 0) > 0),
     );
     if (!source) {
+      return;
+    }
+    if (onModelSelectionRequired && (!sessionId || !modelProvider)) {
+      onModelSelectionRequired();
       return;
     }
     void onSendMessage?.({
@@ -895,6 +910,15 @@ export function Canvas({
     setPasteUndo((prev) => (prev?.attachmentId === attachmentId ? null : prev));
   };
 
+  // This is the last verified session profile, not an execution or approval promise.
+  const accessLabel = !sessionId ? "status unavailable"
+    : sessionSecuritySummary?.safeMode === true && !sessionSecuritySummary.yoloActive
+      ? sessionSecuritySummary.policyLabel === "Sandbox" ? "Restricted"
+        : sessionSecuritySummary.policyLabel === "Index" ? "Project access" : "status unavailable"
+      : sessionSecuritySummary?.safeMode === false && sessionSecuritySummary.yoloActive
+        && sessionSecuritySummary.policyLabel === "YOLO" ? "Unrestricted (dangerous)" : "status unavailable";
+  const accessTitle = `${t("Chat access")}: ${t(accessLabel)}`;
+
   const composerBlock = (
       <div className="w-full px-4 py-3">
         <div className="mx-auto w-full max-w-3xl">
@@ -930,7 +954,7 @@ export function Canvas({
               void handleAttachFiles(event);
             }}
           />
-          <div className="flex flex-col gap-2 rounded-[24px] bg-zinc-900 ring-1 ring-zinc-800 focus-within:ring-zinc-700 transition-shadow duration-150 px-3 py-3">
+          <div data-testid="chat-composer-card" className="flex flex-col gap-2 rounded-[24px] bg-zinc-900 ring-1 ring-zinc-800 focus-within:ring-zinc-700 transition-shadow duration-150 px-3 py-3">
           {composerAttachments.length > 0 ? (
             <div className="flex flex-wrap gap-1.5 px-1 pt-1">
               {composerAttachments.map((attachment) => (
@@ -1187,8 +1211,18 @@ export function Canvas({
               )}
             </button>
             </div>
-            {composerControls ? (
-              <div className="border-t border-zinc-800/70 px-1 pt-2">{composerControls}</div>
+            {composerControls || onOpenSessionDrawer ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 px-1 pt-2">
+                {composerControls ? <div className="min-w-0 flex-1">{composerControls}</div> : null}
+                {onOpenSessionDrawer ? (
+                  <button type="button" onClick={onOpenSessionDrawer} disabled={!sessionId}
+                    aria-label={accessTitle} title={`${accessTitle}. ${t("Last reported session profile; actions still follow access rules and approvals.")}`} aria-haspopup="dialog" aria-expanded={sessionDrawerOpen}
+                    className={`inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-full bg-zinc-800/60 px-2.5 py-1 text-xs font-medium hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 disabled:opacity-50 ${accessLabel === "Unrestricted (dangerous)" ? "text-amber-200" : "text-zinc-300"}`}>
+                    <Shield aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{t(accessLabel)}</span>
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
           {composerDetails ? <div className="mt-1 px-2">{composerDetails}</div> : null}
@@ -1240,16 +1274,7 @@ export function Canvas({
               {artifactsCount > 0 ? <span>{artifactsCount}</span> : null}
             </button>
           ) : null}
-          {onOpenSessionDrawer ? (
-            <button
-              type="button"
-              onClick={onOpenSessionDrawer}
-              className="inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
-              <span>{t("Chat access")}</span>
-            </button>
-          ) : null}
+
         </div>
       </div>
 

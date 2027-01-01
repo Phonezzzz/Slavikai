@@ -12,6 +12,8 @@ type SessionModelPickerProps = {
   selectedModelValue: string | null;
   modelsLoading?: boolean;
   savingModel?: boolean;
+  openRequest?: number;
+  onOpenModelSettings?: () => void;
   onLoadProviderModels: (provider: string) => Promise<ProviderModels | null>;
   onStartLocalOllama: () => Promise<ProviderModels | null>;
   onSelectModel: (provider: string, model: string) => void;
@@ -50,10 +52,20 @@ const compactStatusText = (value: string): string => {
 
 export function SessionModelPicker({ sessionId, modelLabel, providerModels, selectedModelValue,
   modelsLoading = false, savingModel = false, onLoadProviderModels, onStartLocalOllama, onSelectModel,
-  onClearPlanQuotaLock,
+  onClearPlanQuotaLock, openRequest, onOpenModelSettings,
 }: SessionModelPickerProps) {
   const { t } = useLanguage();
   const [open, setOpen] = useState(false);
+  const [requestedSelection, setRequestedSelection] = useState(false);
+  const lastOpenRequest = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!openRequest || openRequest === lastOpenRequest.current) return;
+    lastOpenRequest.current = openRequest;
+    if (sessionId && !selectedModelValue) {
+      setRequestedSelection(true);
+      setOpen(true);
+    }
+  }, [openRequest, sessionId, selectedModelValue]);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -102,9 +114,6 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
     setManualModelId('');
     setSearch('');
     setStatus(null);
-    if (provider === 'local') {
-      return;
-    }
     try {
       const loaded = await onLoadProviderModels(provider);
       if (loaded) {
@@ -154,7 +163,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
     if (event.key === 'Escape') { setOpen(false); triggerRef.current?.focus(); }
   }}>
     <button ref={triggerRef} type="button" disabled={!sessionId || savingModel} aria-expanded={open}
-      aria-label={t("Select model")} onClick={() => setOpen((value) => !value)}
+      aria-label={t("Select model")} onClick={() => { setRequestedSelection(false); setOpen((value) => !value); }}
       title={savingModel ? t('Saving...') : modelLabel}
       className="inline-flex max-w-[240px] items-center gap-1.5 rounded-full bg-zinc-800/60 px-2.5 py-1 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 disabled:opacity-50">
       <span className="truncate">{modelLabel}</span>
@@ -168,9 +177,9 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
       }}
       className="fixed z-50 w-[min(480px,calc(100vw-32px))] overflow-auto rounded-2xl bg-zinc-900 p-3 shadow-2xl shadow-black/50 ring-1 ring-zinc-800/60">
       <div className="space-y-2">
-        <div className="text-xs font-medium text-zinc-300">{t("Model")}</div>
+        {requestedSelection && !selectedModelValue ? <p role="alert" className="text-xs text-zinc-200">{t("Please select a model first.")}</p> : null}
         <div className="rounded-xl bg-zinc-950/40 p-2">
-          <div className="mb-2 text-[11px] text-zinc-500">{modelLabel}</div>
+          {selectedModelValue ? <div className="mb-2 text-[11px] text-zinc-500">{modelLabel}</div> : null}
           <input autoFocus type="search" aria-label={t("Search models")} placeholder={t("Search models")}
             value={search} onChange={(event) => setSearch(event.target.value)}
             className="mb-2 w-full rounded-lg border border-transparent bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none transition-colors placeholder:text-zinc-500 focus:border-zinc-700" />
@@ -208,6 +217,11 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
             <div className="min-h-[150px] rounded-xl bg-zinc-900/50 p-2">
               {currentProviderName === 'local' && (currentProvider?.models.length ?? 0) === 0 ? (
                 <div className="flex h-full min-h-[132px] flex-col justify-center gap-2">
+                  <button type="button" onClick={() => { void handleOpenProvider('local'); }}
+                    disabled={startingOllama || modelsLoading || savingModel || !sessionId}
+                    className="rounded-lg bg-zinc-800 px-3 py-2 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">
+                    {t('Check local models')}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -221,7 +235,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
                     ) : (
                       <Play className="h-3.5 w-3.5" />
                     )}
-                    Local Ollama
+                    {t("Start Local Ollama")}
                   </button>
                   <div className="text-[11px] leading-4 text-zinc-500">
                     {t("Local models become selectable after Ollama responds with a model list.")}
@@ -229,8 +243,10 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
                 </div>
               ) : null}
 
-              {currentProviderName !== 'local'
+              {!currentProviderName ? <p className="text-xs text-zinc-400">{t(modelsLoading ? 'Loading models...' : 'No model connections are available.')}</p> : null}
+              {currentProviderName && currentProviderName !== 'local'
               && !currentProviderLoaded
+              && currentProvider?.status !== 'ready'
               && (currentProvider?.models.length ?? 0) === 0
               && !currentProviderError ? (
                 <div className="flex h-full min-h-[132px] items-center justify-center text-xs text-zinc-500">
@@ -264,6 +280,10 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
               && (currentProvider?.models.length ?? 0) === 0 ? (
                 <p className="text-xs text-zinc-400">{t("No models are available for this ChatGPT account.")}</p>
               ) : null}
+              {currentProviderName && currentProviderName !== 'local' && !currentProviderIsPlan
+                && !modelsLoading && !currentProviderError && !manualModelAllowed
+                && (currentProviderLoaded || currentProvider?.status === 'ready') && (currentProvider?.models.length ?? 0) === 0
+                ? <p className="text-xs text-zinc-400">{t('No models are available for this connection.')}</p> : null}
               {search.trim() && currentProviderModels.length === 0 && (currentProvider?.models.length ?? 0) > 0
                 ? <p className="text-xs text-zinc-400">{t("No models found.")}</p> : null}
               {currentProviderModels.length > 0 ? (
@@ -321,6 +341,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
           </div>
         </div>
       </div>
+      {onOpenModelSettings ? <button type="button" className="mt-2 rounded-lg px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800" onClick={() => { setOpen(false); onOpenModelSettings(); }}>{t("Configure model connections")}</button> : null}
       {status ? <p role="alert" className="mt-2 text-xs text-amber-200">{t(status)}</p> : null}
     </motion.div> : null}
   </div>;

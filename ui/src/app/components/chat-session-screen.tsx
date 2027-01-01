@@ -5,6 +5,7 @@ import { Canvas, type CanvasMessage, type CanvasSendPayload } from './canvas';
 import type { Artifact } from './artifacts-sidebar';
 import type { DecisionRespondChoice, SessionMode, UiDecision } from '../types';
 import type { SlavikAvatarState } from './slavik-avatar';
+import type { SessionSecuritySummary } from '../session-security';
 
 type ChatSessionScreenProps = {
   composerControls?: ReactNode;
@@ -19,6 +20,7 @@ type ChatSessionScreenProps = {
   generationCancelling: boolean;
   canCancelGeneration: boolean;
   modelProvider: string | null;
+  onModelSelectionRequired: () => void;
   sessionTitle: string | null;
   statusMessage: string | null;
   longPasteToFileEnabled: boolean;
@@ -35,6 +37,8 @@ type ChatSessionScreenProps = {
   onCancelSend: () => Promise<boolean>;
   onSendFeedback: (interactionId: string, rating: 'good' | 'bad') => Promise<boolean>;
   onOpenSessionDrawer: () => void;
+  sessionDrawerOpen?: boolean;
+  sessionSecuritySummary?: SessionSecuritySummary;
   onOpenMobileSidebar?: () => void;
   mobileSidebarOpen?: boolean;
   onToggleForceCanvasNext: () => void;
@@ -61,6 +65,7 @@ export function ChatSessionScreen({
   generationCancelling,
   canCancelGeneration,
   modelProvider,
+  onModelSelectionRequired,
   sessionTitle,
   statusMessage,
   longPasteToFileEnabled,
@@ -77,6 +82,8 @@ export function ChatSessionScreen({
   onCancelSend,
   onSendFeedback,
   onOpenSessionDrawer,
+  sessionDrawerOpen,
+  sessionSecuritySummary,
   onOpenMobileSidebar,
   mobileSidebarOpen,
   onToggleForceCanvasNext,
@@ -106,8 +113,11 @@ export function ChatSessionScreen({
           onCancelSend={onCancelSend}
           onSendFeedback={onSendFeedback}
           modelProvider={modelProvider}
+          onModelSelectionRequired={onModelSelectionRequired}
           sessionTitle={sessionTitle}
           onOpenSessionDrawer={onOpenSessionDrawer}
+          sessionDrawerOpen={sessionDrawerOpen}
+          sessionSecuritySummary={sessionSecuritySummary}
           onOpenMobileSidebar={onOpenMobileSidebar}
           mobileSidebarOpen={mobileSidebarOpen}
           onOpenArtifactPanel={!artifactPanelOpen ? onOpenArtifactPanel : undefined}

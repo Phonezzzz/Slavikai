@@ -85,6 +85,7 @@ export default function App() {
   const [providerModels, setProviderModels] = useState<ProviderModels[]>([]);
   const modelSummaryGeneration = useRef(0);
   const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelPickerRequest, setModelPickerRequest] = useState<{ sessionId: string; sequence: number } | null>(null);
   const [composerSettings, setComposerSettings] = useState<ComposerUiSettings>(
     DEFAULT_COMPOSER_SETTINGS,
   );
@@ -92,7 +93,7 @@ export default function App() {
   const [userMessageColor, setUserMessageColor] = useState<UserMessageColor>('graphite');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [streamWarning, setStreamWarning] = useState<string | null>(null);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'access' | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'access' | 'api' | null>(null);
 
   const overlays = useSessionOverlays({ activeView });
 
@@ -255,10 +256,11 @@ export default function App() {
     onStatusMessage: setStatusMessage,
   });
 
+  useEffect(() => { setModelPickerRequest(null); }, [runtime.selectedConversation]);
   const modelLabel = formatCompactModelLabel(
     runtime.selectedModel,
     providerModels,
-    t('Model not selected'),
+    t('Model'),
   );
   const sessionTitle =
     sessions.find((session) => session.session_id === runtime.selectedConversation)?.title ??
@@ -730,20 +732,22 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <SessionModelPicker
-                    key={runtime.selectedConversation}
+                    key={`model-picker:${runtime.selectedConversation ?? ''}`}
                     sessionId={runtime.selectedConversation}
                     modelLabel={modelLabel}
                     providerModels={providerModels}
                     selectedModelValue={selectedModelValue}
                     modelsLoading={modelsLoading}
                     savingModel={runtime.savingModel}
+                    openRequest={modelPickerRequest?.sessionId === runtime.selectedConversation ? modelPickerRequest?.sequence : undefined}
+                    onOpenModelSettings={() => { setSettingsInitialTab('api'); overlays.setSettingsOpen(true); }}
                     onLoadProviderModels={loadProviderModels}
                     onStartLocalOllama={startLocalOllama}
                     onSelectModel={(provider, model) => { void runtime.handleSetModel(provider, model); }}
                     onClearPlanQuotaLock={(provider) => { void clearPlanQuotaLock(provider); }}
                   />
                   <RouteOptionsControl
-                    key={runtime.selectedConversation}
+                    key={`route-options:${runtime.selectedConversation ?? ''}`}
                     state={runtime.routeOptionsState}
                     busy={runtime.modeBusy || transport.generationActive || transport.generationCancelling || runtime.decisionBusy
                       || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
@@ -780,6 +784,11 @@ export default function App() {
             generationCancelling={transport.generationCancelling}
             canCancelGeneration={transport.canCancelGeneration}
             modelProvider={runtime.selectedModel?.provider ?? null}
+            onModelSelectionRequired={() => {
+              const sessionId = runtime.selectedConversation;
+              if (!sessionId) { setStatusMessage(t('Chat is not ready yet.')); return; }
+              setModelPickerRequest(previous => ({ sessionId, sequence: (previous?.sequence ?? 0) + 1 }));
+            }}
             sessionTitle={sessionTitle}
             statusMessage={statusMessage ?? streamWarning}
             longPasteToFileEnabled={composerSettings.longPasteToFileEnabled}
@@ -796,6 +805,8 @@ export default function App() {
             onCancelSend={transport.handleCancelChat}
             onSendFeedback={handleSendFeedback}
             onOpenSessionDrawer={() => overlays.setSessionDrawerOpen(true)}
+            sessionDrawerOpen={overlays.sessionDrawerOpen}
+            sessionSecuritySummary={runtime.sessionSecuritySummary}
             onToggleForceCanvasNext={() => overlays.setForceCanvasNext((prev) => !prev)}
             onDecisionRespond={(choice, editedAction) => {
               void runtime.handleDecisionRespond(

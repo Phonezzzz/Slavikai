@@ -6,7 +6,7 @@ type GlobalSettingsShellProps = {
   onClose: () => void;
   onSaved: () => void;
   onRefreshModels?: () => Promise<unknown>;
-  initialTab?: 'access' | null;
+  initialTab?: 'access' | 'api' | null;
   githubImport?: GithubImportContext;
 };
 
