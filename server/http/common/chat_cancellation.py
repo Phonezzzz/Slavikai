@@ -49,6 +49,7 @@ class ActiveChatGeneration:
     #: STOP target of this generation only (never the Agent's field).
     run_binding: GenerationRunBinding = field(default_factory=GenerationRunBinding)
     manual_terminal: bool = False
+    ordinary_text: bool = False  # Internal synthetic text marker, never a host STOP target.
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +106,12 @@ class ChatCancellationRegistry:
             return self.start_now(session_id=session_id, stream_id=stream_id)
 
     def start_now(
-        self, *, session_id: str, stream_id: str, manual_terminal: bool = False
+        self,
+        *,
+        session_id: str,
+        stream_id: str,
+        manual_terminal: bool = False,
+        ordinary_text: bool = False,
     ) -> ActiveChatGeneration:
         """Synchronous generation start; caller holds the lock.
 
@@ -123,6 +129,7 @@ class ChatCancellationRegistry:
             token=asyncio.Event(),
             finished=asyncio.Event(),
             manual_terminal=manual_terminal,
+            ordinary_text=ordinary_text,
         )
         existing = self._active.get(session_id)
         if existing is not None and not existing.finished.is_set():
@@ -246,6 +253,22 @@ class ChatCancellationRegistry:
         if generation is not None and generation.manual_terminal:
             generation.token.set()
             self._cancelled.pop(session_id, None)
+
+    def is_current_generation_now(
+        self, generation: ActiveChatGeneration, hub_lock: asyncio.Lock
+    ) -> bool:
+        """Trusted object-identity check under the shared Hub/registry lock.
+
+        Snapshot IDs are display facts, not proof that a caller holds the
+        actual registered object. This synchronous check never registers,
+        cancels, or takes a lock of its own.
+        """
+        return (
+            hub_lock is self._lock
+            and hub_lock.locked()
+            and self._active.get(generation.session_id) is generation
+            and not generation.finished.is_set()
+        )
 
     def snapshot_now(self, session_id: str) -> ActiveGenerationSnapshot | None:
         """Synchronous active-generation fact; caller holds the lock.

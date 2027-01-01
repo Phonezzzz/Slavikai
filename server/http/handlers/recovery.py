@@ -238,6 +238,11 @@ def _projection_payload(projection: InteractionProjection) -> dict[str, JSONValu
             "state": run.state.value,
             "version": run.version,
             "goal": run.goal,
+            **(
+                {"goal_source": run.goal_source, "ordinary_publication": run.ordinary_publication}
+                if run.goal_source is not None
+                else {}
+            ),
             "submission_id": run.submission_id,
             "evidence": evidence,
             "evidence_truncated": run.evidence_truncated,

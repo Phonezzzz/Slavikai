@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
@@ -20,11 +22,12 @@ from server.dialogue_survivors import (
     survivor_frame_item,
 )
 from server.observability import log_event
-from shared.dialogue_references import DialogueReferences
+from shared.dialogue_references import DialogueReferences, InputReference
 from shared.models import JSONValue
 from shared.project_pin import ProjectPin
 from shared.sanitize import safe_json_loads
 from shared.session_domain import normalize_policy_profile
+from shared.task_run import canonical_json, sha256_hex
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +396,8 @@ class TranscriptDelta:
     # Explicit regen: replace one erased original with a new accepted
     # message in the same lane and chronological slot.
     replacement_ids: tuple[tuple[str, str], ...] = ()
+    # Strict ordinary Ask writes are single-use, not idempotent retries.
+    fresh_before_monotonic: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1161,6 +1166,14 @@ class SQLiteUISessionStorage:
         """Startup-only principal normalization using the existing restore-owner check."""
         if not isinstance(delta, TranscriptDelta):
             raise TypeError("TranscriptDelta required")
+        if delta.fresh_before_monotonic is not None and (
+            type(delta.fresh_before_monotonic) not in (int, float)
+            or not math.isfinite(delta.fresh_before_monotonic)
+            or len(delta.accepted_messages) != 1
+            or delta.erased_message_ids
+            or delta.replacement_ids
+        ):
+            raise ValueError("Invalid ordinary text write")
         return self._save_session(
             session,
             expected_security_revision=session.security_revision,
@@ -1418,6 +1431,88 @@ class SQLiteUISessionStorage:
                 references_digest=reference_digest,
             )
 
+    def capture_ordinary_original(
+        self,
+        session_id: str,
+        principal_id: str,
+        message_id: str,
+        *,
+        expected_transcript_revision: str,
+        expected_lineage: str,
+    ) -> tuple[InputReference, str, str]:
+        """Coherent exact text-only original; no lossy attachment decoding."""
+        with self._connect() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            self._check_transcript_read(
+                conn, session_id, principal_id, expected_transcript_revision
+            )
+            row = conn.execute(
+                "SELECT lineage_id FROM ui_sessions WHERE session_id=? AND principal_id=?",
+                (session_id, principal_id),
+            ).fetchone()
+            if row is None or row["lineage_id"] != expected_lineage:
+                raise SurvivorReferenceError("replaced")
+            self._assert_not_erased(conn, session_id, principal_id, {message_id})
+            if (
+                conn.execute(
+                    "SELECT 1 FROM workspace_messages WHERE session_id=? AND message_id=?",
+                    (session_id, message_id),
+                ).fetchone()
+                is not None
+            ):
+                raise SurvivorReferenceError("replaced")
+            size = conn.execute(
+                f"SELECT {_TRANSCRIPT_ROW_BYTES} AS row_bytes FROM chat_messages "
+                "WHERE session_id=? AND message_id=?",
+                (session_id, message_id),
+            ).fetchone()
+            if size is None:
+                raise SurvivorReferenceError("missing")
+            if size["row_bytes"] > MAX_SURVIVOR_FRAME_BYTES:
+                raise SurvivorReferenceError("overlong")
+            original = conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id=? AND message_id=?",
+                (session_id, message_id),
+            ).fetchone()
+            if original is None:
+                raise SurvivorReferenceError("missing")
+            raw = dict(original)
+            if raw["attachments_json"] != "[]":
+                raise SurvivorReferenceError("unsupported")
+            item = {
+                "message_id": message_id,
+                "lane": "chat",
+                "role": raw["role"],
+                "parent_user_message_id": raw["parent_user_message_id"],
+                "sequence": raw["seq"],
+                "content": raw["content"],
+            }
+            digest = sha256_hex(
+                canonical_json(
+                    {
+                        "schema_version": 1,
+                        **item,
+                        "created_at": raw["created_at"],
+                        "trace_id": raw["trace_id"],
+                        "attachments": [],
+                    }
+                )
+            )
+            reference = InputReference(
+                message_id,
+                "chat",
+                raw["role"],
+                raw["parent_user_message_id"],
+                raw["seq"],
+                digest,
+            )
+            checked = survivor_frame_item(reference, raw, lane="chat")
+            text = canonical_json({"schema_version": 1, "messages": [checked]})
+            if len(text.encode("utf-8")) > MAX_SURVIVOR_FRAME_BYTES:
+                raise SurvivorReferenceError("overlong")
+            return reference, text, raw["content"]
+
     def find_original_message(
         self,
         session_id: str,
@@ -1537,6 +1632,14 @@ class SQLiteUISessionStorage:
             raise PermissionError("Session unavailable")
         if not isinstance(delta, TranscriptDelta):
             raise TypeError("TranscriptDelta required")
+        if delta.fresh_before_monotonic is not None and (
+            type(delta.fresh_before_monotonic) not in (int, float)
+            or not math.isfinite(delta.fresh_before_monotonic)
+            or len(delta.accepted_messages) != 1
+            or delta.erased_message_ids
+            or delta.replacement_ids
+        ):
+            raise ValueError("Invalid ordinary text write")
         if not isinstance(expected_security_revision, str) or not expected_security_revision:
             raise ValueError("Session security revision conflict")
 
@@ -1578,6 +1681,10 @@ class SQLiteUISessionStorage:
         refill_hot_limit: int | None = None,
     ) -> TranscriptCommit:
         with self._connect() as conn:
+            if transcript_delta is not None and transcript_delta.fresh_before_monotonic is not None:
+                # The ordinary text publication worker may hold the Run DB
+                # write fence. Never wait the generic 30s for UI contention.
+                conn.execute("PRAGMA busy_timeout = 250")
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
                 "SELECT principal_id, security_revision, policy_profile, tools_state_json, "
@@ -1797,6 +1904,12 @@ class SQLiteUISessionStorage:
                 if refill_hot_limit is not None
                 else ()
             )
+            if (
+                transcript_delta is not None
+                and transcript_delta.fresh_before_monotonic is not None
+                and time.monotonic() >= transcript_delta.fresh_before_monotonic
+            ):
+                raise ValueError("Ordinary text deadline elapsed")
             conn.commit()
             return TranscriptCommit(token, hot_messages, lineage_id)
 
@@ -1960,6 +2073,8 @@ class SQLiteUISessionStorage:
                 seq = replacement[1]
             else:
                 if existing:
+                    if delta.fresh_before_monotonic is not None:
+                        raise ValueError("Ordinary text duplicate original")
                     continue
                 if next_seq is None:
                     next_seq = self._next_message_seq(conn)
