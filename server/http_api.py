@@ -89,7 +89,7 @@ from server.http.common.auth import (
 from server.http.common.auth import (
     auth_gate_middleware as auth_gate_middleware,
 )
-from server.http.common.key_delegation import ProviderKeyDelegation
+from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegation
 from server.http.common.responses import (
     error_response as _error_response,
 )
@@ -273,16 +273,32 @@ _fetch_provider_models = _SETTINGS_RUNTIME.fetch_provider_models
 _FETCH_PROVIDER_MODELS_ORIGINAL = _fetch_provider_models
 
 
-def _fetch_provider_catalog(provider, **kwargs):
+def _fetch_provider_catalog(
+    provider: str,
+    *,
+    access: KeyAccessContext,
+    allow_local_fallback: bool = True,
+    discovery_only: bool = False,
+) -> tuple[list[str], dict[str, dict[str, JSONValue]], str | None]:
     """Catalog fetch for the models endpoint.
 
     A replaced ``_fetch_provider_models`` (test seam) stays the source
     of the model list and carries no capability metadata claim.
     """
     if _fetch_provider_models != _FETCH_PROVIDER_MODELS_ORIGINAL:
-        models, error = _fetch_provider_models(provider, **kwargs)
+        models, error = _fetch_provider_models(
+            provider,
+            access=access,
+            allow_local_fallback=allow_local_fallback,
+            discovery_only=discovery_only,
+        )
         return models, {}, error
-    return _SETTINGS_RUNTIME.fetch_provider_catalog(provider, **kwargs)
+    return _SETTINGS_RUNTIME.fetch_provider_catalog(
+        provider,
+        access=access,
+        allow_local_fallback=allow_local_fallback,
+        discovery_only=discovery_only,
+    )
 
 
 _load_memory_config_runtime = _SETTINGS_RUNTIME.load_memory_config_runtime

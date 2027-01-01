@@ -317,7 +317,7 @@ async def handle_ui_models(request: web.Request) -> web.Response:
             )
             continue
         catalog_status: str | None = None
-        model_capabilities: dict[str, JSONValue] = {}
+        model_capabilities: dict[str, dict[str, JSONValue]] = {}
         if instance is not None:
             try:
                 key = api._resolve_provider_api_key(
