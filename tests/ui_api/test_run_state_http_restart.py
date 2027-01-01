@@ -51,6 +51,7 @@ class _ApprovalBrain(_RealAgentStreamingBrain):
     def __init__(self) -> None:
         super().__init__()
         self.calls = 0
+        self.seen_goals: list[list[str]] = []
 
     def generate(
         self,
@@ -60,6 +61,7 @@ class _ApprovalBrain(_RealAgentStreamingBrain):
     ) -> LLMResult:
         del config, tools
         self.calls += 1
+        self.seen_goals.append([message.content for message in messages if message.role == "user"])
         if messages[-1].role == "tool":
             return LLMResult(usage=LLMUsage(0, 0, 0), text="finished after approval")
         return LLMResult(
@@ -359,12 +361,12 @@ def _agent_with_counter(tmp_path, brain, executed: list[str]):  # noqa: ANN001, 
     return agent
 
 
-async def _pause_once(client, hub, *, key: str) -> tuple[str, dict]:  # noqa: ANN001
+async def _pause_once(client, hub, *, key: str, content: str = "hi") -> tuple[str, dict]:  # noqa: ANN001
     session = (await (await client.get("/ui/api/status")).json())["session_id"]
     await _select_local_model(client, session)
     await hub.set_session_workflow(session, mode="auto")
     headers = {"X-Slavik-Session": session, "Idempotency-Key": key}
-    sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
+    sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": content})
     assert sent.status == 200
     decision = await hub.get_session_decision(session)
     assert decision is not None
@@ -616,9 +618,18 @@ def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypat
         second = None
         try:
             first_hub = first.app["ui_hub"]
-            session, decision = await _pause_once(first, first_hub, key="new-server")
+            goal = "Сохрани точную цель.\nНе меняй ограничения: 42."
+            session, decision = await _pause_once(first, first_hub, key="new-server", content=goal)
             run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
             assert first_executed == []
+            scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            continuation = TaskRunStore(db).run_state(scope, run_id).continuation
+            assert continuation is not None
+            assert continuation.goal is None
+            assert continuation.goal_reference is not None
+            from shared.task_run import sha256_hex
+
+            assert continuation.goal_reference.goal_digest == sha256_hex(goal)
             # The process stops: both stores are closed with it.
             await first.close()
             first = None  # type: ignore[assignment]
@@ -631,8 +642,9 @@ def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypat
 
             # A new process opens the production SQLite session storage again and
             # reads the user's decision from disk; no in-memory state is shared.
+            second_brain = _ApprovalBrain()
             second = await _start_server(
-                _agent_with_counter(tmp_path, _ApprovalBrain(), second_executed),
+                _agent_with_counter(tmp_path, second_brain, second_executed),
                 SQLiteUISessionStorage(sessions),
                 reopened,
             )
@@ -657,6 +669,9 @@ def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypat
             assert payload["resume"]["data"]["output"].startswith("finished after approval")
             assert first_executed == []
             assert second_executed == ["pending_network"]
+            assert second_brain.seen_goals and all(
+                goal in messages for messages in second_brain.seen_goals
+            )
 
             final = reopened.get(scope, run_id)
             # The claim wrote RUNNING (+1) and the result went to that exact row.
@@ -1453,5 +1468,50 @@ def test_the_decision_reject_fails_closed_when_a_store_write_fails(
         assert final_grant is not None and final_grant.revoked_at is not None
         assert final_grant.consumed_at is None
         assert executed == []
+
+    asyncio.run(run())
+
+
+def test_auto_goal_capture_rechecks_accepted_context_before_dispatch(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    brain = _ApprovalBrain()
+
+    async def run() -> None:
+        client = await _start_server(
+            _agent_with_counter(tmp_path, brain, executed),
+            SQLiteUISessionStorage(tmp_path / "ui.db"),
+            TaskRunStore(tmp_path / "runs.db"),
+        )
+        try:
+            hub = client.app["ui_hub"]
+            session = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session)
+            await hub.set_session_workflow(session, mode="auto")
+            capture = hub.capture_auto_goal_reference
+            captured = False
+
+            async def capture_then_change(*args, **kwargs):
+                nonlocal captured
+                proof = await capture(*args, **kwargs)
+                assert proof is not None
+                captured = True
+                await hub.set_session_model(session, "local", "stale-model")
+                return proof
+
+            monkeypatch.setattr(hub, "capture_auto_goal_reference", capture_then_change)
+            response = await client.post(
+                "/ui/api/chat/send",
+                headers={"X-Slavik-Session": session},
+                json={"content": "synthetic original"},
+            )
+            assert captured
+            payload = await response.json()
+            assert response.status == 409, payload
+            assert payload["error"]["code"] == "task_run_context_changed"
+            assert brain.calls == 0
+            assert executed == []
+        finally:
+            await client.close()
 
     asyncio.run(run())

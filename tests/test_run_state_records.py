@@ -564,3 +564,55 @@ def test_saved_policy_hash_detects_a_later_policy_change(tmp_path: Path) -> None
     downgraded = run_policy_state(RunPolicy(mode="ask", execution_target="sandbox"))
     assert downgraded.sha256 != read.policy.sha256
     assert downgraded.projection != read.policy.projection
+
+
+def test_reference_continuation_v3_codec_does_not_store_goal() -> None:
+    from dataclasses import replace
+
+    from core.run_state_recovery import DurablePauseRefused, restore_pause
+    from shared.task_run import (
+        REFERENCE_CONTINUATION_SCHEMA_VERSION,
+        AutoGoalReference,
+        ResolvedAutoGoal,
+        RunOperatingState,
+    )
+
+    goal = "synthetic private task text"
+    legacy = RunContinuationState(
+        schema_version=CONTINUATION_SCHEMA_VERSION,
+        pending_subject=None,
+        operation_ids=(),
+        observation_ids=(),
+        next_step=1,
+        goal=goal,
+        run_id="run",
+    )
+    legacy_payload = legacy.to_payload()
+    assert "goal_reference" not in legacy_payload
+    assert RunContinuationState.from_payload(legacy_payload) == legacy
+    ref = AutoGoalReference("a" * 64, sha256_hex(goal))
+    typed = replace(
+        legacy,
+        schema_version=REFERENCE_CONTINUATION_SCHEMA_VERSION,
+        goal=None,
+        goal_reference=ref,
+    )
+    payload = typed.to_payload()
+    assert payload["goal"] is None and goal not in canonical_json(payload)
+    assert RunContinuationState.from_payload(payload) == typed
+    for malformed in (
+        {**payload, "goal": goal},
+        {**payload, "goal_reference": None},
+        {**payload, "schema_version": CONTINUATION_SCHEMA_VERSION},
+        {**payload, "goal_reference": {"source_digest": "bad", "goal_digest": ref.goal_digest}},
+    ):
+        with pytest.raises(RunStateCorruptError):
+            RunContinuationState.from_payload(malformed)
+    with pytest.raises(RunStateCorruptError):
+        ResolvedAutoGoal(ref, goal + " changed")
+    state = RunOperatingState(continuation=typed)
+    with pytest.raises(DurablePauseRefused, match="auto_goal_source_unavailable"):
+        restore_pause(state)
+    wrong_ref = AutoGoalReference("b" * 64, sha256_hex(goal))
+    with pytest.raises(DurablePauseRefused, match="auto_goal_source_unavailable"):
+        restore_pause(state, goal_proof=ResolvedAutoGoal(wrong_ref, goal))

@@ -62,6 +62,7 @@ from shared.session_domain import (
     legacy_messages_for_lane,
     normalize_session_mode,
 )
+from shared.task_run import AutoGoalReference, ResolvedAutoGoal, sha256_hex
 
 
 def _utc_iso_now() -> str:
@@ -2099,7 +2100,7 @@ class UIHub:
         run_identity: tuple[str, str],
         *,
         expected_source: dict[str, JSONValue] | None = None,
-    ) -> str:
+    ) -> tuple[str, ResolvedAutoGoal | None]:
         """Exact owned original at the current Hub/SQLite transcript revision.
 
         Scope lineage stays inside the digest; it is not exported to decisions.
@@ -2160,7 +2161,7 @@ class UIHub:
             or original.get("parent_user_message_id") is not None
         ):
             raise MessageHistoryConflictError("Auto source unavailable")
-        return hashlib.sha256(
+        digest = hashlib.sha256(
             json.dumps(
                 [
                     "auto-approval-original-v1",
@@ -2177,6 +2178,18 @@ class UIHub:
                 allow_nan=False,
             ).encode("utf-8")
         ).hexdigest()
+        content = original.get("content")
+        proof = None
+        if (
+            isinstance(self._storage, SQLiteUISessionStorage)
+            and original.get("attachments") == []
+            and isinstance(content, str)
+            and content
+            and content == content.strip()
+            and len(content) <= 16384
+        ):
+            proof = ResolvedAutoGoal(AutoGoalReference(digest, sha256_hex(content)), content)
+        return digest, proof
 
     async def capture_auto_approval_source(
         self,
@@ -2198,13 +2211,45 @@ class UIHub:
             )
             if state is None:
                 raise KeyError(session_id)
-            return await self._auto_source_digest_locked(
+            digest, _ = await self._auto_source_digest_locked(
                 state,
                 session_id,
                 message_id,
                 run_identity,
                 expected_source=expected_source,
             )
+            return digest
+
+    async def capture_auto_goal_reference(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        expected_source: dict[str, JSONValue],
+        run_identity: tuple[str, str],
+    ) -> AutoGoalReference | None:
+        """Optional v3 pause qualification: durable exact text-only original."""
+        if not isinstance(self._storage, SQLiteUISessionStorage):
+            return None
+        message_id = expected_source.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            raise MessageHistoryConflictError("Auto source unavailable")
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id),
+                principal_id,
+                expected_incarnation,
+            )
+            if state is None:
+                raise KeyError(session_id)
+            _, proof = await self._auto_source_digest_locked(
+                state,
+                session_id,
+                message_id,
+                run_identity,
+                expected_source=expected_source,
+            )
+            return proof.reference if proof is not None else None
 
     async def claim_auto_approval_source(
         self,
@@ -2214,7 +2259,7 @@ class UIHub:
         message_id: str,
         expected_digest: str,
         run_identity: tuple[str, str],
-        action: Callable[[], _ActionResult],
+        action: Callable[[ResolvedAutoGoal | None], _ActionResult],
     ) -> _ActionResult:
         """Linearize source validation and the existing synchronous worker enqueue.
 
@@ -2231,12 +2276,12 @@ class UIHub:
             )
             if state is None:
                 raise KeyError(session_id)
-            if (
-                await self._auto_source_digest_locked(state, session_id, message_id, run_identity)
-                != expected_digest
-            ):
+            digest, proof = await self._auto_source_digest_locked(
+                state, session_id, message_id, run_identity
+            )
+            if digest != expected_digest:
                 raise MessageHistoryConflictError("Auto source unavailable")
-            return action()
+            return action(proof)
 
     async def delete_owned_session_incarnation(
         self,

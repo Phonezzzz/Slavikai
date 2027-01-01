@@ -31,7 +31,9 @@ from shared.task_run import (
     APPROVAL_GRANT_TTL_SECONDS,
     CONTINUATION_SCHEMA_VERSION,
     MAX_PENDING_SUBJECT_BYTES,
+    REFERENCE_CONTINUATION_SCHEMA_VERSION,
     ApprovalGrant,
+    AutoGoalReference,
     PausedCallFacts,
     PendingSubject,
     RunApprovalState,
@@ -391,6 +393,7 @@ class RunOperatingStateRecorder:
         request: ApprovalRequest,
         *,
         goal: str | None = None,
+        goal_reference: AutoGoalReference | None = None,
         run_id: str | None = None,
         runtime_root: str | None = None,
         started_at: str | None = None,
@@ -432,15 +435,22 @@ class RunOperatingStateRecorder:
                 else None
             )
             usage = continuation.model_usage
+            if goal_reference is not None and (
+                goal is None or sha256_hex(goal) != goal_reference.goal_digest
+            ):
+                raise ValueError("Auto source goal mismatch")
             state = RunContinuationState(
-                schema_version=CONTINUATION_SCHEMA_VERSION,
+                schema_version=REFERENCE_CONTINUATION_SCHEMA_VERSION
+                if goal_reference is not None
+                else CONTINUATION_SCHEMA_VERSION,
+                goal_reference=goal_reference,
                 pending_subject=subject,
                 # Capture ids live in the capture store, keyed by this run; the
                 # continuation record binds the pause, it does not copy them.
                 operation_ids=(),
                 observation_ids=(),
                 next_step=continuation.iteration,
-                goal=goal,
+                goal=goal if goal_reference is None else None,
                 run_id=run_id,
                 runtime_root=runtime_root,
                 started_at=started_at,

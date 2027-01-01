@@ -57,6 +57,7 @@ class AutoNativeAgent(Agent):
         "unrelated_append",
         "source_erase_durable",
         "legacy_source_unproven",
+        "v3_live_proof_required",
         "unrelated_append_durable",
     ],
 )
@@ -87,7 +88,11 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
         )
 
     async def run():
-        if cleanup in {"source_erase_durable", "unrelated_append_durable"}:
+        if cleanup in {
+            "source_erase_durable",
+            "unrelated_append_durable",
+            "v3_live_proof_required",
+        }:
             from aiohttp.test_utils import TestClient, TestServer
 
             from config.http_server_config import HttpAuthConfig
@@ -310,6 +315,26 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
                 assert original_run in agent.auto_preset._paused_runs
                 assert agent.last_approval_resume_payload["continuation_id"] == identity
                 assert executed == [{"index": 0}]
+                return
+            if cleanup == "v3_live_proof_required":
+                identity = decision["context"]["resume_payload"]["continuation_id"]
+                with pytest.raises(
+                    ChatApprovalUnavailable, match="approval_continuation_unavailable"
+                ):
+                    agent.resume_chat_approval(identity)
+                assert executed == [{"index": 0}]
+                accepted = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                result = await accepted.json()
+                assert accepted.status == 200 and result["resume"]["ok"] is True, result
+                assert executed == [{"index": 0}, {"index": 1}]
                 return
             if cleanup == "legacy_source_unproven":
                 hub = client.server.app["ui_hub"]

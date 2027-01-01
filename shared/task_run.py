@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
@@ -109,6 +109,7 @@ MAX_RUN_STATE_REFS = 256
 # could not rebuild the pending operation; v2 records the operation itself and
 # the approval it waits on. A v1 record is refused, not read as "nothing to do".
 CONTINUATION_SCHEMA_VERSION = 2
+REFERENCE_CONTINUATION_SCHEMA_VERSION = 3
 # The exact approval subject ({"name","args"}) the gateway compares at
 # ``call_approved_once``. Bounded: a bigger subject cannot be replayed, so it is
 # withheld and recovery refuses instead of dispatching a guessed one.
@@ -383,6 +384,44 @@ class PausedCallFacts:
 
 
 @dataclass(frozen=True)
+class AutoGoalReference:
+    """Digest-only binding to the exact original proven by the UI composer."""
+
+    source_digest: str
+    goal_digest: str
+
+    def __post_init__(self) -> None:
+        _record_digest(self.source_digest, "auto_goal.source_digest")
+        _record_digest(self.goal_digest, "auto_goal.goal_digest")
+
+    def to_payload(self) -> dict[str, object]:
+        return {"source_digest": self.source_digest, "goal_digest": self.goal_digest}
+
+    @classmethod
+    def from_payload(cls, payload: object) -> AutoGoalReference:
+        data = _record_mapping(payload, "auto_goal", {"source_digest", "goal_digest"})
+        return cls(
+            _record_digest(data["source_digest"], "auto_goal.source_digest"),
+            _record_digest(data["goal_digest"], "auto_goal.goal_digest"),
+        )
+
+
+@dataclass(frozen=True)
+class ResolvedAutoGoal:
+    """Ephemeral text returned only by the owned source validation boundary."""
+
+    reference: AutoGoalReference
+    text: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.reference) is not AutoGoalReference:
+            raise RunStateCorruptError("auto_goal: malformed reference")
+        _record_text(self.text, "auto_goal.text", limit=16384)
+        if sha256_hex(self.text) != self.reference.goal_digest:
+            raise RunStateCorruptError("auto_goal: digest mismatch")
+
+
+@dataclass(frozen=True)
 class RunContinuationState:
     """Versioned continuation record: the pending operation and its approval.
 
@@ -442,13 +481,26 @@ class RunContinuationState:
     # A record from the version that kept references only. It is read as history
     # (policy, outcome, the run's own past) and never replayed as a pause.
     history_only: bool = False
+    goal_reference: AutoGoalReference | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version == 1:
             if not self.history_only:  # pragma: no cover - defensive
                 raise RunStateCorruptError("continuation: v1 читается только как история")
-        elif self.schema_version != CONTINUATION_SCHEMA_VERSION:
+        elif self.schema_version not in (
+            CONTINUATION_SCHEMA_VERSION,
+            REFERENCE_CONTINUATION_SCHEMA_VERSION,
+        ):
             raise RunStateCorruptError("continuation.schema_version: неизвестная версия")
+        if self.schema_version == REFERENCE_CONTINUATION_SCHEMA_VERSION:
+            if (
+                self.goal is not None
+                or type(self.goal_reference) is not AutoGoalReference
+                or self.history_only
+            ):
+                raise RunStateCorruptError("continuation: reference-only goal required")
+        elif self.goal_reference is not None:
+            raise RunStateCorruptError("continuation: unexpected goal reference")
         if type(self.next_step) is not int or self.next_step < 0:
             raise RunStateCorruptError("continuation.next_step: ожидалось целое >= 0")
         if type(self.iteration) is not int or self.iteration < 1:
@@ -503,7 +555,7 @@ class RunContinuationState:
         _record_bounded(self.to_payload())
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "pending_subject": (
                 self.pending_subject.to_payload() if self.pending_subject is not None else None
@@ -536,6 +588,10 @@ class RunContinuationState:
             "prior_tool_failure": self.prior_tool_failure,
             "paused_call": self.paused_call.to_payload() if self.paused_call is not None else None,
         }
+        if self.schema_version == REFERENCE_CONTINUATION_SCHEMA_VERSION:
+            assert self.goal_reference is not None
+            payload["goal_reference"] = self.goal_reference.to_payload()
+        return payload
 
     @classmethod
     def from_payload(cls, payload: object) -> RunContinuationState:
@@ -562,12 +618,19 @@ class RunContinuationState:
                 next_step=v1["next_step"] if type(v1["next_step"]) is int else -1,
                 history_only=True,
             )
-        if not isinstance(payload, dict) or payload.get("schema_version") != (
-            CONTINUATION_SCHEMA_VERSION
+        if (
+            not isinstance(payload, dict)
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version")
+            not in (
+                CONTINUATION_SCHEMA_VERSION,
+                REFERENCE_CONTINUATION_SCHEMA_VERSION,
+            )
         ):
             raise RunStateCorruptError(
                 "continuation: неизвестная версия записи — читать её нельзя (fail-closed)"
             )
+        reference_version = payload.get("schema_version") == REFERENCE_CONTINUATION_SCHEMA_VERSION
         data = _record_mapping(
             payload,
             "continuation",
@@ -601,7 +664,8 @@ class RunContinuationState:
                 "prior_state_changing",
                 "prior_tool_failure",
                 "paused_call",
-            },
+            }
+            | ({"goal_reference"} if reference_version else set()),
         )
         pending = data["pending_subject"]
         paused_call = data["paused_call"]
@@ -659,7 +723,12 @@ class RunContinuationState:
             else:
                 raise RunStateCorruptError(f"continuation.{key}: ожидалось целое или null")
         return cls(
-            schema_version=CONTINUATION_SCHEMA_VERSION,
+            schema_version=REFERENCE_CONTINUATION_SCHEMA_VERSION
+            if reference_version
+            else CONTINUATION_SCHEMA_VERSION,
+            goal_reference=AutoGoalReference.from_payload(data["goal_reference"])
+            if reference_version
+            else None,
             pending_subject=None if pending is None else PendingSubject.from_payload(pending),
             operation_ids=_record_ids(data["operation_ids"], "continuation.operation_ids"),
             observation_ids=_record_ids(data["observation_ids"], "continuation.observation_ids"),

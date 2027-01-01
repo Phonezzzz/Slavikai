@@ -157,7 +157,7 @@ from server.ui_hub import (
 from server.ui_session_storage import TranscriptMessageErasedError
 from shared.auto_models import AutoRunStatus
 from shared.models import JSONValue, LLMMessage
-from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
+from shared.task_run import ResolvedAutoGoal, RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
 from tools.workspace_tools import workspace_root_context
@@ -2033,6 +2033,27 @@ async def _handle_ui_send_impl(
                         if mode == "desktop"
                         else "runtime_context_apply_failed",
                     )
+            # Source capture reads durable history and may yield to a model,
+            # security, workspace or session change. Keep it before the
+            # existing full final admission validation, never after it.
+            auto_goal_reference = None
+            if (
+                mode == "auto"
+                and lane == "chat"
+                and admitted_run is not None
+                and incarnation is not None
+                and regeneration is None
+                and not attachments
+            ):
+                auto_goal_reference = await _bound(
+                    hub.capture_auto_goal_reference(
+                        session_id,
+                        bound_principal_id,
+                        incarnation,
+                        user_message,
+                        (admitted_run.task_run_id, admitted_run.attempt_id),
+                    )
+                )
             await _activity("agent.respond.start", lane)
             if admitted_run is not None and (
                 not await admission_context_current()
@@ -2069,7 +2090,7 @@ async def _handle_ui_send_impl(
             response_raw: str
             agent_response: AgentResponse | None = None
             auto_capture_args = (
-                {"auto_capture": CaptureBinding(run_store, admitted_run)}
+                {"auto_capture": CaptureBinding(run_store, admitted_run, auto_goal_reference)}
                 if mode == "auto" and admitted_run is not None
                 else {}
             )
@@ -2802,15 +2823,18 @@ async def _handle_ui_send_impl(
                     and admitted_run is not None
                 ):
                     try:
-                        approval_resume_payload[
-                            "auto_source_digest"
-                        ] = await hub.capture_auto_approval_source(
+                        captured_digest = await hub.capture_auto_approval_source(
                             session_id,
                             bound_principal_id,
                             incarnation,
                             user_message,
                             (admitted_run.task_run_id, admitted_run.attempt_id),
                         )
+                        if (
+                            auto_goal_reference is None
+                            or captured_digest == auto_goal_reference.source_digest
+                        ):
+                            approval_resume_payload["auto_source_digest"] = captured_digest
                     except (MessageHistoryConflictError, SessionReplacedError, KeyError):
                         # An unproven original can remain visible as a decision,
                         # but cannot authorize a continuation.
@@ -4647,12 +4671,17 @@ async def _handle_ui_approval_continue_impl(
                         ):
                             return not_started("approval_continuation_unavailable")
 
-                        def enqueue_if_current() -> asyncio.Task[AgentResponse]:
+                        def enqueue_if_current(
+                            proof: ResolvedAutoGoal | None,
+                        ) -> asyncio.Task[AgentResponse]:
                             try:
                                 stopped = run_store.run_stop_requested(
                                     run_scope.principal_id, accepted_run.task_run_id
                                 )
                                 current_run = run_store.get(run_scope, accepted_run.task_run_id)
+                                continuation = run_store.run_state(
+                                    run_scope, accepted_run.task_run_id
+                                ).continuation
                             except (LookupError, RuntimeError, ValueError, sqlite3.Error) as exc:
                                 raise MessageHistoryConflictError(
                                     "Auto source unavailable"
@@ -4667,6 +4696,18 @@ async def _handle_ui_approval_continue_impl(
                                 or current_run != accepted_run
                             ):
                                 raise MessageHistoryConflictError("Auto source unavailable")
+                            if continuation is not None and continuation.goal_reference is not None:
+                                if (
+                                    proof is None
+                                    or proof.reference != continuation.goal_reference
+                                    or user_auth_choice is not None
+                                ):
+                                    raise MessageHistoryConflictError("Auto source unavailable")
+                                if restart_run_id is not None:
+                                    bound_resume = partial(resume_call, goal_proof=proof)
+                                else:
+                                    bound_resume = partial(resume_call, auto_goal_proof=proof)
+                                return asyncio.create_task(asyncio.to_thread(bound_resume))
                             return asyncio.create_task(asyncio.to_thread(resume_call))
 
                         try:

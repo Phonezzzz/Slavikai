@@ -231,7 +231,8 @@ def test_auto_approval_source_digest_rebind_and_refusal(tmp_path: Path) -> None:
         assert isinstance(identity, str)
         calls = []
 
-        def claim() -> None:
+        def claim(proof) -> None:
+            assert proof is not None and proof.text == goal["content"]
             calls.append("claim")
 
         await hub.claim_auto_approval_source(
@@ -276,5 +277,54 @@ def test_auto_approval_source_digest_rebind_and_refusal(tmp_path: Path) -> None:
                 sid, "owner", replacement, identity, digest, run_identity, claim
             )
         assert calls == ["claim", "claim"]
+
+    asyncio.run(run())
+
+
+def test_reference_auto_goal_cold_source_is_not_silently_substituted(tmp_path: Path) -> None:
+    from server.ui_hub import MessageHistoryConflictError
+
+    async def run() -> None:
+        store = SQLiteUISessionStorage(tmp_path / "cold-source.db")
+        hub = UIHub(storage=store, legacy_principal_id="owner", max_messages_per_session=2)
+        sid = await hub.create_session("owner")
+        incarnation = await hub.capture_owned_session_incarnation(sid, "owner")
+        assert incarnation
+        goal = hub.create_message(role="user", content="synthetic original")
+        await hub.append_message(sid, goal)
+        run_identity = ("test-run", "test-attempt")
+        reference = await hub.capture_auto_goal_reference(
+            sid, "owner", incarnation, goal, run_identity
+        )
+        assert reference is not None
+        original_id = goal["message_id"]
+        assert isinstance(original_id, str)
+        for number in range(3):
+            await hub.append_message(
+                sid,
+                hub.create_message(role="assistant", content=str(number), lane="workspace"),
+                lane="workspace",
+            )
+        assert not await hub.get_messages(sid, lane="chat")
+        assert (
+            store.find_original_message(
+                sid,
+                "owner",
+                original_id,
+                expected_transcript_revision=store.get_transcript_revision(sid, "owner"),
+            )
+            is not None
+        )
+        called = False
+
+        def claim(_proof) -> None:
+            nonlocal called
+            called = True
+
+        with pytest.raises(MessageHistoryConflictError):
+            await hub.claim_auto_approval_source(
+                sid, "owner", incarnation, original_id, reference.source_digest, run_identity, claim
+            )
+        assert called is False
 
     asyncio.run(run())

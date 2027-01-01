@@ -126,7 +126,14 @@ from shared.auto_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
-from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskRun
+from shared.task_run import (
+    ResolvedAutoGoal,
+    RunApprovalState,
+    RunOperatingState,
+    RunScope,
+    TaskRun,
+    sha256_hex,
+)
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -788,6 +795,12 @@ class AutoPresetRunner:
             or capture_binding.run.scope.session_id != self.parent.session_id
         ):
             raise ToolCaptureFault("workspace_capture_scope_mismatch")
+        if (
+            capture_binding is not None
+            and capture_binding.auto_goal_reference is not None
+            and sha256_hex(goal) != capture_binding.auto_goal_reference.goal_digest
+        ):
+            raise ToolCaptureFault("auto_goal_source_unavailable")
         run_id_value = f"auto-{uuid.uuid4().hex}"
         started = utc_now_iso()
         started_monotonic = time.monotonic()
@@ -1639,6 +1652,9 @@ class AutoPresetRunner:
                     exc.continuation,
                     exc.request,
                     goal=goal,
+                    goal_reference=(
+                        frame.capture_binding.auto_goal_reference if frame.capture_binding else None
+                    ),
                     run_id=frame.run_id,
                     runtime_root=str(frame.workspace_root),
                     started_at=frame.started_at,
@@ -1823,6 +1839,16 @@ class AutoPresetRunner:
         write in the store; this method only rebuilds the frame from the facts the
         prover read and re-enters the loop.
         """
+        if (
+            state.continuation is None
+            or state.continuation.goal_reference != restored.goal_reference
+            or binding.auto_goal_reference != restored.goal_reference
+            or (
+                restored.goal_reference is not None
+                and sha256_hex(restored.goal) != restored.goal_reference.goal_digest
+            )
+        ):
+            raise AutoContinuationUnavailable("auto_goal_source_unavailable")
         budgets = _resolve_auto_budgets()
         if restored.deadline_seconds is not None:
             # The run's runtime budget is the one it started with; a restart does
@@ -1870,7 +1896,7 @@ class AutoPresetRunner:
         return self._execute_frame(frame, cancellation_token=cancellation_token)
 
     def prove_durable_pause(
-        self, store: object, run: TaskRun
+        self, store: object, run: TaskRun, *, goal_proof: ResolvedAutoGoal | None = None
     ) -> tuple[RestoredPause, RunOperatingState, Path]:
         """Prove a pause from durable facts, writing nothing.
 
@@ -1892,7 +1918,7 @@ class AutoPresetRunner:
             )
             if state is None:
                 raise DurablePauseRefused("auto_continuation_unavailable")
-            restored = restore_pause(state)
+            restored = restore_pause(state, goal_proof=goal_proof)
             reconciled = getattr(store, "run_targets_reconciled", None)
             if callable(reconciled) and not reconciled(run.scope, run.task_run_id):
                 raise DurablePauseRefused("resume_targets_unreconciled")
@@ -1962,14 +1988,27 @@ class AutoPresetRunner:
         run_id: str,
         *,
         cancellation_token: asyncio.Event | None = None,
+        goal_proof: ResolvedAutoGoal | None = None,
     ) -> AutoRunOutcome:
         self.validate_resume(run_id)
         if cancellation_token is not None and cancellation_token.is_set():
             raise AutoContinuationUnavailable("auto_continuation_not_started")
         paused = self._paused_runs[run_id]
+        binding = paused.frame.capture_binding
+        if binding is not None and binding.auto_goal_reference is not None:
+            if (
+                type(goal_proof) is not ResolvedAutoGoal
+                or goal_proof.reference != binding.auto_goal_reference
+                or goal_proof.text != paused.frame.goal
+            ):
+                raise AutoContinuationUnavailable("auto_goal_source_unavailable")
         try:
             pause_state = _durable_pause_of(paused.frame.capture_binding)
             if pause_state is not None:
+                if pause_state.continuation is None or pause_state.continuation.goal_reference != (
+                    binding.auto_goal_reference if binding else None
+                ):
+                    raise DurablePauseRefused("auto_goal_source_unavailable")
                 _claim_pause(paused.frame.capture_binding, pause_state)  # type: ignore[arg-type]
         except DurablePauseRefused as exc:
             # The checkpoint stays: a refused claim did not dispatch anything, so

@@ -18,6 +18,9 @@ from core.approval_policy import ApprovalCategory, ApprovalPrompt, ApprovalReque
 from core.run_contract import run_policy_state
 from shared.task_run import (
     CONTINUATION_SCHEMA_VERSION,
+    REFERENCE_CONTINUATION_SCHEMA_VERSION,
+    AutoGoalReference,
+    ResolvedAutoGoal,
     RunOperatingState,
     RunStateCorruptError,
 )
@@ -118,6 +121,7 @@ class RestoredPause:
     prior_state_changing: bool
     prior_tool_failure: bool
     postconditions: tuple[Postcondition, ...]
+    goal_reference: AutoGoalReference | None = None
 
 
 def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:
@@ -140,7 +144,9 @@ def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, .
     return tuple(check.with_revision() for check in restored)
 
 
-def restore_pause(state: RunOperatingState) -> RestoredPause:
+def restore_pause(
+    state: RunOperatingState, *, goal_proof: ResolvedAutoGoal | None = None
+) -> RestoredPause:
     """Rebuild the pending operation and its approval, or refuse.
 
     The loop continues a pause by dispatching ``pending_calls[0]`` through
@@ -152,11 +158,25 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
     continuation: RunContinuationState | None = state.continuation
     if continuation is None:
         raise DurablePauseRefused("auto_continuation_unavailable")
-    if continuation.schema_version != CONTINUATION_SCHEMA_VERSION or continuation.history_only:
+    if (
+        continuation.schema_version
+        not in (CONTINUATION_SCHEMA_VERSION, REFERENCE_CONTINUATION_SCHEMA_VERSION)
+        or continuation.history_only
+    ):
         # A record from the version that kept references only is history: it can
         # describe the run but cannot name an operation to dispatch.
         raise DurablePauseRefused("resume_version_unsupported")
-    if continuation.goal is None or continuation.run_id is None:
+    goal: str | None
+    if continuation.schema_version == REFERENCE_CONTINUATION_SCHEMA_VERSION:
+        if (
+            type(goal_proof) is not ResolvedAutoGoal
+            or goal_proof.reference != continuation.goal_reference
+        ):
+            raise DurablePauseRefused("auto_goal_source_unavailable")
+        goal = goal_proof.text
+    else:
+        goal = continuation.goal
+    if goal is None or continuation.run_id is None:
         raise DurablePauseRefused("auto_continuation_unavailable")
     if len(state.postconditions) < continuation.postconditions_declared:
         # The run bound conditions it could not store: verifying against the
@@ -221,7 +241,8 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
     except Exception as exc:  # noqa: BLE001 - a malformed category is a refusal
         raise DurablePauseRefused("run_state_corrupt") from exc
     return RestoredPause(
-        goal=continuation.goal,
+        goal=goal,
+        goal_reference=continuation.goal_reference,
         run_id=continuation.run_id,
         runtime_root=continuation.runtime_root,
         started_at=continuation.started_at,

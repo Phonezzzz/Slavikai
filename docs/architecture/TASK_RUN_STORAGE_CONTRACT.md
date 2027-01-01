@@ -635,6 +635,29 @@ approval не оставляет новый checkpoint. Drain verifier pipes п�
 явно содержит `verifier pipe capture incomplete`. Это не гарантия полного canonical capture.
 
 
+### Auto continuation payload v3 — source-bound pause goal
+
+Новые текстовые Auto-запуски обычного чата с durable SQLite UI history могут
+фиксировать исходное user message до model dispatch посредством существующего
+source digest (principal/session, lineage, Run/attempt, original metadata и текст).
+Для такого запуска `RunContinuationState` payload v3 хранит `goal=null` и
+`goal_reference` только с source/goal digests. При resume текущий owner-bound
+оригинал проверяется под Hub lock и SQLite CAS/lineage/tombstone read; точный текст
+передаётся в памяти в существующий native approval/STOP claim. Ни старый raw Run
+goal, ни совпадение текста в другом сообщении не заменяют отсутствующий proof.
+Cold, erased, replaced, foreign или invalid source отказываются до enqueue;
+source proof не выдаёт разрешений и не отзывает уже admitted effects.
+
+v2 payload не меняется: legacy/non-durable/attachments остаются прежним путём,
+а старый reader отклоняет v3. `PRAGMA user_version` не меняется; смешанный
+старый/new writer для таких записей не поддерживается. v14 `ui_reference` origin
+остаётся dormant: данный срез не включает generic execution guards и не делает
+Run revision, workflow или старые decision records raw-free. Это удаление одной
+новой копии цели из pause records, не retroactive erasure всего Run/history.
+Проверки: `tests/test_run_state_records.py`, `tests/test_session_lineage.py`,
+`tests/ui_api/test_auto_native_approval.py`, `tests/ui_api/test_run_state_http_restart.py`.
+
+
 ## Volatile Act packet approval continuation — foundation
 
 `Agent.run_task_packet` при остановке сохраняет Agent-owned `MWVWorkerCheckpoint`:

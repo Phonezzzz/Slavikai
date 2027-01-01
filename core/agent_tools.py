@@ -100,6 +100,7 @@ from shared.sandbox import normalize_sandbox_path
 from shared.sandbox_execution import sandbox_execution_failure
 from shared.task_run import (
     ApprovalGrantExpectation,
+    ResolvedAutoGoal,
     RunApprovalState,
     RunScope,
     RunState,
@@ -609,6 +610,7 @@ class AgentToolsMixin:
         *,
         store: TaskRunStore,
         cancellation_token: asyncio.Event | None = None,
+        goal_proof: ResolvedAutoGoal | None = None,
     ) -> AgentResponse:
         """Continue an auto run that a previous process paused (E05-T05).
 
@@ -627,7 +629,9 @@ class AgentToolsMixin:
         # Prove the pause before anything is written: a refusal must leave the
         # run's state, version and history exactly as they were.
         try:
-            restored, state, run_root = self.auto_preset.prove_durable_pause(store, run)
+            restored, state, run_root = self.auto_preset.prove_durable_pause(
+                store, run, goal_proof=goal_proof
+            )
         except AutoContinuationUnavailable as exc:
             raise ChatApprovalUnavailable(str(exc)) from exc
         continuation = state.continuation
@@ -669,7 +673,7 @@ class AgentToolsMixin:
             raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
         if claimed_run is None:
             raise ChatApprovalUnavailable("resume_already_claimed")
-        binding = CaptureBinding(store, claimed_run)
+        binding = CaptureBinding(store, claimed_run, auto_goal_reference=restored.goal_reference)
         try:
             outcome = self.auto_preset.resume_claimed(
                 binding,
@@ -853,6 +857,7 @@ class AgentToolsMixin:
         identity: str,
         *,
         cancellation_token: asyncio.Event | None = None,
+        auto_goal_proof: ResolvedAutoGoal | None = None,
         user_auth: UserAuthChoice | None = None,
     ) -> AgentResponse:
         self.validate_chat_approval(identity)
@@ -884,10 +889,17 @@ class AgentToolsMixin:
         try:
             if pending.mode == "auto":
                 assert pending.auto_run_id is not None
-                auto_outcome = self.auto_preset.resume(
-                    pending.auto_run_id,
-                    cancellation_token=cancellation_token,
-                )
+                if auto_goal_proof is None:
+                    auto_outcome = self.auto_preset.resume(
+                        pending.auto_run_id,
+                        cancellation_token=cancellation_token,
+                    )
+                else:
+                    auto_outcome = self.auto_preset.resume(
+                        pending.auto_run_id,
+                        cancellation_token=cancellation_token,
+                        goal_proof=auto_goal_proof,
+                    )
                 runtime_result = auto_outcome
                 self._log_chat_interaction(
                     raw_input=pending.raw_input, response_text=auto_outcome.text

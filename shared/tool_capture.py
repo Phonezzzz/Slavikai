@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import UUID
 
-from shared.task_run import RunScope, RunState, TaskRun
+from shared.task_run import AutoGoalReference, RunScope, RunState, TaskRun
 
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VIEW_BYTES = 32 * 1024
@@ -177,10 +177,16 @@ class ToolCaptureStore(Protocol):
 class CaptureBinding:
     store: ToolCaptureStore = field(repr=False)
     run: TaskRun
+    auto_goal_reference: AutoGoalReference | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run, TaskRun) or self.run.state != RunState.RUNNING:
             raise ValueError("Capture requires a trusted running admission")
+        if (
+            self.auto_goal_reference is not None
+            and type(self.auto_goal_reference) is not AutoGoalReference
+        ):
+            raise ValueError("Invalid Auto goal reference")
 
     def __deepcopy__(self, memo: dict[int, object]) -> CaptureBinding:
         # Immutable binding: continuation сохраняет исходного владельца Store.
