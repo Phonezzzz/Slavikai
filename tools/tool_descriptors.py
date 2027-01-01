@@ -213,6 +213,10 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
                     "type": "string",
                     "description": "Document sha256 from a previous page, required to continue.",
                 },
+                "expected_snapshot_sha256": {
+                    "type": "string",
+                    "description": "Snapshot sha256 from a previous page, required to continue.",
+                },
             },
             required=["query"],
         ),

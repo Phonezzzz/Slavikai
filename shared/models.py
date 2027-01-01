@@ -62,6 +62,10 @@ class ToolRequest:
     owner_terminal_intent: OwnerTerminalIntent | None = field(
         default=None, repr=False, compare=False
     )
+    # Server-only exact model-batch tool snapshot (allowed_tool_names at
+    # dispatch in core/tool_loop). Python-only: set only by the loop,
+    # never from model arguments; None means no exact snapshot is proven.
+    published_tool_names: frozenset[str] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

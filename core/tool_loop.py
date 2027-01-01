@@ -596,7 +596,11 @@ class AgentToolLoop:
                     pause = continuation.approval if continuation is not None else None
                     if resuming and call_index == 0 and isinstance(pause, ApprovalRequest):
                         tool_result = gateway.call_approved_once(
-                            _captured_tool_request(tool_call, capture_binding),
+                            _captured_tool_request(
+                                tool_call,
+                                capture_binding,
+                                published_tool_names=frozenset(allowed_tool_names),
+                            ),
                             pause,
                         )
                     elif (
@@ -607,7 +611,11 @@ class AgentToolLoop:
                     ):
                         # «Готово»: тот же вызов завершается свежим observation.
                         tool_result = gateway.call_user_auth_resumed(
-                            _captured_tool_request(tool_call, capture_binding),
+                            _captured_tool_request(
+                                tool_call,
+                                capture_binding,
+                                published_tool_names=frozenset(allowed_tool_names),
+                            ),
                             pause,
                         )
                     else:
@@ -1244,7 +1252,13 @@ def _dispatch_model_tool_call(
             f"MODEL_TOOL_NOT_EXPOSED: tool '{tool_call.name}' was not provided to the model.",
             meta={"policy_reason": "model_tool_not_exposed"},
         )
-    return gateway.call(_captured_tool_request(tool_call, capture_binding))
+    return gateway.call(
+        _captured_tool_request(
+            tool_call,
+            capture_binding,
+            published_tool_names=frozenset(allowed_tool_names),
+        )
+    )
 
 
 _WORKSPACE_PROCESS_TOOL_NAMES = frozenset(
@@ -1252,13 +1266,23 @@ _WORKSPACE_PROCESS_TOOL_NAMES = frozenset(
 )
 
 
-def _captured_tool_request(call: ToolCall, binding: CaptureBinding | None) -> ToolRequest:
+def _captured_tool_request(
+    call: ToolCall,
+    binding: CaptureBinding | None,
+    *,
+    published_tool_names: frozenset[str] | None = None,
+) -> ToolRequest:
     context = (
         ToolCaptureContext(binding, call.id)
         if binding is not None and call.name in _WORKSPACE_PROCESS_TOOL_NAMES
         else None
     )
-    return ToolRequest(call.name, dict(call.arguments), capture=context)
+    return ToolRequest(
+        call.name,
+        dict(call.arguments),
+        capture=context,
+        published_tool_names=published_tool_names,
+    )
 
 
 def _policy_rejected(result: ToolResult) -> bool:
