@@ -1,4 +1,5 @@
 import { useLanguage } from '../language';
+import type { PrimaryChatState, KnownPrimaryChat } from '../primary-chat';
 import { useEffect, useState } from "react";
 import {
   Bell,
@@ -10,6 +11,7 @@ import {
   Plus,
   Search,
   Settings,
+  Star,
   User,
   X,
 } from "lucide-react";
@@ -37,6 +39,11 @@ interface HistorySidebarProps {
   chats?: ChatItem[];
   folders?: FolderItem[];
   activeChatId?: string | null;
+  primaryChat?: PrimaryChatState;
+  primaryBusy?: boolean;
+  primaryCanDesignate?: boolean;
+  onSetPrimaryChat?: (id: string | null, observedPointer: KnownPrimaryChat) => void;
+  onRefreshPrimaryChat?: () => void;
   onNewChat?: () => void;
   onSelectChat?: (id: string) => void;
   onDeleteChat?: (id: string) => void;
@@ -69,6 +76,10 @@ interface ChatGroupProps {
   items: ChatItem[];
   folders: FolderItem[];
   activeChatId?: string | null;
+  primaryChat?: PrimaryChatState;
+  primaryBusy?: boolean;
+  primaryCanDesignate?: boolean;
+  onSetPrimaryChat?: (id: string | null, observedPointer: KnownPrimaryChat) => void;
   hoveredChat: string | null;
   menuChatId: string | null;
   folderPickerChatId: string | null;
@@ -89,6 +100,10 @@ function ChatGroup({
   items,
   folders,
   activeChatId,
+  primaryChat,
+  primaryBusy,
+  primaryCanDesignate,
+  onSetPrimaryChat,
   hoveredChat,
   menuChatId,
   folderPickerChatId,
@@ -155,6 +170,22 @@ function ChatGroup({
               className="absolute right-2 top-10 z-20 w-44 rounded-lg bg-zinc-900 border border-zinc-800 shadow-xl shadow-black/40 py-1"
               onClick={(e) => e.stopPropagation()}
             >
+              {primaryChat?.kind === 'known' && onSetPrimaryChat
+                && (primaryChat.sessionId === chat.id || activeChatId === chat.id) ? (
+                <button
+                  type="button"
+                  disabled={primaryBusy || (primaryChat.sessionId !== chat.id && !primaryCanDesignate)}
+                  onClick={() => {
+                    onSetPrimaryChat(primaryChat.sessionId === chat.id ? null : chat.id, primaryChat);
+                    onCloseMenus();
+                  }}
+                  className={menuItemClass + " disabled:opacity-40"}
+                  title={!primaryCanDesignate && primaryChat.sessionId !== chat.id
+                    ? t("Reopen the selected chat before choosing it as primary.") : undefined}
+                >
+                  {t(primaryChat.sessionId === chat.id ? "Clear primary chat" : "Make primary chat")}
+                </button>
+              ) : null}
               <button
                 onClick={() => {
                   onRenameChat?.(chat.id);
@@ -229,6 +260,11 @@ export function HistorySidebar({
   chats = defaultChats,
   folders = [],
   activeChatId,
+  primaryChat,
+  primaryBusy = false,
+  primaryCanDesignate = false,
+  onSetPrimaryChat,
+  onRefreshPrimaryChat,
   onNewChat,
   onSelectChat,
   onDeleteChat,
@@ -289,9 +325,11 @@ export function HistorySidebar({
     };
   }, [menuChatId, folderPickerChatId]);
 
-  const todayChats = chats.filter((c) => c.group === "today");
-  const yesterdayChats = chats.filter((c) => c.group === "yesterday");
-  const olderChats = chats.filter((c) => c.group === "older");
+  const primaryId = primaryChat?.kind === 'known' ? primaryChat.sessionId : null;
+  const primaryItem = chats.find(c=>c.id === primaryId);
+  const todayChats = chats.filter((c) => c.group === "today" && c.id !== primaryId);
+  const yesterdayChats = chats.filter((c) => c.group === "yesterday" && c.id !== primaryId);
+  const olderChats = chats.filter((c) => c.group === "older" && c.id !== primaryId);
   const workspaceButtonLabel = t(workspaceActive ? "Close Computer" : "Computer");
   const badge = problems.length > 0 ? (
     <span
@@ -399,6 +437,13 @@ export function HistorySidebar({
         >
           <PanelLeft className="h-4 w-4" />
         </button>
+        {primaryItem && (
+          <button type="button" onClick={()=>onSelectChat?.(primaryItem.id)}
+            className={iconButtonClass} title={t("Primary chat")}
+            aria-label={t("Primary chat")} aria-pressed={activeChatId === primaryItem.id}>
+            <Star className="h-4 w-4" />
+          </button>
+        )}
         <button
           onClick={onNewChat}
           className={iconButtonClass}
@@ -477,6 +522,10 @@ export function HistorySidebar({
   const groupProps = {
     folders,
     activeChatId,
+    primaryChat,
+    primaryBusy,
+    primaryCanDesignate,
+    onSetPrimaryChat,
     hoveredChat,
     menuChatId,
     folderPickerChatId,
@@ -587,8 +636,17 @@ export function HistorySidebar({
 
       {/* Chats */}
       <div className="flex-1 overflow-y-auto" data-scrollbar="always">
+        {(primaryChat?.kind === 'unavailable' || (primaryId && !primaryItem)) && onRefreshPrimaryChat ? (
+          <button type="button" disabled={primaryBusy} onClick={onRefreshPrimaryChat}
+            className="px-5 py-2 text-xs text-zinc-400 hover:text-zinc-100">
+            {t("Primary chat unavailable. Refresh.")}
+          </button>
+        ) : null}
         {hasChats ? (
           <>
+            {primaryItem ? (
+              <ChatGroup label={t("Primary chat")} items={[primaryItem]} {...groupProps} />
+            ) : null}
             <ChatGroup label={t("Today")} items={todayChats} {...groupProps} />
             <ChatGroup label={t("Yesterday")} items={yesterdayChats} {...groupProps} />
             <ChatGroup label={t("Older")} items={olderChats} {...groupProps} />

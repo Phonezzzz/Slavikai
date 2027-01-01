@@ -1,4 +1,5 @@
 import { useBrowserSubject } from './browser-subject';
+import { fetchPrimaryChat, readPrimaryRevision, updatePrimaryChat, type PrimaryChatState, type KnownPrimaryChat } from './primary-chat';
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 
 import { RootReconcileGuard, shouldAbandonInitialLoadOnError } from './root-reconcile';
@@ -89,6 +90,11 @@ type UseSessionRuntimeControllerOptions = {
 
 export type SessionRuntimeControllerResult = {
   selectedConversation: string | null;
+  primaryChat: PrimaryChatState;
+  primaryBusy: boolean;
+  primaryCanDesignate: boolean;
+  refreshPrimaryChat: () => Promise<PrimaryChatState>;
+  handleSetPrimaryChat: (sessionId: string | null, observedPointer: KnownPrimaryChat) => Promise<void>;
   selectedModel: SelectedModel | null;
   savingModel: boolean;
   routeOptionsState: RouteOptionsState | null;
@@ -415,6 +421,49 @@ export function useSessionRuntimeController({
   const resyncFetchInFlightRef = useRef(false);
   const reconcileGuardRef = useRef(new RootReconcileGuard());
   const [selectedConversation, setSelectedConversation] = useState<string | null>(null);
+  const [primaryChat, setPrimaryChat] = useState<PrimaryChatState>({kind:'loading'});
+  const primaryChatRef = useRef<PrimaryChatState>(primaryChat);
+  const [primaryBusy, setPrimaryBusy] = useState(false);
+  const primaryReadRef = useRef<Promise<PrimaryChatState> | null>(null);
+  const primaryMutationRef = useRef(false);
+  const primaryRefreshPendingRef = useRef(false);
+  const primaryLifecycleRef = useRef(0);
+  type PrimaryTarget = {sessionId:string; historyRevision:string; generation:number};
+  const [primaryTarget, setPrimaryTarget] = useState<PrimaryTarget|null>(null);
+  const primaryTargetRef = useRef<PrimaryTarget|null>(null);
+  const notePrimaryTarget = (target:PrimaryTarget|null) => {
+    primaryTargetRef.current = target;
+    setPrimaryTarget(target);
+  };
+  const publishPrimary = (pointer:PrimaryChatState) => {
+    primaryChatRef.current = pointer;
+    setPrimaryChat(pointer);
+  };
+  const refreshPrimaryChat = (): Promise<PrimaryChatState> => {
+    if (primaryMutationRef.current) {
+      // A read started before the write lands cannot reconcile it. Queue
+      // one authoritative read after settlement; never queue another write.
+      primaryRefreshPendingRef.current = true;
+      return Promise.resolve(primaryChatRef.current);
+    }
+    if (primaryReadRef.current) return primaryReadRef.current;
+    const lifecycle = primaryLifecycleRef.current;
+    setPrimaryBusy(true);
+    const task = fetchPrimaryChat().then(pointer => {
+      if (primaryLifecycleRef.current === lifecycle && primaryReadRef.current === task) {
+        publishPrimary(pointer);
+      }
+      return pointer;
+    }).finally(() => {
+      if (primaryLifecycleRef.current === lifecycle && primaryReadRef.current === task) {
+        primaryReadRef.current = null;
+        setPrimaryBusy(false);
+      }
+    });
+    primaryReadRef.current = task;
+    return task;
+  };
+
   const securitySessionRef = useRef(selectedConversation);
   securitySessionRef.current = selectedConversation;
   const selectedConversationRef = useRef<string | null>(null);
@@ -440,6 +489,7 @@ export function useSessionRuntimeController({
     // the rest of transport state) from the previous conversation cannot
     // leak into the next one (Codex P2 on #367).
     transportRef.current?.clearConversationState();
+    notePrimaryTarget(null);
     setSessionSecuritySummary(DEFAULT_SESSION_SECURITY_SUMMARY);
     securityRequestRef.current = null;
     modelRequestRef.current = null;
@@ -797,9 +847,28 @@ export function useSessionRuntimeController({
     }
   };
 
+  // The list does not expose pin metadata. For an automatic fallback,
+  // check the exact owned ordinary session before selecting it unless
+  // the server positively reported the legacy route is unsupported. The normal load still follows selection
+  // so SSE's initial-snapshot boundary is opened and settled as before.
+  const verifyOrdinaryFallback = async (sessionId: string, designated = false): Promise<void> => {
+    const response = await fetch(`/ui/api/sessions/${encodeURIComponent(sessionId)}`, {
+      headers: { [sessionHeader]: sessionId }, cache: 'no-store',
+    });
+    const body = await response.json() as { session?: { session_id?: unknown; connected_project?: unknown; history_revision?: unknown } };
+    if (!response.ok || body?.session?.session_id !== sessionId || body.session.connected_project !== null
+      || (designated && !readPrimaryRevision(body.session.history_revision))) {
+      throw new Error(designated ? 'Primary chat changed or is unavailable. Reopen the ordinary chat.'
+        : 'Select an ordinary chat or open a project explicitly.');
+    }
+  };
+
   const loadConversation = async (
     sessionId: string,
     generation: number,
+    automatic = false,
+    expectedPrimary?: KnownPrimaryChat,
+    strictOrdinary = false,
   ): Promise<SelectedModel | null> => {
     const workflowVersion = workflowVersionRef.current;
     const generationCapture = transportRef.current?.captureGenerationSnapshot();
@@ -841,6 +910,29 @@ export function useSessionRuntimeController({
 
     if (!reconcileGuardRef.current.isCurrent(generation)) return null;
     const session = (sessionPayload as { session?: { selected_model?: unknown } }).session;
+    const observed = session as { session_id?: unknown; history_revision?: unknown; connected_project?: unknown } | undefined;
+    const historyRevision = readPrimaryRevision(observed?.history_revision);
+    const ordinary = observed?.session_id === sessionId && observed.connected_project === null;
+    if (expectedPrimary && (!ordinary || !historyRevision)) {
+      throw new Error('Primary chat changed or is unavailable. Reopen the ordinary chat.');
+    }
+    // Ordinary startup preserves existing fallback for an older server
+    // without pin metadata, but never silently opens a known project.
+    if (automatic && !expectedPrimary
+      && (strictOrdinary ? !ordinary : observed?.connected_project != null)) {
+      throw new Error('Select an ordinary chat or open a project explicitly.');
+    }
+    if (expectedPrimary) {
+      if (primaryMutationRef.current) throw new Error('Primary chat changed or is unavailable. Reopen the ordinary chat.');
+      if (primaryReadRef.current) await primaryReadRef.current;
+      if (!reconcileGuardRef.current.isCurrent(generation)) return null;
+      const confirmed = await refreshPrimaryChat();
+      if (!reconcileGuardRef.current.isCurrent(generation)) return null;
+      if (confirmed.kind !== 'known' || confirmed.sessionId !== expectedPrimary.sessionId
+        || confirmed.revision !== expectedPrimary.revision) {
+        throw new Error('Primary chat changed or is unavailable. Reopen the ordinary chat.');
+      }
+    }
     const securityRequest = Symbol();
     securityRequestRef.current = securityRequest;
     let securitySummary = DEFAULT_SESSION_SECURITY_SUMMARY;
@@ -851,6 +943,16 @@ export function useSessionRuntimeController({
     }
     if (!reconcileGuardRef.current.isCurrent(generation)) {
       return null;
+    }
+    // A focus refresh or explicit designation may settle while the
+    // ancillary security read is pending. Recheck the latest published
+    // pointer synchronously at the point where the snapshot is applied.
+    if (expectedPrimary) {
+      const current = primaryChatRef.current;
+      if (primaryMutationRef.current || current.kind !== 'known'
+        || current.sessionId !== expectedPrimary.sessionId || current.revision !== expectedPrimary.revision) {
+        throw new Error('Primary chat changed or is unavailable. Reopen the ordinary chat.');
+      }
     }
     transportRef.current?.applyLoadedConversation({
       chatMessages: parseMessages((session as { messages?: unknown } | undefined)?.messages),
@@ -909,6 +1011,8 @@ export function useSessionRuntimeController({
         fallbackEnabled: false,
         fallbackRoutes: [],
       }));
+    notePrimaryTarget(ordinary && historyRevision
+      ? {sessionId,historyRevision,generation} : null);
     void refreshRouteOptions(sessionId, generation);
     return parsedSelectedModel;
   };
@@ -1032,31 +1136,52 @@ export function useSessionRuntimeController({
     const generation = beginConversationChange();
 
     const bootstrap = async () => {
+      let recoveringPrimary = false;
       try {
         const modelsPromise = loadModels();
         const composerPromise = loadComposerSettings().catch(() => null);
+        const primaryPromise = refreshPrimaryChat();
         const listedSessions = await loadSessions();
+        const primary = await primaryPromise;
+        if (cancelled || !reconcileGuardRef.current.isCurrent(generation)) return;
 
         const storedSession = loadLastSessionId(browserSubject);
         const storedExists =
           storedSession && listedSessions.some((session) => session.session_id === storedSession);
-        let nextSession = storedExists ? storedSession : null;
-        if (!nextSession && listedSessions.length > 0) {
+        const primaryId = primary.kind === 'known' ? primary.sessionId : null;
+        const primaryExists = primaryId !== null
+          && listedSessions.some((session) => session.session_id === primaryId);
+        let nextSession = primaryId !== null
+          ? (primaryExists ? primaryId : null)
+          : storedExists ? storedSession : null;
+        if (!primaryId && !nextSession && listedSessions.length > 0) {
           nextSession = listedSessions[0].session_id;
         }
-        if (!nextSession) {
+        if (!primaryId && !nextSession) {
           const created = await createConversation(generation);
           nextSession = created.sessionId;
+        }
+        if (primaryId && !primaryExists) {
+          onStatusMessage('Primary chat changed; refresh the chat list.');
         }
 
         if (!cancelled && reconcileGuardRef.current.isCurrent(generation)) {
           let selectedFromSession: SelectedModel | null = null;
           if (nextSession) {
-            setSelectedConversation(nextSession);
-            selectedFromSession = await loadConversation(nextSession, generation);
-            if (!reconcileGuardRef.current.isCurrent(generation)) {
-              return;
+            recoveringPrimary = primaryId !== null;
+            if (primary.kind !== 'unsupported') {
+              await verifyOrdinaryFallback(nextSession, recoveringPrimary);
+              if (cancelled || !reconcileGuardRef.current.isCurrent(generation)) return;
             }
+            // The server pointer itself proves an owned ordinary target at
+            // this point; loadConversation rechecks pin and revision before
+            // applying its snapshot. Preserve the existing SSE load order.
+            setSelectedConversation(nextSession);
+            selectedFromSession = await loadConversation(nextSession, generation, true,
+              primary.kind === 'known' && primaryId !== null ? primary : undefined,
+              primary.kind !== 'unsupported');
+            if (cancelled || !reconcileGuardRef.current.isCurrent(generation)) return;
+            setSelectedConversation(nextSession);
             saveLastSessionId(browserSubject, nextSession);
           }
           const models = await modelsPromise;
@@ -1064,7 +1189,7 @@ export function useSessionRuntimeController({
           if (cancelled || !reconcileGuardRef.current.isCurrent(generation)) {
             return;
           }
-          if (nextSession && !selectedFromSession && !lastModelApplied) {
+          if (nextSession && !primaryId && !selectedFromSession && !lastModelApplied) {
             const lastModel = loadLastModel(browserSubject);
             if (lastModel && isModelAvailable(lastModel, models)) {
               const applied = await applySessionModel(
@@ -1074,20 +1199,33 @@ export function useSessionRuntimeController({
               setLastModelApplied(true);
             }
           }
-          onStatusMessage(null);
+          if (!primaryId || primaryExists) onStatusMessage(null);
         }
       } catch (error) {
         if (!cancelled && reconcileGuardRef.current.isCurrent(generation)) {
           const message = error instanceof Error ? error.message : 'Failed to initialize chat.';
+          if (recoveringPrimary || message === 'Select an ordinary chat or open a project explicitly.'
+            || message === 'Primary chat changed or is unavailable. Reopen the ordinary chat.') {
+            setSelectedConversation(null);
+            setSelectedModel(null);
+            transportRef.current?.abandonInitialLoad();
+          }
           onStatusMessage(message);
         }
       }
     };
 
     void bootstrap();
+    const refreshOnFocus = () => { void refreshPrimaryChat(); };
+    window.addEventListener('focus', refreshOnFocus);
 
     return () => {
       cancelled = true;
+      primaryLifecycleRef.current++;
+      primaryReadRef.current = null;
+      primaryMutationRef.current = false;
+      primaryRefreshPendingRef.current = false;
+      window.removeEventListener('focus', refreshOnFocus);
     };
   }, []);
 
@@ -1100,18 +1238,24 @@ export function useSessionRuntimeController({
   }, [selectedConversation]);
 
   const handleSelectConversation = async (sessionId: string) => {
-    if (!sessionId || sessionId === selectedConversation) {
-      return;
-    }
+    if (!sessionId || (sessionId === selectedConversation
+      && (primaryChatRef.current.kind !== 'known' || primaryTargetRef.current !== null))) return;
+    const pointer = primaryChatRef.current;
+    const expected = pointer.kind === 'known' && pointer.sessionId === sessionId ? pointer : undefined;
     const generation = beginConversationChange();
-    setSelectedConversation(sessionId);
+    if (expected) { setSelectedConversation(null); setSelectedModel(null); }
+    else setSelectedConversation(sessionId);
     applyDecision(null);
     setDecisionError(null);
     try {
-      await loadConversation(sessionId, generation);
-      if (!reconcileGuardRef.current.isCurrent(generation)) {
-        return;
+      if (expected) {
+        await verifyOrdinaryFallback(sessionId, true);
+        if (!reconcileGuardRef.current.isCurrent(generation)) return;
+        setSelectedConversation(sessionId);
       }
+      await loadConversation(sessionId, generation, false, expected);
+      if (!reconcileGuardRef.current.isCurrent(generation)) return;
+      setSelectedConversation(sessionId);
       saveLastSessionId(browserSubject, sessionId);
       onStatusMessage(null);
       void _reconcileWorkspaceRoot(sessionId, generation);
@@ -1120,9 +1264,51 @@ export function useSessionRuntimeController({
         return;
       }
       transportRef.current?.abandonInitialLoad();
+      if (expected) { setSelectedConversation(null); setSelectedModel(null); }
       const message = error instanceof Error ? error.message : 'Failed to load selected chat.';
       onStatusMessage(message);
     }
+  };
+
+  const handleSetPrimaryChat = async (sessionId:string|null, observedPointer:KnownPrimaryChat):Promise<void> => {
+    const pointer = primaryChatRef.current;
+    if (pointer.kind !== 'known' || primaryMutationRef.current || primaryReadRef.current) return;
+    if (observedPointer.sessionId !== pointer.sessionId || observedPointer.revision !== pointer.revision) {
+      onStatusMessage('Primary chat changed. Reopen the chat and choose again.');
+      void refreshPrimaryChat();
+      return;
+    }
+    const target = primaryTarget; // the snapshot actually rendered when clicked
+    if (sessionId !== null && (!target || target !== primaryTargetRef.current
+      || target.sessionId !== sessionId || selectedConversationRef.current !== sessionId
+      || !reconcileGuardRef.current.isCurrent(target.generation))) {
+      onStatusMessage('Reopen the selected chat before choosing it as primary.');
+      return;
+    }
+    if (sessionId === pointer.sessionId) return;
+    const lifecycle = primaryLifecycleRef.current;
+    primaryMutationRef.current = true;
+    setPrimaryBusy(true);
+    const result = await updatePrimaryChat(
+      sessionId, pointer.revision, sessionId === null ? null : target!.historyRevision,
+    );
+    if (primaryLifecycleRef.current !== lifecycle) return;
+    primaryMutationRef.current = false;
+    const refreshQueued = primaryRefreshPendingRef.current;
+    primaryRefreshPendingRef.current = false;
+    setPrimaryBusy(false);
+    if (result.kind === 'confirmed') {
+      if (refreshQueued) await refreshPrimaryChat();
+      else publishPrimary(result.pointer);
+      if (primaryLifecycleRef.current === lifecycle) onStatusMessage(null);
+      return;
+    }
+    if (sessionId !== null && primaryTargetRef.current === target) notePrimaryTarget(null);
+    await refreshPrimaryChat();
+    if (primaryLifecycleRef.current !== lifecycle) return;
+    onStatusMessage(result.kind === 'conflict'
+      ? 'Primary chat changed. Reopen the chat and choose again.'
+      : 'Primary chat update not confirmed. Check the selection before trying again.');
   };
 
   const _reconcileWorkspaceRoot = async (
@@ -1215,19 +1401,46 @@ export function useSessionRuntimeController({
         throw new Error(extractErrorMessage(payload, 'Failed to delete chat.'));
       }
 
+      const wasPrimary = primaryChatRef.current.kind === 'known' && primaryChatRef.current.sessionId === sessionId;
+      const designationInFlight = primaryMutationRef.current;
       const updatedSessions = await loadSessions();
+      const primary = await refreshPrimaryChat();
 
-      if (selectedConversation === sessionId) {
+      if (selectedConversationRef.current === sessionId) {
+        // A still-valid designation is the preferred replacement, not a
+        // new implicit designation. A missing designated id is not recreated.
+        const primaryId = primary.kind === 'known' && primary.sessionId !== sessionId ? primary.sessionId : null;
+        const designated = primaryId !== null && updatedSessions.some(item => item.session_id === primaryId);
+        if (primaryId && !designated) {
+          beginConversationChange();
+          setSelectedConversation(null);
+          setSelectedModel(null);
+          saveLastSessionId(browserSubject, null);
+          onStatusMessage('Primary chat changed; refresh the chat list.');
+          return;
+        }
         if (updatedSessions.length > 0) {
-          const nextSession = updatedSessions[0].session_id;
+          const nextSession = designated ? primaryId! : updatedSessions[0].session_id;
           const generation = beginConversationChange();
           replacementLoadGeneration = generation;
-          setSelectedConversation(nextSession);
-          await loadConversation(nextSession, generation);
-          if (!reconcileGuardRef.current.isCurrent(generation)) {
-            return;
+          setSelectedConversation(null);
+          setSelectedModel(null);
+          if (primary.kind !== 'unsupported') {
+            await verifyOrdinaryFallback(nextSession, designated);
+            if (!reconcileGuardRef.current.isCurrent(generation)) return;
           }
+          setSelectedConversation(nextSession);
+          await loadConversation(nextSession, generation, true,
+            designated && primary.kind === 'known' ? primary : undefined,
+            primary.kind !== 'unsupported');
+          if (!reconcileGuardRef.current.isCurrent(generation)) return;
+          setSelectedConversation(nextSession);
           saveLastSessionId(browserSubject, nextSession);
+        } else if (wasPrimary || designationInFlight) {
+          beginConversationChange();
+          setSelectedConversation(null);
+          setSelectedModel(null);
+          saveLastSessionId(browserSubject, null);
         } else {
           const generation = beginConversationChange();
           const created = await createConversation(generation);
@@ -1258,6 +1471,8 @@ export function useSessionRuntimeController({
         reconcileGuardRef.current,
       )) {
         transportRef.current?.abandonInitialLoad();
+        setSelectedConversation(null);
+        setSelectedModel(null);
       }
       const message = error instanceof Error ? error.message : 'Failed to delete chat.';
       onStatusMessage(message);
@@ -1648,6 +1863,12 @@ export function useSessionRuntimeController({
 
   return {
     selectedConversation,
+    primaryChat,
+    primaryBusy,
+    primaryCanDesignate: primaryChat.kind === 'known' && !primaryBusy
+      && primaryTarget !== null && primaryTarget.sessionId === selectedConversation,
+    refreshPrimaryChat,
+    handleSetPrimaryChat,
     selectedModel,
     savingModel,
     routeOptionsState,
