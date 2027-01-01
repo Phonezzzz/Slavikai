@@ -181,4 +181,12 @@ def index_imported_project(
     data = tool_result.data if isinstance(tool_result.data, dict) else {}
     indexed_code = data.get("indexed_code")
     indexed_docs = data.get("indexed_docs")
+    if data.get("truncated"):
+        # Partial index must not read as a complete import index.
+        return (
+            False,
+            f"index incomplete: Code={indexed_code}, Docs={indexed_docs}, "
+            f"errors={data.get('errors')}, skipped={data.get('skipped_total')}",
+            None,
+        )
     return True, f"Code={indexed_code}, Docs={indexed_docs}", None

@@ -24,6 +24,7 @@ from server.http.common import workspace_index, workspace_paths
 from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.workspace_index import index_workspace_root
 from server.http.common.workspace_paths import browse_directories
+from shared import bounded_scan
 
 
 class DummyVectorIndex:
@@ -145,7 +146,7 @@ def test_index_refuses_oversize_and_growth_past_cap(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(os, "fstat", lying_fstat)
     fd = os.open(grown, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        data, _size = workspace_index._read_open_index_fd(fd, max_bytes=100)
+        data, _size = bounded_scan._read_open_fd(fd, max_bytes=100)
     finally:
         os.close(fd)
     assert data is None
@@ -223,7 +224,7 @@ def test_index_leaf_swap_to_escape_symlink_not_indexed(tmp_path: Path, monkeypat
     leaf.write_text("print('inside')", encoding="utf-8")
     outside = tmp_path / "outside.py"
     outside.write_text("print('leak')", encoding="utf-8")
-    real_read = workspace_index._read_index_candidate
+    real_read = bounded_scan._read_candidate
     swapped = False
 
     def swapping_read(**kwargs):
@@ -234,7 +235,7 @@ def test_index_leaf_swap_to_escape_symlink_not_indexed(tmp_path: Path, monkeypat
             leaf.symlink_to(outside)
         return real_read(**kwargs)
 
-    monkeypatch.setattr(workspace_index, "_read_index_candidate", swapping_read)
+    monkeypatch.setattr(bounded_scan, "_read_candidate", swapping_read)
     _result, dummy = _index(root, monkeypatch)
 
     assert swapped
@@ -253,7 +254,7 @@ def test_index_parent_swap_does_not_escape(tmp_path: Path, monkeypatch) -> None:
     outside_dir = tmp_path / "outside-dir"
     outside_dir.mkdir()
     (outside_dir / "b.py").write_text("print('leak-b')", encoding="utf-8")
-    real_read = workspace_index._read_index_candidate
+    real_read = bounded_scan._read_candidate
     swapped = False
 
     def swapping_read(**kwargs):
@@ -265,7 +266,7 @@ def test_index_parent_swap_does_not_escape(tmp_path: Path, monkeypatch) -> None:
             sub.symlink_to(outside_dir, target_is_directory=True)
         return real_read(**kwargs)
 
-    monkeypatch.setattr(workspace_index, "_read_index_candidate", swapping_read)
+    monkeypatch.setattr(bounded_scan, "_read_candidate", swapping_read)
     _result, dummy = _index(root, monkeypatch)
 
     assert swapped

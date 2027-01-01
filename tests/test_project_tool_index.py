@@ -145,3 +145,58 @@ def test_project_index_complete_not_truncated(tmp_path, monkeypatch) -> None:
     assert result.ok
     assert result.data.get("truncated") is False
     assert result.data.get("errors") == 0
+
+
+def test_project_index_examined_counts_dirs_and_skipped_total(tmp_path, monkeypatch) -> None:
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    (base / "sub").mkdir(parents=True)
+    (base / "a.py").write_text("x=1", encoding="utf-8")
+    (base / "b.bin").write_bytes(b"\x00")
+    (base / "sub" / "c.md").write_text("doc", encoding="utf-8")
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    req = ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+    result = handle_project_request(req)
+    assert result.ok
+    assert result.data.get("examined") == 4  # sub dir + 3 files
+    assert result.data.get("skipped_total") == 1
+    assert result.data.get("truncated") is False
+
+
+def test_project_index_fifo_skipped_without_blocking(tmp_path, monkeypatch) -> None:
+    import os
+
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    base.mkdir(parents=True)
+    (base / "a.py").write_text("x=1", encoding="utf-8")
+    os.mkfifo(base / "pipe.py")
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    req = ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+    result = handle_project_request(req)
+    assert result.ok
+    assert result.data.get("indexed_code") == 1
+    assert result.data.get("skipped_total") == 1
+
+
+def test_github_import_partial_index_not_complete(tmp_path, monkeypatch) -> None:
+    from server.http.common.github_import import index_imported_project
+    from shared.models import ToolResult
+
+    def fake_handle(request, **_kwargs):
+        return ToolResult.success(
+            {
+                "indexed_code": 1,
+                "indexed_docs": 0,
+                "truncated": True,
+                "errors": 2,
+                "skipped_total": 3,
+            }
+        )
+
+    monkeypatch.setattr("server.http.common.github_import.handle_project_request", fake_handle)
+    ok, message, _code = index_imported_project("proj")
+    assert ok is False
+    assert "incomplete" in message

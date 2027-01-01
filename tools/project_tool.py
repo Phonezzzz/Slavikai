@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
 from config.ui_embeddings_settings import load_ui_embeddings_settings, resolve_openai_api_key
 from memory.vector_index import VectorIndex
+from shared.bounded_scan import ScanLimits, ScanStats, iter_bounded_candidates
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.sandbox import SandboxViolationError, normalize_sandbox_path
 from tools.provider_key import delegation_refusal, resolve_tool_api_key
@@ -113,99 +113,80 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
 
         indexed_code = 0
         indexed_docs = 0
-        skipped: list[str] = []
-        errors = 0
-        examined = 0
-        total_bytes = 0
-        truncated = False
+        # Shared bounded streaming scan (#672): examined counts
+        # every entry, reads are bounded on the open fd, budgets
+        # stop the scan, skips/errors total honestly. Base is a
+        # subdir of the sandbox root; depth is relative to base.
+        try:
+            base_parts = base.relative_to(root).parts
+        except ValueError:
+            return ToolResult.failure("Путь вне sandbox/project запрещён")
+        stats = ScanStats(max_skip_reasons=MAX_SKIPPED_REPORTED)
+        limits = ScanLimits(
+            max_indexed_files=MAX_INDEXED_FILES,
+            max_total_bytes=MAX_INDEX_TOTAL_BYTES,
+            max_examined_entries=MAX_EXAMINED_ENTRIES,
+            max_file_bytes=MAX_FILE_BYTES,
+        )
 
-        def note_skip(message: str) -> None:
-            if len(skipped) < MAX_SKIPPED_REPORTED:
-                skipped.append(message)
+        def should_descend(parent_parts: tuple[str, ...], name: str) -> bool:
+            if name in IGNORED_DIRS:
+                return False
+            # Parent depth relative to base; files in a dir at
+            # depth MAX_DEPTH index, deeper dirs do not descend.
+            if len(parent_parts) - len(base_parts) >= MAX_DEPTH:
+                stats.truncated = True
+                stats.note_skip(f"{name}: превышена глубина {MAX_DEPTH}")
+                return False
+            return True
 
-        def on_walk_error(exc: OSError) -> None:
-            nonlocal errors, truncated
-            errors += 1
-            truncated = True
-            note_skip(f"{exc.filename}: {exc.strerror or exc}")
-
-        for walk_root, dirs, files in os.walk(base, onerror=on_walk_error):
-            if truncated and examined >= MAX_EXAMINED_ENTRIES:
-                break
-            try:
-                current_root = _resolve_in_sandbox(Path(walk_root), root)
-                rel_depth = len(current_root.relative_to(base).parts)
-            except Exception:
-                errors += 1
-                truncated = True
-                note_skip(f"{walk_root}: путь вне sandbox/project")
-                dirs[:] = []
-                continue
-            if rel_depth > MAX_DEPTH:
-                truncated = True
-                note_skip(f"{walk_root}: превышена глубина {MAX_DEPTH}")
-                dirs[:] = []
-                continue
-            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
-            for filename in files:
-                examined += 1
-                if examined > MAX_EXAMINED_ENTRIES:
-                    truncated = True
-                    break
-                if indexed_code + indexed_docs >= MAX_INDEXED_FILES:
-                    truncated = True
-                    break
-                if not filename.endswith(ALLOWED_EXTENSIONS):
-                    continue
-                full_path = Path(walk_root, filename)
-                try:
-                    full_path = _resolve_in_sandbox(full_path, root)
-                    size = full_path.stat().st_size
-                    if size > MAX_FILE_BYTES:
-                        note_skip(f"{full_path}: файл больше {MAX_FILE_BYTES} байт")
-                        continue
-                    if total_bytes + size > MAX_INDEX_TOTAL_BYTES:
-                        truncated = True
-                        break
-                    content = full_path.read_text(encoding="utf-8", errors="ignore")
-                    total_bytes += size
-                    namespace = "code" if full_path.suffix == ".py" else "docs"
-                    index.index_text(str(full_path), content, namespace=namespace)
-                    if namespace == "code":
-                        indexed_code += 1
-                    else:
-                        indexed_docs += 1
-                except Exception as exc:  # noqa: BLE001
-                    refusal = delegation_refusal(exc)
-                    if refusal is not None:
-                        return refusal
-                    errors += 1
-                    truncated = True
-                    note_skip(f"{full_path}: {exc}")
-            if truncated and (
-                examined > MAX_EXAMINED_ENTRIES
-                or indexed_code + indexed_docs >= MAX_INDEXED_FILES
-                or total_bytes >= MAX_INDEX_TOTAL_BYTES
+        try:
+            for candidate in iter_bounded_candidates(
+                root=root,
+                base_parts=base_parts,
+                limits=limits,
+                stats=stats,
+                should_descend=should_descend,
+                should_index=lambda name: name.endswith(ALLOWED_EXTENSIONS),
             ):
-                break
-
+                full_path = root.joinpath(*candidate.parts)
+                namespace = "code" if candidate.suffix == ".py" else "docs"
+                index.index_text(
+                    str(full_path),
+                    candidate.data.decode("utf-8", errors="ignore"),
+                    namespace=namespace,
+                )
+                stats.indexed += 1
+                if namespace == "code":
+                    indexed_code += 1
+                else:
+                    indexed_docs += 1
+        except Exception as exc:  # noqa: BLE001
+            refusal = delegation_refusal(exc)
+            if refusal is not None:
+                return refusal
+            stats.note_error(str(exc))
+        skipped = stats.skip_reasons
         return ToolResult.success(
             {
                 "output": f"📁 Code: {indexed_code}, Docs: {indexed_docs}",
                 "indexed_code": indexed_code,
                 "indexed_docs": indexed_docs,
                 "skipped": skipped,
-                "truncated": truncated,
-                "errors": errors,
-                "examined": examined,
+                "skipped_total": stats.skipped,
+                "truncated": stats.truncated,
+                "cap_reached": stats.cap_reached,
+                "errors": stats.errors,
+                "examined": stats.examined,
             },
             meta={
                 "indexed_code": indexed_code,
                 "indexed_docs": indexed_docs,
-                "skipped": len(skipped),
-                "truncated": truncated,
-                "errors": errors,
-                "examined": examined,
+                "skipped": stats.skipped,
+                "truncated": stats.truncated,
+                "cap_reached": stats.cap_reached,
+                "errors": stats.errors,
+                "examined": stats.examined,
                 "base": str(base),
             },
         )
