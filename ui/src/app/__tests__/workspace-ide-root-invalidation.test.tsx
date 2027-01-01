@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, fireEvent, waitFor } from '@testing-library/react';
+import { act, cleanup, render, fireEvent, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 
 import { WorkspaceIde } from '../components/workspace-ide';
@@ -71,6 +71,8 @@ vi.mock('../../features/workspace/workspace-api', async (importOriginal) => {
         maxChildrenPerDir: 0,
       },
     })),
+    postWorkspaceCommandRunnerRun: vi.fn(),
+    postWorkspaceRun: vi.fn(),
     fetchWorkspaceFile: vi.fn(async () => ({
       pendingApproval: false,
       content: 'hello from A',
@@ -134,10 +136,8 @@ describe('WorkspaceIde root-scope invalidation', () => {
       sessionYoloActive: true,
     });
 
-    // switch to the Files tab to reveal the explorer
-    const filesTab = document.querySelector('[data-computer-tab="files"]');
-    expect(filesTab).toBeTruthy();
-    fireEvent.click(filesTab as Element);
+    // Select Files to reveal the on-demand explorer.
+    fireEvent.change(screen.getByRole('combobox',{name:'Workspace view'}), {target:{value:'files'}});
 
     // wait for tree load, then open the file in the explorer (first match = explorer row)
     await waitFor(() => expect(getAllByText('file-A.txt').length).toBeGreaterThanOrEqual(1));
@@ -219,7 +219,7 @@ describe('WorkspaceIde terminal approval delivery', () => {
       lines: ['TOKEN_APPROVED_RESULT', 'exit=0 cwd=/root-A'],
     };
     const { rerender, queryByText, getAllByText } = renderIde({ terminalDecisionOutcome: outcome });
-    fireEvent.click(document.querySelector('[data-computer-tab="terminal"]') as Element);
+    fireEvent.click(screen.getByRole('button',{name:'Terminal'}));
     await waitFor(() => expect(getAllByText('TOKEN_APPROVED_RESULT')).toHaveLength(1));
     rerender(<WorkspaceIde {...baseProps} terminalDecisionOutcome={{ ...outcome }} />);
     expect(getAllByText('TOKEN_APPROVED_RESULT')).toHaveLength(1);
@@ -228,4 +228,89 @@ describe('WorkspaceIde terminal approval delivery', () => {
     rerender(<WorkspaceIde {...baseProps} sessionId="s2" terminalDecisionOutcome={outcome} />);
     expect(queryByText('TOKEN_APPROVED_RESULT')).toBeNull();
   });
+});
+
+
+describe('Workspace on-demand views', () => {
+  it('does not fetch a tree on default Overview or an unrelated refresh; Files opens only after selection', async () => {
+    vi.mocked(workspaceApi.fetchWorkspaceTree).mockResolvedValue(treeResult('explicit-file.txt'));
+    vi.useFakeTimers();
+    try {
+      const { rerender } = renderIde({explorerVisible:true});
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(workspaceApi.fetchWorkspaceTree).not.toHaveBeenCalled();
+      expect(screen.queryByText('explicit-file.txt')).toBeNull();
+      rerender(<WorkspaceIde {...baseProps} explorerVisible workspaceRoot="/root-B" refreshToken={1} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(workspaceApi.fetchWorkspaceTree).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByRole('combobox',{name:'Workspace view'}), {target:{value:'files'}});
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(vi.mocked(workspaceApi.fetchWorkspaceTree).mock.calls).toHaveLength(1);
+      expect(screen.getByText('explicit-file.txt')).toBeTruthy();
+    } finally { vi.useRealTimers(); }
+  });
+  it('keeps command runner out of Files and opens it only through the separate Terminal action', async () => {
+    vi.mocked(workspaceApi.fetchWorkspaceTree).mockResolvedValue(treeResult('explicit-file.txt'));
+    renderIde({explorerVisible:true});
+    fireEvent.change(screen.getByRole('combobox',{name:'Workspace view'}), {target:{value:'files'}});
+    await screen.findByText('explicit-file.txt');
+    await screen.findByText('No file selected');
+    expect(screen.queryByPlaceholderText('Run one-shot command')).toBeNull();
+    expect(screen.queryByText('Command Runner')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'Terminal'}));
+    expect(screen.getByPlaceholderText('command...')).toBeTruthy();
+    expect(screen.queryByText('explicit-file.txt')).toBeNull();
+    expect(workspaceApi.postWorkspaceCommandRunnerRun).not.toHaveBeenCalled();
+  });
+  it('explicit Quick Open search selects the actual Files view and opens the chosen file', async () => {
+    vi.mocked(workspaceApi.fetchWorkspaceTree).mockImplementation(async options => treeResult(options?.recursive ? 'quick-file.txt' : 'tree-file.txt'));
+    const {container} = renderIde();
+    fireEvent.keyDown(window,{key:'p',ctrlKey:true});
+    fireEvent.click(await screen.findByRole('button',{name:/quick-file.txt/}));
+    expect((screen.getByRole('combobox',{name:'Workspace view'}) as HTMLSelectElement).value).toBe('files');
+    await waitFor(() => expect(container.querySelector('button[title="quick-file.txt"]')).toBeTruthy());
+    expect(workspaceApi.fetchWorkspaceFile).toHaveBeenCalledWith('quick-file.txt', {'X-Test':'s1'});
+  });
+  it('preserves explicit command dispatch and exact active STOP affordance on Terminal view', async () => {
+    const pending = deferred<Awaited<ReturnType<typeof workspaceApi.postWorkspaceCommandRunnerRun>>>();
+    vi.mocked(workspaceApi.postWorkspaceCommandRunnerRun).mockReturnValueOnce(pending.promise);
+    const stop = vi.fn(async () => true);
+    renderIde({mode:'auto',canCancelRun:true,onCancelRun:stop});
+    fireEvent.click(screen.getByRole('button',{name:'Terminal'}));
+    expect(workspaceApi.postWorkspaceCommandRunnerRun).not.toHaveBeenCalled();
+    const input=screen.getByPlaceholderText('command...');
+    fireEvent.change(input,{target:{value:'pwd'}});
+    fireEvent.keyDown(input,{key:'Enter'});
+    expect(workspaceApi.postWorkspaceCommandRunnerRun).toHaveBeenCalledWith('pwd','session_root',{'X-Test':'s1'});
+    fireEvent.click(screen.getByRole('button',{name:'STOP active Run'}));
+    expect(stop).toHaveBeenCalledTimes(1);
+    await act(async()=>pending.resolve({pendingApproval:false,stdout:'synthetic output',stderr:'',exitCode:0,error:null,cwd:'/root-A',cwdMode:'session_root'}));
+    await screen.findByText('synthetic output');
+  });
+});
+
+
+it('does not perform a debounced tree read after the user immediately leaves Files', async () => {
+  vi.useFakeTimers();
+  try {
+    renderIde();
+    const view=screen.getByRole('combobox',{name:'Workspace view'});
+    fireEvent.change(view,{target:{value:'files'}});
+    fireEvent.change(view,{target:{value:'overview'}});
+    await act(async()=>{ await vi.advanceTimersByTimeAsync(500); });
+    expect(workspaceApi.fetchWorkspaceTree).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+it('explicit file Run opens standalone Terminal and keeps the original scoped execution result', async () => {
+  vi.mocked(workspaceApi.fetchWorkspaceTree).mockResolvedValue(treeResult('test-file.py'));
+  vi.mocked(workspaceApi.postWorkspaceRun).mockResolvedValueOnce({ pendingApproval:false, stdout:'synthetic file result', stderr:'',exitCode:0 });
+  const {container}=renderIde({explorerVisible:true,mode:'auto'});
+  fireEvent.change(screen.getByRole('combobox',{name:'Workspace view'}),{target:{value:'files'}});
+  fireEvent.click(await screen.findByText('test-file.py'));
+  await waitFor(()=>expect(container.querySelector('button[title="test-file.py"]')).toBeTruthy());
+  expect(workspaceApi.postWorkspaceRun).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'Run'}));
+  expect(workspaceApi.postWorkspaceRun).toHaveBeenCalledWith('test-file.py',{'X-Test':'s1'});
+  expect(screen.getByRole('button',{name:'Terminal'}).getAttribute('aria-pressed')).toBe('true');
+  await screen.findByText('synthetic file result');
 });

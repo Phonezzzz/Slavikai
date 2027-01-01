@@ -236,7 +236,7 @@ export function WorkspaceAssistantPanel({
                   : 'Nothing running yet.'}
             </p>
             <p className="max-w-sm text-xs leading-5 text-zinc-500">
-              Start a task in Chat, or open Files / Changes / Terminal to inspect this session.
+              Start a task in Chat, or choose a workspace view to inspect this session.
             </p>
           </div>
         ) : (

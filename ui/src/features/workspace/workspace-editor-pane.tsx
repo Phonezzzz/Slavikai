@@ -1,7 +1,6 @@
 import './monaco-setup';
 import Editor, { type OnMount } from '@monaco-editor/react';
-import { Play, Save, SquareTerminal, X } from 'lucide-react';
-import type { RefObject } from 'react';
+import { Play, Save, X } from 'lucide-react';
 
 import { monacoLanguageFromPath } from './workspace-helpers';
 
@@ -23,11 +22,6 @@ type WorkspaceEditorPaneProps = {
   editorSaving: boolean;
   terminalBusy: boolean;
   isDecisionBlocking: boolean;
-  terminalHeight: number;
-  terminalLines: string[];
-  terminalInput: string;
-  terminalInputDisabled: boolean;
-  terminalEndRef: RefObject<HTMLDivElement>;
   readOnly?: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -35,9 +29,6 @@ type WorkspaceEditorPaneProps = {
   onSaveActiveFile: () => void;
   onEditorMount: OnMount;
   onEditorChange: (value: string) => void;
-  onTerminalResizeStart: () => void;
-  onTerminalInputChange: (value: string) => void;
-  onTerminalSubmit: () => void;
 };
 
 export function WorkspaceEditorPane({
@@ -48,11 +39,6 @@ export function WorkspaceEditorPane({
   editorSaving,
   terminalBusy,
   isDecisionBlocking,
-  terminalHeight,
-  terminalLines,
-  terminalInput,
-  terminalInputDisabled,
-  terminalEndRef,
   readOnly = false,
   onSelectTab,
   onCloseTab,
@@ -60,9 +46,6 @@ export function WorkspaceEditorPane({
   onSaveActiveFile,
   onEditorMount,
   onEditorChange,
-  onTerminalResizeStart,
-  onTerminalInputChange,
-  onTerminalSubmit,
 }: WorkspaceEditorPaneProps) {
   return (
     <section className="min-h-0 flex flex-col overflow-hidden">
@@ -150,43 +133,6 @@ export function WorkspaceEditorPane({
         )}
       </div>
 
-      <button
-        onMouseDown={onTerminalResizeStart}
-        className="h-1.5 cursor-row-resize bg-zinc-900 hover:bg-zinc-800"
-        aria-label="Resize command runner"
-        title="Resize command runner"
-      />
-
-      <div className="border-t border-zinc-800/80 bg-zinc-950 flex flex-col" style={{ height: `${terminalHeight}px` }}>
-        <div className="h-8 border-b border-zinc-800/80 px-3 flex items-center gap-2 text-xs text-zinc-400">
-          <SquareTerminal className="h-3.5 w-3.5" />
-          Command Runner
-        </div>
-        <div className="flex-1 min-h-0 overflow-auto px-3 py-2 font-mono text-xs text-zinc-300" data-scrollbar="always">
-          {terminalLines.map((line, index) => (
-            <div key={`${line}-${index}`} className="whitespace-pre-wrap break-words">
-              {line}
-            </div>
-          ))}
-          <div ref={terminalEndRef} />
-        </div>
-        <div className="h-9 border-t border-zinc-800/80 px-3 flex items-center gap-2">
-          <span className="font-mono text-xs text-zinc-500">$</span>
-          <input
-            value={terminalInput}
-            onChange={(event) => onTerminalInputChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                onTerminalSubmit();
-              }
-            }}
-            placeholder="Run one-shot command"
-            className="flex-1 bg-transparent border-0 outline-none text-xs text-zinc-300"
-            disabled={terminalInputDisabled}
-          />
-        </div>
-      </div>
     </section>
   );
 }

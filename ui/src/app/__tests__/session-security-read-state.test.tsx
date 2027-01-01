@@ -91,7 +91,7 @@ it('renders unknown safe mode explicitly in Computer instead of ON or OFF', () =
   render(<WorkspaceToolbar modelLabel="Fixture" indexing={false} workspaceRoot="/fixture"
     sessionPolicyLabel="Unavailable" sessionYoloActive={false} sessionSafeMode={null} statusMessage={null}
     onBackToChat={() => {}} onOpenSessionDrawer={() => {}} onOpenProjectPicker={() => {}}
-    onReindex={() => {}} onSwitchToFiles={() => {}} onOpenRepositoryPanel={() => {}} />);
+    onReindex={() => {}} view="overview" onViewChange={() => {}} onOpenRepositoryPanel={() => {}} />);
   expect(screen.getByText('Session safe mode: Unavailable')).toBeTruthy();
   expect(screen.queryByText('Session safe mode: ON')).toBeNull();
   expect(screen.queryByText('Session safe mode: OFF')).toBeNull();
