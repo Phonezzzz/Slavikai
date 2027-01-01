@@ -363,18 +363,21 @@ export const postWorkspaceRootSelect = async (
 
 export const postWorkspaceIndex = async (
   headers: Record<string, string>,
-): Promise<{ indexedCode: number; indexedDocs: number; skipped: number }> => {
+): Promise<{ indexedCode: number; indexedDocs: number; skipped: number; truncated: boolean; capReached: boolean; errors: number }> => {
   const { response, payload } = await fetchJson('/ui/api/workspace/index', {
     method: 'POST',
     headers,
   });
-  if (!response.ok) {
-    throwWorkspaceError(payload, 'Failed to index workspace.');
+  if (!response.ok || (payload as Record<string, unknown>).ok === false) {
+    throw new Error('Failed to index workspace.');
   }
   return {
     indexedCode: getNumber(payload, 'indexed_code') ?? 0,
     indexedDocs: getNumber(payload, 'indexed_docs') ?? 0,
     skipped: getNumber(payload, 'skipped') ?? 0,
+    truncated: (payload as Record<string, unknown>).truncated === true,
+    capReached: (payload as Record<string, unknown>).cap_reached === true,
+    errors: getNumber(payload, 'errors') ?? 0,
   };
 };
 
