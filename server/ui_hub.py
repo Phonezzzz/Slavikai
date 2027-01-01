@@ -30,8 +30,11 @@ from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
     KNOWN_TOOLS_STATE_KEYS,
     InMemoryUISessionStorage,
+    OriginalHistoryPage,
     PersistedFolder,
     PersistedSession,
+    SQLiteUISessionStorage,
+    TranscriptDelta,
     UISessionStorage,
     bounded_route_options,
     bounded_tools_state,
@@ -787,6 +790,10 @@ class _SessionState:
     # stale request is in flight to bind.
     incarnation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     messages: list[dict[str, JSONValue]] = field(default_factory=list)
+    # The durable CAS token comes from the same SQLite snapshot as the hot
+    # tail or from a committed write. Never refresh it to retry a stale write.
+    transcript_revision: str | None = None
+    transcript_initialized: bool = False
     # Process-local CAS changes on every history mutation, including ABA.
     # Restoring/importing a session mints a fresh revision.
     history_revision: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -2034,6 +2041,76 @@ class UIHub:
                 self._messages_for_lane(state.messages, lane=lane), state.history_revision
             )
 
+    async def assert_replay_not_erased(
+        self,
+        session_id: str,
+        message_ids: set[str],
+        *,
+        principal_id: str,
+        expected_incarnation: str,
+    ) -> None:
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                raise KeyError("session not found")
+            if isinstance(self._storage, SQLiteUISessionStorage):
+                try:
+                    await asyncio.to_thread(
+                        self._storage.assert_replay_not_erased,
+                        session_id,
+                        state.principal_id,
+                        message_ids,
+                        expected_transcript_revision=state.transcript_revision,
+                    )
+                except ValueError as exc:
+                    raise MessageHistoryConflictError("Transcript history changed") from exc
+
+    async def get_original_history_page(
+        self,
+        session_id: str,
+        *,
+        principal_id: str,
+        expected_incarnation: str,
+        lane: MessageLane = "chat",
+        after_seq: int = 0,
+        limit: int = 100,
+        continuation_revision: str | None = None,
+    ) -> OriginalHistoryPage | None:
+        """Owner-bound, bounded durable history read; never part of model history.
+
+        The caller must pass the returned revision on subsequent pages.
+        New writes or incarnation replacement require restarting the read.
+        Not exposed over HTTP yet.
+        """
+        if (
+            not isinstance(expected_incarnation, str)
+            or not expected_incarnation
+            or not isinstance(principal_id, str)
+            or not principal_id.strip()
+        ):
+            return None
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id), principal_id, expected_incarnation
+            )
+            if state is None:
+                return None
+            if not isinstance(self._storage, SQLiteUISessionStorage):
+                raise RuntimeError("Durable transcript storage unavailable")
+            if after_seq != 0 and continuation_revision != state.transcript_revision:
+                raise MessageHistoryConflictError("Transcript history changed")
+            return await asyncio.to_thread(
+                self._storage.get_original_history_page,
+                session_id,
+                state.principal_id,
+                lane=lane,
+                after_seq=after_seq,
+                limit=limit,
+                expected_transcript_revision=state.transcript_revision,
+            )
+
     async def get_chat_thread(self, session_id: str) -> ChatThread | None:
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -2622,6 +2699,16 @@ class UIHub:
         normalized_principal = self._normalize_principal_id(principal_id)
         async with self._lock:
             self._prune_sessions_locked()
+            if isinstance(self._storage, SQLiteUISessionStorage):
+                await asyncio.to_thread(
+                    self._storage.assert_complete_export,
+                    normalized_principal,
+                    {
+                        session_id: (state.transcript_revision, state.messages)
+                        for session_id, state in self._sessions.items()
+                        if state.principal_id == normalized_principal
+                    },
+                )
             items: list[PersistedSession] = []
             for session_id, state in self._sessions.items():
                 if state.principal_id != normalized_principal:
@@ -2747,6 +2834,7 @@ class UIHub:
                     item.artifact_tombstones,
                 )
                 imported_messages = _bounded_messages(item.messages)
+                imported_originals = imported_messages
                 imported_output = _bounded_session_output(item.output_text)
                 if (
                     self._max_messages_per_session > 0
@@ -2766,9 +2854,8 @@ class UIHub:
                         created_at = message.get("created_at")
                         return created_at if isinstance(created_at, str) else ""
 
-                    imported_messages = sorted(imported_messages, key=_created_at_key)[
-                        -self._max_messages_per_session :
-                    ]
+                    imported_originals = sorted(imported_messages, key=_created_at_key)
+                    imported_messages = imported_originals[-self._max_messages_per_session :]
                 next_state = _SessionState(
                     principal_id=normalized_principal,
                     messages=imported_messages,
@@ -2813,6 +2900,8 @@ class UIHub:
                     item.session_id,
                     next_state,
                     expected_security_revision=existing.security_revision if existing else None,
+                    snapshot_messages=imported_originals,
+                    snapshot_existing=existing,
                 )
                 if existing is not None:
                     # Merge-import overwrites the live incarnation
@@ -4452,13 +4541,38 @@ class UIHub:
                 ),
                 None,
             )
+            if isinstance(self._storage, SQLiteUISessionStorage) and state.transcript_initialized:
+                # The ID may be cold. Check durable identity with the token
+                # observed when this state was loaded/committed, never a new one.
+                await asyncio.to_thread(
+                    self._storage.assert_replay_not_erased,
+                    session_id,
+                    state.principal_id,
+                    {
+                        value
+                        for field in ("message_id", "parent_user_message_id")
+                        if isinstance(value := normalized_message.get(field), str) and value
+                    },
+                    expected_transcript_revision=state.transcript_revision,
+                )
+                existing_message = await asyncio.to_thread(
+                    self._storage.find_original_message,
+                    session_id,
+                    state.principal_id,
+                    cast(str, normalized_message["message_id"]),
+                    expected_transcript_revision=state.transcript_revision,
+                )
             if existing_message is not None:
                 # Idempotent append: a repeated message_id returns the stored
                 # message and publishes no second event, so memory and the
                 # persisted snapshot cannot diverge into two copies. This
                 # also makes an append_message_with_history retry safe: the
                 # returned history already contains the message exactly once.
-                return dict(existing_message), self._messages_for_lane(state.messages, lane=lane)
+                result = dict(existing_message)
+                if isinstance(self._storage, SQLiteUISessionStorage):
+                    _check_message_bounds(result)
+                result.pop("seq", None)
+                return result, self._messages_for_lane(state.messages, lane=lane)
             # After the incarnation check (foreign/absent stay
             # KeyError, not an oracle) and the idempotent lookup
             # (a retry of a stored legacy oversize message returns
@@ -4487,7 +4601,9 @@ class UIHub:
             state.updated_at = _utc_iso_now()
             try:
                 cancelled = await self._persist_session_state_locked_uninterruptible(
-                    session_id, state
+                    session_id,
+                    state,
+                    transcript_delta=TranscriptDelta(accepted_messages=(normalized_message,)),
                 )
             except Exception:
                 # Roll back: an unpersisted message must not satisfy the
@@ -4647,7 +4763,13 @@ class UIHub:
                 updated_at=now,
             )
             cancelled = await self._persist_session_state_locked_uninterruptible(
-                session_id, next_state
+                session_id,
+                next_state,
+                transcript_delta=TranscriptDelta(
+                    accepted_messages=(normalized,),
+                    erased_message_ids=(assistant_message_id,),
+                    replacement_ids=((assistant_message_id, cast(str, normalized["message_id"])),),
+                ),
             )
             self._sessions[session_id] = next_state
             self._prune_sessions_locked(keep_session_id=session_id)
@@ -4666,6 +4788,12 @@ class UIHub:
                     },
                 ),
             ]
+            if isinstance(self._storage, SQLiteUISessionStorage):
+                # The durable replacement erased the old assistant original.
+                # Preserve the new ordered effects, but never replay the prior
+                # buffer (which can still contain the erased content/output).
+                next_state.event_buffer.clear()
+                next_state.events_evicted = True
             for event in events:
                 self._append_event_record_locked(next_state, event)
             history = SessionHistory(
@@ -4697,6 +4825,7 @@ class UIHub:
         """
         normalized_lane = _normalize_message_lane(lane)
         event: dict[str, JSONValue] | None = None
+        resync: dict[str, JSONValue] | None = None
         cancelled = False
         subscribers: list[_SubscriberState] = []
         remaining: list[dict[str, JSONValue]] = []
@@ -4734,6 +4863,9 @@ class UIHub:
             parent_id = assistant_message.get("parent_user_message_id")
             if parent_id is not None and parent_id != user_id:
                 return [], remaining
+            assistant_id = assistant_message.get("message_id")
+            if not isinstance(user_id, str) or not isinstance(assistant_id, str):
+                return [], remaining
             removed = [dict(user_message), dict(assistant_message)]
             previous_messages = state.messages
             state.messages = [
@@ -4741,13 +4873,19 @@ class UIHub:
                 for index, message in enumerate(previous_messages)
                 if index not in {user_index, assistant_index}
             ]
+            previous_updated_at = state.updated_at
+            post_erase_ids = {message.get("message_id") for message in state.messages}
             state.updated_at = _utc_iso_now()
             try:
                 cancelled = await self._persist_session_state_locked_uninterruptible(
-                    session_id, state
+                    session_id,
+                    state,
+                    transcript_delta=TranscriptDelta(erased_message_ids=(user_id, assistant_id)),
+                    refill_hot_tail=self._max_messages_per_session > 0,
                 )
             except Exception:
                 state.messages = previous_messages
+                state.updated_at = previous_updated_at
                 raise
             state.history_revision = uuid.uuid4().hex
             self._prune_sessions_locked(keep_session_id=session_id)
@@ -4761,9 +4899,24 @@ class UIHub:
                 },
             )
             self._append_event_record_locked(state, event)
+            if isinstance(self._storage, SQLiteUISessionStorage):
+                # Old replay events may contain the explicitly erased
+                # originals or omit newly visible cold messages. They
+                # cannot describe the current projection. Invalidate the
+                # cursor history; reconnect uses existing stale resync.
+                state.event_buffer.clear()
+                state.events_evicted = True
+                if any(
+                    message.get("message_id") not in post_erase_ids for message in state.messages
+                ):
+                    resync = self._build_resync_required_event(
+                        session_id=session_id, reason="history_refilled", resync_only=True
+                    )
             remaining = self._messages_for_lane(state.messages, lane=normalized_lane)
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
+        if resync is not None:
+            self._publish_to_subscribers(subscribers, resync)
         if cancelled:
             raise asyncio.CancelledError()
         return removed, remaining
@@ -5953,7 +6106,13 @@ class UIHub:
     def _restore_sessions(self) -> None:
         migrated_session_ids: list[str] = []
         recovered_session_ids: list[str] = []
-        for item in self._storage.load_sessions():
+        recovered_messages: dict[str, dict[str, JSONValue]] = {}
+        records = (
+            self._storage.load_hot_sessions_with_revisions(self._max_messages_per_session)
+            if isinstance(self._storage, SQLiteUISessionStorage)
+            else [(item, None) for item in self._storage.load_sessions()]
+        )
+        for item, transcript_revision in records:
             domains = split_persisted_session_domains(item)
             restored = legacy_session_from_domain_records(domains)
             decision = dict(restored.decision) if restored.decision is not None else None
@@ -6014,7 +6173,11 @@ class UIHub:
                         "resolved_at": now,
                         "summary": notice,
                     }
-                messages.append(self.create_message(role="assistant", content=notice, lane="chat"))
+                recovery_message = self.create_message(
+                    role="assistant", content=notice, lane="chat"
+                )
+                messages.append(recovery_message)
+                recovered_messages[restored.session_id] = recovery_message
                 recovered_session_ids.append(restored.session_id)
             last_decision_id: str | None = None
             if decision is not None:
@@ -6044,6 +6207,8 @@ class UIHub:
             self._sessions[restored.session_id] = _SessionState(
                 principal_id=principal_id,
                 messages=messages,
+                transcript_revision=transcript_revision,
+                transcript_initialized=isinstance(self._storage, SQLiteUISessionStorage),
                 output_text=restored_output,
                 output_updated_at=(
                     _bounded_optional_timestamp(restored.output_updated_at)
@@ -6087,15 +6252,39 @@ class UIHub:
             # Sync __init__ path: save directly (the async funnel cannot
             # run before the event loop exists). Same storage call, no
             # split/rejoin round-trip, so the loaded seq order is kept.
-            self._storage.save_session(
-                self._build_persisted_session(session_id, self._sessions[session_id]),
-                restore_owner_principal_id=self._legacy_principal_id,
-            )
+            state = self._sessions[session_id]
+            if isinstance(self._storage, SQLiteUISessionStorage):
+                recovery = recovered_messages.get(session_id)
+                state.transcript_revision = self._storage.restore_session_hot_delta(
+                    self._build_persisted_session(session_id, state),
+                    TranscriptDelta(accepted_messages=(recovery,) if recovery is not None else ()),
+                    restore_owner_principal_id=self._legacy_principal_id,
+                    expected_transcript_revision=state.transcript_revision,
+                )
+            else:
+                self._storage.save_session(
+                    self._build_persisted_session(session_id, state),
+                    restore_owner_principal_id=self._legacy_principal_id,
+                )
         for session_id in recovered_session_ids:
             try:
-                state = self._sessions.get(session_id)
-                if state is not None:
-                    self._storage.save_session(self._build_persisted_session(session_id, state))
+                recovered_state = self._sessions.get(session_id)
+                if recovered_state is not None:
+                    if isinstance(self._storage, SQLiteUISessionStorage):
+                        if session_id not in migrated_session_ids:
+                            recovered_token = self._storage.save_session_hot_delta(
+                                self._build_persisted_session(session_id, recovered_state),
+                                TranscriptDelta(
+                                    accepted_messages=(recovered_messages[session_id],)
+                                ),
+                                expected_security_revision=recovered_state.security_revision,
+                                expected_transcript_revision=recovered_state.transcript_revision,
+                            )
+                            recovered_state.transcript_revision = recovered_token
+                    else:
+                        self._storage.save_session(
+                            self._build_persisted_session(session_id, recovered_state)
+                        )
             except Exception:  # noqa: BLE001
                 log_event(
                     logging.getLogger(__name__),
@@ -6108,6 +6297,9 @@ class UIHub:
                     exc_info=True,
                     **correlation_fields(session_id=session_id),
                 )
+                if isinstance(self._storage, SQLiteUISessionStorage):
+                    # No hot-only recovery notice may be exposed as durable.
+                    raise
 
     def _restore_folders(self) -> None:
         migrated_folder_ids: list[str] = []
@@ -6144,8 +6336,17 @@ class UIHub:
             if folder is not None and folder.principal_id == state.principal_id:
                 continue
             state.folder_id = None
-            # Sync __init__ path: save directly, same as the async funnel.
-            self._storage.save_session(self._build_persisted_session(session_id, state))
+            # Sync __init__ path: metadata only, never truncate stored originals.
+            persisted = self._build_persisted_session(session_id, state)
+            if isinstance(self._storage, SQLiteUISessionStorage):
+                state.transcript_revision = self._storage.save_session_hot_delta(
+                    persisted,
+                    TranscriptDelta(),
+                    expected_security_revision=state.security_revision,
+                    expected_transcript_revision=state.transcript_revision,
+                )
+            else:
+                self._storage.save_session(persisted)
 
     async def _persist_session_locked(self, session_id: str) -> bool:
         state = self._sessions.get(session_id)
@@ -6208,6 +6409,10 @@ class UIHub:
         *,
         expected_security_revision: str | None = None,
         restore_owner_principal_id: str | None = None,
+        transcript_delta: TranscriptDelta | None = None,
+        snapshot_messages: list[dict[str, JSONValue]] | None = None,
+        snapshot_existing: _SessionState | None = None,
+        refill_hot_tail: bool = False,
     ) -> None:
         if self._read_only:
             # Second line behind the HTTP effects gate: a read path
@@ -6222,6 +6427,63 @@ class UIHub:
         persisted = self._build_persisted_session(session_id, state)
         # MEM-01: SQLite writes run off the event loop, so a 2000-message
         # save no longer stalls every concurrent request.
+        if isinstance(self._storage, SQLiteUISessionStorage):
+            store = self._storage
+            delta = transcript_delta if transcript_delta is not None else TranscriptDelta()
+            if restore_owner_principal_id is not None:
+                token = await asyncio.to_thread(
+                    store.restore_session_hot_delta,
+                    persisted,
+                    delta,
+                    restore_owner_principal_id=restore_owner_principal_id,
+                    expected_transcript_revision=state.transcript_revision,
+                )
+            elif snapshot_messages is not None or not state.transcript_initialized:
+                if snapshot_messages is not None:
+                    persisted = replace(persisted, messages=snapshot_messages)
+                if snapshot_existing is not None:
+                    token = await asyncio.to_thread(
+                        store.save_session_snapshot_with_revision,
+                        persisted,
+                        expected_security_revision=expected_security_revision,
+                        expected_transcript_revision=snapshot_existing.transcript_revision,
+                    )
+                else:
+                    token = await asyncio.to_thread(
+                        store.save_session_snapshot_with_revision,
+                        persisted,
+                        expected_security_revision=expected_security_revision,
+                    )
+            elif refill_hot_tail:
+                commit = await asyncio.to_thread(
+                    store.erase_with_hot_refill,
+                    persisted,
+                    delta,
+                    expected_security_revision=(
+                        expected_security_revision
+                        if expected_security_revision is not None
+                        else state.security_revision
+                    ),
+                    expected_transcript_revision=state.transcript_revision,
+                    hot_limit=self._max_messages_per_session,
+                )
+                token = commit.revision
+                state.messages = _bounded_messages(commit.hot_messages)
+            else:
+                token = await asyncio.to_thread(
+                    store.save_session_hot_delta,
+                    persisted,
+                    delta,
+                    expected_security_revision=(
+                        expected_security_revision
+                        if expected_security_revision is not None
+                        else state.security_revision
+                    ),
+                    expected_transcript_revision=state.transcript_revision,
+                )
+            state.transcript_revision = token
+            state.transcript_initialized = True
+            return
         if restore_owner_principal_id is not None:
             await asyncio.to_thread(
                 self._storage.save_session,
@@ -6243,6 +6505,10 @@ class UIHub:
         *,
         expected_security_revision: str | None = None,
         restore_owner_principal_id: str | None = None,
+        transcript_delta: TranscriptDelta | None = None,
+        snapshot_messages: list[dict[str, JSONValue]] | None = None,
+        snapshot_existing: _SessionState | None = None,
+        refill_hot_tail: bool = False,
     ) -> bool:
         """Persist a state snapshot, waiting out a cancellation of the write.
 
@@ -6261,6 +6527,10 @@ class UIHub:
                 state,
                 expected_security_revision=expected_security_revision,
                 restore_owner_principal_id=restore_owner_principal_id,
+                transcript_delta=transcript_delta,
+                snapshot_messages=snapshot_messages,
+                snapshot_existing=snapshot_existing,
+                refill_hot_tail=refill_hot_tail,
             )
         )
         try:

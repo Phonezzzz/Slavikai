@@ -753,7 +753,10 @@ def test_restart_after_disk_fault_preserves_durable_no_save_choice(
             for session in await hub.export_sessions(principal):
                 storage.save_session(session)
             hub._storage = storage
-            save = storage.save_session
+            # Instrument the common transaction entry for both typed hot
+            # delta and explicit snapshot saves; the durable-choice fault
+            # and all subsequent assertions remain exactly the same.
+            save = storage._save_session
             transition = hub.transition_session_decision
 
             def fail(*args, **kwargs):
@@ -762,7 +765,7 @@ def test_restart_after_disk_fault_preserves_durable_no_save_choice(
             async def fault_after_durable_choice(*args, **kwargs):
                 result = await transition(*args, **kwargs)
                 if kwargs["next_decision"]["status"] == "executing":
-                    monkeypatch.setattr(storage, "save_session", fail)
+                    monkeypatch.setattr(storage, "_save_session", fail)
                 return result
 
             monkeypatch.setattr(hub, "transition_session_decision", fault_after_durable_choice)
@@ -774,7 +777,7 @@ def test_restart_after_disk_fault_preserves_durable_no_save_choice(
                 assert response.status == 200, await response.text()
                 assert (await response.json())["resume"]["data"]["closed"] is True
                 assert agent.short_term == []
-            monkeypatch.setattr(storage, "save_session", save)
+            monkeypatch.setattr(storage, "_save_session", save)
             durable = next(item for item in storage.load_sessions() if item.session_id == sid)
             assert durable.decision["status"] == "executing"
             assert durable.decision["context"]["session_end_choice"] == choice

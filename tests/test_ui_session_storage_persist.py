@@ -77,6 +77,9 @@ def _rowids_and_seqs(path: Path, session_id: str) -> dict[str, tuple[int, int]]:
 
 
 # --- Test 7: delta saves (MEM-01) ------------------------------------------
+# Cancellation/failure hooks below instrument the shared SQLite transaction
+# entry (_save_session) now that normal UIHub writes use typed hot deltas.
+# The gates and assertions intentionally remain unchanged.
 
 
 def test_delta_save_keeps_rowids_and_seqs(tmp_path: Path) -> None:
@@ -265,13 +268,13 @@ def test_cancelled_policy_commit_keeps_memory_and_db_in_sync(tmp_path: Path) -> 
 
     async def run() -> None:
         sid = await hub.create_session("owner")
-        original_save = store.save_session
+        original_save = store._save_session
 
         def slow_save(*args, **kwargs):  # type: ignore[no-untyped-def]
             time.sleep(0.5)
             return original_save(*args, **kwargs)
 
-        store.save_session = slow_save  # type: ignore[method-assign]
+        store._save_session = slow_save  # type: ignore[method-assign]
         task = asyncio.create_task(hub.set_session_policy(sid, profile="index"))
         await asyncio.sleep(0.1)
         task.cancel()
@@ -298,13 +301,13 @@ def test_cancelled_import_commit_keeps_session_in_memory(tmp_path: Path) -> None
     hub = UIHub(storage=store)
 
     async def run() -> None:
-        original_save = store.save_session
+        original_save = store._save_session
 
         def slow_save(*args, **kwargs):  # type: ignore[no-untyped-def]
             time.sleep(0.5)
             return original_save(*args, **kwargs)
 
-        store.save_session = slow_save  # type: ignore[method-assign]
+        store._save_session = slow_save  # type: ignore[method-assign]
         task = asyncio.create_task(
             hub.import_sessions(
                 [
@@ -341,7 +344,7 @@ def test_cancelled_append_waits_for_write_before_releasing_lock(tmp_path: Path) 
 
     async def run() -> None:
         sid = await hub.create_session("owner")
-        original_save = store.save_session
+        original_save = store._save_session
         calls = 0
         started = threading.Event()
         release = threading.Event()
@@ -354,7 +357,7 @@ def test_cancelled_append_waits_for_write_before_releasing_lock(tmp_path: Path) 
                 release.wait(timeout=10)
             return original_save(*args, **kwargs)
 
-        store.save_session = gated_save  # type: ignore[method-assign]
+        store._save_session = gated_save  # type: ignore[method-assign]
         task = asyncio.create_task(
             hub.append_message(sid, hub.create_message(role="user", content="first"))
         )
@@ -442,13 +445,13 @@ def test_persist_runs_off_event_loop(tmp_path: Path) -> None:
 
     async def run() -> None:
         sid = await hub.create_session("owner")
-        original_save = store.save_session
+        original_save = store._save_session
 
         def slow_save(*args, **kwargs):  # type: ignore[no-untyped-def]
             time.sleep(0.5)
             return original_save(*args, **kwargs)
 
-        store.save_session = slow_save  # type: ignore[method-assign]
+        store._save_session = slow_save  # type: ignore[method-assign]
         done = asyncio.Event()
         ticks: list[float] = []
 
@@ -547,7 +550,7 @@ def test_seq_never_leaks_into_wire_format_and_history_check_works(
 def _gate_landed_save(store: SQLiteUISessionStorage):  # noqa: ANN202
     entered = threading.Event()
     release = threading.Event()
-    original_save = store.save_session
+    original_save = store._save_session
 
     def slow_save(*args, **kwargs):  # type: ignore[no-untyped-def]
         result = original_save(*args, **kwargs)  # the write lands first
@@ -555,7 +558,7 @@ def _gate_landed_save(store: SQLiteUISessionStorage):  # noqa: ANN202
         release.wait(timeout=10)
         return result
 
-    store.save_session = slow_save  # type: ignore[method-assign]
+    store._save_session = slow_save  # type: ignore[method-assign]
     return entered, release, original_save
 
 
@@ -725,7 +728,7 @@ def test_cancelled_model_and_status_deliver_events(tmp_path: Path) -> None:
         await _cancel_after_landed_write(
             hub.set_session_model("S", "local", "model-1"), entered, release
         )
-        store.save_session = original_save  # type: ignore[method-assign]
+        store._save_session = original_save  # type: ignore[method-assign]
         event = queue.get_nowait()
         assert event["type"] == "session.model"
         assert event["payload"]["selected_model"] == {
@@ -739,7 +742,7 @@ def test_cancelled_model_and_status_deliver_events(tmp_path: Path) -> None:
 
         entered, release, original_save = _gate_landed_save(store)
         await _cancel_after_landed_write(hub.set_session_status("S", "busy"), entered, release)
-        store.save_session = original_save  # type: ignore[method-assign]
+        store._save_session = original_save  # type: ignore[method-assign]
         event = queue.get_nowait()
         assert event["type"] == "status"
         assert event["payload"]["state"] == "busy"
@@ -765,12 +768,12 @@ def test_refused_workflow_writes_publish_nothing_and_roll_back(
             for session_id in ("S-approve", "S-start", "S-auto")
         }
 
-        original_save = store.save_session
+        original_save = store._save_session
 
         def failing_save(*args, **kwargs):  # type: ignore[no-untyped-def]
             raise RuntimeError("sqlite write failed")
 
-        store.save_session = failing_save  # type: ignore[method-assign]
+        store._save_session = failing_save  # type: ignore[method-assign]
         try:
             with pytest.raises(RuntimeError, match="sqlite write failed"):
                 await hub.approve_plan_if_current(
@@ -804,7 +807,7 @@ def test_refused_workflow_writes_publish_nothing_and_roll_back(
                     },
                 )
         finally:
-            store.save_session = original_save  # type: ignore[method-assign]
+            store._save_session = original_save  # type: ignore[method-assign]
 
         assert all(queue.empty() for queue in queues.values())
         workflow = await hub.get_session_workflow("S-approve")
