@@ -111,3 +111,57 @@ it('actual App restores the verified ordinary primary and clears only its design
   expect(fetcher.mock.calls.filter(([url, init])=>url==='/ui/api/primary-session'&&init?.method==='PUT')).toHaveLength(1);
   expect(fetcher.mock.calls.some(([, init])=>init?.method==='DELETE'||init?.method==='POST')).toBe(false);
 });
+
+it.each(['confirmed','still-locked','invalid-receipt'] as const)('actual App only exposes quota recovery in picker and keeps lock on %s', async (outcome) => {
+  setLanguage('en');
+  window.history.replaceState({}, '', '/ui/');
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const planProvider = 'chatgpt-plan-'+'a'.repeat(32);
+  let locked = true;
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/ui/api/plan-quota-lock/clear' && init?.method === 'POST') {
+      expect(JSON.parse(String(init.body))).toEqual({provider:planProvider});
+      if (outcome === 'confirmed') { locked=false; return json({provider:planProvider,quota_locked:false}); }
+      if (outcome === 'still-locked') return json({provider:planProvider,quota_locked:true});
+      return json({provider:'wrong-provider',quota_locked:false});
+    }
+    if (init?.method && init.method !== 'GET') throw new Error('No synthetic effects allowed');
+    switch(url){
+      case '/ui/api/auth/status': return json({authenticated:true, browser_subject:'a'.repeat(64)});
+      case '/ui/api/primary-session': return json({},404);
+      case '/ui/api/sessions': return json({sessions:[summary]});
+      case '/ui/api/models?summary=1': return json({providers:[{provider:planProvider,display_name:'ChatGPT',models:['gpt-x','gpt-instant'],quota_locked:locked},{provider:'deepseek',models:['deepseek-model'],quota_locked:false}]});
+      case '/ui/api/settings': return json({settings:{}});
+      case '/ui/api/folders': return json({folders:[]});
+      case '/ui/api/target-state': return json({},403);
+      case '/ui/api/session/security': return json(security);
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}`: return json({session:{session_id:fixtureSessionId,messages:[],artifacts:[],computer_events:[],mode:'ask',selected_model:{provider:planProvider,model:'gpt-x'},decision:null}});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/output`: return json({output:{content:null}});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/files`: return json({files:[]});
+      case '/ui/api/state': return json({mode:'ask',pending_decision:null});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/route-options`: return json({});
+      default: throw new Error(`Unknown synthetic GET ${url}`);
+    }
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<StrictMode><App /></StrictMode>);
+  await vi.waitFor(()=>expect(within(screen.getByRole('button',{name:'Select model'})).getByText('Quota exhausted')).toBeTruthy());
+  const trigger = screen.getByRole('button',{name:'Select model'});
+  expect(screen.queryByText(/Other providers remain available/)).toBeNull();
+  expect(screen.queryByRole('button',{name:'Unlock manually'})).toBeNull();
+  expect(screen.queryByRole('region',{name:'Model selection'})).toBeNull();
+  expect(fetcher.mock.calls.some(([, init])=>init?.method==='POST')).toBe(false);
+  fireEvent.click(trigger);
+  const picker=screen.getByRole('region',{name:'Model selection'});
+  const model=within(picker).getByRole('button',{name:'gpt-instant'}) as HTMLButtonElement;
+  expect(model.disabled).toBe(true);
+  fireEvent.click(within(picker).getByText('Plan recovery'));
+  fireEvent.click(within(picker).getByRole('button',{name:'Clear local pause after checking availability'}));
+  await vi.waitFor(()=>expect(fetcher.mock.calls.filter(([url, init])=>url==='/ui/api/plan-quota-lock/clear'&&init?.method==='POST')).toHaveLength(1));
+  if (outcome==='confirmed') await vi.waitFor(()=>expect(model.disabled).toBe(false));
+  else {
+    await within(picker).findByRole('alert');
+    expect(model.disabled).toBe(true);
+  }
+  expect(fetcher.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
+});

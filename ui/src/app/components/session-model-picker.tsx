@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, LoaderCircle, Play, Server } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, LoaderCircle, Lock, Play, Server } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useRef, useState } from 'react';
 import { useLanguage } from '../language';
@@ -17,7 +17,7 @@ type SessionModelPickerProps = {
   onLoadProviderModels: (provider: string) => Promise<ProviderModels | null>;
   onStartLocalOllama: () => Promise<ProviderModels | null>;
   onSelectModel: (provider: string, model: string) => void;
-  onClearPlanQuotaLock?: (provider: string) => void;
+  onClearPlanQuotaLock?: (provider: string) => Promise<void> | void;
 };
 
 const PROVIDER_ORDER = ['local', 'xai', 'inception', 'deepseek', 'openrouter'];
@@ -74,6 +74,9 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
   const [manualModelId, setManualModelId] = useState('');
   const [loadedProviders, setLoadedProviders] = useState<Set<string>>(() => new Set());
   const [startingOllama, setStartingOllama] = useState(false);
+  const [clearingProvider, setClearingProvider] = useState<string | null>(null);
+  const clearingProviderRef = useRef<string | null>(null);
+  const [recoveryError, setRecoveryError] = useState<{ provider: string; message: string } | null>(null);
 
   const sortedProviders = sortProviders(providerModels);
   const currentProvider = sortedProviders.find((item) => item.provider === activeProvider)
@@ -82,6 +85,8 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
   const currentProviderName = currentProvider?.provider ?? null;
   const currentProviderIsPlan = isChatGptPlanProvider(currentProviderName);
   const currentProviderQuotaLocked = currentProviderIsPlan && currentProvider?.quotaLocked === true;
+  const selectedPlanPaused = sortedProviders.some(item => isChatGptPlanProvider(item.provider)
+    && item.quotaLocked === true && selectedModelValue?.startsWith(`${item.provider}::`));
   const currentProviderLoaded =
     currentProviderName !== null && loadedProviders.has(currentProviderName);
   const currentProviderError = currentProvider?.error ?? null;
@@ -152,6 +157,22 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
     }
   };
 
+  const handleClearLocalPause = async (provider: string) => {
+    if (!onClearPlanQuotaLock || clearingProviderRef.current !== null
+      || !isChatGptPlanProvider(provider) || !providerModels.some(item => item.provider === provider && item.quotaLocked === true)) return;
+    clearingProviderRef.current = provider;
+    setClearingProvider(provider);
+    setRecoveryError(null);
+    try {
+      await onClearPlanQuotaLock(provider);
+    } catch (error) {
+      setRecoveryError({ provider, message: error instanceof Error ? error.message : 'Local plan pause could not be cleared.' });
+    } finally {
+      clearingProviderRef.current = null;
+      setClearingProvider(null);
+    }
+  };
+
   const handleSelectModel = (provider: string, model: string) => {
     onSelectModel(provider, model);
     setOpen(false);
@@ -167,6 +188,9 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
       title={savingModel ? t('Saving...') : modelLabel}
       className="inline-flex max-w-[240px] items-center gap-1.5 rounded-full bg-zinc-800/60 px-2.5 py-1 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 disabled:opacity-50">
       <span className="truncate">{modelLabel}</span>
+      {selectedPlanPaused ? <span className="shrink-0 inline-flex items-center gap-1 text-[10px] text-amber-200">
+        <Lock aria-hidden="true" className="size-3" />{t('Quota exhausted')}
+      </span> : null}
       <ChevronDown aria-hidden="true" className={`size-3.5 shrink-0 text-zinc-400 transition-transform ${open ? 'rotate-180' : ''}`} />
     </button>
     {open ? <motion.div role="region" aria-label={t("Model selection")} initial={{ opacity: 0, y: 4, scale: 0.99 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ duration: 0.16, ease: 'easeOut' }}
@@ -208,7 +232,9 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
                       <Server className="h-3.5 w-3.5 shrink-0" />
                       <span className="truncate" title={label}>{label}</span>
                     </span>
-                    <ChevronRight className="h-3 w-3 shrink-0 text-zinc-500" />
+                    {isChatGptPlanProvider(provider.provider) && provider.quotaLocked === true
+                      ? <Lock aria-label={t('Quota exhausted')} className="h-3 w-3 shrink-0 text-amber-200" />
+                      : <ChevronRight className="h-3 w-3 shrink-0 text-zinc-500" />}
                   </button>
                 );
               })}
@@ -245,6 +271,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
 
               {!currentProviderName ? <p className="text-xs text-zinc-400">{t(modelsLoading ? 'Loading models...' : 'No model connections are available.')}</p> : null}
               {currentProviderName && currentProviderName !== 'local'
+              && !currentProviderQuotaLocked
               && !currentProviderLoaded
               && currentProvider?.status !== 'ready'
               && (currentProvider?.models.length ?? 0) === 0
@@ -256,17 +283,22 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
 
               {currentProviderQuotaLocked ? (
                 <div className="mb-2 text-xs leading-5 text-amber-200">
-                  <p>{t('Plan models are paused: quota exhausted.')}</p>
-                  <p>{t('ChatGPT plan limit exhausted. The provider does not report the remainder or reset time; check ChatGPT Usage. Other providers remain available by explicit choice.')}</p>
-                  {onClearPlanQuotaLock && currentProviderName ? (
-                    <button
-                      type="button"
-                      onClick={() => onClearPlanQuotaLock(currentProviderName)}
-                      className="mt-1 rounded-full bg-zinc-800 px-2.5 py-1 font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
-                    >
-                      {t('Unlock manually')}
-                    </button>
-                  ) : null}
+                  <p role="status">{t('Plan quota exhausted. Reset time is unknown.')}</p>
+                  <details className="mt-1 text-zinc-400">
+                    <summary className="cursor-pointer hover:text-zinc-200">{t('Plan recovery')}</summary>
+                    <p className="mt-1">{t('Clearing the local pause does not verify quota or entitlement.')}</p>
+                    <a href="https://chatgpt.com/#settings/Usage" target="_blank" rel="noreferrer"
+                      className="block text-zinc-200 underline underline-offset-2">{t('Check ChatGPT Usage')}</a>
+                    {onClearPlanQuotaLock && currentProviderName ? (
+                      <button type="button" disabled={clearingProvider !== null || modelsLoading || savingModel || !sessionId}
+                        onClick={() => { void handleClearLocalPause(currentProviderName); }}
+                        className="mt-1 rounded-lg bg-zinc-800 px-2 py-1 text-left font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50">
+                        {t('Clear local pause after checking availability')}
+                      </button>
+                    ) : null}
+                  </details>
+                  {recoveryError?.provider === currentProviderName
+                    ? <p role="alert" className="mt-1">{t(recoveryError.message)}</p> : null}
                 </div>
               ) : null}
 
@@ -276,7 +308,7 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
                 </div>
               ) : null}
 
-              {currentProviderIsPlan && currentProviderLoaded && !status && !currentProviderError
+              {currentProviderIsPlan && !currentProviderQuotaLocked && currentProviderLoaded && !status && !currentProviderError
               && (currentProvider?.models.length ?? 0) === 0 ? (
                 <p className="text-xs text-zinc-400">{t("No models are available for this ChatGPT account.")}</p>
               ) : null}
