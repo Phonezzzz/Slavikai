@@ -431,6 +431,9 @@ def test_explicit_owned_bounded_product_route(tmp_path, monkeypatch, scenario):
         "manual_global",
         "mismatch_override",
         "unknown_selection",
+        "stale_override_endpoint_global_other",
+        "stale_override_headers_global_absent",
+        "stale_override_key_global_other",
     ],
 )
 def test_ordinary_selector_proof_survives_send_sync(tmp_path, monkeypatch, scenario):
@@ -556,7 +559,11 @@ def test_ordinary_selector_proof_survives_send_sync(tmp_path, monkeypatch, scena
             root = app["managed_workspace_pool"].for_principal(principal).root
             (root / "note.txt").write_text("BOUNDED-FIXTURE")
             state = app["runtime_model_state"]
-            if scenario == "global_other":
+            if scenario in {
+                "global_other",
+                "stale_override_endpoint_global_other",
+                "stale_override_key_global_other",
+            }:
                 await state.set_global_main(
                     ModelConfig(provider="openrouter", model="some-other-model")
                 )
@@ -595,6 +602,23 @@ def test_ordinary_selector_proof_survives_send_sync(tmp_path, monkeypatch, scena
                         context_limit_source="route_configuration",
                     )
                 )
+            elif scenario.startswith("stale_override_"):
+                # Stale nondefault binding in the saved override must
+                # not lend its proof when the global default is other
+                # or absent: current base is rebuilt, proof not carried.
+                stale = {
+                    "provider": "deepseek",
+                    "model": "deepseek-flash",
+                    "context_limit_tokens": 1048576,
+                    "context_limit_source": "verified_capability",
+                }
+                if "endpoint" in scenario:
+                    stale["base_url"] = "https://example.invalid/chat/completions"
+                elif "headers" in scenario:
+                    stale["extra_headers"] = {"X-Stale": "1"}
+                else:
+                    stale["api_key"] = "stale-embedded-key"
+                await state.set_session_override(session, ModelConfig(**stale))
             elif scenario == "mismatch_override":
                 # A stale override for another model must not lend its
                 # proof to the selected route.
@@ -644,6 +668,13 @@ def test_ordinary_selector_proof_survives_send_sync(tmp_path, monkeypatch, scena
                     after = await app["runtime_model_resolver"].resolve_main(session)
                     assert after.context_limit_tokens == 32768
                     assert after.context_limit_source == "route_configuration"
+                if scenario.startswith("stale_override_"):
+                    after = await app["runtime_model_resolver"].resolve_main(session)
+                    assert after.context_limit_tokens is None
+                    assert after.context_limit_source is None
+                    assert after.base_url is None
+                    assert not after.extra_headers
+                    assert after.api_key is None
         finally:
             await client.close()
 

@@ -46,6 +46,7 @@ from server.http.common.route_options import config_for_route_identity
 from server.http.common.ui_runtime import _set_current_plan_step_status
 from server.http.common.ui_settings import (
     CUSTOM_PROVIDER_PREFIX,
+    DEEPSEEK_FLASH_MODEL_ID,
     _build_model_config,
     _load_provider_instance,
     _provider_key_handle,
@@ -433,47 +434,31 @@ async def _sync_session_runtime_override(
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
         options_state = await hub.get_session_model_and_options(session_id)
         options = options_state[1] if options_state is not None else None
-        global_main = await store.get_global_main()
-        # The session override is server-owned state written by the
-        # selector under the same incarnation/principal checks that
-        # gate this sync; it carries the catalog proof the selector
-        # validated in its own request. Rebuilding the selected route
-        # from an unrelated or absent global default would silently
-        # drop that proof (and any manual session limits) and refuse
-        # the send as unproven, so the exact-route override is the
-        # configured base then. When the global default IS this exact
-        # route it stays authoritative for operator fields, and only
-        # the verified context proof carries over -- never onto a
-        # manual limit, a changed endpoint/headers/key, or another
-        # route. No client evidence is accepted here.
-        existing_override = await store.get_session_override(session_id)
-        existing_exact = existing_override is not None and (
-            existing_override.provider,
-            existing_override.model,
-        ) == (provider, model_id)
-        global_exact = global_main is not None and (global_main.provider, global_main.model) == (
-            provider,
-            model_id,
+        # Baseline, as before: the current base is built from the
+        # exact global default or the current provider config --
+        # never from the saved session override, whose endpoint,
+        # headers, embedded key or manual settings may be stale
+        # after the operator changes the default. The single narrow
+        # exception: for the exact official DeepSeek Flash route,
+        # the selector-validated verified context proof stored in
+        # the server-owned override carries onto that current base
+        # when the selected route is unchanged, the current context
+        # is unproven (a manual limit is never overwritten), and
+        # the endpoint/headers/embedded-key binding still matches.
+        # Other routes keep baseline behavior exactly. No client
+        # evidence is accepted here.
+        main_config = config_for_route_identity(
+            provider=provider,
+            model=model_id,
+            configured=await store.get_global_main(),
+            build_config=_build_model_config,
+            options=options,
         )
-        if existing_exact and not global_exact:
-            main_config = config_for_route_identity(
-                provider=provider,
-                model=model_id,
-                configured=existing_override,
-                build_config=_build_model_config,
-                options=options,
-            )
-        else:
-            main_config = config_for_route_identity(
-                provider=provider,
-                model=model_id,
-                configured=global_main,
-                build_config=_build_model_config,
-                options=options,
-            )
+        if (provider, model_id) == ("deepseek", DEEPSEEK_FLASH_MODEL_ID):
+            existing_override = await store.get_session_override(session_id)
             if (
-                existing_exact
-                and existing_override is not None
+                existing_override is not None
+                and (existing_override.provider, existing_override.model) == (provider, model_id)
                 and existing_override.context_limit_source == "verified_capability"
                 and type(existing_override.context_limit_tokens) is int
                 and existing_override.context_limit_tokens > 0
