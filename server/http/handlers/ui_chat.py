@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from dataclasses import asdict, replace
 from functools import partial
+from pathlib import Path
 from typing import Literal, TypeVar, cast
 
 from aiohttp import web
@@ -26,10 +27,17 @@ from core.desktop_policy import (
 from core.desktop_runtime import DesktopRunAdmission
 from core.response_preferences import ResponsePreferences
 from core.run_outcome import TerminalReason
+from core.run_state_stop import RunStopError
 from core.skills.index import SkillIndex
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
 from core.user_auth import UserAuthChoice
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.diagnostic_deepseek_auto import (
+    DiagnosticBinding,
+    DiagnosticRefused,
+    SyntheticDeepSeekAutoGate,
+)
+from llm.official_deepseek_auto_http import OfficialDeepSeekAutoGate
 from llm.stream_model import Done, Error, StreamEvent, TextDelta
 from llm.types import ModelConfig
 from server.agent_provider import ScopedAgentProvider
@@ -695,6 +703,7 @@ async def _handle_ui_send_impl(
     idempotency_active = False
     active_generation: ActiveChatGeneration | None = None
     admitted_run: TaskRun | None = None
+    diagnostic_binding: DiagnosticBinding | None = None
     desktop_dispatch_started = False
     regeneration: dict[str, str] | None = None
     regeneration_history: list[dict[str, JSONValue]] | None = None
@@ -767,6 +776,27 @@ async def _handle_ui_send_impl(
         await _complete_idempotency(error_payload, status=status)
 
     idempotency_endpoint = f"ui.{lane}.send"
+
+    def _diagnostic_pending() -> bool:
+        nonlocal admitted_run
+        if diagnostic_binding is None or admitted_run is None:
+            return False
+        store = cast(TaskRunStore, request.app["task_run_store"])
+        status = store.run_provider_budget_status(admitted_run.scope, admitted_run.task_run_id)
+        if not status.get("pending_attempts"):
+            return False
+        current = store.get(admitted_run.scope, admitted_run.task_run_id)
+        if current.state is RunState.RUNNING:
+            current = store.transition(
+                current.scope,
+                current.task_run_id,
+                expected_version=current.version,
+                state=RunState.RECOVERY_REQUIRED,
+                authority=TransitionAuthority.RECOVERY,
+                reason_code="diagnostic_provider_outcome_unknown",
+            )
+        admitted_run = current
+        return True
 
     async def _recheck() -> None:
         """Refuse typed if the captured incarnation was replaced."""
@@ -1305,6 +1335,53 @@ async def _handle_ui_send_impl(
                 code="decision_pending",
             )
         selected_model_metadata = await _sandwich(hub.get_session_model(session_id))
+        # Select the trusted diagnostic path before borrowing or constructing
+        # an Agent: the generic resolver materializes its ordinary credential.
+        # The diagnostic uses only its dedicated deferred credential loader.
+        diagnostic_app = request.app
+        candidate = diagnostic_app.get("diagnostic_deepseek_auto_gate")
+        diagnostic_gate: SyntheticDeepSeekAutoGate | None = None
+        diagnostic_scope = RunScope(bound_principal_id, session_id)
+        if (
+            type(candidate) in (SyntheticDeepSeekAutoGate, OfficialDeepSeekAutoGate)
+            and candidate.scope == diagnostic_scope
+            and _normalize_mode_value(
+                (await _sandwich(hub.get_session_workflow(session_id))).get("mode"), default="ask"
+            )
+            == "auto"
+        ):
+            diagnostic_gate = candidate
+            owner_error = _require_owner(request)
+            if owner_error is not None:
+                await _abort_idempotency()
+                return owner_error
+            root = await _sandwich(_workspace_root_for_session(hub, session_id))
+            if (
+                lane != "chat"
+                or attachments
+                or web_search
+                or regeneration is not None
+                or not content_raw.strip()
+                or content_raw.strip().startswith("/")
+                or incarnation is None
+                or root is None
+                or not diagnostic_gate.preflight()
+                or selected_model_metadata
+                != {
+                    "provider": diagnostic_gate.config.provider,
+                    "model": diagnostic_gate.config.model,
+                }
+                or not diagnostic_gate.eligible(
+                    diagnostic_scope, incarnation, diagnostic_gate.config, Path(root).resolve()
+                )
+            ):
+                await _abort_idempotency()
+                return error_response(
+                    status=409,
+                    message="Diagnostic route unavailable.",
+                    error_type="conflict_error",
+                    code="diagnostic_route_unavailable",
+                )
         try:
             await _sync_session_runtime_override(
                 request,
@@ -1314,13 +1391,38 @@ async def _handle_ui_send_impl(
                 expected_incarnation=incarnation,
             )
             await _recheck()
-            agent, selected_main_config = await _resolve_agent_for_ui_session(
-                request,
-                session_id,
-            )
-            await _recheck()
-            if selected_main_config is not None:
-                await _validate_chatgpt_plan_grant(request, selected_main_config.provider)
+            if diagnostic_gate is None:
+                agent, selected_main_config = await _resolve_agent_for_ui_session(
+                    request, session_id
+                )
+                await _recheck()
+                if selected_main_config is not None:
+                    await _validate_chatgpt_plan_grant(request, selected_main_config.provider)
+            else:
+                selected_main_config = await cast(
+                    RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]
+                ).resolve_main(session_id)
+                if (
+                    selected_main_config is None
+                    or selected_main_config != diagnostic_gate.config
+                    or diagnostic_app.get("diagnostic_deepseek_auto_gate") is not diagnostic_gate
+                    or not diagnostic_gate.preflight()
+                ):
+                    raise DiagnosticRefused("diagnostic_route_unavailable")
+                _require_scoped_provider_access(
+                    request, selected_main_config.provider, selected_main_config
+                )
+                scoped_provider = cast(
+                    ScopedAgentProvider[AgentProtocol], request.app["agent_provider"]
+                )
+                scoped_owner = _agent_scope(request, session_id)
+                scoped_provider.assert_scope_allowed(scoped_owner)
+                # The ordinary factory eagerly resolves credentials too.
+                # A diagnostic must borrow an existing trusted Agent, never
+                # instantiate the generic factory to recover a missing one.
+                agent = await scoped_provider.get_existing_for_current_task(scoped_owner)
+                if agent is None:
+                    raise DiagnosticRefused("diagnostic_agent_unavailable")
             await _recheck()
         except _IncarnationRefusal:
             raise
@@ -1356,6 +1458,14 @@ async def _handle_ui_send_impl(
         except ChatGPTPlanError as exc:
             await _abort_idempotency()
             return chatgpt_plan_error(exc)
+        except DiagnosticRefused:
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Diagnostic route unavailable.",
+                error_type="conflict_error",
+                code="diagnostic_route_unavailable",
+            )
         except Exception as exc:  # noqa: BLE001
             await _abort_idempotency()
             return error_response(
@@ -1426,6 +1536,17 @@ async def _handle_ui_send_impl(
                     error_type="invalid_request_error",
                     code="task_run_context_changed",
                 )
+        if diagnostic_gate is not None and requires_root_gate:
+            # This one-run read-only diagnostic has no root-decision
+            # continuation path. Preserve the existing authorization gate,
+            # without publishing a decision that could resume as legacy.
+            await _abort_idempotency()
+            return error_response(
+                status=409,
+                message="Diagnostic route requires an existing approved scope.",
+                error_type="conflict_error",
+                code="diagnostic_route_unavailable",
+            )
         if regeneration is not None and requires_root_gate:
             await _abort_idempotency()
             return error_response(
@@ -1641,11 +1762,15 @@ async def _handle_ui_send_impl(
         if web_search:
             execution_model_config = replace(execution_model_config, web_search_enabled=True)
         key_access = _key_access_for_request(request)
-        execution_api_key = _resolve_provider_api_key(
-            execution_model_config.provider,
-            access=key_access,
-            purpose="chat",
-            embedded_api_key=execution_model_config.api_key,
+        execution_api_key = (
+            _resolve_provider_api_key(
+                execution_model_config.provider,
+                access=key_access,
+                purpose="chat",
+                embedded_api_key=execution_model_config.api_key,
+            )
+            if diagnostic_gate is None
+            else None
         )
         execution_security = await _sandwich(
             _load_effective_session_security(hub=hub, session_id=session_id)
@@ -1673,13 +1798,22 @@ async def _handle_ui_send_impl(
                 and await session_store.get_categories(approval_scope) == approved_categories
                 and await request.app["runtime_model_resolver"].resolve_main(session_id)
                 == selected_main_config
-                and _resolve_provider_api_key(
-                    selected_model["provider"],
-                    access=key_access,
-                    purpose="chat",
-                    embedded_api_key=execution_model_config.api_key,
+                and (
+                    _resolve_provider_api_key(
+                        selected_model["provider"],
+                        access=key_access,
+                        purpose="chat",
+                        embedded_api_key=execution_model_config.api_key,
+                    )
+                    == execution_api_key
+                    if diagnostic_gate is None
+                    else diagnostic_app.get("diagnostic_deepseek_auto_gate") is diagnostic_gate
+                    and (
+                        diagnostic_binding.live()
+                        if diagnostic_binding is not None
+                        else diagnostic_gate.preflight()
+                    )
                 )
-                == execution_api_key
                 and await _load_effective_session_security(hub=hub, session_id=session_id)
                 == execution_security
             )
@@ -1688,6 +1822,36 @@ async def _handle_ui_send_impl(
 
         run_store: TaskRunStore = request.app["task_run_store"]
         run_scope = RunScope(approval_scope.principal_id, session_id)
+        if diagnostic_gate is not None:
+            memory_request = getattr(agent, "is_explicit_memory_request", None)
+            if (
+                mode != "auto"
+                or diagnostic_app.get("diagnostic_deepseek_auto_gate") is not diagnostic_gate
+                or lane != "chat"
+                or attachments
+                or web_search
+                or regeneration is not None
+                or not content_raw.strip()
+                or content_raw.strip().startswith("/")
+                or (callable(memory_request) and memory_request(content_raw.strip()))
+                or session_root is None
+                or incarnation is None
+                or not diagnostic_gate.preflight()
+                or not diagnostic_gate.eligible(
+                    run_scope, incarnation, execution_model_config, Path(session_root).resolve()
+                )
+            ):
+                await _abort_idempotency()
+                return error_response(
+                    status=409,
+                    message="Diagnostic route unavailable.",
+                    error_type="conflict_error",
+                    code="diagnostic_route_unavailable",
+                )
+            owner_error = _require_owner(request)
+            if owner_error is not None:
+                await _abort_idempotency()
+                return owner_error
         async with agent_lock:
             await _recheck()
             if root_context is not None and root_context[2] != fingerprint_json_payload(
@@ -1778,9 +1942,11 @@ async def _handle_ui_send_impl(
                     "approved_categories": sorted(approved_categories),
                     "effective_tools": execution_security[0],
                     "effective_policy": execution_security[1],
-                    "credential_hash": hashlib.sha256(
-                        (execution_api_key or "").encode()
-                    ).hexdigest(),
+                    "credential_hash": (
+                        diagnostic_gate.authorization.credential_binding_digest
+                        if type(diagnostic_gate) is OfficialDeepSeekAutoGate
+                        else hashlib.sha256((execution_api_key or "").encode()).hexdigest()
+                    ),
                     "workspace_root": str(session_root),
                     "endpoint": idempotency_endpoint,
                     **({"regenerate": regeneration} if regeneration is not None else {}),
@@ -1827,6 +1993,23 @@ async def _handle_ui_send_impl(
                     )
                 await _recheck()
                 try:
+                    if diagnostic_gate is not None:
+                        if (
+                            active_generation.token.is_set()
+                            or request.app.get("diagnostic_deepseek_auto_gate")
+                            is not diagnostic_gate
+                        ):
+                            raise DiagnosticRefused("diagnostic_cancelled")
+                        assert session_root is not None and incarnation is not None
+                        diagnostic_binding = diagnostic_gate.enroll(
+                            run_store,
+                            admitted_run,
+                            incarnation,
+                            execution_model_config,
+                            Path(session_root).resolve(),
+                            current=lambda: diagnostic_app.get("diagnostic_deepseek_auto_gate")
+                            is diagnostic_gate,
+                        )
                     if canonical_desktop:
                         assert incarnation is not None
                         if active_generation.token.is_set():
@@ -1846,7 +2029,7 @@ async def _handle_ui_send_impl(
                             authority=TransitionAuthority.RUNTIME,
                             reason_code="execution_claimed",
                         )
-                except RunConflictError:
+                except (RunConflictError, DiagnosticRefused, RunStopError):
                     await _abort_idempotency()
                     return error_response(
                         status=409,
@@ -1972,11 +2155,19 @@ async def _handle_ui_send_impl(
                     execution_model_config,
                     main_api_key=None,
                     persist=False,
-                    main_api_key_provider=_provider_key_handle(
-                        execution_model_config.provider,
-                        access=key_access,
-                        purpose="chat",
-                        embedded_api_key=execution_model_config.api_key,
+                    # Supplying an explicit no-credential handle prevents
+                    # the legacy Brain env fallback or eager key fingerprint.
+                    # Only DiagnosticDeepSeekBrain may load the bound key,
+                    # after a durable pending reservation.
+                    main_api_key_provider=(
+                        _provider_key_handle(
+                            execution_model_config.provider,
+                            access=key_access,
+                            purpose="chat",
+                            embedded_api_key=execution_model_config.api_key,
+                        )
+                        if diagnostic_gate is None
+                        else lambda: None
                     ),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -2134,10 +2325,25 @@ async def _handle_ui_send_impl(
                 if active_generation.token.is_set():
                     raise _ChatGenerationCancelled
                 regeneration_dispatched = True
+            if diagnostic_binding is not None and (
+                request.app.get("diagnostic_deepseek_auto_gate") is not diagnostic_gate
+                or auto_goal_reference is None
+            ):
+                await _abort_idempotency()
+                return error_response(
+                    status=409,
+                    message="Diagnostic binding unavailable.",
+                    error_type="conflict_error",
+                    code="diagnostic_route_unavailable",
+                )
             response_raw: str
             agent_response: AgentResponse | None = None
             auto_capture_args = (
-                {"auto_capture": CaptureBinding(run_store, admitted_run, auto_goal_reference)}
+                {
+                    "auto_capture": CaptureBinding(
+                        run_store, admitted_run, auto_goal_reference, diagnostic_binding
+                    )
+                }
                 if mode == "auto" and admitted_run is not None
                 else {}
             )
@@ -2509,7 +2715,9 @@ async def _handle_ui_send_impl(
                 elif mode == "auto" and admitted_run is not None:
                     agent_response = agent.respond(
                         llm_messages,
-                        auto_capture=CaptureBinding(run_store, admitted_run, auto_goal_reference),
+                        auto_capture=CaptureBinding(
+                            run_store, admitted_run, auto_goal_reference, diagnostic_binding
+                        ),
                     )
                 else:
                     agent_response = agent.respond(llm_messages)
@@ -2604,6 +2812,20 @@ async def _handle_ui_send_impl(
                                 expected_version=0,
                             )
             submitted_report = None
+            if _diagnostic_pending():
+                message = "Diagnostic provider outcome unconfirmed; do not replay."
+                await _complete_idempotency_error(
+                    status=409,
+                    message=message,
+                    error_type="conflict_error",
+                    code="diagnostic_outcome_unknown",
+                )
+                return error_response(
+                    status=409,
+                    message=message,
+                    error_type="conflict_error",
+                    code="diagnostic_outcome_unknown",
+                )
             if admitted_run is not None and agent_response is not None:
                 if agent_response.runtime_result is not None and (
                     not canonical_desktop
@@ -3341,6 +3563,20 @@ async def _handle_ui_send_impl(
     except _ChatGenerationCancelled:
         if session_id is None:
             raise
+        if _diagnostic_pending():
+            message = "Diagnostic provider outcome unconfirmed; do not replay."
+            await _complete_idempotency_error(
+                status=409,
+                message=message,
+                error_type="conflict_error",
+                code="diagnostic_outcome_unknown",
+            )
+            return error_response(
+                status=409,
+                message=message,
+                error_type="conflict_error",
+                code="diagnostic_outcome_unknown",
+            )
         await _activity("agent.respond.cancelled", lane)
         messages = await _committed_read(
             hub.get_messages(session_id, lane="chat"),
@@ -4536,6 +4772,21 @@ async def _handle_ui_approval_continue_impl(
     mode = resume_payload.get("execution_mode", "ask")
     if mode not in {"ask", "desktop", "auto"} or workflow.get("mode") != mode:
         return not_started("approval_continuation_unavailable")
+    if mode == "auto":
+        # A diagnostic grant is process-local and this narrow Web capability
+        # does not support approval continuation. Do not recover its enrolled
+        # run through a generic factory or resolve ambient credentials first.
+        run_id = resume_payload.get("durable_run_id")
+        if isinstance(run_id, str):
+            store = cast(TaskRunStore, request.app["task_run_store"])
+            try:
+                status = store.run_provider_budget_status(
+                    RunScope(bound_principal_id, session_id), run_id
+                )
+            except (LookupError, RunConflictError, RunStopError):
+                return not_started("approval_continuation_unavailable")
+            if status.get("status") != "not_enrolled":
+                return not_started("diagnostic_binding_unavailable")
     canonical_desktop = mode == "desktop"
     if canonical_desktop and (
         _require_owner(request) is not None

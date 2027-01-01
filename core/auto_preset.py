@@ -76,7 +76,7 @@ from core.postconditions import (
     collect_browser_state_facts,
 )
 from core.response_preferences import ResponsePreferences, compose_response_preferences
-from core.run_contract import RunBudget, run_policy_state
+from core.run_contract import RunBudget, RunPolicy, run_policy_state
 from core.run_outcome import (
     Disposition,
     RunOutcome,
@@ -117,6 +117,13 @@ from llm.capability_catalog import catalog_budget_chars, select_capabilities
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.chatgpt_plan_brain import ChatGPTPlanBrain
 from llm.context_wiring import build_production_context, effective_route_config
+from llm.diagnostic_deepseek_auto import TOOLS as DIAGNOSTIC_TOOLS
+from llm.diagnostic_deepseek_auto import (
+    DiagnosticBinding,
+    DiagnosticDeepSeekBrain,
+    DiagnosticRefused,
+    Ledger,
+)
 from llm.retry import ProviderRequestError
 from llm.route_contract import TypedProviderError, classify_provider_error
 from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec, is_chatgpt_plan_provider
@@ -137,7 +144,7 @@ from shared.task_run import (
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
-from tools.tool_registry import CallEffect, ToolRegistry
+from tools.tool_registry import CallEffect, ToolListSnapshot, ToolRegistry
 from tools.workspace_tools import WORKSPACE_ROOT, get_workspace_root
 
 if TYPE_CHECKING:
@@ -960,6 +967,36 @@ class AutoPresetRunner:
         effective_config: ModelConfig | None = None
         try:
             brain = frame.brain
+            diagnostic = (
+                frame.capture_binding.diagnostic_provider if frame.capture_binding else None
+            )
+            if diagnostic is not None:
+                capture_binding = frame.capture_binding
+                assert capture_binding is not None
+                if (
+                    type(diagnostic) is not DiagnosticBinding
+                    or not diagnostic.matches(
+                        capture_binding.run, self.parent.main_config, frame.workspace_root
+                    )
+                    or capture_binding.auto_goal_reference is None
+                    or frame.repo_verification_required
+                    or frame.verifier_criterion_sha256 is not None
+                ):
+                    raise DiagnosticRefused("diagnostic_route_unavailable")
+                brain = DiagnosticDeepSeekBrain(diagnostic, cast("Ledger", capture_binding.store))
+            elif frame.capture_binding is not None:
+                budget_status = getattr(
+                    frame.capture_binding.store, "run_provider_budget_status", None
+                )
+                if (
+                    callable(budget_status)
+                    and budget_status(
+                        frame.capture_binding.run.scope, frame.capture_binding.run.task_run_id
+                    ).get("status")
+                    != "not_enrolled"
+                ):
+                    # Never fall through to an unbudgeted adapter for an enrolled run.
+                    raise DiagnosticRefused("diagnostic_binding_unavailable")
             capability = brain.native_tool_capability()
             if not capability.allowed:
                 reason = capability.reason
@@ -1002,6 +1039,15 @@ class AutoPresetRunner:
 
             run_budget = budgets.to_run_budget()
             gateway = self.parent._build_tool_gateway(budget=run_budget)
+            if diagnostic is not None:
+                access = gateway.workspace_access
+                if (
+                    not isinstance(access, WorkspaceAccess)
+                    or access.workspace.root != frame.workspace_root
+                    or access.principal_id != frame.principal_id
+                    or access.session_id != frame.session_id
+                ):
+                    raise DiagnosticRefused("diagnostic_workspace_unavailable")
             original_pre_call = gateway.pre_call
             original_post_call = gateway.post_call
 
@@ -1066,6 +1112,11 @@ class AutoPresetRunner:
                         current=current_policy.sha256,
                     )
             snapshot = self.parent.tool_registry.list_tool_specs_snapshot(policy=gateway.run_policy)
+            if diagnostic is not None:
+                snapshot = replace(
+                    snapshot,
+                    specs=[spec for spec in snapshot.specs if spec.name in DIAGNOSTIC_TOOLS],
+                )
             tool_specs = snapshot.specs
             system_prompt = AUTO_V1_SYSTEM_PROMPT
             if skill_resolution is not None:
@@ -1149,9 +1200,7 @@ class AutoPresetRunner:
                     # E04-T04: a proven runtime loss mid-run re-reads the list
                     # instead of advertising a tool that just refused.
                     tool_specs_provider=lambda: (
-                        self.parent.tool_registry.list_tool_specs_snapshot(
-                            policy=gateway.run_policy
-                        )
+                        self._diagnostic_tool_snapshot(gateway.run_policy, diagnostic is not None)
                     ),
                     hidden_tools=snapshot.hidden,
                 )
@@ -1753,6 +1802,23 @@ class AutoPresetRunner:
                         ),
                         failure_message=reason,
                     )
+            if isinstance(exc, DiagnosticRefused) or (
+                isinstance(exc, ToolLoopExecutionError) and isinstance(exc.cause, DiagnosticRefused)
+            ):
+                reason = "Diagnostic route stopped; no further model request authorized."
+                state["error"] = reason
+                state["error_code"] = "diagnostic_route_unavailable"
+                self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                _record_stop(TerminalReason.ABORTED, state_changing=frame.effect_state_changing)
+                return AutoRunOutcome(
+                    text=reason,
+                    status=AutoRunStatus.FAILED_INTERNAL,
+                    stop_reason_code=StopReasonCode.MWV_INTERNAL_ERROR,
+                    verifier=None,
+                    next_steps=[],
+                    failure_code="diagnostic_route_unavailable",
+                    failure_message=reason,
+                )
             capture_cause = (
                 exc.cause
                 if isinstance(exc, ToolLoopExecutionError)
@@ -1794,6 +1860,16 @@ class AutoPresetRunner:
                 verifier=None,
                 next_steps=steps,
             )
+
+    def _diagnostic_tool_snapshot(
+        self, policy: RunPolicy | None, diagnostic: bool
+    ) -> ToolListSnapshot:
+        snapshot = self.parent.tool_registry.list_tool_specs_snapshot(policy=policy)
+        if diagnostic:
+            return replace(
+                snapshot, specs=[spec for spec in snapshot.specs if spec.name in DIAGNOSTIC_TOOLS]
+            )
+        return snapshot
 
     def pending_run_id(self, continuation: ToolLoopContinuation) -> str:
         for run_id, paused in self._paused_runs.items():
@@ -1909,6 +1985,12 @@ class AutoPresetRunner:
             or run.scope.session_id != self.parent.session_id
         ):
             raise AutoContinuationUnavailable("auto_continuation_unavailable")
+        budget_status = getattr(store, "run_provider_budget_status", None)
+        if (
+            callable(budget_status)
+            and budget_status(run.scope, run.task_run_id).get("status") != "not_enrolled"
+        ):
+            raise AutoContinuationUnavailable("diagnostic_binding_unavailable")
         source = _PauseSource(store=store, run=run)
         try:
             state = read_durable_pause(
@@ -1969,6 +2051,14 @@ class AutoPresetRunner:
         # before the frame is popped and before any effect.
         binding = frame.capture_binding
         if binding is not None:
+            diagnostic = binding.diagnostic_provider
+            if diagnostic is not None and (
+                type(diagnostic) is not DiagnosticBinding
+                or not diagnostic.matches(
+                    binding.run, self.parent.main_config, frame.workspace_root
+                )
+            ):
+                raise AutoContinuationUnavailable("diagnostic_binding_unavailable")
             try:
                 read_durable_pause(
                     binding,
