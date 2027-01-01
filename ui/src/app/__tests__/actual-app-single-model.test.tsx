@@ -14,9 +14,10 @@ class FakeEventSource {
   close() {}
 }
 const stamp = '2027-01-01T00:00:00Z';
+const fixtureSessionId = 'synthetic';
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), {status});
-const security = { session_id: 'synthetic', security_revision: 'a'.repeat(32), policy: { profile:'sandbox' }, tools_state: { fs:true,shell:false,web:false,project:false,img:false,tts:false,stt:false,safe_mode:true } };
-const summary = { session_id:'synthetic',title:'Synthetic UI smoke',created_at:stamp,updated_at:stamp,message_count:0,chat_message_count:0,workspace_message_count:0,last_message_lane:null };
+const security = { session_id: fixtureSessionId, security_revision: 'a'.repeat(32), policy: { profile:'sandbox' }, tools_state: { fs:true,shell:false,web:false,project:false,img:false,tts:false,stt:false,safe_mode:true } };
+const summary = { session_id:fixtureSessionId,title:'Synthetic UI smoke',created_at:stamp,updated_at:stamp,message_count:0,chat_message_count:0,workspace_message_count:0,last_message_lane:null };
 
 it.each(['empty', 'loaded', 'failed-init'] as const)('actual App mounts one composer selector in %s state', async (state) => {
   setLanguage('en');
@@ -36,17 +37,17 @@ it.each(['empty', 'loaded', 'failed-init'] as const)('actual App mounts one comp
       case '/ui/api/folders': return json({folders:[]});
       case '/ui/api/target-state': return json({},403);
       case '/ui/api/session/security': return json(security);
-      case '/ui/api/sessions/synthetic': return json({session:{session_id:'synthetic',messages,artifacts:[],computer_events:[],mode:'ask',selected_model:null,decision:null}});
-      case '/ui/api/sessions/synthetic/output': return state==='failed-init' ? json({error:{message:'Blocked init fixture'}},503) : json({output:{content:null}});
-      case '/ui/api/sessions/synthetic/files': return json({files:[]});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}`: return json({session:{session_id:fixtureSessionId,messages,artifacts:[],computer_events:[],mode:'ask',selected_model:null,decision:null}});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/output`: return state==='failed-init' ? json({error:{message:'Blocked init fixture'}},503) : json({output:{content:null}});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/files`: return json({files:[]});
       case '/ui/api/state': return json({mode:'ask',pending_decision:null});
-      case '/ui/api/sessions/synthetic/route-options': return json({});
+      case `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/route-options`: return json({});
       default: throw new Error(`Unknown synthetic GET ${url}`);
     }
   });
   vi.stubGlobal('fetch', fetcher);
   render(<StrictMode><App /></StrictMode>);
-  await vi.waitFor(() => expect(fetcher.mock.calls.some(([url]) => url === '/ui/api/sessions/synthetic/output')).toBe(true));
+  await vi.waitFor(() => expect(fetcher.mock.calls.some(([url]) => url === `/ui/api/sessions/${encodeURIComponent(fixtureSessionId)}/output`)).toBe(true));
   if (state==='loaded') await screen.findByText('Synthetic response');
   if (state==='failed-init') await screen.findByText('Blocked init fixture');
   await vi.waitFor(() => expect(screen.getAllByRole('button',{name:'Select model'})).toHaveLength(1));
