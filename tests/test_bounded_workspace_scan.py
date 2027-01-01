@@ -365,3 +365,79 @@ def test_restore_refusal_message_bounded_but_detection_whole(tmp_path: Path, mon
     message = str(caught.value)
     assert "(+30 more)" in message
     assert len(message) < 2000
+
+
+def _open_fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_index_wide_tree_bounded_open_fds(tmp_path: Path, monkeypatch) -> None:
+    # Review NO-GO on #672: the walk queue held one open fd per
+    # pending directory and the scandir dup was never closed, so a
+    # wide tree leaked/queued descriptors until EMFILE. Peak open
+    # fds during indexing must stay near baseline however wide.
+    if not Path("/proc/self/fd").exists():
+        pytest.skip("/proc/self/fd недоступен.")
+    root = tmp_path / "proj"
+    root.mkdir()
+    for idx in range(200):
+        sub = root / f"d{idx:03d}"
+        sub.mkdir()
+        (sub / "a.py").write_text("x = 1\n", encoding="utf-8")
+    baseline = _open_fd_count()
+    peak = baseline
+    dummy = DummyVectorIndex()
+    real_upsert = dummy.upsert_text
+
+    def tracking_upsert(*args, **kwargs):
+        nonlocal peak
+        peak = max(peak, _open_fd_count())
+        return real_upsert(*args, **kwargs)
+
+    dummy.upsert_text = tracking_upsert  # type: ignore[method-assign]
+    monkeypatch.setattr(workspace_index, "VectorIndex", lambda *a, **k: dummy)
+    result = index_workspace_root(
+        root=root,
+        vectors_db_path=root / "vectors.db",
+        load_embeddings_settings=_load_settings,
+        resolve_provider_api_key=lambda *a, **k: None,
+        access=KeyAccessContext(principal_id="owner", owner_principal_id="owner"),
+        index_enabled_env="INDEX_ENABLED_SLICE97",
+        ignored_dirs={"venv", "__pycache__", ".git", "node_modules"},
+        allowed_extensions={".py", ".md", ".txt"},
+        max_file_bytes=1_000_000,
+    )
+    assert result["indexed_code"] == 200
+    assert result["truncated"] is False
+    assert result["errors"] == 0
+    assert peak <= baseline + 8, f"peak fds {peak} vs baseline {baseline}"
+    assert _open_fd_count() <= baseline + 2
+
+
+def test_index_unreadable_dir_reports_partial(tmp_path: Path, monkeypatch) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root читает каталог без прав.")
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    locked = root / "locked"
+    locked.mkdir()
+    (locked / "hidden.py").write_text("x = 2\n", encoding="utf-8")
+    locked.chmod(0)
+    try:
+        result, dummy = _index(root, monkeypatch)
+    finally:
+        locked.chmod(0o755)
+    assert result["indexed_code"] == 1
+    assert result["truncated"] is True
+    assert result["errors"] >= 1
+    assert not any("hidden.py" in path for path, _c, _n in dummy.upserted)
+
+
+def test_index_missing_root_not_full_success(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "missing"
+    result, dummy = _index(root, monkeypatch)
+    assert result["ok"] is False
+    assert result["truncated"] is True
+    assert result["errors"] >= 1
+    assert dummy.upserted == []

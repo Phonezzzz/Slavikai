@@ -267,6 +267,32 @@ def _read_index_candidate(
         os.close(fd)
 
 
+def _open_dir_relative(root_fd: int, parts: tuple[str, ...]) -> int | None:
+    """Open a directory below the pinned root fd, refusing symlinks.
+
+    The walk queue stores path parts, not descriptors: a wide tree
+    queued one open fd per pending directory and hit EMFILE, after
+    which opens failed silently. Opening component by component
+    from the root fd at visit time keeps descriptor use bounded
+    regardless of tree width, and a swapped component fails closed
+    as None instead of escaping the root.
+    """
+    dir_fd = os.dup(root_fd)
+    for part in parts:
+        try:
+            child_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+        except OSError:
+            os.close(dir_fd)
+            return None
+        os.close(dir_fd)
+        dir_fd = child_fd
+    return dir_fd
+
+
 def _index_workspace_root_with_index(
     *,
     root: Path,
@@ -283,6 +309,7 @@ def _index_workspace_root_with_index(
     total_bytes = 0
     examined = 0
     truncated = False
+    errors = 0
     root_resolved = Path(os.path.realpath(root))
     result: dict[str, JSONValue] = {
         "ok": True,
@@ -292,115 +319,134 @@ def _index_workspace_root_with_index(
         "indexed_docs": 0,
         "skipped": 0,
         "truncated": False,
+        "errors": 0,
     }
     if is_private_runtime_path(root) or is_private_runtime_path(root_resolved):
+        # Nothing was indexed; do not present the refusal as a
+        # complete successful index.
+        result.update(ok=False, message="Workspace root is a private runtime path", truncated=True)
         return result
     try:
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
+        result.update(
+            ok=False,
+            message="Workspace root cannot be opened for indexing",
+            truncated=True,
+            errors=1,
+        )
         return result
     # Own descriptor walk instead of os.walk: os.walk materialises
     # each directory's full name list before the caller can bound
     # anything, so one directory with a million entries was
     # unbounded memory before the first file was even examined.
-    # Streaming scandir over a dup of the pinned directory fd lets
+    # Streaming scandir over the pinned directory fd lets
     # the examined cap stop the scan, and every child is opened
     # with openat + O_NOFOLLOW from its pinned parent, so neither
     # a parent nor the leaf can be swapped for a symlink between
     # listing and reading. Symlinked directories are not
     # descended, matching os.walk's followlinks=False.
-    pending: list[tuple[int, tuple[str, ...]]] = [(os.dup(root_fd), ())]
+    # Queue path parts only, never descriptors (see
+    # _open_dir_relative): descriptor use stays bounded however
+    # wide the tree is. Directory open/scan failures are counted
+    # and mark the result truncated -- a partial index must not
+    # read as complete success.
+    pending: list[tuple[str, ...]] = [()]
     try:
         while pending and not truncated:
-            dir_fd, parent_parts = pending.pop()
+            parent_parts = pending.pop()
+            dir_fd = _open_dir_relative(root_fd, parent_parts)
+            if dir_fd is None:
+                errors += 1
+                truncated = True
+                continue
             try:
+                # scandir does not close a descriptor passed to it;
+                # the dup is ours to close after the scan.
+                scan_fd = os.dup(dir_fd)
                 try:
-                    scan = os.scandir(os.dup(dir_fd))
+                    scan = os.scandir(scan_fd)
                 except OSError:
+                    os.close(scan_fd)
+                    errors += 1
+                    truncated = True
                     continue
-                with scan:
-                    for entry in scan:
-                        if examined >= MAX_INDEX_EXAMINED_ENTRIES:
-                            truncated = True
-                            break
-                        examined += 1
-                        try:
-                            is_directory = entry.is_dir(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        lexical = root_resolved.joinpath(*parent_parts, entry.name)
-                        if is_directory:
-                            if entry.name in ignored_dirs or is_private_runtime_path(lexical):
-                                continue
-                            try:
-                                child_fd = os.open(
-                                    entry.name,
-                                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                    dir_fd=dir_fd,
-                                )
-                            except OSError:
-                                continue
-                            pending.append((child_fd, (*parent_parts, entry.name)))
-                            continue
-                        if entry.name.endswith(".sqlite"):
-                            skipped += 1
-                            continue
-                        suffix = Path(entry.name).suffix.lower()
-                        if suffix not in allowed_extensions:
-                            skipped += 1
-                            continue
-                        if indexed_code + indexed_docs >= MAX_INDEXED_FILES:
-                            truncated = True
-                            break
-                        if is_private_runtime_path(lexical):
-                            skipped += 1
-                            continue
-                        remaining_bytes = MAX_INDEX_TOTAL_BYTES - total_bytes
-                        if remaining_bytes <= 0:
-                            truncated = True
-                            break
-                        data, size = _read_index_candidate(
-                            root_fd=root_fd,
-                            root_resolved=root_resolved,
-                            parent_fd=dir_fd,
-                            parent_parts=parent_parts,
-                            name=entry.name,
-                            max_bytes=min(max_file_bytes, remaining_bytes),
-                        )
-                        if data is None:
-                            # A legitimate file that only the
-                            # remaining total-bytes budget refused
-                            # means the index is partial even though
-                            # the scan continued looking for smaller
-                            # files that still fit.
-                            if size is not None and remaining_bytes < size <= max_file_bytes:
+                try:
+                    with scan:
+                        for entry in scan:
+                            if examined >= MAX_INDEX_EXAMINED_ENTRIES:
                                 truncated = True
-                            skipped += 1
-                            continue
-                        content = data.decode("utf-8", errors="ignore")
-                        namespace = (
-                            "code"
-                            if suffix in {".py", ".ts", ".tsx", ".js", ".jsx", ".sh"}
-                            else "docs"
-                        )
-                        display_path = root.joinpath(*parent_parts, entry.name)
-                        vector_index.upsert_text(str(display_path), content, namespace=namespace)
-                        total_bytes += len(data)
-                        if namespace == "code":
-                            indexed_code += 1
-                        else:
-                            indexed_docs += 1
+                                break
+                            examined += 1
+                            try:
+                                is_directory = entry.is_dir(follow_symlinks=False)
+                            except OSError:
+                                errors += 1
+                                truncated = True
+                                continue
+                            lexical = root_resolved.joinpath(*parent_parts, entry.name)
+                            if is_directory:
+                                if entry.name in ignored_dirs or is_private_runtime_path(lexical):
+                                    continue
+                                pending.append((*parent_parts, entry.name))
+                                continue
+                            if entry.name.endswith(".sqlite"):
+                                skipped += 1
+                                continue
+                            suffix = Path(entry.name).suffix.lower()
+                            if suffix not in allowed_extensions:
+                                skipped += 1
+                                continue
+                            if indexed_code + indexed_docs >= MAX_INDEXED_FILES:
+                                truncated = True
+                                break
+                            if is_private_runtime_path(lexical):
+                                skipped += 1
+                                continue
+                            remaining_bytes = MAX_INDEX_TOTAL_BYTES - total_bytes
+                            if remaining_bytes <= 0:
+                                truncated = True
+                                break
+                            data, size = _read_index_candidate(
+                                root_fd=root_fd,
+                                root_resolved=root_resolved,
+                                parent_fd=dir_fd,
+                                parent_parts=parent_parts,
+                                name=entry.name,
+                                max_bytes=min(max_file_bytes, remaining_bytes),
+                            )
+                            if data is None:
+                                if size is not None and remaining_bytes < size <= max_file_bytes:
+                                    truncated = True
+                                skipped += 1
+                                continue
+                            content = data.decode("utf-8", errors="ignore")
+                            namespace = (
+                                "code"
+                                if suffix in {".py", ".ts", ".tsx", ".js", ".jsx", ".sh"}
+                                else "docs"
+                            )
+                            display_path = root.joinpath(*parent_parts, entry.name)
+                            vector_index.upsert_text(
+                                str(display_path), content, namespace=namespace
+                            )
+                            total_bytes += len(data)
+                            if namespace == "code":
+                                indexed_code += 1
+                            else:
+                                indexed_docs += 1
+                finally:
+                    os.close(scan_fd)
             finally:
                 os.close(dir_fd)
     finally:
-        for leftover_fd, _parts in pending:
-            os.close(leftover_fd)
         os.close(root_fd)
     result.update(
         indexed_code=indexed_code,
         indexed_docs=indexed_docs,
         skipped=skipped,
         truncated=truncated,
+        errors=errors,
     )
     return result
 
