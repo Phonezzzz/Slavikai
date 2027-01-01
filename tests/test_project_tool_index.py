@@ -99,3 +99,49 @@ def test_project_index_rejects_symlink_escape(tmp_path, monkeypatch) -> None:
     result = handle_project_request(req)
     assert not result.ok
     assert "sandbox/project" in (result.error or "")
+
+
+def test_project_index_caps_examined_and_reports_truncated(tmp_path, monkeypatch) -> None:
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    base.mkdir(parents=True)
+    for i in range(10):
+        (base / f"f{i}.py").write_text("x=1", encoding="utf-8")
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    monkeypatch.setattr("tools.project_tool.MAX_EXAMINED_ENTRIES", 3)
+    req = ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+    result = handle_project_request(req)
+    assert result.ok
+    assert result.data.get("truncated") is True
+    assert result.data.get("indexed_code") <= 3
+
+
+def test_project_index_caps_total_bytes(tmp_path, monkeypatch) -> None:
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    base.mkdir(parents=True)
+    for i in range(5):
+        (base / f"f{i}.md").write_text("x" * 100, encoding="utf-8")
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    monkeypatch.setattr("tools.project_tool.MAX_INDEX_TOTAL_BYTES", 150)
+    req = ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+    result = handle_project_request(req)
+    assert result.ok
+    assert result.data.get("truncated") is True
+    assert result.data.get("indexed_docs") == 1
+
+
+def test_project_index_complete_not_truncated(tmp_path, monkeypatch) -> None:
+    sandbox_root = (tmp_path / "sandbox" / "project").resolve()
+    base = sandbox_root / "proj"
+    base.mkdir(parents=True)
+    (base / "a.py").write_text("print(1)", encoding="utf-8")
+    monkeypatch.setattr("tools.project_tool.SANDBOX_ROOT", sandbox_root)
+    monkeypatch.setattr("tools.project_tool.VectorIndex", DummyVectorIndex)
+    req = ToolRequest(name="project", args={"cmd": "index", "args": ["proj"]})
+    result = handle_project_request(req)
+    assert result.ok
+    assert result.data.get("truncated") is False
+    assert result.data.get("errors") == 0

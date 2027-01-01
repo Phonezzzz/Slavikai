@@ -15,6 +15,12 @@ ALLOWED_EXTENSIONS: Final[tuple[str, ...]] = (".py", ".md", ".txt")
 IGNORED_DIRS: Final[set[str]] = {".git", "__pycache__", "venv", ".venv"}
 MAX_FILE_BYTES: Final[int] = 1_000_000  # 1 MB
 MAX_DEPTH: Final[int] = 5
+# Same bounded-scan contract as workspace index (#672): caps stop
+# the scan and report truncated instead of partial-as-complete.
+MAX_INDEXED_FILES: Final[int] = 10_000
+MAX_INDEX_TOTAL_BYTES: Final[int] = 64_000_000
+MAX_EXAMINED_ENTRIES: Final[int] = 100_000
+MAX_SKIPPED_REPORTED: Final[int] = 100
 SANDBOX_ROOT: Final[Path] = Path("sandbox/project").resolve()
 
 SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
@@ -108,29 +114,61 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
         indexed_code = 0
         indexed_docs = 0
         skipped: list[str] = []
+        errors = 0
+        examined = 0
+        total_bytes = 0
+        truncated = False
 
-        for walk_root, dirs, files in os.walk(base):
+        def note_skip(message: str) -> None:
+            if len(skipped) < MAX_SKIPPED_REPORTED:
+                skipped.append(message)
+
+        def on_walk_error(exc: OSError) -> None:
+            nonlocal errors, truncated
+            errors += 1
+            truncated = True
+            note_skip(f"{exc.filename}: {exc.strerror or exc}")
+
+        for walk_root, dirs, files in os.walk(base, onerror=on_walk_error):
+            if truncated and examined >= MAX_EXAMINED_ENTRIES:
+                break
             try:
                 current_root = _resolve_in_sandbox(Path(walk_root), root)
                 rel_depth = len(current_root.relative_to(base).parts)
             except Exception:
-                skipped.append(f"{walk_root}: путь вне sandbox/project")
+                errors += 1
+                truncated = True
+                note_skip(f"{walk_root}: путь вне sandbox/project")
+                dirs[:] = []
                 continue
             if rel_depth > MAX_DEPTH:
-                skipped.append(f"{walk_root}: превышена глубина {MAX_DEPTH}")
+                truncated = True
+                note_skip(f"{walk_root}: превышена глубина {MAX_DEPTH}")
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
             for filename in files:
+                examined += 1
+                if examined > MAX_EXAMINED_ENTRIES:
+                    truncated = True
+                    break
+                if indexed_code + indexed_docs >= MAX_INDEXED_FILES:
+                    truncated = True
+                    break
                 if not filename.endswith(ALLOWED_EXTENSIONS):
                     continue
                 full_path = Path(walk_root, filename)
                 try:
                     full_path = _resolve_in_sandbox(full_path, root)
-                    if full_path.stat().st_size > MAX_FILE_BYTES:
-                        skipped.append(f"{full_path}: файл больше {MAX_FILE_BYTES} байт")
+                    size = full_path.stat().st_size
+                    if size > MAX_FILE_BYTES:
+                        note_skip(f"{full_path}: файл больше {MAX_FILE_BYTES} байт")
                         continue
+                    if total_bytes + size > MAX_INDEX_TOTAL_BYTES:
+                        truncated = True
+                        break
                     content = full_path.read_text(encoding="utf-8", errors="ignore")
+                    total_bytes += size
                     namespace = "code" if full_path.suffix == ".py" else "docs"
                     index.index_text(str(full_path), content, namespace=namespace)
                     if namespace == "code":
@@ -140,10 +178,16 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
                 except Exception as exc:  # noqa: BLE001
                     refusal = delegation_refusal(exc)
                     if refusal is not None:
-                        # Revoked/expired mid-index: stop, do not bury
-                        # the refusal in the skipped list as success.
                         return refusal
-                    skipped.append(f"{full_path}: {exc}")
+                    errors += 1
+                    truncated = True
+                    note_skip(f"{full_path}: {exc}")
+            if truncated and (
+                examined > MAX_EXAMINED_ENTRIES
+                or indexed_code + indexed_docs >= MAX_INDEXED_FILES
+                or total_bytes >= MAX_INDEX_TOTAL_BYTES
+            ):
+                break
 
         return ToolResult.success(
             {
@@ -151,11 +195,17 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
                 "indexed_code": indexed_code,
                 "indexed_docs": indexed_docs,
                 "skipped": skipped,
+                "truncated": truncated,
+                "errors": errors,
+                "examined": examined,
             },
             meta={
                 "indexed_code": indexed_code,
                 "indexed_docs": indexed_docs,
                 "skipped": len(skipped),
+                "truncated": truncated,
+                "errors": errors,
+                "examined": examined,
                 "base": str(base),
             },
         )
