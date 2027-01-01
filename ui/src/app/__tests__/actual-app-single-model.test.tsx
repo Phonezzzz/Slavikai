@@ -31,6 +31,7 @@ it.each(['empty', 'loaded', 'failed-init'] as const)('actual App mounts one comp
     if (init?.method && init.method !== 'GET') throw new Error('No synthetic effects allowed');
     switch(url){
       case '/ui/api/auth/status': return json({authenticated:true, browser_subject:'a'.repeat(64)});
+      case '/ui/api/primary-session': return json({},404);
       case '/ui/api/sessions': return json({sessions:[summary]});
       case '/ui/api/models?summary=1': return json({providers:[]});
       case '/ui/api/settings': return json({settings:{}});
@@ -62,4 +63,51 @@ it.each(['empty', 'loaded', 'failed-init'] as const)('actual App mounts one comp
   expect(screen.getAllByText('Model',{exact:true})).toHaveLength(1);
   expect((input as HTMLTextAreaElement).value).toBe('preserve draft');
   expect(fetcher.mock.calls.some(([,init])=>init?.method==='POST')).toBe(false);
+});
+
+it('actual App restores the verified ordinary primary and clears only its designation on explicit action', async () => {
+  setLanguage('en');
+  window.history.replaceState({}, '', '/ui/');
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const primaryId = 'synthetic-primary';
+  const workId = 'synthetic-other';
+  const pointerRevision = 'b'.repeat(32);
+  const historyRevision = 'c'.repeat(32);
+  let pointer: {session_id: string | null; revision: string | null} = {session_id:primaryId, revision:pointerRevision};
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/ui/api/primary-session' && init?.method === 'PUT') {
+      expect(JSON.parse(String(init.body))).toEqual({session_id:null, expected_revision:pointerRevision, expected_target_history_revision:null});
+      pointer = {session_id:null,revision:'d'.repeat(32)};
+      return json(pointer);
+    }
+    if (init?.method && init.method !== 'GET') throw new Error('No synthetic effects allowed');
+    switch(url){
+      case '/ui/api/auth/status': return json({authenticated:true, browser_subject:'a'.repeat(64)});
+      case '/ui/api/primary-session': return json(pointer);
+      case '/ui/api/sessions': return json({sessions:[{...summary,session_id:workId,title:'Other ordinary chat'}, {...summary,session_id:primaryId,title:'Main ordinary chat'}]});
+      case '/ui/api/models?summary=1': return json({providers:[]});
+      case '/ui/api/settings': return json({settings:{}});
+      case '/ui/api/folders': return json({folders:[]});
+      case '/ui/api/target-state': return json({},403);
+      case '/ui/api/session/security': return json({...security,session_id:primaryId});
+      case `/ui/api/sessions/${encodeURIComponent(primaryId)}`: return json({session:{session_id:primaryId,history_revision:historyRevision,connected_project:null,messages:[{message_id:'u',role:'user',content:'Main chat original',lane:'chat',created_at:stamp,trace_id:null,parent_user_message_id:null}],artifacts:[],computer_events:[],mode:'ask',selected_model:null,decision:null}});
+      case `/ui/api/sessions/${encodeURIComponent(primaryId)}/output`: return json({output:{content:null}});
+      case `/ui/api/sessions/${encodeURIComponent(primaryId)}/files`: return json({files:[]});
+      case '/ui/api/state': return json({mode:'ask',pending_decision:null});
+      case `/ui/api/sessions/${encodeURIComponent(primaryId)}/route-options`: return json({});
+      default: throw new Error(`Unknown synthetic GET ${url}`);
+    }
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<StrictMode><App /></StrictMode>);
+  await screen.findByText('Main chat original');
+  expect(screen.getByText('Primary chat')).toBeTruthy();
+  expect(screen.getByTestId('chat-composer-card')).toBeTruthy();
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT' || init?.method === 'POST')).toBe(false);
+  fireEvent.click(screen.getAllByRole('button',{name:'Chat actions'})[0]);
+  fireEvent.click(screen.getByText('Clear primary chat'));
+  await vi.waitFor(()=>expect(screen.queryByText('Primary chat')).toBeNull());
+  expect(screen.getByText('Main chat original')).toBeTruthy();
+  expect(fetcher.mock.calls.filter(([url, init])=>url==='/ui/api/primary-session'&&init?.method==='PUT')).toHaveLength(1);
+  expect(fetcher.mock.calls.some(([, init])=>init?.method==='DELETE'||init?.method==='POST')).toBe(false);
 });

@@ -653,6 +653,11 @@ export default function App() {
         chats={historyChats}
         folders={folders.map((folder) => ({ id: folder.folder_id, name: folder.name }))}
         activeChatId={runtime.selectedConversation}
+        primaryChat={runtime.primaryChat}
+        primaryBusy={runtime.primaryBusy}
+        primaryCanDesignate={runtime.primaryCanDesignate}
+        onSetPrimaryChat={(id, observed) => { void runtime.handleSetPrimaryChat(id, observed); }}
+        onRefreshPrimaryChat={() => { void runtime.refreshPrimaryChat(); }}
         onSelectChat={(sessionId) => {
           setMobileSidebarOpen(false);
           setView('chat');

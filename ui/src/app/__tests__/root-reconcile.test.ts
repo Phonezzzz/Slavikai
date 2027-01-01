@@ -108,6 +108,11 @@ const createHarness = (restore: 'bootstrap' | 'create' | null = null, initialSta
     const headers = new Headers(init?.headers);
     const sessionId = headers.get('X-Test') ?? '';
 
+    // These fixtures exercise the legacy conversation controller, without
+    // the primary endpoint or pin metadata. Explicit 404 is its contract,
+    // not a transport failure that could mask uncertainty.
+    if (url === '/ui/api/primary-session') return new Response('{}', { status: 404 });
+
     if (url === '/ui/api/sessions' && init?.method === 'POST') {
       if (createRequests.current) return createRequests.current.promise;
       return jsonResponse({ session_id: 'N', selected_model: null });

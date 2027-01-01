@@ -52,6 +52,16 @@ export function connectLanguage() {
 }
 
 const russian: Readonly<Record<string, string>> = {
+  "Primary chat": "Основной чат",
+  "Make primary chat": "Сделать основным чатом",
+  "Clear primary chat": "Снять назначение основным",
+  "Primary chat unavailable. Refresh.": "Основной чат недоступен. Обновить.",
+  "Reopen the selected chat before choosing it as primary.": "Откройте выбранный чат заново перед назначением основным.",
+  "Primary chat changed. Reopen the chat and choose again.": "Основной чат изменился. Откройте чат заново и повторите выбор.",
+  "Primary chat update not confirmed. Check the selection before trying again.": "Изменение основного чата не подтверждено. Проверьте выбор перед повтором.",
+  "Primary chat changed; refresh the chat list.": "Основной чат изменился; обновите список чатов.",
+  "Primary chat changed or is unavailable. Reopen the ordinary chat.": "Основной чат изменился или недоступен. Откройте обычный чат заново.",
+  "Select an ordinary chat or open a project explicitly.": "Выберите обычный чат или явно откройте проект.",
   "Original history": "Исходная история",
   "Close original history": "Закрыть исходную историю",
   "Loading original history…": "Загрузка исходной истории…",
