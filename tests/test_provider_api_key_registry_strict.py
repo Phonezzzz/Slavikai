@@ -221,3 +221,91 @@ def test_runtime_binding_uses_its_ui_settings_path(tmp_path: Path) -> None:
         bindings.save_provider_api_keys({CUSTOM: "custom-secret", "openai": "newer"})
     assert load_api_keys(path=keys) == {CUSTOM: "custom-secret", "openai": "new"}
     assert original != keys.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"provider_instances": "oops"},
+        {"provider_instances": None},
+        {"provider_instances": [CUSTOM]},
+        {"provider_instances": {CUSTOM: "oops"}},
+        {"provider_instances": {CUSTOM: {"display_name": "X"}}},
+        {"provider_instances": {CUSTOM: {"base_url": "http://127.0.0.1:9"}}},
+        {"provider_instances": {CUSTOM: {"display_name": " ", "base_url": "http://127.0.0.1:9"}}},
+        {
+            "provider_instances": {
+                CUSTOM: {"display_name": "X", "base_url": "ftp://example.invalid"}
+            }
+        },
+        {
+            "provider_instances": {
+                "custom-xyz": {"display_name": "X", "base_url": "http://127.0.0.1:9"}
+            }
+        },
+        # One valid record does not excuse a malformed sibling: the
+        # whole membership is uninterpretable, so nothing is rewritten.
+        {
+            "provider_instances": {
+                CUSTOM: {"display_name": "X", "base_url": "http://127.0.0.1:9"},
+                OTHER_CUSTOM: None,
+            }
+        },
+    ],
+)
+def test_invalid_registry_structure_refuses_and_preserves_key_store(
+    tmp_path: Path, document: dict[str, object]
+) -> None:
+    # Syntactically valid JSON, invalid registry structure: must not
+    # read as empty membership and drop the custom key.
+    settings = tmp_path / "ui_settings.json"
+    keys = tmp_path / "api_keys.json"
+    settings.write_text(json.dumps(document))
+    original = _seed_store(keys)
+    with pytest.raises(UiSettingsUnreadableError) as excinfo:
+        _save_provider_api_keys(
+            {CUSTOM: "custom-secret", "openai": "new-openai"},
+            api_keys_path=keys,
+            ui_settings_path=settings,
+        )
+    assert keys.read_bytes() == original
+    assert settings.read_text() == json.dumps(document)
+    # The refusal surfaces through the settings route error message,
+    # so it must carry neither key material nor file content.
+    assert "custom-secret" not in str(excinfo.value)
+    assert "example.invalid" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [{}, {"provider_instances": {}}, {"policy": {"profile": "safe"}}],
+)
+def test_valid_empty_registry_filters_orphan_and_saves_builtin(
+    tmp_path: Path, document: dict[str, object]
+) -> None:
+    # Valid empty membership is not an error: the orphan custom key
+    # filters out exactly as with an absent registry.
+    settings = tmp_path / "ui_settings.json"
+    keys = tmp_path / "api_keys.json"
+    settings.write_text(json.dumps(document))
+    _seed_store(keys)
+    _save_provider_api_keys(
+        {CUSTOM: "orphan-secret", "openai": "new-openai"},
+        api_keys_path=keys,
+        ui_settings_path=settings,
+    )
+    assert load_api_keys(path=keys) == {"openai": "new-openai"}
+
+
+def test_builtin_only_save_ignores_invalid_registry_structure(tmp_path: Path) -> None:
+    # Scope preserved: a save carrying no non-builtin key never
+    # consults the registry, valid structure or not.
+    settings = tmp_path / "ui_settings.json"
+    keys = tmp_path / "api_keys.json"
+    settings.write_text(json.dumps({"provider_instances": "oops"}))
+    _save_provider_api_keys(
+        {"openai": "new-openai"},
+        api_keys_path=keys,
+        ui_settings_path=settings,
+    )
+    assert load_api_keys(path=keys) == {"openai": "new-openai"}
