@@ -1,4 +1,5 @@
 import { Settings } from './Settings';
+import type { GithubImportContext } from './repository-panel';
 
 type GlobalSettingsShellProps = {
   isOpen: boolean;
@@ -6,6 +7,7 @@ type GlobalSettingsShellProps = {
   onSaved: () => void;
   onRefreshModels?: () => Promise<unknown>;
   initialTab?: 'access' | null;
+  githubImport?: GithubImportContext;
 };
 
 export function GlobalSettingsShell({
@@ -14,6 +16,7 @@ export function GlobalSettingsShell({
   onSaved,
   onRefreshModels,
   initialTab = null,
+  githubImport,
 }: GlobalSettingsShellProps) {
   return (
     <Settings
@@ -22,6 +25,7 @@ export function GlobalSettingsShell({
       onSaved={onSaved}
       onRefreshModels={onRefreshModels}
       initialTab={initialTab}
+      githubImport={githubImport}
     />
   );
 }

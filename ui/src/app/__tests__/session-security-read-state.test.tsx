@@ -91,10 +91,11 @@ it('renders unknown safe mode explicitly in Computer instead of ON or OFF', () =
   render(<WorkspaceToolbar modelLabel="Fixture" indexing={false} workspaceRoot="/fixture"
     sessionPolicyLabel="Unavailable" sessionYoloActive={false} sessionSafeMode={null} statusMessage={null}
     onBackToChat={() => {}} onOpenSessionDrawer={() => {}} onOpenProjectPicker={() => {}}
-    onReindex={() => {}} view="overview" onViewChange={() => {}} onOpenRepositoryPanel={() => {}} />);
+    onReindex={() => {}} view="overview" onViewChange={() => {}} />);
   expect(screen.getByText('Session safe mode: Unavailable')).toBeTruthy();
   expect(screen.queryByText('Session safe mode: ON')).toBeNull();
   expect(screen.queryByText('Session safe mode: OFF')).toBeNull();
+  expect(screen.queryByRole('button', {name:'Repository'})).toBeNull();
 });
 it('does not apply a late save response or callback to the next session', async () => {
   const old = deferred<Response>(); const onSaved = vi.fn(); const writes: string[] = [];

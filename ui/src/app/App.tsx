@@ -10,7 +10,6 @@ import { GlobalSettingsShell } from './components/global-settings-shell';
 import { HostStopWarningBanner } from './components/host-stop-warning';
 import { HistorySidebar } from './components/history-sidebar';
 import { MobileNavigationPanel } from './components/mobile-navigation-panel';
-import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
 import { ComposerModes } from './components/composer-modes';
 import { ComposerUsage } from './components/composer-usage';
@@ -253,10 +252,6 @@ export default function App() {
     transportRef,
     applyRuntimePayload: runtime.applyRuntimePayload,
     loadSessions,
-    onSessionIdChange: async (sessionId) => {
-      overlays.resetSessionSurfaceState();
-      await runtime.handleSelectConversation(sessionId);
-    },
     onStatusMessage: setStatusMessage,
   });
 
@@ -849,11 +844,9 @@ export default function App() {
               onCancelRun={transport.handleCancelChat}
               statusMessage={statusMessage ?? streamWarning}
               onBackToChat={() => {
-                overlays.setRepositoryPanelOpen(false);
                 setView('chat');
               }}
               onOpenSessionDrawer={() => overlays.setSessionDrawerOpen(true)}
-              onOpenRepositoryPanel={() => overlays.setRepositoryPanelOpen(true)}
               onApplyWorkspaceRoot={runtime.applyWorkspaceRoot}
               mode={runtime.sessionMode}
               activePlan={runtime.activePlan}
@@ -896,13 +889,6 @@ export default function App() {
         }}
       />
 
-      <RepositoryPanel
-        isOpen={overlays.repositoryPanelOpen}
-        onClose={() => overlays.setRepositoryPanelOpen(false)}
-        pendingDecision={runtime.pendingDecision}
-        onRunGithubImport={(repoUrl, branch) => repositoryActions.handleWorkspaceGithubImport(repoUrl, branch)}
-      />
-
       <SessionControlShell
         isOpen={overlays.sessionDrawerOpen}
         onClose={() => overlays.setSessionDrawerOpen(false)}
@@ -920,6 +906,10 @@ export default function App() {
       <GlobalSettingsShell
         isOpen={overlays.settingsOpen}
         initialTab={settingsInitialTab}
+        githubImport={runtime.selectedConversation && runtime.selectedModel && runtime.sessionMode !== 'unknown'
+          ? {state:'available',sessionId:runtime.selectedConversation,pendingDecision:runtime.pendingDecision,
+            onImport:repositoryActions.handleWorkspaceGithubImport}
+          : {state:'session_required'}}
         onClose={() => {
           overlays.setSettingsOpen(false);
           setSettingsInitialTab(null);

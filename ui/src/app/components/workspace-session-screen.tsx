@@ -38,7 +38,6 @@ type WorkspaceSessionScreenProps = {
   explorerVisible: boolean;
   onBackToChat: () => void;
   onOpenSessionDrawer: () => void;
-  onOpenRepositoryPanel: () => void;
   onApplyWorkspaceRoot: (workspaceRoot: string) => void;
   onDecisionRespond: (
     choice: DecisionRespondChoice,
@@ -73,7 +72,6 @@ export function WorkspaceSessionScreen({
   explorerVisible,
   onBackToChat,
   onOpenSessionDrawer,
-  onOpenRepositoryPanel,
   onApplyWorkspaceRoot,
   onDecisionRespond,
 }: WorkspaceSessionScreenProps) {
@@ -94,7 +92,6 @@ export function WorkspaceSessionScreen({
       statusMessage={statusMessage}
       onBackToChat={onBackToChat}
       onOpenSessionDrawer={onOpenSessionDrawer}
-      onOpenRepositoryPanel={onOpenRepositoryPanel}
       onApplyWorkspaceRoot={onApplyWorkspaceRoot}
       mode={mode}
       activePlan={activePlan}

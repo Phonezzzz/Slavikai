@@ -1,4 +1,4 @@
-import { ArrowLeft, FolderGit2, Monitor, SlidersHorizontal, SquareTerminal } from 'lucide-react';
+import { ArrowLeft, Monitor, SlidersHorizontal, SquareTerminal } from 'lucide-react';
 import { useLanguage } from '../../app/language';
 
 import { compactPath } from './workspace-helpers';
@@ -19,7 +19,6 @@ type WorkspaceToolbarProps = {
   onReindex: () => void;
   view: WorkspaceView;
   onViewChange: (view: WorkspaceView) => void;
-  onOpenRepositoryPanel: () => void;
 };
 
 export function WorkspaceToolbar({
@@ -35,7 +34,6 @@ export function WorkspaceToolbar({
   onReindex,
   view,
   onViewChange,
-  onOpenRepositoryPanel,
 }: WorkspaceToolbarProps) {
   const { t } = useLanguage();
   const policyBadge = `Session policy: ${sessionPolicyLabel}`;
@@ -108,13 +106,6 @@ export function WorkspaceToolbar({
           <span className={`whitespace-nowrap text-xs ${sessionSafeMode === null ? 'text-zinc-500' : sessionSafeMode ? 'text-amber-300' : 'text-emerald-300'}`}>
             Session safe mode: {sessionSafeMode === null ? 'Unavailable' : sessionSafeMode ? 'ON' : 'OFF'}
           </span>
-          <button
-            onClick={onOpenRepositoryPanel}
-            className={toolbarButtonClass}
-          >
-            <FolderGit2 className="h-3.5 w-3.5" />
-            Repository
-          </button>
         </div>
       </div>
 
