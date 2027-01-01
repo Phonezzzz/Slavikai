@@ -387,3 +387,56 @@ def test_compaction_stub_keeps_bounded_result_references() -> None:
     stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
     assert "RAW-" not in stub
     assert "not-a-uuid" not in stub
+    assert "Unconfirmed" in stub
+    assert "not proof of origin or permission" in stub
+
+
+@pytest.mark.parametrize("budget", [400, 500, 600])
+def test_optional_result_refs_never_break_small_budget(budget: int) -> None:
+    """Optional refs yield to the mandatory stub on a small budget.
+
+    Regression: the mandatory stub alone fits 400/500/600, but adding
+    all four result references pushed the result over budget and
+    compaction reported over_budget. Refs may only use the exact
+    remaining slack, most recent first, and are dropped entirely when
+    they do not fit.
+    """
+    import json as _json
+    import uuid as _uuid
+
+    ids = [str(_uuid.UUID(int=n + 1)) for n in range(6)]
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+    ]
+    for n, result_id in enumerate(ids):
+        payload = {"data": {"output": "x" * 600, "capture": {"result_id": result_id}}}
+        messages += _tool_pair(f"c{n}", "workspace_run", _json.dumps(payload))
+        messages.append(LLMMessage(role="assistant", content=f"note {n} " + "y" * 80))
+    messages.append(LLMMessage(role="user", content="continue"))
+
+    result = compact_history(messages, budget_chars=budget)
+    assert result.report.compacted is True
+    assert result.report.over_budget is False
+    assert result.report.result_chars <= budget
+    stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
+    carried = [rid for rid in ids if rid in stub]
+    # Carried refs are a suffix of the dropped ids (most recent win)
+    # and never exceed the bounded count.
+    assert len(carried) <= 4
+    if carried:
+        assert carried == ids[-len(carried) :] or carried == ids[-4:][-len(carried) :]
+        assert "Unconfirmed" in stub
+    if budget == 400:
+        # No room for even one reference hint: dropped entirely, the
+        # mandatory stub text is unchanged.
+        assert carried == []
+        assert "workspace_log" not in stub
+
+    # Same guarantee through the actual context pipeline.
+    from llm.context_pipeline import run_context_pipeline
+
+    pipeline = run_context_pipeline(messages, budget_chars=budget)
+    assert pipeline.over_budget is False
+    assert pipeline.budget_report.total_chars <= budget
+    assert pipeline.compaction_report.over_budget is False
