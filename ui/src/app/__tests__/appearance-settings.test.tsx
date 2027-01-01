@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistorySidebar } from '../components/history-sidebar';
+import { parseUserMessageColor, resolveUserMessageColor, userMessageForeground } from '../session-payload';
 import { Settings } from '../components/Settings';
 
 const SETTINGS_URL = '/ui/api/settings';
@@ -31,6 +32,38 @@ afterEach(() => {
 });
 
 describe('appearance preview', () => {
+  it('accepts RGB and old presets but rejects malformed settings', () => {
+    expect(parseUserMessageColor(settingsPayload({ theme: 'warm', user_message_color: '#fE019A' }))).toBe('#fE019A');
+    expect(resolveUserMessageColor('brown')).toBe('#3A2A20');
+    expect(resolveUserMessageColor('#c0ffee')).toBe('#c0ffee');
+    for (const invalid of ['#123', '#12345678', 'transparent', 'toString', '#123456\n']) {
+      expect(parseUserMessageColor(settingsPayload({ user_message_color: invalid }))).toBe('graphite');
+    }
+    expect(userMessageForeground('#FFFFFF')).toBe('#000000');
+    expect(userMessageForeground('#000000')).toBe('#FFFFFF');
+    expect(userMessageForeground('#FF0000')).toBe('#000000');
+    expect(userMessageForeground('#0000FF')).toBe('#FFFFFF');
+  });
+
+  it('loads the already saved custom RGB value and restores contrast on unsaved changes', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === SETTINGS_URL) return json(settingsPayload({ theme: 'default', user_message_color: '#FFFFFF' }));
+      if (url === EMBEDDINGS_URL) return json({ model: 'local', state: 'ready' });
+      throw new Error(`Unexpected URL: ${url}`);
+    }));
+    const view = render(<div data-ui-theme="default"><Settings isOpen onClose={() => undefined} /></div>);
+    const root = view.container.firstElementChild as HTMLElement;
+    fireEvent.click(await screen.findByRole('button', { name: 'Appearance' }));
+    const picker = screen.getByLabelText('Custom RGB color') as HTMLInputElement;
+    expect(picker.value).toBe('#ffffff');
+    expect(root.style.getPropertyValue('--user-message-fg')).toBe('#000000');
+    fireEvent.change(picker, { target: { value: '#000000' } });
+    expect(root.style.getPropertyValue('--user-message-fg')).toBe('#FFFFFF');
+    view.rerender(<div data-ui-theme="default"><Settings isOpen={false} onClose={() => undefined} /></div>);
+    expect(root.style.getPropertyValue('--user-message-bg')).toBe('#FFFFFF');
+    expect(root.style.getPropertyValue('--user-message-fg')).toBe('#000000');
+  });
+
   it('previews theme and message color on the app root and rolls back on close without saving', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === SETTINGS_URL) {
@@ -82,11 +115,13 @@ describe('appearance preview', () => {
     );
     const root = view.container.firstElementChild as HTMLElement;
     fireEvent.click(await screen.findByRole('button', { name: 'Appearance' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Olive' }));
-    expect(root.style.getPropertyValue('--user-message-bg')).toBe('#2A2E22');
+    fireEvent.change(screen.getByLabelText('Custom RGB color'), { target: { value: '#fefefe' } });
+    expect(root.style.getPropertyValue('--user-message-bg')).toBe('#FEFEFE');
+    expect(root.style.getPropertyValue('--user-message-fg')).toBe('#000000');
+    expect(screen.getByText('Your message').style.color).toBe('rgb(0, 0, 0)');
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await screen.findByText('Settings saved.');
-    expect(posts).toEqual([{ appearance: { user_message_color: 'olive' } }]);
+    expect(posts).toEqual([{ appearance: { user_message_color: '#FEFEFE' } }]);
 
     view.rerender(
       <div data-ui-theme="warm">
@@ -94,7 +129,7 @@ describe('appearance preview', () => {
       </div>,
     );
     expect(root.dataset.uiTheme).toBe('warm');
-    expect(root.style.getPropertyValue('--user-message-bg')).toBe('#2A2E22');
+    expect(root.style.getPropertyValue('--user-message-bg')).toBe('#FEFEFE');
   });
 });
 

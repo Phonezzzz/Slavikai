@@ -41,11 +41,11 @@ export type UiTheme = 'default' | 'oled' | 'warm';
 
 export const DEFAULT_UI_THEME: UiTheme = 'default';
 
-// Curated dark tones for the user's own message bubbles; the value is
-// exposed on the app root as --user-message-bg. Text stays #ECECEC.
-export type UserMessageColor = 'graphite' | 'brown' | 'warm-gray' | 'olive' | 'burgundy';
+// Legacy named tones remain supported. Validated RGB values are also stored directly.
+export type PresetUserMessageColor = 'graphite' | 'brown' | 'warm-gray' | 'olive' | 'burgundy';
+export type UserMessageColor = PresetUserMessageColor | `#${string}`;
 
-export const USER_MESSAGE_COLOR_HEX: Record<UserMessageColor, string> = {
+export const USER_MESSAGE_COLOR_HEX: Record<PresetUserMessageColor, string> = {
   graphite: '#303030',
   brown: '#3A2A20',
   'warm-gray': '#2E2A26',
@@ -56,7 +56,23 @@ export const USER_MESSAGE_COLOR_HEX: Record<UserMessageColor, string> = {
 export const DEFAULT_USER_MESSAGE_COLOR: UserMessageColor = 'graphite';
 
 export const isUserMessageColor = (value: unknown): value is UserMessageColor =>
-  typeof value === 'string' && value in USER_MESSAGE_COLOR_HEX;
+  typeof value === 'string' && (Object.prototype.hasOwnProperty.call(USER_MESSAGE_COLOR_HEX, value)
+    || (value.length === 7 && /^#[0-9a-f]{6}$/i.test(value)));
+
+export const resolveUserMessageColor = (value: UserMessageColor): string =>
+  value.startsWith('#') ? value : USER_MESSAGE_COLOR_HEX[value as PresetUserMessageColor];
+
+// Choose the higher contrast ratio against the exact opaque sRGB background.
+// With black or white this guarantees at least 4.5:1 for every RGB value.
+export const userMessageForeground = (value: UserMessageColor): string => {
+  const hex = resolveUserMessageColor(value);
+  const channel = (offset: number) => {
+    const srgb = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? '#000000' : '#FFFFFF';
+};
 
 export type SessionArtifactRecord = {
   id: string;

@@ -165,7 +165,7 @@ def test_ui_settings_update_endpoint(monkeypatch, tmp_path) -> None:
                         "long_paste_to_file_enabled": False,
                         "long_paste_threshold_chars": 20000,
                     },
-                    "appearance": {"theme": "oled"},
+                    "appearance": {"theme": "oled", "user_message_color": "#FfA012"},
                 },
             )
             assert personal.status == 200
@@ -202,6 +202,7 @@ def test_ui_settings_update_endpoint(monkeypatch, tmp_path) -> None:
             appearance = settings.get("appearance")
             assert isinstance(appearance, dict)
             assert appearance.get("theme") == "oled"
+            assert appearance.get("user_message_color") == "#FfA012"
             memory = settings.get("memory")
             assert isinstance(memory, dict)
             assert "auto_save_dialogue" not in memory
