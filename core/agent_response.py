@@ -45,6 +45,22 @@ class AgentResponse:
     # caller submits the result on this version instead of a stale snapshot.
     task_run: TaskRun | None = None
 
+    @classmethod
+    def from_auto(
+        cls, outcome: AutoRunOutcome, *, task_run: TaskRun | None = None
+    ) -> AgentResponse:
+        """Preserve Auto provider failure across fresh and resumed projections."""
+        failure = (
+            ResponseFailure(
+                outcome.failure_code,
+                outcome.failure_message,
+                outcome.provider_failure.to_ui_dict() if outcome.provider_failure else None,
+            )
+            if outcome.failure_code is not None and outcome.failure_message is not None
+            else None
+        )
+        return cls(outcome.text, runtime_result=outcome, failure=failure, task_run=task_run)
+
     def producer_report(self) -> ProducerReport:
         """Explicit allowlist; never persist the runtime object, messages or private metadata."""
         result = self.runtime_result

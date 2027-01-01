@@ -114,8 +114,12 @@ from core.workspace_python_execution import (
 )
 from llm.brain_base import Brain
 from llm.capability_catalog import catalog_budget_chars, select_capabilities
+from llm.chatgpt_plan import ChatGPTPlanError
+from llm.chatgpt_plan_brain import ChatGPTPlanBrain
 from llm.context_wiring import build_production_context, effective_route_config
-from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec
+from llm.retry import ProviderRequestError
+from llm.route_contract import TypedProviderError, classify_provider_error
+from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec, is_chatgpt_plan_provider
 from shared.auto_models import (
     AutoRunStatus,
     normalize_auto_state,
@@ -173,6 +177,78 @@ class AutoRunOutcome:
     # callers — and the E2E regression test — can tell DONE apart from a
     # clean loop that merely terminated normally.
     canonical_outcome: RunOutcome | None = None
+    # Only the actual generation failure may carry a producer-typed proof.
+    # Core never treats this as permission to replay the Auto run.
+    provider_failure: TypedProviderError | None = None
+    failure_code: str | None = None
+    failure_message: str | None = None
+
+
+def _bound_provider_failure(
+    error: ToolLoopExecutionError,
+    route: ModelConfig | None,
+    brain: Brain,
+    principal: str,
+) -> TypedProviderError | None:
+    """Bind the loop's existing proof to the route that actually generated."""
+    cause = error.cause
+    raw = error.result.typed_error
+    if (
+        route is None
+        or len(route.provider) > 256
+        or type(raw) is not dict
+        or error.result.error != "provider_generation_failed"
+        or error.result.cancelled
+        or not isinstance(cause, (ChatGPTPlanError, ProviderRequestError))
+    ):
+        return None
+    try:
+        typed = classify_provider_error(cause, provider=route.provider)
+        expected = typed.to_ui_dict()
+        if raw.keys() != expected.keys() or any(
+            type(raw[key]) is not type(value) or raw[key] != value
+            for key, value in expected.items()
+        ):
+            return None
+        if is_chatgpt_plan_provider(route.provider):
+            # The plan classifier uses a generic family name; bind it only
+            # after confirming the actual Brain's principal+opaque provider+
+            # model. No stale selection/fallback can acquire an account lock.
+            if (
+                not isinstance(cause, ChatGPTPlanError)
+                or typed.provider != "chatgpt-plan"
+                or not isinstance(brain, ChatGPTPlanBrain)
+                or not brain.matches_bound_route(principal, route)
+                or (typed.code == "quota_exhausted" and typed.status_code != 429)
+            ):
+                return None
+            return replace(typed, provider=route.provider)
+        if isinstance(cause, ChatGPTPlanError) or typed.provider != route.provider:
+            return None
+        return typed
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+
+
+def _auto_provider_failure_message(error: TypedProviderError | None) -> str:
+    # No raw upstream message, credential, or provider-controlled suggestion.
+    messages = {
+        "quota_exhausted": "Провайдер сообщил о лимите выбранного маршрута.",
+        "rate_limited": "Провайдер ограничил частоту запросов выбранного маршрута.",
+        "auth_failed": "Провайдер отклонил авторизацию выбранного маршрута.",
+        "context_too_long": "Провайдер отклонил слишком большой контекст.",
+        "provider_unavailable": "Выбранный провайдер недоступен.",
+        "provider_error": "Выбранный провайдер отклонил запрос.",
+        "outcome_unknown": (
+            "Исход запроса к провайдеру неизвестен: запрос мог быть обработан, "
+            "автоматический повтор не выполнен."
+        ),
+    }
+    return (
+        messages[error.code]
+        if error is not None
+        else "Ошибка провайдера: точный исход или привязка маршрута не подтверждены."
+    )
 
 
 @dataclass(frozen=True)
@@ -868,6 +944,7 @@ class AutoPresetRunner:
             )
 
         bound_reader = frame.postcondition_reader
+        effective_config: ModelConfig | None = None
         try:
             brain = frame.brain
             capability = brain.native_tool_capability()
@@ -1025,14 +1102,17 @@ class AutoPresetRunner:
                 ],
                 self.parent.response_preferences,
             )
+            base_config = self.parent.main_config
+            effective_config = effective_route_config(base_config, continuation)
             context = build_production_context(
                 # On resume the loop generates with continuation.config;
                 # transform budget from the same route (Slice 86).
-                config=effective_route_config(self.parent.main_config, continuation),
+                config=effective_config,
                 initial_messages=(
                     continuation.history if continuation is not None else auto_messages
                 ),
                 result_factory=GenerationTransformResult,
+                required_goal=goal,
             )
             # E04-T04 §9: the loop generates with the list qualified at this
             # start (``tool_specs``), while ``continuation.tools`` only keeps the
@@ -1046,7 +1126,7 @@ class AutoPresetRunner:
                     gateway=gateway,
                     messages=auto_messages,
                     tools=tool_specs,
-                    config=self.parent.main_config,
+                    config=base_config,
                     continuation=continuation,
                     on_generation_request=context.observe,
                     transform_generation_request=context.transform,
@@ -1595,6 +1675,68 @@ class AutoPresetRunner:
                     metrics["tool_calls_used"] = len(exc.result.tool_calls)
                     metrics["iterations"] = exc.result.iterations
                 _record_model_usage(state, exc.result.model_usage)
+                if not isinstance(exc.cause, ToolCaptureFault) and (
+                    isinstance(exc.cause, (ChatGPTPlanError, ProviderRequestError))
+                    or exc.result.typed_error is not None
+                ):
+                    typed = _bound_provider_failure(
+                        exc, effective_config, frame.brain, frame.principal_id
+                    )
+                    reason = _auto_provider_failure_message(typed)
+                    uncertain = typed is None or typed.outcome_unknown
+                    steps = (
+                        [
+                            "Проверь сохранённый результат и фактические effects.",
+                            "Не повторяй запуск до проверки неизвестного результата.",
+                        ]
+                        if uncertain
+                        else [
+                            "Проверь сохранённые результаты действий и причину отказа.",
+                            "Решение о продолжении прими отдельно.",
+                        ]
+                    )
+                    state["error"] = reason
+                    state["error_code"] = typed.code if typed else "provider_failure_unverified"
+                    self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                    # Preserve the typed terminal failure, not a generic
+                    # internal exception or a false acceptance. Unknown sent
+                    # and malformed proofs conservatively retain uncertain
+                    # effects, even if a cancellation raced the failure.
+                    frame.observe_executed(
+                        exc.result.tool_calls,
+                        self.parent.tool_registry,
+                        expected_prefix=continuation.executed if continuation else None,
+                    )
+                    canonical = outcome_from_loop_result(
+                        replace(exc.result, error="provider_generation_failed", cancelled=False),
+                        state_changing=frame.effect_state_changing or uncertain,
+                    )
+                    if recorder is not None:
+                        recorder.record_outcome(canonical)
+                    return AutoRunOutcome(
+                        text=self.parent._format_stop_response(
+                            what="Auto-run остановлен: ошибка провайдера",
+                            why=reason,
+                            next_steps=steps,
+                            stop_reason_code=StopReasonCode.MWV_INTERNAL_ERROR,
+                            route="auto",
+                            plan_summary="Auto preset остановлен на запросе к модели.",
+                            execution_summary=reason,
+                            skill=_skill_state(state),
+                        ),
+                        status=AutoRunStatus.FAILED_INTERNAL,
+                        stop_reason_code=StopReasonCode.MWV_INTERNAL_ERROR,
+                        verifier=None,
+                        next_steps=steps,
+                        canonical_outcome=canonical,
+                        provider_failure=typed,
+                        failure_code=(
+                            typed.provider_error_code or typed.code
+                            if typed
+                            else "provider_failure_unverified"
+                        ),
+                        failure_message=reason,
+                    )
             capture_cause = (
                 exc.cause
                 if isinstance(exc, ToolLoopExecutionError)

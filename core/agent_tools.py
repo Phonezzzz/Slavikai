@@ -698,7 +698,7 @@ class AgentToolsMixin:
             self._capture_chat_approval(exc, run_id)
             return AgentResponse(self._handle_user_auth_required(exc.request, raw_input=run_id))
         self._log_chat_interaction(raw_input=run_id, response_text=outcome.text)
-        return AgentResponse(outcome.text, runtime_result=outcome, task_run=claimed_run)
+        return AgentResponse.from_auto(outcome, task_run=claimed_run)
 
     def revoke_pause_grant_if_pending(self, run_id: str, store: TaskRunStore | None = None) -> bool:
         """Reject the pending pause of a run and revoke its active grant.
@@ -896,7 +896,7 @@ class AgentToolsMixin:
                     self._append_short_term(
                         [LLMMessage(role="assistant", content=auto_outcome.text)]
                     )
-                return AgentResponse(auto_outcome.text, runtime_result=auto_outcome)
+                return AgentResponse.from_auto(auto_outcome)
             if pending.mode == "desktop":
                 outcome = self.desktop_runtime.resume(
                     pending.raw_input,
@@ -1758,6 +1758,7 @@ class AgentToolsMixin:
         *,
         skill_resolution: SkillResolution | None = None,
         capture_binding: CaptureBinding | None = None,
+        cancellation_token: asyncio.Event | None = None,
     ) -> AutoRunOutcome:
         goal_clean = goal.strip() or "auto run"
         self.tracer.log("auto_invoke", f"Auto preset canonical loop: {goal_clean}")
@@ -1765,6 +1766,7 @@ class AgentToolsMixin:
             goal_clean,
             skill_resolution=skill_resolution,
             capture_binding=capture_binding,
+            cancellation_token=cancellation_token,
         )
 
     def cancel_auto_run(

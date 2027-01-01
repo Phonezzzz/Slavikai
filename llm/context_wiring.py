@@ -131,6 +131,7 @@ class ProductionContext[TransformResultT]:
         result_factory: Callable[..., TransformResultT],
         memory_refs: Sequence[MemoryProvenanceRef] = (),
         preserved_manifest: PreservedManifest | None = None,
+        required_goal: str | None = None,
     ) -> None:
         self._config = config
         self.route_budget: RouteContextBudget | None = (
@@ -141,10 +142,23 @@ class ProductionContext[TransformResultT]:
         # initial/current task indices compaction must keep, even
         # when a saved-preferences message precedes the real task.
         selection = PreservedSelection.select(initial_messages)
+        goal_anchor: tuple[int, str] | None = None
+        if required_goal is not None:
+            # Trusted Auto composition supplies its actual goal; user text may
+            # legitimately begin with an internal compaction/preferences marker.
+            indices = [
+                index
+                for index, message in enumerate(initial_messages)
+                if message.role == "user" and message.content == required_goal
+            ]
+            if not required_goal.strip() or len(indices) != 1:
+                raise ValueError("Exact Auto goal unavailable in generation history")
+            goal_anchor = (indices[0], required_goal)
         self._transform: ContextTransform[TransformResultT] = ContextTransform(
             result_factory=result_factory,
             route_budget=self.route_budget,
             preserve_indices=selection.protected_indices,
+            goal_anchor=goal_anchor,
             preserved_manifest=(
                 preserved_manifest
                 if preserved_manifest is not None
@@ -242,6 +256,7 @@ def build_production_context(
     result_factory: Callable[..., GenerationTransformResult],
     memory_refs: Sequence[MemoryProvenanceRef] = (),
     preserved_manifest: PreservedManifest | None = None,
+    required_goal: str | None = None,
 ) -> ProductionContext[GenerationTransformResult]:
     """Build the per-run context pair for Agent / Auto Run composition."""
     return ProductionContext(
@@ -250,4 +265,5 @@ def build_production_context(
         result_factory=result_factory,
         memory_refs=memory_refs,
         preserved_manifest=preserved_manifest,
+        required_goal=required_goal,
     )

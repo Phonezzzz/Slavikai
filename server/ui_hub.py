@@ -44,6 +44,7 @@ from server.ui_session_storage import (
     PrimarySessionUnavailableError,
     SQLiteUISessionStorage,
     TranscriptDelta,
+    TranscriptMessageErasedError,
     TranscriptRevisionConflictError,
     UISessionStorage,
     bounded_route_options,
@@ -2088,6 +2089,153 @@ class UIHub:
                 from shared.workspace_binding import WorkspaceConflict
 
                 raise WorkspaceConflict("workspace target selection changed")
+            return action()
+
+    async def _auto_source_digest_locked(
+        self,
+        state: _SessionState,
+        session_id: str,
+        message_id: str,
+        run_identity: tuple[str, str],
+        *,
+        expected_source: dict[str, JSONValue] | None = None,
+    ) -> str:
+        """Exact owned original at the current Hub/SQLite transcript revision.
+
+        Scope lineage stays inside the digest; it is not exported to decisions.
+        The in-memory backend can prove only the current live incarnation.
+        """
+        fields = (
+            "message_id",
+            "lane",
+            "role",
+            "content",
+            "created_at",
+            "trace_id",
+            "parent_user_message_id",
+            "attachments",
+        )
+        users = [
+            message
+            for message in state.messages
+            if message.get("role") == "user" and message.get("lane") == "chat"
+        ]
+        if not users or users[-1].get("message_id") != message_id:
+            raise MessageHistoryConflictError("Auto source unavailable")
+        current = users[-1]
+        if isinstance(self._storage, SQLiteUISessionStorage):
+            if not state.lineage_id or not state.transcript_revision:
+                raise MessageHistoryConflictError("Auto source unavailable")
+            try:
+                original = await asyncio.to_thread(
+                    self._storage.find_original_message,
+                    session_id,
+                    state.principal_id,
+                    message_id,
+                    expected_transcript_revision=state.transcript_revision,
+                    expected_lineage=state.lineage_id,
+                )
+            except (
+                PermissionError,
+                ValueError,
+                TranscriptMessageErasedError,
+                sqlite3.Error,
+            ) as exc:
+                raise MessageHistoryConflictError("Auto source unavailable") from exc
+            if original is None or any(original.get(k) != current.get(k) for k in fields):
+                raise MessageHistoryConflictError("Auto source unavailable")
+            lineage = state.lineage_id
+        elif isinstance(self._storage, InMemoryUISessionStorage):
+            original = current
+            lineage = state.incarnation_id
+        else:
+            raise MessageHistoryConflictError("Auto source unavailable")
+        if expected_source is not None and any(
+            expected_source.get(k) != original.get(k) for k in fields
+        ):
+            raise MessageHistoryConflictError("Auto source unavailable")
+        if (
+            original.get("role") != "user"
+            or original.get("lane") != "chat"
+            or original.get("parent_user_message_id") is not None
+        ):
+            raise MessageHistoryConflictError("Auto source unavailable")
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    "auto-approval-original-v1",
+                    state.principal_id,
+                    session_id,
+                    lineage,
+                    run_identity,
+                    {k: original.get(k) for k in fields},
+                    original.get("seq"),
+                ],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+
+    async def capture_auto_approval_source(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        expected_source: dict[str, JSONValue],
+        run_identity: tuple[str, str],
+    ) -> str:
+        """Capture digest only of the exact user original from the paused request."""
+        message_id = expected_source.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            raise MessageHistoryConflictError("Auto source unavailable")
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id),
+                principal_id,
+                expected_incarnation,
+            )
+            if state is None:
+                raise KeyError(session_id)
+            return await self._auto_source_digest_locked(
+                state,
+                session_id,
+                message_id,
+                run_identity,
+                expected_source=expected_source,
+            )
+
+    async def claim_auto_approval_source(
+        self,
+        session_id: str,
+        principal_id: str,
+        expected_incarnation: str,
+        message_id: str,
+        expected_digest: str,
+        run_identity: tuple[str, str],
+        action: Callable[[], _ActionResult],
+    ) -> _ActionResult:
+        """Linearize source validation and the existing synchronous worker enqueue.
+
+        No provider, tool, or awaited worker runs under the Hub lock. The
+        existing Run approval/STOP claim still governs actual dispatch.
+        """
+        if re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
+            raise MessageHistoryConflictError("Auto source unavailable")
+        async with self._lock:
+            state = self._check_incarnation_locked(
+                self._sessions.get(session_id),
+                principal_id,
+                expected_incarnation,
+            )
+            if state is None:
+                raise KeyError(session_id)
+            if (
+                await self._auto_source_digest_locked(state, session_id, message_id, run_identity)
+                != expected_digest
+            ):
+                raise MessageHistoryConflictError("Auto source unavailable")
             return action()
 
     async def delete_owned_session_incarnation(

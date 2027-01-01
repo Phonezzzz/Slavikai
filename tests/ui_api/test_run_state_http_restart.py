@@ -878,8 +878,9 @@ def test_a_pause_that_was_not_recorded_keeps_its_decision_answerable(tmp_path, m
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("durable_source", [True, False])
 def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, durable_source
 ) -> None:  # noqa: ANN001
     """The run resumed after a restart may ask again: that pause is live."""
     monkeypatch.chdir(tmp_path)
@@ -887,7 +888,11 @@ def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
 
     async def run() -> None:
         db = tmp_path / "runs.db"
-        storage = InMemoryUISessionStorage()
+        storage = (
+            SQLiteUISessionStorage(tmp_path / "ui-sessions.db")
+            if durable_source
+            else InMemoryUISessionStorage()
+        )
         first = await _start_server(
             _agent_with_counter(tmp_path, _TwiceApprovalBrain(), executed),
             storage,
@@ -926,6 +931,13 @@ def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
                 },
             )
             resumed_payload = await resumed.json()
+            if not durable_source:
+                # Process-local incarnation cannot prove a surviving original
+                # to a different Hub; no pending effect may be replayed.
+                assert resumed.status == 409, resumed_payload
+                assert resumed_payload["error"]["code"] == "approval_continuation_unavailable"
+                assert executed == []
+                return
             assert resumed.status == 200, resumed_payload
             assert resumed_payload["resume"]["ok"] is True, resumed_payload
             second_decision = resumed_payload["resume"]["data"]["decision"]

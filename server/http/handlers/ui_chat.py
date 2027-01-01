@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from dataclasses import asdict, replace
@@ -15,7 +16,7 @@ from aiohttp import web
 from core.agent_response import AgentResponse, ResponseFailure, ResponseProduced
 from core.agent_tools import ChatApprovalUnavailable
 from core.approval_policy import ApprovalCategory
-from core.auto_preset import reject_stored_pause
+from core.auto_preset import AutoRunOutcome, reject_stored_pause
 from core.desktop_policy import (
     DesktopApprovalCapacityError,
     DesktopApprovalRule,
@@ -23,6 +24,7 @@ from core.desktop_policy import (
     DesktopPolicyStore,
 )
 from core.response_preferences import ResponsePreferences
+from core.run_outcome import TerminalReason
 from core.skills.index import SkillIndex
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
 from core.user_auth import UserAuthChoice
@@ -153,6 +155,7 @@ from server.ui_hub import (
     UIHub,
 )
 from server.ui_session_storage import TranscriptMessageErasedError
+from shared.auto_models import AutoRunStatus
 from shared.models import JSONValue, LLMMessage
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -385,6 +388,58 @@ def _typed_error_payload(value: object) -> dict[str, JSONValue] | None:
     plan_quota.bounded_typed_error_payload (shared with streaming).
     """
     return bounded_typed_error_payload(value)
+
+
+def _verified_auto_typed_error(
+    response: AgentResponse | None,
+    provider: str,
+    stream_typed: object = None,
+) -> dict[str, JSONValue] | None:
+    """Auto may publish/lock only its exact bound producer proof.
+
+    The canonical Auto outcome and final response must agree; a stream
+    error, generic family alias or stale selected account cannot create
+    a quota proof independently.
+    """
+    if (
+        response is None
+        or not isinstance(response.runtime_result, AutoRunOutcome)
+        or response.failure is None
+    ):
+        return None
+    outcome = response.runtime_result
+    proof = outcome.provider_failure
+    if (
+        proof is None
+        or proof.provider != provider
+        or outcome.status is not AutoRunStatus.FAILED_INTERNAL
+        or outcome.canonical_outcome is None
+        or outcome.canonical_outcome.terminal_reason is not TerminalReason.FAILED
+        or response.failure.code != outcome.failure_code
+        or response.failure.message != outcome.failure_message
+        or (proof.code == "quota_exhausted" and proof.status_code != 429)
+    ):
+        return None
+    expected = bounded_typed_error_payload(proof.to_ui_dict())
+    if expected is None:
+        return None
+
+    def matches(value: object) -> bool:
+        bounded = bounded_typed_error_payload(value)
+        return (
+            bounded is not None
+            and bounded.keys() == expected.keys()
+            and all(
+                type(bounded[key]) is type(item) and bounded[key] == item
+                for key, item in expected.items()
+            )
+        )
+
+    if not matches(response.failure.typed_error) or (
+        stream_typed is not None and not matches(stream_typed)
+    ):
+        return None
+    return expected
 
 
 def _inception_runtime_config_for_lane(config: ModelConfig, lane: MessageLane) -> ModelConfig:
@@ -1852,6 +1907,7 @@ async def _handle_ui_send_impl(
         latest_auto_state: dict[str, JSONValue] | None = auto_state
         auto_progress_states: list[dict[str, JSONValue]] = []
         generation_error: dict[str, JSONValue] | None = None
+        auto_stream_proof_conflict = False
         live_stream_sent = False
         generation_cancelled = False
         set_runtime_workspace_root(session_root)
@@ -2077,6 +2133,18 @@ async def _handle_ui_send_impl(
                             stream_error_message = stream_item.message
                             stream_error_code = stream_item.code
                             stream_typed_error = _typed_error_payload(stream_item.typed_error)
+                            if mode == "auto":
+                                stream_typed_error = _verified_auto_typed_error(
+                                    agent_response,
+                                    selected_model["provider"],
+                                    stream_item.typed_error,
+                                )
+                                if (
+                                    stream_item.typed_error is not None
+                                    and stream_typed_error is None
+                                ):
+                                    auto_stream_proof_conflict = True
+                                stream_item = replace(stream_item, typed_error=stream_typed_error)
                         elif active_generation.token.is_set():
                             continue
                         if regeneration is not None:
@@ -2377,6 +2445,22 @@ async def _handle_ui_send_impl(
                 failure_typed = _typed_error_payload(agent_response.failure.typed_error)
                 if failure_typed is not None:
                     generation_error["typed_error"] = failure_typed
+            if mode == "auto" and agent_response is not None:
+                if generation_error is None and agent_response.failure is not None:
+                    generation_error = {
+                        "code": agent_response.failure.code,
+                        "kind": _generation_error_kind(agent_response.failure.code),
+                        "message": agent_response.failure.message,
+                    }
+                if isinstance(generation_error, dict):
+                    auto_typed = _verified_auto_typed_error(
+                        agent_response,
+                        selected_model["provider"],
+                        generation_error.get("typed_error"),
+                    )
+                    generation_error.pop("typed_error", None)
+                    if auto_typed is not None and not auto_stream_proof_conflict:
+                        generation_error["typed_error"] = auto_typed
             # A producer-proven quota_exhausted on a ChatGPT-plan
             # route pauses that plan provider for this principal:
             # picker, set-model and every generation preflight refuse
@@ -2394,7 +2478,9 @@ async def _handle_ui_send_impl(
                 hub,
                 bound_principal_id,
                 selected_model["provider"],
-                typed_error=typed_block,
+                typed_error=(
+                    None if mode == "auto" and active_generation.token.is_set() else typed_block
+                ),
                 proven_success=(
                     generation_error is None
                     and agent_response is not None
@@ -2707,6 +2793,28 @@ async def _handle_ui_send_impl(
                 source_request["lane"] = lane
                 source_request["attachments"] = attachments
                 approval_resume_payload["source_request"] = source_request
+                if mode == "auto":
+                    approval_resume_payload.pop("auto_source_digest", None)
+                if (
+                    mode == "auto"
+                    and lane == "chat"
+                    and incarnation is not None
+                    and admitted_run is not None
+                ):
+                    try:
+                        approval_resume_payload[
+                            "auto_source_digest"
+                        ] = await hub.capture_auto_approval_source(
+                            session_id,
+                            bound_principal_id,
+                            incarnation,
+                            user_message,
+                            (admitted_run.task_run_id, admitted_run.attempt_id),
+                        )
+                    except (MessageHistoryConflictError, SessionReplacedError, KeyError):
+                        # An unproven original can remain visible as a decision,
+                        # but cannot authorize a continuation.
+                        pass
                 ui_decision = _build_ui_approval_decision(
                     approval_request=approval_request,
                     session_id=session_id,
@@ -4530,7 +4638,53 @@ async def _handle_ui_approval_continue_impl(
                 ):
                     return not_started("approval_continuation_unavailable")
                 with workspace_root_context(session_root):
-                    worker = asyncio.create_task(asyncio.to_thread(resume_call))
+                    if mode == "auto":
+                        source_digest = resume_payload.get("auto_source_digest")
+                        if (
+                            not isinstance(source_digest, str)
+                            or expected_incarnation is None
+                            or accepted_run is None
+                        ):
+                            return not_started("approval_continuation_unavailable")
+
+                        def enqueue_if_current() -> asyncio.Task[AgentResponse]:
+                            try:
+                                stopped = run_store.run_stop_requested(
+                                    run_scope.principal_id, accepted_run.task_run_id
+                                )
+                                current_run = run_store.get(run_scope, accepted_run.task_run_id)
+                            except (LookupError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                                raise MessageHistoryConflictError(
+                                    "Auto source unavailable"
+                                ) from exc
+                            if (
+                                generation.token.is_set()
+                                or (
+                                    request_cancellation is not None
+                                    and request_cancellation.is_set()
+                                )
+                                or stopped
+                                or current_run != accepted_run
+                            ):
+                                raise MessageHistoryConflictError("Auto source unavailable")
+                            return asyncio.create_task(asyncio.to_thread(resume_call))
+
+                        try:
+                            worker = await _bound(
+                                hub.claim_auto_approval_source(
+                                    session_id,
+                                    bound_principal_id,
+                                    expected_incarnation,
+                                    parent,
+                                    source_digest,
+                                    (accepted_run.task_run_id, accepted_run.attempt_id),
+                                    enqueue_if_current,
+                                )
+                            )
+                        except MessageHistoryConflictError:
+                            return not_started("approval_continuation_unavailable")
+                    else:
+                        worker = asyncio.create_task(asyncio.to_thread(resume_call))
                 resume_finished = asyncio.Event()
                 resume_progress = asyncio.create_task(
                     _publish_auto_progress_while(
@@ -4567,17 +4721,26 @@ async def _handle_ui_approval_continue_impl(
                         expected_incarnation=expected_incarnation,
                     )
                 started = True
+                resume_cancelled = generation.token.is_set() or (
+                    request_cancellation is not None and request_cancellation.is_set()
+                )
+                resume_typed_error = (
+                    _verified_auto_typed_error(response, selected_config.provider)
+                    if mode == "auto"
+                    else _typed_error_payload(response.failure.typed_error)
+                    if response.failure is not None
+                    else None
+                )
                 await record_plan_quota_outcome(
                     hub,
                     bound_principal_id,
                     selected_config.provider,
                     typed_error=(
-                        response.failure.typed_error if response.failure is not None else None
+                        None if mode == "auto" and resume_cancelled else resume_typed_error
                     ),
                     proven_success=proven_provider_success(
                         response,
-                        cancelled=generation.token.is_set()
-                        or (request_cancellation is not None and request_cancellation.is_set()),
+                        cancelled=resume_cancelled,
                     ),
                 )
                 if mode == "desktop":
@@ -4638,6 +4801,12 @@ async def _handle_ui_approval_continue_impl(
                     next_payload["user_message_id"] = parent
                     next_payload["selected_model_snapshot"] = selected
                     next_payload["execution_web_search"] = source_web_search
+                    if mode == "auto":
+                        next_payload.pop("auto_source_digest", None)
+                        # The next pause is the same already-bound original.
+                        bound_source_digest = resume_payload.get("auto_source_digest")
+                        if isinstance(bound_source_digest, str):
+                            next_payload["auto_source_digest"] = bound_source_digest
                     next_decision = _build_ui_approval_decision(
                         approval_request=approval,
                         session_id=session_id,
@@ -4775,11 +4944,7 @@ async def _handle_ui_approval_continue_impl(
                         "generation_error": response.failure.code
                         if response.failure is not None
                         else None,
-                        "typed_error": (
-                            _typed_error_payload(response.failure.typed_error)
-                            if response.failure is not None
-                            else None
-                        ),
+                        "typed_error": resume_typed_error,
                     },
                 }
                 if not result_recorded:

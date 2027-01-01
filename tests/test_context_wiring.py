@@ -11,6 +11,7 @@ model-config loader) activates the char budget with a verified source.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -955,3 +956,43 @@ def test_plan_compiler_logs_context_summary() -> None:
         )
     assert records and records[0]["route"] == "plan_compiler"
     assert records[0]["transform_failed"] >= 1
+
+
+def test_auto_original_with_compaction_prefix_survives_every_generation(tmp_path: Path) -> None:
+    # The exact goal may legitimately describe or quote an internal marker.
+    # Its origin is the trusted Auto run, not the contents of the user's text.
+    brain = _AutoBrain()
+    parent = _AutoParent(brain, replace(KNOWN, input_budget_chars=8000))
+    goal = "[COMPACTED HISTORY v1] Keep this exact literal; " + "g" * 2200
+    outcome = AutoPresetRunner(parent, workspace_root=tmp_path).run(goal)
+    assert outcome.text
+    assert brain.calls == 9
+    for seen in brain.messages_seen:
+        assert any(message.role == "user" and message.content == goal for message in seen)
+
+
+def test_exact_auto_goal_anchor_refuses_replaced_or_wrong_role_without_budget() -> None:
+    from llm.context_transform import ContextTransformError
+
+    goal = "[COMPACTED HISTORY v1] literal request"
+    messages = [LLMMessage(role="system", content="policy"), LLMMessage(role="user", content=goal)]
+    context = _context(None, messages, required_goal=goal)
+    assert context.transform(_view(messages)) is None
+    for replacement in (
+        LLMMessage(role="user", content=goal + " changed"),
+        LLMMessage(role="assistant", content=goal),
+    ):
+        with pytest.raises(ContextTransformError, match="Exact Auto goal unavailable"):
+            context.transform(_view([messages[0], replacement, messages[1]]))
+
+
+def test_auto_original_cannot_be_dropped_to_fit_budget(tmp_path: Path) -> None:
+    brain = _AutoBrain()
+    parent = _AutoParent(brain, KNOWN)
+    goal = "[COMPACTED HISTORY v1] " + "g" * 2200
+    AutoPresetRunner(parent, workspace_root=tmp_path).run(goal)
+    assert 0 < brain.calls < 9
+    assert all(
+        any(message.role == "user" and message.content == goal for message in seen)
+        for seen in brain.messages_seen
+    )

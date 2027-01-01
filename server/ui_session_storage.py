@@ -1425,12 +1425,25 @@ class SQLiteUISessionStorage:
         message_id: str,
         *,
         expected_transcript_revision: str | None,
+        expected_lineage: str | None = None,
     ) -> dict[str, JSONValue] | None:
         with self._connect() as conn:
             conn.execute("BEGIN")
             self._check_transcript_read(
                 conn, session_id, principal_id, expected_transcript_revision
             )
+            if expected_lineage is not None:
+                # Trusted Auto continuation reads exact current ownership,
+                # lineage, CAS and erasure in this same SQLite snapshot.
+                lineage = conn.execute(
+                    "SELECT lineage_id FROM ui_sessions WHERE session_id=? AND principal_id=?",
+                    (session_id, principal_id),
+                ).fetchone()
+                if lineage is None or _checked_lineage_id(lineage[0]) != _checked_lineage_id(
+                    expected_lineage
+                ):
+                    raise TranscriptRevisionConflictError("Session source unavailable")
+                self._assert_not_erased(conn, session_id, principal_id, {message_id})
             found = []
             for table, lane in (("chat_messages", "chat"), ("workspace_messages", "workspace")):
                 size = conn.execute(

@@ -356,6 +356,15 @@ class ChatGPTPlanBrain(Brain):
         self._principal = principal
         self.config = config
 
+    def matches_bound_route(self, principal: str, config: ModelConfig) -> bool:
+        """Local account/model binding fact; never reads OAuth or the provider."""
+        return (
+            self._principal == principal
+            and is_chatgpt_plan_provider(config.provider)
+            and config.provider == self.config.provider
+            and config.model == self.config.model
+        )
+
     def _active_config(self, config: ModelConfig | None) -> ModelConfig:
         active = config or self.config
         if (

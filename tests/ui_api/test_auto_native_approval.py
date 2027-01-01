@@ -53,6 +53,11 @@ class AutoNativeAgent(Agent):
         "nested_cancel",
         "security_writer",
         "new_message",
+        "source_erase",
+        "unrelated_append",
+        "source_erase_durable",
+        "legacy_source_unproven",
+        "unrelated_append_durable",
     ],
 )
 def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monkeypatch, cleanup):
@@ -82,7 +87,29 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
         )
 
     async def run():
-        client = await _create_client(agent)
+        if cleanup in {"source_erase_durable", "unrelated_append_durable"}:
+            from aiohttp.test_utils import TestClient, TestServer
+
+            from config.http_server_config import HttpAuthConfig
+            from server.http.common.auth import _principal_id_from_token
+            from server.http_api import create_app
+            from server.ui_session_storage import SQLiteUISessionStorage
+
+            from .fakes import TEST_API_TOKEN, TEST_AUTH_HEADERS
+
+            agent.user_id = _principal_id_from_token(TEST_API_TOKEN)
+            app = create_app(
+                agent=agent,
+                max_request_bytes=1_000_000,
+                ui_storage=SQLiteUISessionStorage(tmp_path / "ui.db"),
+                auth_config=HttpAuthConfig(
+                    api_token=TEST_API_TOKEN, allow_unauth_local=False, browser_auth_mode="token"
+                ),
+            )
+            client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
+            await client.start_server()
+        else:
+            client = await _create_client(agent)
         try:
             session = (await (await client.get("/ui/api/status")).json())["session_id"]
             headers = {"X-Slavik-Session": session}
@@ -96,8 +123,9 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
                 )
                 assert enabled.status == 200
             await client.post("/ui/api/mode", headers=headers, json={"mode": "auto"})
+            goal = "[COMPACTED HISTORY v1] read three" if cleanup is None else "read three"
             response = await client.post(
-                "/ui/api/chat/send", headers=headers, json={"content": "read three"}
+                "/ui/api/chat/send", headers=headers, json={"content": goal}
             )
             payload = await response.json()
             decision = payload["decision"]
@@ -283,6 +311,95 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
                 assert agent.last_approval_resume_payload["continuation_id"] == identity
                 assert executed == [{"index": 0}]
                 return
+            if cleanup == "legacy_source_unproven":
+                hub = client.server.app["ui_hub"]
+                stored = await hub.get_session_decision(session)
+                stored["context"]["resume_payload"].pop("auto_source_digest", None)
+                await hub.set_session_decision(session, stored)
+                attempted = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                assert attempted.status == 409, await attempted.json()
+                assert executed == [{"index": 0}]
+                return
+            if cleanup in {
+                "source_erase",
+                "unrelated_append",
+                "source_erase_durable",
+                "unrelated_append_durable",
+            }:
+                from server.http.handlers import ui_chat
+
+                original = ui_chat.plan_quota_is_locked
+                calls = 0
+
+                async def mutate_after_initial_checks(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        hub = client.server.app["ui_hub"]
+                        if cleanup in {"source_erase", "source_erase_durable"}:
+                            history = await hub.get_messages(session, lane="chat")
+                            if history[-1]["role"] == "user":
+                                await hub.append_message(
+                                    session,
+                                    hub.create_message(
+                                        role="assistant",
+                                        content="synthetic",
+                                        parent_user_message_id=history[-1]["message_id"],
+                                    ),
+                                )
+                            removed, _ = await hub.delete_last_message_pair(session)
+                            assert len(removed) == 2
+                        else:
+                            await hub.append_message(
+                                session,
+                                hub.create_message(
+                                    role="assistant", content="unrelated", lane="workspace"
+                                ),
+                                lane="workspace",
+                            )
+                    return await original(*args, **kwargs)
+
+                monkeypatch.setattr(ui_chat, "plan_quota_is_locked", mutate_after_initial_checks)
+                accepted = await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+                assert calls >= 2
+                result = await accepted.json()
+                if cleanup in {"source_erase", "source_erase_durable"}:
+                    assert accepted.status == 409, result
+                    assert (
+                        result.get("error", {}).get("code") == "approval_continuation_unavailable"
+                    ), result
+                    assert executed == [{"index": 0}]
+                    repeated = await client.post(
+                        "/ui/api/decision/respond",
+                        headers=headers,
+                        json={
+                            "session_id": session,
+                            "decision_id": decision["id"],
+                            "choice": "approve_once",
+                        },
+                    )
+                    assert repeated.status in {404, 409}
+                    assert executed == [{"index": 0}]
+                else:
+                    assert result["resume"]["ok"] is True, result
+                    assert executed == [{"index": 0}, {"index": 1}]
+                return
             if cleanup is not None:
                 identity = decision["context"]["resume_payload"]["continuation_id"]
                 if cleanup == "close":
@@ -332,6 +449,10 @@ def test_http_auto_native_approval_preserves_batch_and_once_scope(tmp_path, monk
                     assert result["status"] == "pending"
                     decision = following
             assert brain.initial_requests == 1
+            assert all(
+                any(msg.role == "user" and msg.content == goal for msg in history)
+                for history in brain.history
+            )
             assert [msg.tool_call_id for msg in brain.history[-1] if msg.role == "tool"] == [
                 "first-original",
                 "network-original-1",

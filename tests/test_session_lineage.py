@@ -208,3 +208,73 @@ def test_v6_cannot_silently_adopt_a_missing_lineage_column(tmp_path: Path) -> No
         assert "lineage_id" not in {
             row[1] for row in conn.execute("PRAGMA table_info(ui_sessions)")
         }
+
+
+def test_auto_approval_source_digest_rebind_and_refusal(tmp_path: Path) -> None:
+    from server.ui_hub import MessageHistoryConflictError
+
+    async def run() -> None:
+        path = tmp_path / "auto-source.db"
+        store = SQLiteUISessionStorage(path)
+        hub = UIHub(storage=store, legacy_principal_id="owner")
+        sid = await hub.create_session("owner")
+        incarnation = await hub.capture_owned_session_incarnation(sid, "owner")
+        assert incarnation
+        goal = hub.create_message(role="user", content="synthetic exact original")
+        await hub.append_message(sid, goal)
+        run_identity = ("test-run", "test-attempt")
+        digest = await hub.capture_auto_approval_source(
+            sid, "owner", incarnation, goal, run_identity
+        )
+        assert re.fullmatch(r"[0-9a-f]{64}", digest)
+        identity = goal["message_id"]
+        assert isinstance(identity, str)
+        calls = []
+
+        def claim() -> None:
+            calls.append("claim")
+
+        await hub.claim_auto_approval_source(
+            sid, "owner", incarnation, identity, digest, run_identity, claim
+        )
+        assert calls == ["claim"]
+        restarted = UIHub(storage=SQLiteUISessionStorage(path), legacy_principal_id="owner")
+        current = await restarted.capture_owned_session_incarnation(sid, "owner")
+        assert current and current != incarnation
+        await restarted.append_message(
+            sid,
+            restarted.create_message(role="assistant", content="other lane", lane="workspace"),
+            lane="workspace",
+        )
+        await restarted.claim_auto_approval_source(
+            sid, "owner", current, identity, digest, run_identity, claim
+        )
+        assert calls == ["claim", "claim"]
+        with pytest.raises(MessageHistoryConflictError):
+            await hub.claim_auto_approval_source(
+                sid, "owner", incarnation, identity, digest, run_identity, claim
+            )
+        with pytest.raises(KeyError):
+            await restarted.claim_auto_approval_source(
+                sid, "foreign", current, identity, digest, run_identity, claim
+            )
+        with pytest.raises(MessageHistoryConflictError):
+            await restarted.claim_auto_approval_source(
+                sid, "owner", current, identity, digest, ("other-run", "test-attempt"), claim
+            )
+        with pytest.raises(MessageHistoryConflictError):
+            await restarted.capture_auto_approval_source(
+                sid, "owner", current, {**goal, "content": "changed"}, run_identity
+            )
+        assert calls == ["claim", "claim"]
+        original = store.load_sessions()[0]
+        assert await restarted.import_sessions([original], principal_id="owner", mode="merge") == 1
+        replacement = await restarted.capture_owned_session_incarnation(sid, "owner")
+        assert replacement and replacement != current
+        with pytest.raises(MessageHistoryConflictError):
+            await restarted.claim_auto_approval_source(
+                sid, "owner", replacement, identity, digest, run_identity, claim
+            )
+        assert calls == ["claim", "claim"]
+
+    asyncio.run(run())

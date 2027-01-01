@@ -5,7 +5,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import Callable, Generator, Iterator
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from config.system_prompts import THINKING_PROMPT
 from core.agent_response import (
@@ -61,6 +61,11 @@ if TYPE_CHECKING:
     from llm.types import ModelConfig
     from shared.models import JSONValue
     from tools.tool_registry import ToolRegistry
+
+
+class _AutoOptionalArgs(TypedDict, total=False):
+    capture_binding: CaptureBinding
+    cancellation_token: asyncio.Event
 
 
 def _typed_provider_error(exc: Exception, provider: str | None) -> dict[str, object] | None:
@@ -171,6 +176,7 @@ class AgentRoutingMixin:
             *,
             skill_resolution: SkillResolution | None = None,
             capture_binding: CaptureBinding | None = None,
+            cancellation_token: asyncio.Event | None = None,
         ) -> AutoRunOutcome: ...
         def is_explicit_memory_request(self, text: str) -> bool: ...
         def build_memory_save_preview(
@@ -373,16 +379,19 @@ class AgentRoutingMixin:
                         ),
                         runtime_result=LocalResponseOutcome("decision_required"),
                     )
+                auto_args: _AutoOptionalArgs = {}
+                if auto_capture is not None:
+                    auto_args["capture_binding"] = auto_capture
                 outcome = self.handle_auto_command(
                     last_content,
                     skill_resolution=skill_resolution,
-                    **({"capture_binding": auto_capture} if auto_capture is not None else {}),
+                    **auto_args,
                 )
                 result = outcome.text
                 self._log_chat_interaction(raw_input=last_content, response_text=result)
                 if record_in_history:
                     self._append_short_term([LLMMessage(role="assistant", content=result)])
-                return AgentResponse(result, runtime_result=outcome)
+                return AgentResponse.from_auto(outcome)
             if runtime_mode == "desktop":
                 return self._run_desktop_response(messages, last_content, record_in_history)
 
@@ -564,14 +573,34 @@ class AgentRoutingMixin:
                         response, runtime_result=LocalResponseOutcome("decision_required")
                     )
                     return
+                auto_args: _AutoOptionalArgs = {}
+                if auto_capture is not None:
+                    auto_args["capture_binding"] = auto_capture
+                if cancellation_token is not None:
+                    auto_args["cancellation_token"] = cancellation_token
                 outcome = self.handle_auto_command(
                     last_content,
                     skill_resolution=skill_resolution,
-                    **({"capture_binding": auto_capture} if auto_capture is not None else {}),
+                    **auto_args,
                 )
-                response = outcome.text
-                self.last_stream_response_raw = response
-                yield from _text_response_events(response, runtime_result=outcome)
+                auto_response = AgentResponse.from_auto(outcome)
+                self.last_stream_response_raw = auto_response.text
+                if outcome.status.value == "cancelled":
+                    yield ResponseProduced(auto_response)
+                    yield Done(finish_reason="cancelled")
+                    return
+                if auto_response.failure is not None:
+                    yield ResponseProduced(auto_response)
+                    yield Error(
+                        code=auto_response.failure.code,
+                        message=auto_response.failure.message,
+                        typed_error=auto_response.failure.typed_error,  # type: ignore[arg-type]
+                    )
+                    if auto_response.text:
+                        yield TextDelta(text=auto_response.text)
+                    yield Done(finish_reason="error")
+                    return
+                yield from _text_response_events(auto_response.text, runtime_result=outcome)
                 return
             if runtime_mode == "desktop":
                 desktop_response = self._run_desktop_response(

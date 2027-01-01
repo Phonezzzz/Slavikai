@@ -148,6 +148,7 @@ class ContextTransform[TransformResultT]:
         route_budget: RouteContextBudget | None = None,
         preserved_manifest: PreservedManifest | None = None,
         preserve_indices: Sequence[int] = (),
+        goal_anchor: tuple[int, str] | None = None,
         memory_refs: Sequence[MemoryProvenanceRef] = (),
         fixed_chars: int = 0,
         min_stub_chars: int = DEFAULT_MIN_STUB_CHARS,
@@ -167,7 +168,10 @@ class ContextTransform[TransformResultT]:
         self._result_factory = result_factory
         self._route_budget = route_budget
         self._preserved_manifest = preserved_manifest
-        self._preserve_indices = preserve
+        self._goal_anchor = goal_anchor
+        self._preserve_indices = (
+            tuple(sorted({*preserve, goal_anchor[0]})) if goal_anchor is not None else preserve
+        )
         self._memory_refs = tuple(memory_refs)
         self._fixed_chars = fixed_chars
         self._min_stub_chars = min_stub_chars
@@ -207,6 +211,27 @@ class ContextTransform[TransformResultT]:
             budget.state if budget is not None else "unknown"
         )
         input_budget = budget.input_budget_chars if budget is not None else None
+
+        if self._goal_anchor is not None:
+            index, goal = self._goal_anchor
+            # Canonical ToolLoop history is append-only; truncation or a
+            # replacement at the original slot cannot silently change the goal.
+            if (
+                index >= len(messages)
+                or messages[index].role != "user"
+                or messages[index].content != goal
+            ):
+                self._fail(
+                    view,
+                    state="preserved_missing",
+                    budget_state=budget_state,
+                    input_budget_chars=input_budget,
+                    history_budget_chars=None,
+                    tool_schema_chars=tool_chars,
+                    original_chars=original_chars,
+                    preserved_missing=("goal/auto-original",),
+                    message="Exact Auto goal unavailable before generation",
+                )
 
         if any(message.responses_items for message in messages):
             # Stateless Responses context cannot round-trip through
@@ -364,6 +389,11 @@ class ContextTransform[TransformResultT]:
             if result.preserved_verification is not None
             else ()
         )
+        if self._goal_anchor is not None and not any(
+            message.role == "user" and message.content == self._goal_anchor[1]
+            for message in result.messages
+        ):
+            missing = (*missing, "goal/auto-original")
         if missing:
             self._fail(
                 view,
