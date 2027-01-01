@@ -117,6 +117,7 @@ type ParsedSettings = {
   userMessageColor: UserMessageColor;
   longPasteToFileEnabled: boolean;
   manualListenEnabled: boolean;
+  manualVoice: string;
   longPasteThresholdChars: number;
   memorySettingsProvided: boolean;
   contextBudgetSnapshot: unknown;
@@ -463,6 +464,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     userMessageColor: DEFAULT_USER_MESSAGE_COLOR,
     longPasteToFileEnabled: DEFAULT_LONG_PASTE_TO_FILE_ENABLED,
     manualListenEnabled: false,
+    manualVoice: '',
     longPasteThresholdChars: DEFAULT_LONG_PASTE_THRESHOLD_CHARS,
     memorySettingsProvided: false,
     contextBudgetSnapshot: null,
@@ -535,6 +537,8 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
   const manualSpeech = (settings as { manual_speech?: unknown }).manual_speech;
   const manualListenEnabled = !!(manualSpeech && typeof manualSpeech === 'object' &&
     (manualSpeech as { listen_enabled?: unknown }).listen_enabled === true);
+  const voice = manualSpeech && typeof manualSpeech === 'object' ? (manualSpeech as { voice?: unknown }).voice : null;
+  const manualVoice = typeof voice === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(voice) ? voice : '';
   let longPasteToFileEnabled = defaults.longPasteToFileEnabled;
   let longPasteThresholdChars = defaults.longPasteThresholdChars;
   const composer = (settings as { composer?: unknown }).composer;
@@ -718,6 +722,7 @@ const parseSettingsPayload = (payload: unknown): ParsedSettings => {
     userMessageColor,
     longPasteToFileEnabled,
     manualListenEnabled,
+    manualVoice,
     longPasteThresholdChars,
     memorySettingsProvided,
     memoryInboxMaxItems,
@@ -1015,6 +1020,7 @@ export function Settings({
   const previewApplied = useRef(false);
   const [showInputAdvanced, setShowInputAdvanced] = useState(false);
   const [manualListenEnabled, setManualListenEnabled] = useState(false);
+  const [manualVoice, setManualVoice] = useState('');
   const [longPasteToFileEnabled, setLongPasteToFileEnabled] = useState(DEFAULT_LONG_PASTE_TO_FILE_ENABLED);
   const [longPasteThresholdChars, setLongPasteThresholdChars] = useState(DEFAULT_LONG_PASTE_THRESHOLD_CHARS);
   const [contextBudgetSnapshot, setContextBudgetSnapshot] = useState<unknown>(null);
@@ -1136,7 +1142,7 @@ export function Settings({
     setCanManageInstallation(parsed.canManageInstallation);
     setChatGptPlanAvailable(parsed.chatGptPlanAvailable);
     setChatGptPlanUnavailableReason(parsed.chatGptPlanUnavailableReason);
-    const privateDirty = ['tone', 'systemPrompt', 'appearanceTheme', 'userMessageColor', 'longPasteToFileEnabled', 'longPasteThresholdChars', 'manualListenEnabled'].some((key) => dirtyFields.current.has(key));
+    const privateDirty = ['tone', 'systemPrompt', 'appearanceTheme', 'userMessageColor', 'longPasteToFileEnabled', 'longPasteThresholdChars', 'manualListenEnabled', 'manualVoice'].some((key) => dirtyFields.current.has(key));
     if (!preserveDraft || !privateDirty) preferencesEtag.current = parsed.preferencesEtag;
     applyCredentialSnapshot(parsed);
     setProviderInstances((current) => {
@@ -1162,6 +1168,7 @@ export function Settings({
       applyAppearancePreview(parsed.appearanceTheme, parsed.userMessageColor);
     }
     if (!preserveDraft || !dirtyFields.current.has('manualListenEnabled')) setManualListenEnabled(parsed.manualListenEnabled);
+    if (!preserveDraft || !dirtyFields.current.has('manualVoice')) setManualVoice(parsed.manualVoice);
     if (!preserveDraft || !dirtyFields.current.has('longPasteToFileEnabled')) setLongPasteToFileEnabled(parsed.longPasteToFileEnabled);
     if (!preserveDraft || !dirtyFields.current.has('longPasteThresholdChars')) setLongPasteThresholdChars(parsed.longPasteThresholdChars);
     if (!preserveDraft || !dirtyFields.current.has('memoryInboxMaxItems')) setMemoryInboxMaxItems(parsed.memoryInboxMaxItems);
@@ -1756,9 +1763,13 @@ export function Settings({
       if (changed(['userMessageColor'])) appearancePayload.user_message_color = userMessageColor;
       if (Object.keys(appearancePayload).length > 0) personal.appearance = appearancePayload;
       if (changed(['longPasteToFileEnabled', 'longPasteThresholdChars'])) personal.composer = payload.composer;
-      if (changed(['manualListenEnabled'])) {
+      if (changed(['manualListenEnabled', 'manualVoice'])) {
         if (!canManageInstallation) throw new Error('Owner access required for manual speech.');
-        personal.manual_speech = { listen_enabled: manualListenEnabled };
+        if (manualVoice && !/^[A-Za-z0-9_-]{1,64}$/.test(manualVoice)) throw new Error('Use a voice ID of up to 64 letters, digits, underscores or hyphens.');
+        personal.manual_speech = {
+          ...(changed(['manualListenEnabled']) ? { listen_enabled: manualListenEnabled } : {}),
+          ...(changed(['manualVoice']) ? { voice: manualVoice || null } : {}),
+        };
       }
       const installation: Record<string, unknown> = {};
       if (changed(['defaultModelProvider', 'defaultModelId'])) installation.model = payload.model;
@@ -2923,6 +2934,19 @@ export function Settings({
                           }} />
                           {t("Enable manual read aloud")}
                         </label>
+                        <label className="mt-4 block text-[13px] text-zinc-100">
+                          {t("Manual voice ID")}
+                          <input className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-100"
+                            type="text" value={manualVoice} maxLength={64} disabled={saving}
+                            placeholder={t("Use configured default")}
+                            onChange={(event) => {
+                              dirtyFields.current.add('manualVoice');
+                              setManualVoice(event.target.value);
+                            }} />
+                        </label>
+                        <p className="mt-2 text-xs text-zinc-400">
+                          {t("Leave blank to use the configured default. Use a voice ID supported by your configured OpenAI speech model. Compatibility is not tested when saving. Explicit request overrides take precedence. Agent speech is unchanged.")}
+                        </p>
                       </SectionCard>
                       <SectionCard
                         title={t("Speech backend")}
@@ -2953,7 +2977,7 @@ export function Settings({
                             <div>
                               {t("Model:")} <span className="font-mono text-zinc-300">{ttsBackend.model}</span>
                               {' · '}
-                              {t("Voice:")} <span className="font-mono text-zinc-300">{ttsBackend.voice}</span>
+                              {t("Default voice:")} <span className="font-mono text-zinc-300">{ttsBackend.voice}</span>
                               {' · '}
                               {t("Format:")} <span className="font-mono text-zinc-300">{ttsBackend.format}</span>
                             </div>

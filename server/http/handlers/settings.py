@@ -1263,7 +1263,8 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
     if refusal is not None:
         return refusal
     preferences = cast(PreferencesStore, request.app["preferences_store"])
-    if not preferences.get(principal_id).value.manual_listen_enabled:
+    speech_preferences = preferences.get(principal_id).value
+    if not speech_preferences.manual_listen_enabled:
         return error_response(
             status=409,
             message="Включите ручную озвучку в Settings → Models and connections.",
@@ -1277,7 +1278,7 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
         if isinstance(voice_raw, str) and voice_raw.strip()
         else voice_id_raw.strip()
         if isinstance(voice_id_raw, str) and voice_id_raw.strip()
-        else None
+        else speech_preferences.manual_voice
     )
     if voice_value is not None:
         args["voice"] = voice_value

@@ -73,15 +73,19 @@ class Preferences:
     long_paste_to_file_enabled: bool = True
     long_paste_threshold_chars: int = 12_000
     manual_listen_enabled: bool = False
+    manual_voice: str | None = None
 
     def to_dict(self) -> dict[str, JSONValue]:
+        manual_speech: dict[str, JSONValue] = {"listen_enabled": self.manual_listen_enabled}
+        if self.manual_voice is not None:
+            manual_speech["voice"] = self.manual_voice
         return {
             "personalization": {"tone": self.tone, "system_prompt": self.system_prompt},
             "appearance": {
                 "theme": self.theme,
                 "user_message_color": self.user_message_color,
             },
-            "manual_speech": {"listen_enabled": self.manual_listen_enabled},
+            "manual_speech": manual_speech,
             "composer": {
                 "long_paste_to_file_enabled": self.long_paste_to_file_enabled,
                 "long_paste_threshold_chars": self.long_paste_threshold_chars,
@@ -103,7 +107,7 @@ class Preferences:
                 "personalization": {"tone", "system_prompt"},
                 "appearance": {"theme", "user_message_color"},
                 "composer": {"long_paste_to_file_enabled", "long_paste_threshold_chars"},
-                "manual_speech": {"listen_enabled"},
+                "manual_speech": {"listen_enabled", "voice"},
             }[group]
             if not value or set(value) - fields:
                 raise ValueError(f"Неизвестные или отсутствующие поля {group}.")
@@ -133,6 +137,15 @@ class Preferences:
                     if not isinstance(item, bool):
                         raise ValueError("listen_enabled должен быть bool.")
                     result = replace(result, manual_listen_enabled=item)
+                elif name == "voice":
+                    if item is not None and (
+                        not isinstance(item, str)
+                        or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item) is None
+                    ):
+                        raise ValueError(
+                            "voice должен быть идентификатором до 64 ASCII-символов или null."
+                        )
+                    result = replace(result, manual_voice=item)
                 elif name == "long_paste_to_file_enabled":
                     if not isinstance(item, bool):
                         raise ValueError("long_paste_to_file_enabled должен быть bool.")
@@ -425,10 +438,10 @@ class PreferencesStore:
             updated = PreferencesSnapshot(
                 current.value.patched(dict(payload)), current.revision + 1, canonical
             )
-            # Keep disabled/revoked rows readable by pre-consent storage readers.
+            # Keep disabled rows without a saved voice readable by pre-consent readers.
             # The HTTP representation still exposes explicit false; only disk omits it.
             stored_payload = updated.value.to_dict()
-            if not updated.value.manual_listen_enabled:
+            if not updated.value.manual_listen_enabled and updated.value.manual_voice is None:
                 del stored_payload["manual_speech"]
             conn.execute(
                 "INSERT INTO preferences VALUES (?, ?, ?) ON CONFLICT(principal_id) DO UPDATE "

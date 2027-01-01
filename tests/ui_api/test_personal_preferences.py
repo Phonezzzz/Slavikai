@@ -96,6 +96,16 @@ def test_settings_are_principal_scoped_and_subject_bound(
             )
             assert forbidden.status == 403
             fresh_member = await read(client, "member")
+            forbidden_voice = await client.post(
+                "/ui/api/settings",
+                headers={
+                    "Cf-Access-Jwt-Assertion": "member",
+                    "If-Match": fresh_member["preferences_etag"],
+                },
+                json={"manual_speech": {"voice": "nova"}},
+            )
+            assert forbidden_voice.status == 403
+            assert (await read(client, "member"))["manual_speech"] == {"listen_enabled": False}
             forged = await client.post(
                 "/ui/api/settings",
                 headers={

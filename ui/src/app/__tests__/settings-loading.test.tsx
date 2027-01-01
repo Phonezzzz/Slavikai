@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Settings } from '../components/Settings';
@@ -1116,4 +1116,35 @@ describe('manual read aloud consent', () => {
     await screen.findByText('Settings saved.');
     expect(writes).toEqual([{ etag: '"preferences-fixture-0"', body: { manual_speech: { listen_enabled: true } } }]);
   });
+});
+
+it('saves and clears a manual voice through CAS without enrolling consent or synthesizing', async () => {
+  const writes: unknown[] = [];
+  let voice: string | null = null;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === SETTINGS_URL) {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        writes.push({ body, etag: new Headers(init.headers).get('If-Match') });
+        voice = body.manual_speech.voice;
+      }
+      return json({ settings: { ...settings().settings, manual_speech: { listen_enabled: false, ...(voice ? { voice } : {}) } } });
+    }
+    if (url === EMBEDDINGS_URL) return json({ state: 'ready' });
+    throw new Error(`Unexpected URL: ${url}`);
+  }));
+  render(<Settings isOpen onClose={() => undefined} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
+  const input = await screen.findByRole('textbox', { name: 'Manual voice ID' }) as HTMLInputElement;
+  expect(input.value).toBe('');
+  fireEvent.change(input, { target: { value: 'nova' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Settings saved.');
+  expect(input.value).toBe('nova');
+  expect(writes).toEqual([{ etag: '"preferences-fixture-0"', body: { manual_speech: { voice: 'nova' } } }]);
+  fireEvent.change(input, { target: { value: '' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toEqual({ etag: '"preferences-fixture-0"', body: { manual_speech: { voice: null } } });
+  expect((screen.getByRole('checkbox', { name: 'Enable manual read aloud' }) as HTMLInputElement).checked).toBe(false);
 });

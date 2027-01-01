@@ -217,3 +217,39 @@ def test_manual_speech_storage_is_legacy_compatible_until_explicit_consent(tmp_p
     assert "manual_speech" not in stored_payload()
     assert PreferencesStore(path).get("owner") == revoked
     assert revoked.value.to_dict()["manual_speech"] == {"listen_enabled": False}
+
+
+def test_manual_voice_is_optional_strict_scoped_and_persistent(tmp_path: Path) -> None:
+    db = tmp_path / "preferences.db"
+    store = PreferencesStore(db)
+    owner = store.get("owner")
+    assert owner.value.to_dict()["manual_speech"] == {"listen_enabled": False}
+    selected = store.update(
+        "owner", expected_etag=owner.etag, payload={"manual_speech": {"voice": "nova"}}
+    )
+    assert selected.value.to_dict()["manual_speech"] == {"listen_enabled": False, "voice": "nova"}
+    assert PreferencesStore(db).get("owner") == selected
+    assert store.get("other").value.to_dict()["manual_speech"] == {"listen_enabled": False}
+    for bad in ("", " nova", "nova\n", "x" * 65, "https://example.com", 1, [], True):
+        with pytest.raises(ValueError):
+            store.update(
+                "owner", expected_etag=selected.etag, payload={"manual_speech": {"voice": bad}}
+            )
+    with pytest.raises(PreferencesConflictError):
+        store.update(
+            "other", expected_etag=selected.etag, payload={"manual_speech": {"voice": "alloy"}}
+        )
+    assert store.get("owner") == selected
+    cleared = store.update(
+        "owner", expected_etag=selected.etag, payload={"manual_speech": {"voice": None}}
+    )
+    assert cleared.value.to_dict()["manual_speech"] == {"listen_enabled": False}
+    assert PreferencesStore(db).get("owner") == cleared
+    selected_again = store.update(
+        "owner", expected_etag=cleared.etag, payload={"manual_speech": {"voice": "nova"}}
+    )
+    reset = store.update(
+        "owner", expected_etag=selected_again.etag, payload={"reset_preferences": True}
+    )
+    assert PreferencesStore(db).get("owner") == reset
+    assert reset.value == Preferences()

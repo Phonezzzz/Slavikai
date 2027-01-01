@@ -105,6 +105,14 @@ def test_manual_tts_uses_configured_provider_through_bounded_key_resolver(monkey
         client = await _create_client(DummyAgent())
         try:
             await enable_manual_speech(client)
+            current = (await (await client.get("/ui/api/settings")).json())["settings"]
+            saved = await client.post(
+                "/ui/api/settings",
+                headers={"If-Match": current["preferences_etag"]},
+                json={"manual_speech": {"voice": "nova"}},
+            )
+            assert saved.status == 200
+            assert not sends
             result = await client.post("/ui/api/tts/speak", json={"text": "fixture"})
             assert result.status == 200, await result.text()
             assert keys == [("openai", "tts")]
@@ -113,6 +121,78 @@ def test_manual_tts_uses_configured_provider_through_bounded_key_resolver(monkey
             assert endpoint == "https://api.openai.com/v1/audio/speech"
             assert kwargs["headers"]["Authorization"] == "Bearer fixture-key"
             assert kwargs["json"]["input"] == "fixture"
+            assert kwargs["json"]["voice"] == "nova"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_saved_manual_voice_overrides_default_only_on_explicit_listen(monkeypatch, tmp_path):
+    from server.http.handlers import settings
+
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    path = audio / "speech.mp3"
+    path.write_bytes(b"synthetic fixture")
+    monkeypatch.setattr(settings, "_SANDBOX_AUDIO_ROOT", audio)
+    monkeypatch.setenv("OPENAI_TTS_VOICE", "alloy")
+    calls = []
+
+    def stub(request, agent, args):
+        calls.append(args)
+        return ToolResult.success({"file_path": str(path), "format": "mp3"})
+
+    monkeypatch.setattr(settings, "_manual_tts_synthesize", stub)
+
+    async def run():
+        client = await _create_client(DummyAgent())
+        try:
+
+            async def read():
+                return (await (await client.get("/ui/api/settings")).json())["settings"]
+
+            async def save(patch):
+                snapshot = await read()
+                return await client.post(
+                    "/ui/api/settings",
+                    headers={"If-Match": snapshot["preferences_etag"]},
+                    json={"manual_speech": patch},
+                )
+
+            async def speak(session_id=None, **kwargs):
+                return await client.post(
+                    "/ui/api/tts/speak",
+                    headers={"X-Slavik-Session": session_id} if session_id else None,
+                    json={"text": "fixture", **kwargs},
+                )
+
+            assert (await save({"voice": "nova"})).status == 200
+            assert (await read())["manual_speech"] == {"listen_enabled": False, "voice": "nova"}
+            assert (await speak()).status == 409
+            assert not calls
+            assert (await save({"listen_enabled": True})).status == 200
+            assert (await speak()).status == 200
+            assert calls[-1] == {"text": "fixture", "voice": "nova", "voice_id": "nova"}
+            created = await client.post("/ui/api/sessions")
+            second = (await created.json())["session"]["session_id"]
+            assert (await speak(second)).status == 200
+            assert calls[-1]["voice"] == "nova"
+            assert (await speak(voice_id="alloy")).status == 200
+            assert calls[-1]["voice"] == "alloy"
+            assert (await speak(voice="alloy", voice_id="nova")).status == 200
+            assert calls[-1]["voice"] == "alloy"
+            assert (await read())["manual_speech"]["voice"] == "nova"
+            assert (await save({"listen_enabled": False})).status == 200
+            assert (await read())["manual_speech"] == {"listen_enabled": False, "voice": "nova"}
+            before = len(calls)
+            assert (await speak(second)).status == 409
+            assert len(calls) == before
+            assert (await save({"listen_enabled": True})).status == 200
+            assert (await save({"voice": None})).status == 200
+            assert (await speak()).status == 200
+            assert calls[-1] == {"text": "fixture"}
+            assert (await read())["audio"]["tts"]["voice"] == "alloy"
         finally:
             await client.close()
 
