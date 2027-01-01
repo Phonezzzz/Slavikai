@@ -72,6 +72,7 @@ from shared.models import (
 )
 from shared.sandbox import CHATGPT_PLAN_STORAGE
 from shared.tool_availability import ToolAvailability
+from tools.capability_lookup_tool import CapabilityLookupTool
 from tools.desktop_browser_tool import DesktopBrowserTool
 from tools.desktop_gui_tool import DesktopGuiTool
 from tools.desktop_system_tools import (
@@ -158,7 +159,7 @@ SAFE_MODE_TOOLS_OFF = {
 }
 SKILL_CANDIDATE_TOOL_ERROR_THRESHOLD = 3
 CHAT_EXPOSED_READ_TOOLS: Final[frozenset[str]] = frozenset(
-    {"web", "workspace_list", "workspace_read", "workspace_search"}
+    {"web", "workspace_list", "workspace_read", "workspace_search", "capability_lookup"}
 )
 
 
@@ -787,6 +788,18 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             enabled=self.tools_enabled.get("stt", False),
             capability="exec",
             risk_classes=["execute", "network", "external_side_effect"],
+        )
+        register_tool(
+            "capability_lookup",
+            CapabilityLookupTool(
+                published_tools=lambda: frozenset(
+                    spec.name for spec in self.tool_registry.list_tool_specs()
+                ),
+            ),
+            enabled=True,
+            capability="read",
+            risk_classes=["read"],
+            execution_targets={"sandbox", "desktop"},
         )
         register_tool(
             "workspace_list",
