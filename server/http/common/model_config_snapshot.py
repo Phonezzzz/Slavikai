@@ -145,8 +145,30 @@ def build_model_config_snapshot(
     presence["extra_headers"] = (
         bool(config.extra_headers) if isinstance(config.extra_headers, dict) else None
     )
+    if (
+        config.context_limit_tokens is not None
+        and config.context_limit_source == "verified_capability"
+    ):
+        context_capability: dict[str, JSONValue] = {
+            "status": "verified",
+            "context_limit_tokens": config.context_limit_tokens,
+            "source": "verified_capability",
+        }
+    elif config.context_limit_tokens is not None:
+        context_capability = {
+            "status": "configured",
+            "context_limit_tokens": config.context_limit_tokens,
+            "source": config.context_limit_source,
+        }
+    else:
+        context_capability = {
+            "status": "unknown",
+            "context_limit_tokens": None,
+            "source": None,
+        }
     result.update(
         {
+            "context_capability": context_capability,
             "identity": {"provider": config.provider, "model": config.model},
             "values": values,
             "presence": presence,

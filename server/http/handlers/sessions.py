@@ -659,6 +659,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         )
     runtime_model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
     expected_revision = await runtime_model_state.get_session_revision(session_id)
+    catalog_capabilities: dict[str, dict[str, JSONValue]] = {}
     if plan_context is not None:
         plan, principal = plan_context
         try:
@@ -697,8 +698,8 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                 code="invalid_api_key",
             )
     else:
-        models, fetch_error = await asyncio.to_thread(
-            api._fetch_provider_models,
+        models, catalog_capabilities, fetch_error = await asyncio.to_thread(
+            api._fetch_provider_catalog,
             provider,
             access=_key_access_for_request(request),
         )
@@ -739,7 +740,9 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
         provider=provider,
         model=model_raw,
         configured=await runtime_model_state.get_global_main(),
-        build_config=api._build_model_config,
+        build_config=lambda p, m: api._build_model_config(
+            p, m, catalog_capabilities=catalog_capabilities if p == provider else None
+        ),
         options=effective_options,
     )
     if model_lock.locked():

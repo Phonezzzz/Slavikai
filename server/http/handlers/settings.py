@@ -946,7 +946,7 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
             or persisted_model.model != model_id
         )
         if model_changed:
-            models, fetch_error = api._fetch_provider_models(
+            models, catalog_capabilities, fetch_error = api._fetch_provider_catalog(
                 model_provider,
                 access=_key_access_for_request(request),
                 allow_local_fallback=False,
@@ -971,7 +971,9 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
                     error_type="invalid_request_error",
                     code="model_not_found",
                 )
-            default_model = api._build_model_config(model_provider, model_id)
+            default_model = api._build_model_config(
+                model_provider, model_id, catalog_capabilities=catalog_capabilities
+            )
             api._save_default_model(default_model)
             runtime_model_state = cast(
                 RuntimeModelStateProtocol, request.app["runtime_model_state"]

@@ -405,7 +405,22 @@ def _normalize_provider(raw_provider: str) -> str | None:
     return None
 
 
-def _build_model_config(provider: str, model_id: str) -> ModelConfig:
+def _build_model_config(
+    provider: str,
+    model_id: str,
+    *,
+    catalog_capabilities: dict[str, dict[str, JSONValue]] | None = None,
+) -> ModelConfig:
+    """Effective config for a selected route.
+
+    ``catalog_capabilities`` is server-only evidence from the trusted
+    catalog fetch performed by the same request that selects the
+    model; it is never accepted from the client. Only the exact
+    official DeepSeek Flash entry with a proven integer context
+    becomes a verified route limit. Output capability is not copied
+    into ``max_tokens`` (the manual output reserve stays separate),
+    and nonthinking/tool support is not inferred from it.
+    """
     if is_chatgpt_plan_provider(provider):
         return ModelConfig(provider=provider, model=model_id)
     instance = _load_provider_instance(provider)
@@ -424,6 +439,22 @@ def _build_model_config(provider: str, model_id: str) -> ModelConfig:
     if provider == "inception":
         return ModelConfig(provider="inception", model=model_id)
     if provider == "deepseek":
+        entry = (catalog_capabilities or {}).get(DEEPSEEK_FLASH_MODEL_ID)
+        context = entry.get("context_limit_tokens") if isinstance(entry, dict) else None
+        if (
+            model_id == DEEPSEEK_FLASH_MODEL_ID
+            and isinstance(entry, dict)
+            and entry.get("basis") == "provider_catalog"
+            and isinstance(context, int)
+            and not isinstance(context, bool)
+            and context > 0
+        ):
+            return ModelConfig(
+                provider="deepseek",
+                model=model_id,
+                context_limit_tokens=context,
+                context_limit_source="verified_capability",
+            )
         return ModelConfig(provider="deepseek", model=model_id)
     raise ValueError(f"Неизвестный провайдер: {provider}")
 
