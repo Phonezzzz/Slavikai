@@ -1680,14 +1680,34 @@ class ListFilesTool:
         return entries, children_truncated
 
 
+def _read_failure(error: str, reason_code: str, *, correctable: bool) -> ToolResult:
+    # Typed observation for the next model step: an ordinary correctable
+    # mistake (wrong path/argument) is distinguishable from a permission
+    # denial without parsing the message text. Nothing executed yet, and
+    # correctable never grants anything: the corrected call goes through
+    # the same gateway/policy/budget as any other call.
+    return ToolResult.failure(
+        error,
+        meta={
+            "reason_code": reason_code,
+            "correctable": correctable,
+            "execution_started": False,
+        },
+    )
+
+
 class ReadFileTool:
     def handle(self, request: ToolRequest) -> ToolResult:
         raw_path = str(request.args.get("path") or "").strip()
         if not raw_path:
-            return ToolResult.failure("Не указан путь файла.")
+            return _read_failure("Не указан путь файла.", "invalid_argument", correctable=True)
         max_bytes_raw = request.args.get("max_bytes")
         if max_bytes_raw is not None and type(max_bytes_raw) is not int:
-            return ToolResult.failure("max_bytes должен быть целым числом.")
+            return _read_failure(
+                "max_bytes должен быть целым числом.",
+                "invalid_argument",
+                correctable=True,
+            )
         max_bytes = max_bytes_raw if type(max_bytes_raw) is int else None
         try:
             root = get_workspace_root()
@@ -1699,7 +1719,11 @@ class ReadFileTool:
                     if is_private_runtime_path(resolved):
                         raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
                     if not _is_allowed_workspace_file(resolved):
-                        return ToolResult.failure("Расширение файла запрещено для чтения.")
+                        return _read_failure(
+                            "Расширение файла запрещено для чтения.",
+                            "extension_not_allowed",
+                            correctable=False,
+                        )
                     content, bytes_read, truncated = _read_fd_content(fd, max_bytes=max_bytes)
                 finally:
                     os.close(fd)
@@ -1711,6 +1735,16 @@ class ReadFileTool:
                     "truncated": truncated,
                 }
             )
+        except FileNotFoundError as exc:
+            return _read_failure(str(exc), "path_not_found", correctable=True)
+        except IsADirectoryError as exc:
+            return _read_failure(str(exc), "path_is_directory", correctable=True)
+        except PermissionError as exc:
+            return _read_failure(str(exc), "permission_denied", correctable=False)
+        except ValueError as exc:
+            # Outside-workspace / private-runtime refusals: typed, but not
+            # an invitation to retry around the boundary.
+            return _read_failure(str(exc), "path_not_allowed", correctable=False)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
