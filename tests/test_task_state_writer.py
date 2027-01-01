@@ -689,9 +689,10 @@ def test_task_state_projection_reaches_model_context_before_and_after_compaction
     assert before["goal"] == goal
     assert before["goal_is_excerpt"] is True
     assert before["goal_form"] == "excerpt"
-    assert before["criteria_status"] == "not_extracted"
-    assert before["constraints_status"] == "not_extracted"
-    assert before["stages"] == []
+    assert before["projection_revision"] == 1
+    assert "criteria" not in before
+    assert "constraints" not in before
+    assert "stages" not in before
 
     # Compaction keeps the same system message and the same task state block.
     filler: list[LLMMessage] = []
@@ -778,9 +779,12 @@ def test_legacy_v1_full_goal_projection_is_marked_full_in_model_context(tmp_path
     assert block["goal"] == "Legacy goal"
     assert block["goal_is_excerpt"] is False
     assert block["goal_form"] == "full"
-    assert block["criteria"] == ["legacy criterion"]
-    assert block["criteria_status"] == "extracted"
-    assert block["stages"] == [{"stage_id": "s1", "title": "Legacy stage", "status": "pending"}]
+    prompt = brain.observed[0][0].content
+    assert "legacy criterion" not in prompt
+    assert "Legacy stage" not in prompt
+    assert "criteria" not in block
+    assert "constraints" not in block
+    assert "stages" not in block
 
 
 def test_confirmed_ref_not_matching_admitted_revision_does_not_switch_task(
@@ -900,4 +904,74 @@ def test_unavailable_projection_is_typed_unavailable_and_has_no_foreign_task(
     assert (
         restarted.task_revision_goal(scope, binding.run.task_id, binding.run.task_revision)
         == "write a note"
+    )
+
+
+def test_live_resume_replaces_stale_task_state_block_with_fresh_projection(
+    tmp_path: Path,
+) -> None:
+    brain = _ContextRecordingBrain(pause=True)
+    agent = _agent(tmp_path, brain)
+    executed = _register_pending_network(agent)
+    store, binding, scope = _durable_run(tmp_path)
+    run = binding.run
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("write a note", capture_binding=binding)
+    assert executed == []
+    stale_system = brain.observed[0][0].content
+    stale_block = _task_state_block(stale_system)
+    assert stale_block["status"] == "available"
+    assert stale_block["projection_revision"] == 1
+    assert stale_block["goal"] == "write a note"
+    assert "stages" not in stale_block
+    assert stale_system.count(TASK_STATE_CONTEXT_PREFIX) == 1
+
+    current = store.run_state(scope, run.task_run_id).task_state
+    assert current is not None
+    updated = TaskStateProjection(
+        revision=current.revision + 1,
+        goal=current.goal,
+        goal_source=current.goal_source,
+        criteria=current.criteria,
+        constraints=current.constraints,
+        stages=(TaskStage("s1", "Fresh stage title", TaskStageStatus.IN_PROGRESS),),
+        original_ref=current.original_ref,
+        confirmed_ref=current.confirmed_ref,
+        goal_is_excerpt=current.goal_is_excerpt,
+        schema_version=current.schema_version,
+    )
+    assert (
+        store.record_task_state(
+            scope,
+            run.task_run_id,
+            updated,
+            expected_revision=current.revision,
+            update_source=TaskUpdateSource.RUNTIME,
+        )
+        == 2
+    )
+
+    preset.resume(agent.last_auto_state["run_id"])
+    assert executed == ["pending_network"]
+    assert len(brain.observed) == 2
+    resumed_messages = brain.observed[-1]
+    system_content = resumed_messages[0].content
+    assert system_content.count(TASK_STATE_CONTEXT_PREFIX) == 1
+    fresh = _task_state_block(system_content)
+    assert fresh["status"] == "available"
+    assert fresh["original_ref"] == stale_block["original_ref"]
+    assert fresh["task_id"] == stale_block["task_id"]
+    assert fresh["task_revision"] == stale_block["task_revision"]
+    assert fresh["goal"] == "write a note"
+    assert fresh["goal_is_excerpt"] is True
+    assert fresh["projection_revision"] == 2
+    assert "stages" not in fresh
+    assert "criteria" not in fresh
+    assert "constraints" not in fresh
+    # Old rev1 block and unverified stage title text are not on the wire.
+    assert '"projection_revision": 1' not in system_content
+    assert "Fresh stage title" not in system_content
+    assert any(
+        message.role == "user" and message.content == "write a note" for message in resumed_messages
     )

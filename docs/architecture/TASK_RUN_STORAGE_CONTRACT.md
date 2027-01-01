@@ -921,13 +921,19 @@ digest не переписываются, stage CAS append добавляет н
 активную проекцию: статус `task_projection_status` и поле `task_state`
 в Auto state имеют typed значение `unavailable` (с `reason_code`), каноническая
 `task_revisions` остаётся нетронутой, а run продолжает несвязанную работу.
-В Auto-контексте модель получает только data-поля проекции: `original_ref`
-канонической ревизии, `goal` с явным `goal_is_excerpt`/`goal_form`
-(excerpt или full), `goal_source`, `criteria`/`constraints` с честным
-статусом `extracted`/`not_extracted` и этапы (`stage_id`, `title`, `status`).
-Блок добавляется в system prompt под меткой data-only и переживает
-компакцию как сохраняемый system message; новых инструкций, прав или
-tools он не создаёт. Если проекция отсутствует или невалидна, блок имеет
+В Auto-контексте модель получает только проверенные канонические data-поля
+проекции: `original_ref` канонической ревизии, `goal` с явным
+`goal_is_excerpt`/`goal_form` (excerpt или full), `goal_source` и
+`projection_revision`. Непроверенные legacy/model-authored поля
+(`criteria`, `constraints`, заголовки этапов) в защищённый system-блок не
+попадают; размер блока ограничен консервативным лимитом. Блок добавляется
+в system prompt под меткой data-only и переживает компакцию как
+сохраняемый system message; новых инструкций, прав или tools он не создаёт.
+На live resume старый блок в `continuation.history` адресно заменяется
+свежими ограниченными каноническими данными: если прежний доступный блок
+расходится по canonical ref или goal, он заменяется типизированным
+unavailable (`task_state_resume_context_mismatch`), а не остаётся в
+защищённом контексте. Durable restart собирает тот же свежий блок заново. Если проекция отсутствует или невалидна, блок имеет
 typed `status: unavailable` и `reason_code` без чужой задачи и без
 выдуманной цели. При чтении проекция сверяется с canonical `task_revisions`
 через scoped API: совпадение `original_ref` не доказывает совпадение
