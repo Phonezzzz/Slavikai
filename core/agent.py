@@ -881,7 +881,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             WorkspaceProcessLogTool(process_service),
             enabled=self.tools_enabled.get("workspace_run", True),
             capability="read",
-            availability=self._workspace_process_availability,
+            # No detached-registry availability gate: result_id readback
+            # reads the stored synchronous capture through the trusted
+            # CaptureBinding and needs no process backend. The process_id
+            # route keeps its own refusal when the registry is absent or
+            # degraded; poll/kill stay gated on registry health above.
         )
         register_tool(
             "workspace_kill",

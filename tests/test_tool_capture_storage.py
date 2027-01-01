@@ -380,3 +380,201 @@ def test_workspace_log_result_id_readback(tmp_path):
     # No trusted capture context: no readback by guessing result_id.
     bare = ToolRequest("workspace_log", {"result_id": result_id, "stream": "stdout", "offset": 0})
     assert not WorkspaceProcessLogTool(None).handle(bare).ok
+
+
+def test_readback_scope_mismatch_and_offset_bound_before_sqlite(tmp_path):
+    from dataclasses import replace
+
+    from shared.task_run import RunScope as _Scope
+    from shared.tool_capture import MAX_CAPTURE_BYTES, ProcessObservation
+
+    store = TaskRunStore(tmp_path / "runs.db")
+    scope = RunScope("synthetic-alice", "session")
+    run = _running_run(store, scope, key="scope")
+    operation = store.begin_tool_operation(run, model_call_id="m", request_path="emit.py")
+    payload = b"x" * 100
+    result_id = store.record_tool_observation(
+        operation, ProcessObservation(payload, b"", len(payload), 0, True, True, 0, False)
+    )
+    fragment = store.read_tool_observation_fragment(
+        run, result_id, stream="stdout", offset=0, max_bytes=10
+    )
+    assert fragment.operation_id == operation.operation_id
+    for forged in (
+        replace(run, scope=_Scope("synthetic-bob", "session")),
+        replace(run, scope=_Scope("synthetic-alice", "other-session")),
+        replace(run, task_id="other-task"),
+        replace(run, task_revision=run.task_revision + 1),
+        replace(run, attempt_id="other-attempt"),
+        replace(run, task_run_id="other-run"),
+    ):
+        with pytest.raises(LookupError):
+            store.read_tool_observation_fragment(
+                forged, result_id, stream="stdout", offset=0, max_bytes=10
+            )
+    # Offset beyond the retained capture limit is refused before SQLite.
+    with pytest.raises(ValueError):
+        store.read_tool_observation_fragment(
+            run, result_id, stream="stdout", offset=MAX_CAPTURE_BYTES + 1, max_bytes=10
+        )
+    with pytest.raises(ValueError):
+        store.read_tool_observation_fragment(
+            run, result_id, stream="stdout", offset=2**63, max_bytes=10
+        )
+
+
+def test_readback_retained_prefix_and_ambiguous_selector(tmp_path):
+    from shared.models import ToolRequest
+    from shared.tool_capture import (
+        MAX_CAPTURE_BYTES,
+        CaptureBinding,
+        ProcessObservation,
+        ToolCaptureContext,
+    )
+    from tools.workspace_process_tools import WorkspaceProcessLogTool
+
+    store = TaskRunStore(tmp_path / "runs.db")
+    scope = RunScope("synthetic-alice", "session")
+    run = _running_run(store, scope, key="prefix")
+    operation = store.begin_tool_operation(run, model_call_id="m", request_path="emit.py")
+    retained = b"y" * MAX_CAPTURE_BYTES
+    seen = MAX_CAPTURE_BYTES + 5000
+    result_id = store.record_tool_observation(
+        operation, ProcessObservation(retained, b"", seen, 0, False, True, 0, False)
+    )
+    capture = ToolCaptureContext(CaptureBinding(store, run), "call-1")
+    tail = WorkspaceProcessLogTool(None).handle(
+        ToolRequest(
+            "workspace_log",
+            {"result_id": result_id, "stream": "stdout", "offset": MAX_CAPTURE_BYTES - 4},
+            capture=capture,
+        )
+    )
+    assert tail.ok
+    assert tail.data["data"] == "yyyy"
+    assert tail.data["retained_from"] == 0
+    assert tail.data["retained_bytes"] == MAX_CAPTURE_BYTES
+    assert tail.data["seen_bytes"] == seen
+    assert tail.data["eof"] is False
+    assert tail.data["complete"] is False
+    assert tail.data["truncated"] is True
+    assert tail.data["view"] == "bounded_text_fragment"
+    assert tail.data["digest_verified"] is False
+    assert tail.data["operation_id"] == operation.operation_id
+    end = WorkspaceProcessLogTool(None).handle(
+        ToolRequest(
+            "workspace_log",
+            {"result_id": result_id, "stream": "stdout", "offset": MAX_CAPTURE_BYTES},
+            capture=capture,
+        )
+    )
+    assert end.ok and end.data["data"] == "" and end.data["truncated"] is True
+    ambiguous = WorkspaceProcessLogTool(None).handle(
+        ToolRequest(
+            "workspace_log",
+            {"result_id": result_id, "process_id": "p", "stream": "stdout", "offset": 0},
+            capture=capture,
+        )
+    )
+    assert not ambiguous.ok
+    assert ambiguous.meta["reason_code"] == "ambiguous_result_selector"
+    huge = WorkspaceProcessLogTool(None).handle(
+        ToolRequest(
+            "workspace_log",
+            {"result_id": result_id, "stream": "stdout", "offset": 2**63},
+            capture=capture,
+        )
+    )
+    assert not huge.ok and huge.meta["reason_code"] == "invalid_offset"
+    # Detached route keeps its own refusal without a registry.
+    detached = WorkspaceProcessLogTool(None).handle(
+        ToolRequest(
+            "workspace_log",
+            {"process_id": "p", "stream": "stdout", "offset": 0},
+            capture=capture,
+        )
+    )
+    assert not detached.ok
+    assert detached.meta["reason_code"] == "workspace_process_registry_unavailable"
+
+
+def test_next_call_readback_through_agent_without_detached_registry(tmp_path):
+    """Actual Agent registry/Gateway/tool-loop next call, no process backend."""
+    import json as _json
+
+    from core.agent import Agent
+    from core.tool_loop import AgentToolLoop
+    from llm.brain_base import Brain
+    from llm.types import LLMResult, ToolCall
+    from shared.models import LLMMessage
+    from shared.tool_capture import CaptureBinding, ProcessObservation
+
+    store = TaskRunStore(tmp_path / "runs.db")
+    scope = RunScope("local", "session")
+    run = _running_run(store, scope, key="next-call")
+    operation = store.begin_tool_operation(run, model_call_id="m", request_path="emit.py")
+    payload = ("z" * 40000 + "TAIL-MARKER").encode()
+    result_id = store.record_tool_observation(
+        operation, ProcessObservation(payload, b"", len(payload), 0, True, True, 0, False)
+    )
+
+    class NextCallBrain(Brain):
+        def __init__(self) -> None:
+            self.calls = 0
+            self.spec_names: list[str] = []
+
+        def generate(self, messages, config=None, tools=None):  # type: ignore[override]
+            del config
+            self.calls += 1
+            self.spec_names = [spec.name for spec in tools or []]
+            if self.calls == 1:
+                # The brief view carried capture.result_id; next call reads
+                # the fragment beyond the 32 KiB view.
+                return LLMResult(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call-2",
+                            name="workspace_log",
+                            arguments={
+                                "result_id": result_id,
+                                "stream": "stdout",
+                                "offset": 40000,
+                                "max_bytes": 2048,
+                            },
+                        )
+                    ],
+                )
+            assert messages[-1].role == "tool"
+            data = _json.loads(messages[-1].content)["data"]
+            assert data["data"] == "TAIL-MARKER"
+            assert data["digest_verified"] is False
+            return LLMResult(text="done")
+
+    brain = NextCallBrain()
+    agent = Agent(
+        brain=brain,
+        enable_tools={"safe_mode": False},
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        memory_db_path=str(tmp_path / "memory.db"),
+        vectors_db_path=str(tmp_path / "vectors.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+    assert agent._workspace_process_service is None  # noqa: SLF001
+    gateway = agent._build_tool_gateway(run_mode="auto", safe_mode_override=False)  # noqa: SLF001
+    specs = agent.tool_registry.list_tool_specs(policy=gateway.run_policy)
+    assert "workspace_log" in {spec.name for spec in specs}
+    assert "workspace_poll" not in {spec.name for spec in specs}
+    result = AgentToolLoop(max_iterations=3).run(
+        brain=brain,
+        gateway=gateway,
+        messages=[LLMMessage(role="user", content="read the tail")],
+        tools=specs,
+        config=None,
+        capture_binding=CaptureBinding(store, run),
+    )
+    assert result.error is None, result.error
+    assert result.text == "done"
+    assert [executed.call.name for executed in result.tool_calls] == ["workspace_log"]
+    assert result.tool_calls[0].result.ok

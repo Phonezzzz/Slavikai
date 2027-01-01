@@ -30,7 +30,7 @@ from core.workspace_process_registry import (
 )
 from core.workspace_process_service import WorkspaceProcessService
 from shared.models import JSONValue, ToolRequest, ToolResult
-from shared.tool_capture import ToolCaptureContext
+from shared.tool_capture import MAX_CAPTURE_BYTES, ToolCaptureContext
 
 DEFAULT_MAX_LOG_BYTES: Final = 2048
 MAX_LOG_BYTES: Final = 2048
@@ -64,6 +64,7 @@ _REASON_MESSAGES: Final[dict[str, str]] = {
     "invalid_stream": "Поток должен быть stdout или stderr.",
     "invalid_result_id": "Не указан корректный result_id.",
     "result_not_found": "Сохранённый результат не найден в этом прогоне.",
+    "ambiguous_result_selector": "Укажите ровно один из process_id и result_id.",
 }
 
 
@@ -242,7 +243,7 @@ class WorkspaceProcessLogTool:
         if stream not in ("stdout", "stderr"):
             return _failure("invalid_stream")
         offset = _parse_offset(request, "offset")
-        if offset is None:
+        if offset is None or offset > MAX_CAPTURE_BYTES:
             return _failure("invalid_offset")
         max_bytes = _parse_max_bytes(request)
         if max_bytes is None:
@@ -259,11 +260,17 @@ class WorkspaceProcessLogTool:
             return _failure("result_not_found")
         except ValueError:
             return _failure("offset_out_of_range")
+        except RuntimeError:
+            return _failure("process_log_invalid")
         data: dict[str, JSONValue] = {
             "result_id": result_id,
+            "operation_id": fragment.operation_id,
+            "view": "bounded_text_fragment",
+            "digest_verified": False,
             "stream": stream,
             "offset": fragment.offset,
             "next_offset": fragment.next_offset,
+            "retained_from": 0,
             "retained_bytes": fragment.retained_bytes,
             "seen_bytes": fragment.seen_bytes,
             "data": fragment.data.decode("utf-8", errors="replace"),
@@ -279,6 +286,8 @@ class WorkspaceProcessLogTool:
         return result
 
     def handle(self, request: ToolRequest) -> ToolResult:
+        if "result_id" in request.args and "process_id" in request.args:
+            return _failure("ambiguous_result_selector")
         if "result_id" in request.args:
             return self._handle_result_readback(request)
         service = self._service

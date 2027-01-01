@@ -372,8 +372,10 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         description=(
             "Read one bounded stream fragment by byte offset: either a workspace "
             "process (process_id) or a stored workspace_run capture (result_id "
-            "from capture.result_id in the brief view). At most 2048 raw bytes "
-            "are returned per call; use next_offset for the following fragment."
+            "from capture.result_id in the brief view); give exactly one of "
+            "them. At most 2048 raw bytes are returned per call as a bounded "
+            "text view (not digest-verified evidence); use next_offset for "
+            "the following fragment."
         ),
         parameters_schema=_schema(
             {

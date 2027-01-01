@@ -595,7 +595,11 @@ def test_agent_publishes_process_tools_only_with_registry(tmp_path: Path) -> Non
     }
     without = Agent(**common)  # type: ignore[arg-type]
     hidden = {spec.name for spec in without.tool_registry.list_tool_specs()}
-    assert not {"workspace_poll", "workspace_log", "workspace_kill"} & hidden
+    # workspace_log stays published without a detached registry: its
+    # result_id route reads the stored synchronous capture through the
+    # trusted CaptureBinding. Poll/kill still need the registry.
+    assert "workspace_log" in hidden
+    assert not {"workspace_poll", "workspace_kill"} & hidden
     backend = FakeProcessBackend()
     registry = WorkspaceProcessRegistry(tmp_path / "processes.sqlite3", backend=backend)
     with_registry = Agent(process_registry=registry, **common)  # type: ignore[arg-type]
@@ -603,7 +607,8 @@ def test_agent_publishes_process_tools_only_with_registry(tmp_path: Path) -> Non
     assert {"workspace_poll", "workspace_log", "workspace_kill"} <= published
     backend.available = False
     degraded = {spec.name for spec in with_registry.tool_registry.list_tool_specs()}
-    assert not {"workspace_poll", "workspace_log", "workspace_kill"} & degraded
+    assert "workspace_log" in degraded
+    assert not {"workspace_poll", "workspace_kill"} & degraded
     backend.available = True
     safe = Agent(
         process_registry=registry,

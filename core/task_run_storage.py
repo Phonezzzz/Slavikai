@@ -1473,14 +1473,19 @@ class TaskRunStore:
     ) -> ToolObservationFragment:
         """Bounded slice of a stored capture for the owning run only.
 
-        Scope is the trusted run binding (principal + session + task
-        run), never tool arguments: another run/principal addressing
-        the same result_id gets the same LookupError as a missing id.
-        SQL substr keeps the read itself bounded to max_bytes.
+        Scope is the trusted run binding (principal + session + task +
+        revision + run + attempt + source operation), never tool
+        arguments: another scope addressing the same result_id gets the
+        same LookupError as a missing id. The offset is bounded by the
+        retained capture limit before any SQL, and substr keeps the
+        read itself bounded to max_bytes. The fragment is a text view,
+        not digest-verified evidence: canonical readers
+        (get_tool_observation) keep the digest check over the full
+        retained capture.
         """
         if stream not in ("stdout", "stderr"):
             raise ValueError("Invalid capture stream")
-        if type(offset) is not int or offset < 0:
+        if type(offset) is not int or not 0 <= offset <= MAX_CAPTURE_BYTES:
             raise ValueError("Invalid capture offset")
         if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_VIEW_BYTES:
             raise ValueError("Invalid capture fragment size")
@@ -1490,36 +1495,57 @@ class TaskRunStore:
             row = conn.execute(
                 f"SELECT substr(e.{column}, ?, ?) AS fragment, "
                 f"length(e.{column}) AS retained, e.{column}_seen AS seen, "
-                f"e.{column}_eof AS eof "
+                f"e.{column}_eof AS eof, o.operation_id AS operation_id "
                 "FROM tool_observations e "
                 "JOIN tool_operations o ON o.operation_id=e.operation_id "
                 "JOIN task_runs r ON r.task_run_id=o.task_run_id "
                 "AND r.attempt_id=o.run_attempt_id "
                 "JOIN task_revisions t ON t.task_id=r.task_id "
                 "AND t.revision=r.task_revision "
+                "JOIN run_transitions tr ON tr.task_run_id=o.task_run_id "
+                "AND tr.version=o.run_version AND tr.state=? "
                 "WHERE e.result_id=? AND o.task_run_id=? "
-                "AND t.principal_id=? AND t.session_id=?",
+                "AND o.run_attempt_id=? AND r.task_id=? AND r.task_revision=? "
+                "AND t.principal_id=? AND t.session_id=? AND t.mode='auto' "
+                "AND o.capture_limit=? AND o.view_limit=?",
                 (
                     offset + 1,
                     max_bytes,
+                    RunState.RUNNING,
                     result_id,
                     run.task_run_id,
+                    run.attempt_id,
+                    run.task_id,
+                    run.task_revision,
                     run.scope.principal_id,
                     run.scope.session_id,
+                    MAX_CAPTURE_BYTES,
+                    MAX_VIEW_BYTES,
                 ),
             ).fetchone()
             if row is None:
                 raise LookupError("Tool capture unavailable in this scope")
-            if offset > row["retained"]:
+            retained, seen, eof = row["retained"], row["seen"], row["eof"]
+            if (
+                type(retained) is not int
+                or type(seen) is not int
+                or not 0 <= retained <= MAX_CAPTURE_BYTES
+                or seen < retained
+                or retained != min(seen, MAX_CAPTURE_BYTES)
+                or eof not in (0, 1)
+            ):
+                raise RuntimeError("Tool capture binding/policy is invalid")
+            if offset > retained:
                 raise ValueError("Capture offset out of range")
             return ToolObservationFragment(
                 result_id=result_id,
                 stream=stream,  # type: ignore[arg-type]
                 offset=offset,
                 data=bytes(row["fragment"] or b""),
-                retained_bytes=row["retained"],
-                seen_bytes=row["seen"],
-                eof=bool(row["eof"]),
+                retained_bytes=retained,
+                seen_bytes=seen,
+                eof=bool(eof),
+                operation_id=row["operation_id"],
             )
 
     def submit_result(

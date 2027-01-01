@@ -170,6 +170,7 @@ class ToolObservationFragment:
     retained_bytes: int
     seen_bytes: int
     eof: bool
+    operation_id: str = ""
 
     @property
     def next_offset(self) -> int:

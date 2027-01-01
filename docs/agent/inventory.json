@@ -7,7 +7,7 @@
     "agent_tools": [
       {
         "name": "desktop_archive_extract",
-        "source": "core/agent.py:925",
+        "source": "core/agent.py:929",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -24,7 +24,7 @@
       },
       {
         "name": "desktop_browser",
-        "source": "core/agent.py:949",
+        "source": "core/agent.py:953",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -41,7 +41,7 @@
       },
       {
         "name": "desktop_cleanup_unverified_launches",
-        "source": "core/agent.py:969",
+        "source": "core/agent.py:973",
         "scope": "agent",
         "registration": "direct",
         "enabled_expression": "True",
@@ -58,7 +58,7 @@
       },
       {
         "name": "desktop_clipboard",
-        "source": "core/agent.py:938",
+        "source": "core/agent.py:942",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -75,7 +75,7 @@
       },
       {
         "name": "desktop_file_delete",
-        "source": "core/agent.py:920",
+        "source": "core/agent.py:924",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -92,7 +92,7 @@
       },
       {
         "name": "desktop_file_read",
-        "source": "core/agent.py:913",
+        "source": "core/agent.py:917",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -109,7 +109,7 @@
       },
       {
         "name": "desktop_file_search",
-        "source": "core/agent.py:912",
+        "source": "core/agent.py:916",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -126,7 +126,7 @@
       },
       {
         "name": "desktop_file_transfer",
-        "source": "core/agent.py:915",
+        "source": "core/agent.py:919",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -143,7 +143,7 @@
       },
       {
         "name": "desktop_file_write",
-        "source": "core/agent.py:914",
+        "source": "core/agent.py:918",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -160,7 +160,7 @@
       },
       {
         "name": "desktop_gui",
-        "source": "core/agent.py:954",
+        "source": "core/agent.py:958",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -177,7 +177,7 @@
       },
       {
         "name": "desktop_open",
-        "source": "core/agent.py:948",
+        "source": "core/agent.py:952",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -194,7 +194,7 @@
       },
       {
         "name": "desktop_package",
-        "source": "core/agent.py:946",
+        "source": "core/agent.py:950",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -211,7 +211,7 @@
       },
       {
         "name": "desktop_process",
-        "source": "core/agent.py:940",
+        "source": "core/agent.py:944",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -228,7 +228,7 @@
       },
       {
         "name": "desktop_session",
-        "source": "core/agent.py:947",
+        "source": "core/agent.py:951",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -245,7 +245,7 @@
       },
       {
         "name": "desktop_shell",
-        "source": "core/agent.py:930",
+        "source": "core/agent.py:934",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -262,7 +262,7 @@
       },
       {
         "name": "desktop_system_info",
-        "source": "core/agent.py:939",
+        "source": "core/agent.py:943",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -279,7 +279,7 @@
       },
       {
         "name": "desktop_systemd",
-        "source": "core/agent.py:945",
+        "source": "core/agent.py:949",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -296,7 +296,7 @@
       },
       {
         "name": "desktop_verify",
-        "source": "core/agent.py:959",
+        "source": "core/agent.py:963",
         "scope": "agent",
         "registration": "desktop tuple loop",
         "enabled_expression": "True",
@@ -398,7 +398,7 @@
       },
       {
         "name": "memory_save_confirmed",
-        "source": "core/agent.py:983",
+        "source": "core/agent.py:987",
         "scope": "agent",
         "registration": "direct",
         "enabled_expression": "True",
@@ -534,7 +534,7 @@
       },
       {
         "name": "workspace_kill",
-        "source": "core/agent.py:886",
+        "source": "core/agent.py:890",
         "scope": "agent",
         "registration": "helper",
         "enabled_expression": "self.tools_enabled.get('workspace_run', True)",
@@ -575,7 +575,7 @@
         "capability_expression": "'read'",
         "risk_classes_expression": "None",
         "execution_targets_expression": "{'sandbox'}",
-        "availability_probe_expression": "self._workspace_process_availability",
+        "availability_probe_expression": "None",
         "model_exposed_static": true,
         "confirmed_decision_only": false,
         "chat_exposed_static": false,
@@ -2821,7 +2821,7 @@
     "config/tools_config.py": "9af7435147cea255103f6b44a727fa655db80a0b4fa23cc18c438f91ffcf2994",
     "config/tts_config.py": "80655e6eddb5d3016eabf54bf613153363058200e0ea6950928fd105846ba52b",
     "config/web_search_config.py": "3d7850de80e96f8a9864c2975f010b08ef1ff20f2bf5032c3e6ec36a52eeb10a",
-    "core/agent.py": "a15b68aab94e5502a5485371a48119f1f74c688516b770345a20b1795249914b",
+    "core/agent.py": "0159d384d08c30167409ff8ae26095ffb71ebe97208f2fb8589326d4c5d2b16c",
     "core/agent_memory.py": "b55b5e6b69a852f051d54016cf9824f486c2c6a8b210e9d05c47695a141107f5",
     "core/agent_routing.py": "4516ae884b862004b6b75d9020f7b2554ee5b13ba16d0081f132c8b9cbd21025",
     "core/agent_tools.py": "6905dce2d6d7f0603d672d137cbec713ed06511d2a1a6a96d9c9814cde2c3834",
@@ -2851,7 +2851,7 @@
     "core/skills/candidates.py": "78c9db28a13f9623d5b211ee285b40ddbda6dbd32512ae5f6b665734f91afdf9",
     "core/skills/index.py": "3b7cae94a15c71aa2ae4e82e6f8f854171a2ff6a5c28f01c3085769192e421d9",
     "core/skills/manifest.py": "7541df7ee85b68cc4e4405e08b6a834e1aba7f06c7aa1a5778101bd55c055aae",
-    "core/task_run_storage.py": "4f66d0376be4fde320f93a250bbfb5c735fbfd784f5ec2c7606c8ad2a5f2307e",
+    "core/task_run_storage.py": "221fc70a5b57d55653bdca0ab4cbaecde7cfac65234c738436b6d6d5fef9f9bf",
     "core/tool_gateway.py": "a65b39e1298e7d7dba3b6f662861dfe64bfe4308b524a241466343b226201662",
     "core/tool_loop.py": "34961299ecff329da3d32554688fb27fb8e13cc699132ed9b78cc93b7b1f9596",
     "core/tracer.py": "e28aaacab0dcf510544beeca0d1eb28aadc3b9844351169ab2f67b34e887a6b7",
@@ -3081,7 +3081,7 @@
     "tests/test_workspace_capture_projection.py": "e964bfa7daf1b6c5d1d065fe2c0913c0c432c4107298aa924cfc410a3b285fee",
     "tests/test_workspace_index.py": "cd79ec02e970fce012cb2dd9b9693511924d0c2959056985db3d318d15b139ee",
     "tests/test_workspace_podman_process_backend.py": "d6ea691fd36c54521956a57136eb946c2ec01e131a9a75e301b2ba023b145c13",
-    "tests/test_workspace_process_tools.py": "a599c8b7f7a5cdf5fb95d7d77053d1a90d5288423719dcaced02e918bee37398",
+    "tests/test_workspace_process_tools.py": "4bed59a5060142146672fbf03ad4bf2d29e4ffe384b72b533f8a73b09b88fe92",
     "tests/test_workspace_python_execution.py": "660d6e193f281f81c37f67c1f4c3d768e2d911011284fa2d8c35eb98b448a432",
     "tests/test_workspace_tools.py": "8ed2940d76a18c6e0b1e71d2ee95e4fbb7ba50dab209d0ddb31eb4cc757e3c97",
     "tests/ui_api/test_api_task_run_admission.py": "265a595ccf3cf5753c5ec5f8c9e27a54e776c0cf8ba324bdcfc82860c80a978c",
@@ -3134,11 +3134,11 @@
     "tools/shell_tool.py": "c3e2b23a9d090c758d699f05d0d13499a119ee6612b3745ef1603374d4c35bf1",
     "tools/stt_tool.py": "2d6ec01eccaad4947f7c0f8212ca7a9200c8e2724587b569215c65dcaf0fe321",
     "tools/terminal_tool.py": "e0e1c42a3608b0ede29fa5fab93fd0f184623a75f0373dd0b745f5882e0bd9c7",
-    "tools/tool_descriptors.py": "8d230cfc6243868b4f9b70c54f383c3558105a7fb68bc9d95e073f48f7dcdc26",
+    "tools/tool_descriptors.py": "e75302a11f91452ffa50118e67b67a45586de174d8fb4342efbd514acd539c9d",
     "tools/tool_registry.py": "7443f66fd39ca9d083d22c4511bb9927292517addfd9df54d128e2251b0d7d9a",
     "tools/tts_tool.py": "e6bc1ac7ae4536597d233cd3eb18df59e88859d08f1b8b8db2450c64da258bc7",
     "tools/web_search_tool.py": "35f27018113ace7575dfdba34f73711367411ccd62ef330aed4550696ce21f1f",
-    "tools/workspace_process_tools.py": "42fe2c717e21ed572a3577531668a0372ccc3f9e97e34f3c31b37feb99b99fb4",
+    "tools/workspace_process_tools.py": "2d5c2a2ddc61eff78211d6eacc5d4778985eef0e26e34f6feadfcd098248fb89",
     "tools/workspace_tools.py": "b6b8693e64eff5bafae432b077dc503935684fc97f038f71cca37951e1eec6bb",
     "ui/package.json": "faecc22ec145937627f886b5c8d67726e23ebb397ed54e6c53067a6cdf192fe3",
     "ui/src/app/App.tsx": "0273d7b90e9b36a8f31b7bc4e28342db6347083173c43e35188d378ac85dbc02",
