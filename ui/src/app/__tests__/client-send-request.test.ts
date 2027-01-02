@@ -151,3 +151,75 @@ it('does not dispatch changed modifier payload after transport reload without di
   reloaded.unmount();
   confirm.mockRestore();
 });
+
+it('bounded read-only refusal keeps identity and draft path without discard confirm or redispatch', async () => {
+  const { act, renderHook } = await import('@testing-library/react');
+  const { useSessionTransport } = await import('../use-session-transport');
+  vi.stubGlobal('EventSource', class { close() {} });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const onStatusMessage = vi.fn();
+  const bodies: string[] = [];
+  const keys: (string | null)[] = [];
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+    bodies.push(String(options.body));
+    keys.push(new Headers(options.headers).get('Idempotency-Key'));
+    return {
+      ok: false,
+      json: async () => ({ error: { code: 'bounded_deepseek_read_refused', message: 'Bounded read-only is unavailable for this route.' } }),
+      headers: new Headers(),
+    };
+  });
+  vi.stubGlobal('fetch', fetch);
+  const { result, unmount } = renderHook(() => useSessionTransport({
+    sessionHeader: 'X-Slavik-Session', selectedConversation: 'session', forceCanvasNext: false,
+    consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(), onStatusMessage,
+    onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(), onOpenStreamedArtifact: vi.fn(),
+    setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
+  }));
+  await act(async () => {
+    expect(await result.current.handleSendChat({ content: 'inspect', boundedDeepSeekRead: true })).toBe(false);
+  });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(bodies[0])).toMatchObject({ content: 'inspect', bounded_deepseek_read: true });
+  expect(onStatusMessage).toHaveBeenCalledWith('Bounded read-only is unavailable for this route.');
+  expect(localStorage.getItem('slavikai:pending-send:session')).not.toBeNull();
+  // A manual repeat of the same bounded payload reuses the identity;
+  // dropping the flag is a different fingerprint and must not dispatch.
+  await act(async () => {
+    expect(await result.current.handleSendChat({ content: 'inspect' })).toBe(false);
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  unmount();
+  confirm.mockRestore();
+});
+
+it('bounded send against changed pending identity: typed refusal, no confirm, key kept', async () => {
+  const { act, renderHook } = await import('@testing-library/react');
+  const { useSessionTransport } = await import('../use-session-transport');
+  vi.stubGlobal('EventSource', class { close() {} });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const fetch = vi.fn(async () => { throw new Error('response lost'); });
+  vi.stubGlobal('fetch', fetch);
+  const onStatusMessage = vi.fn();
+  const { result, unmount } = renderHook(() => useSessionTransport({
+    sessionHeader: 'X-Slavik-Session', selectedConversation: 'session', forceCanvasNext: false,
+    consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(), onStatusMessage,
+    onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(), onOpenStreamedArtifact: vi.fn(),
+    setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
+  }));
+  // First (legacy) send leaves an unconfirmed pending identity.
+  await act(async () => { expect(await result.current.handleSendChat({ content: 'first' })).toBe(false); });
+  const pendingBefore = localStorage.getItem('slavikai:pending-send:session');
+  expect(pendingBefore).not.toBeNull();
+  fetch.mockClear();
+  // Changed payload with bounded flag conflicts with that identity.
+  await act(async () => {
+    expect(await result.current.handleSendChat({ content: 'changed', boundedDeepSeekRead: true })).toBe(false);
+  });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(localStorage.getItem('slavikai:pending-send:session')).toBe(pendingBefore);
+  expect(onStatusMessage).toHaveBeenCalledWith(expect.stringContaining('Bounded read-only was not sent'));
+  unmount();
+});

@@ -649,6 +649,7 @@ def _parse_models_payload(payload: object, *, discovery_only: bool = False) -> l
 # instead of an invented context/output/nonthinking claim.
 DEEPSEEK_FLASH_MODEL_ID: Final[str] = "deepseek-flash"
 _CATALOG_CONTEXT_KEYS: Final[tuple[str, ...]] = (
+    "context_window",
     "context_limit_tokens",
     "context_length",
     "max_context_length",

@@ -61,6 +61,7 @@ from core.workspace_process_service import UnavailableWorkspaceProcessBackend
 from core.workspace_python_execution import RootlessPythonExecutor
 from host_bridge.daemon import BridgeConfigError, resolve_socket_path
 from llm.chatgpt_plan import ChatGPTPlan
+from llm.diagnostic_deepseek_auto import qualified
 from llm.types import ModelConfig
 from server import http_api as api
 from server.agent_provider import (
@@ -1632,7 +1633,37 @@ def create_app(
 
     if agent is None:
 
-        def _factory(scope: AgentScope, main_config: ModelConfig | None) -> AgentProtocol:
+        def _factory(
+            scope: AgentScope,
+            main_config: ModelConfig | None,
+            *,
+            diagnostic_root: Path | None = None,
+        ) -> AgentProtocol:
+            diagnostic = diagnostic_root is not None
+            diagnostic_owner: ManagedWorkspace | None = None
+            if diagnostic:
+                if (
+                    resolved_effects_disabled
+                    or scope.principal_id != owner_principal_id
+                    or not qualified(main_config)
+                    or workspace_pool is None
+                    or diagnostic_root is None
+                    or not diagnostic_root.is_absolute()
+                ):
+                    raise PermissionError("credentialless scoped Agent unavailable")
+                diagnostic_owner = workspace_pool.for_principal(scope.principal_id, create=False)
+                if (
+                    diagnostic_owner.root != diagnostic_root
+                    or diagnostic_root.resolve() != diagnostic_root
+                    or not workspace_pool.owns(scope.principal_id, diagnostic_owner)
+                ):
+                    raise PermissionError("credentialless managed root unavailable")
+                # Validate actual live owned workspace; no synthetic binding.
+                diagnostic_owner.bind(principal_id=scope.principal_id, session_id=scope.session_id)
+
+            def no_key() -> str | None:
+                return None
+
             module = importlib.import_module("core.agent")
             agent_factory = getattr(module, "Agent", None)
             if not callable(agent_factory):
@@ -1650,20 +1681,25 @@ def create_app(
             # Main key first: a non-owner without a chat delegation is
             # refused before any Agent (and its brain) is constructed,
             # so the brain env fallback can never refill the owner key.
-            api._resolve_provider_api_key(
-                main_config.provider,
-                access=key_access,
-                purpose="chat",
-                embedded_api_key=main_config.api_key,
-            )
+            if not diagnostic:
+                api._resolve_provider_api_key(
+                    main_config.provider,
+                    access=key_access,
+                    purpose="chat",
+                    embedded_api_key=main_config.api_key,
+                )
             # Embeddings key is a bounded handle, never the raw key:
             # without an embeddings delegation its use fails
             # explicitly in VectorIndex, and expiry/revocation stops
             # an already-constructed Agent at the next request.
             embeddings_key_handle = (
-                api._provider_key_handle("openai", access=key_access, purpose="embeddings")
-                if embeddings_settings.provider == "openai"
-                else None
+                no_key
+                if diagnostic
+                else (
+                    api._provider_key_handle("openai", access=key_access, purpose="embeddings")
+                    if embeddings_settings.provider == "openai"
+                    else None
+                )
             )
             storage = principal_storage_paths(
                 principal_id=scope.principal_id,
@@ -1675,27 +1711,33 @@ def create_app(
                 owner_principal_id=owner_principal_id,
                 legacy_workspace_root=api.WORKSPACE_ROOT,
             )
-            try:
-                fallback_root.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
+            if not diagnostic:
+                try:
+                    fallback_root.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
             workspace_kwargs: dict[str, object] = {
                 "fallback_workspace_root": fallback_root,
                 "fallback_sandbox_root": fallback_root.parent,
             }
-            if chatgpt_plan is not None and scope.principal_id == owner_principal_id:
+            if (
+                not diagnostic
+                and chatgpt_plan is not None
+                and scope.principal_id == owner_principal_id
+            ):
                 workspace_kwargs["chatgpt_plan"] = chatgpt_plan
             scoped_process_registry = app.get("workspace_process_registry")
-            if isinstance(scoped_process_registry, WorkspaceProcessRegistry):
+            if not diagnostic and isinstance(scoped_process_registry, WorkspaceProcessRegistry):
                 workspace_kwargs["process_registry"] = scoped_process_registry
             scoped_stop_store = app.get("task_run_store")
             if scoped_stop_store is not None:
                 workspace_kwargs["run_stop_store"] = scoped_stop_store
             if workspace_pool is not None:
                 workspace_kwargs["workspace_pool"] = workspace_pool
-                owner: ManagedWorkspace | None = None
+                owner: ManagedWorkspace | None = diagnostic_owner
                 try:
-                    owner = workspace_pool.for_principal(scope.principal_id)
+                    if not diagnostic:
+                        owner = workspace_pool.for_principal(scope.principal_id)
                 except (WorkspaceUnavailable, OSError):
                     log_event(
                         logger,
@@ -1714,11 +1756,14 @@ def create_app(
                         owner,
                         scope.principal_id,
                         scope.session_id,
-                        staging_pool.execution_revision if staging_pool is not None else None,
+                        staging_pool.execution_revision
+                        if staging_pool is not None and not diagnostic
+                        else None,
                     )
                     workspace_kwargs["workspace_access"] = access
                     if (
-                        workspace_profile is not None
+                        not diagnostic
+                        and workspace_profile is not None
                         and workspace_limits is not None
                         and staging_pool is not None
                     ):
@@ -1737,11 +1782,18 @@ def create_app(
                 agent_factory(
                     main_config=main_config,
                     main_api_key=None,
-                    main_api_key_provider=api._provider_key_handle(
+                    main_api_key_provider=no_key
+                    if diagnostic
+                    else api._provider_key_handle(
                         main_config.provider,
                         access=key_access,
                         purpose="chat",
                         embedded_api_key=main_config.api_key,
+                    ),
+                    **(
+                        {"diagnostic_read_only": True, "enable_tools": {"safe_mode": True}}
+                        if diagnostic
+                        else {}
                     ),
                     user_id=scope.principal_id,
                     memory_db_path=str(storage.memory_db),
@@ -1749,7 +1801,7 @@ def create_app(
                     memory_companion_db_path=str(storage.memory_companion_db),
                     memory_inbox_db_path=str(storage.memory_categories_db),
                     canonical_atoms_db_path=str(storage.canonical_atoms_db),
-                    embeddings_provider=embeddings_settings.provider,
+                    embeddings_provider="openai" if diagnostic else embeddings_settings.provider,
                     embeddings_local_model=embeddings_settings.local_model,
                     embeddings_openai_model=embeddings_settings.openai_model,
                     embeddings_openai_api_key=None,
@@ -1759,7 +1811,9 @@ def create_app(
                     # their own provider+purpose instead of resolving
                     # owner keys themselves (ADR-0007 route audit).
                     tool_key_handle_factory=lambda provider, purpose: (
-                        api._provider_key_handle(
+                        no_key
+                        if diagnostic
+                        else api._provider_key_handle(
                             provider,
                             access=key_access,
                             purpose=purpose,
@@ -1771,7 +1825,12 @@ def create_app(
                 ),
             )
 
-        app["agent_provider"] = ScopedAgentProvider(factory=_factory)
+        app["agent_provider"] = ScopedAgentProvider(
+            factory=_factory,
+            credentialless_factory=lambda scope, config, root: _factory(
+                scope, config, diagnostic_root=root
+            ),
+        )
     else:
         # Static mode: the pre-built Agent carries construction-time
         # legacy roots/state, so it is bound to the owner principal.

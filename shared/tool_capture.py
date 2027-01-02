@@ -210,6 +210,7 @@ class CaptureBinding:
     store: ToolCaptureStore = field(repr=False)
     run: TaskRun
     auto_goal_reference: AutoGoalReference | None = None
+    diagnostic_provider: object | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.run, TaskRun) or self.run.state != RunState.RUNNING:

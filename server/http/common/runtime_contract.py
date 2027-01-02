@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from typing import Protocol, cast
 
 import requests
@@ -45,6 +46,7 @@ from server.http.common.route_options import config_for_route_identity
 from server.http.common.ui_runtime import _set_current_plan_step_status
 from server.http.common.ui_settings import (
     CUSTOM_PROVIDER_PREFIX,
+    DEEPSEEK_FLASH_MODEL_ID,
     _build_model_config,
     _load_provider_instance,
     _provider_key_handle,
@@ -431,13 +433,45 @@ async def _sync_session_runtime_override(
         if await hub.get_session_model(session_id) != selected_model:
             raise SessionModelChangedError("Модель сессии изменилась. Повторите запрос.")
         options_state = await hub.get_session_model_and_options(session_id)
+        options = options_state[1] if options_state is not None else None
+        # Baseline, as before: the current base is built from the
+        # exact global default or the current provider config --
+        # never from the saved session override, whose endpoint,
+        # headers, embedded key or manual settings may be stale
+        # after the operator changes the default. The single narrow
+        # exception: for the exact official DeepSeek Flash route,
+        # the selector-validated verified context proof stored in
+        # the server-owned override carries onto that current base
+        # when the selected route is unchanged, the current context
+        # is unproven (a manual limit is never overwritten), and
+        # the endpoint/headers/embedded-key binding still matches.
+        # Other routes keep baseline behavior exactly. No client
+        # evidence is accepted here.
         main_config = config_for_route_identity(
             provider=provider,
             model=model_id,
             configured=await store.get_global_main(),
             build_config=_build_model_config,
-            options=options_state[1] if options_state is not None else None,
+            options=options,
         )
+        if (provider, model_id) == ("deepseek", DEEPSEEK_FLASH_MODEL_ID):
+            existing_override = await store.get_session_override(session_id)
+            if (
+                existing_override is not None
+                and (existing_override.provider, existing_override.model) == (provider, model_id)
+                and existing_override.context_limit_source == "verified_capability"
+                and type(existing_override.context_limit_tokens) is int
+                and existing_override.context_limit_tokens > 0
+                and main_config.context_limit_source is None
+                and main_config.base_url == existing_override.base_url
+                and dict(main_config.extra_headers) == dict(existing_override.extra_headers)
+                and main_config.api_key == existing_override.api_key
+            ):
+                main_config = replace(
+                    main_config,
+                    context_limit_tokens=existing_override.context_limit_tokens,
+                    context_limit_source="verified_capability",
+                )
         # Commit the override bound to the incarnation that owns
         # the selected model now: a foreign or absent successor
         # (import takes no agent lock) must not receive an

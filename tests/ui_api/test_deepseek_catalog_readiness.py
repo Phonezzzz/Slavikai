@@ -86,6 +86,40 @@ def test_catalog_metadata_unknown_without_evidence_and_no_alias_substitution() -
     assert caps["deepseek-flash"]["nonthinking"] == "unknown"
 
 
+def test_catalog_official_context_window_field_is_verified_evidence() -> None:
+    # Real official /models field names (synthetic numeric values).
+    row = {
+        "id": "deepseek-flash",
+        "object": "model",
+        "name": "DeepSeek Flash",
+        "owned_by": "deepseek",
+        "context_window": 1048576,
+        "max_output_tokens": 393216,
+    }
+    caps = ui_settings._parse_model_capabilities({"data": [row]}, provider="deepseek")
+    assert caps["deepseek-flash"]["context_limit_tokens"] == 1048576
+    assert caps["deepseek-flash"]["output_limit_tokens"] == 393216
+    assert caps["deepseek-flash"]["nonthinking"] == "unknown"
+    cfg = ui_settings._build_model_config("deepseek", "deepseek-flash", catalog_capabilities=caps)
+    assert cfg.context_limit_tokens == 1048576
+    assert cfg.context_limit_source == "verified_capability"
+    # bool/zero/invalid and conflicting aliases fail closed.
+    for bad in (True, 0, -1, "1048576", 1048576.0):
+        caps = ui_settings._parse_model_capabilities(
+            {"data": [{**row, "context_window": bad}]}, provider="deepseek"
+        )
+        assert caps["deepseek-flash"]["context_limit_tokens"] == "unknown"
+    caps = ui_settings._parse_model_capabilities(
+        {"data": [{**row, "context_length": 8192}]}, provider="deepseek"
+    )
+    assert caps["deepseek-flash"]["context_limit_tokens"] == "unknown"
+    # Conflicting duplicate official rows: unknown regardless of order.
+    rows = [row, {**row, "context_window": 8192}]
+    for ordered in (rows, list(reversed(rows))):
+        caps = ui_settings._parse_model_capabilities({"data": ordered}, provider="deepseek")
+        assert caps["deepseek-flash"]["context_limit_tokens"] == "unknown"
+
+
 def test_models_endpoint_exposes_capabilities_from_official_catalog(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

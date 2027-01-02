@@ -5,6 +5,7 @@ import logging
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from llm.types import ModelConfig
 from server.observability import log_event
@@ -72,10 +73,13 @@ class ScopedAgentProvider[T]:
         *,
         factory: Callable[[AgentScope, ModelConfig | None], T],
         retirement_timeout_seconds: float = DEFAULT_AGENT_RETIREMENT_TIMEOUT_SECONDS,
+        credentialless_factory: Callable[[AgentScope, ModelConfig, Path], T] | None = None,
     ) -> None:
         if retirement_timeout_seconds <= 0:
             raise ValueError("retirement_timeout_seconds must be positive")
         self._factory = factory
+        self._credentialless_factory = credentialless_factory
+        self._credentialless_active: dict[AgentScope, _AgentEntry[T]] = {}
         self._agents: dict[AgentScope, _AgentEntry[T]] = {}
         # Weak values: a run lock lives exactly as long as some
         # caller holds a reference to it (see lock_for), so the
@@ -153,6 +157,52 @@ class ScopedAgentProvider[T]:
                 entry = _AgentEntry(self._factory(scope, main_config))
                 self._agents[scope] = entry
             self._borrow_for_current_task(entry)
+            return entry.agent
+
+    async def get_credentialless_for_current_task(
+        self, scope: AgentScope, config: ModelConfig, *, root: Path
+    ) -> T:
+        """Internal request-owned diagnostic instance; never cached or borrowed as ordinary.
+
+        The caller must already own the current generation/admission and keep
+        its worker under the existing scope run lock until settled. This factory
+        is a lifecycle seam, not authorization or a Run admission.
+        """
+        factory = self._credentialless_factory
+        if (
+            self._closed
+            or factory is None
+            or self._shared_entry is not None
+            or not isinstance(root, Path)
+            or not root.is_absolute()
+        ):
+            raise RuntimeError("credentialless scoped Agent unavailable")
+        async with self._creation_lock_for(scope):
+            if self._closed or scope in self._credentialless_active:
+                raise RuntimeError("credentialless scoped Agent unavailable")
+            entry = _AgentEntry(factory(scope, config, root))
+            self._borrow_for_current_task(entry)
+            self._credentialless_active[scope] = entry
+            # Retain this exact borrow until the request task ends AND the
+            # existing scope run lock is released. Neither ordinary lookup,
+            # settings broadcast nor ordinary session retirement can touch it.
+            retirement = asyncio.create_task(
+                self._retire_entry(entry, self.lock_for(scope)), name="retire-agent"
+            )
+            self._retirements[retirement] = entry
+
+            def done(task: asyncio.Task[None]) -> None:
+                # Unknown retirement is not a successful release. Do not
+                # create another diagnostic for this scope on a failed close.
+                if (
+                    not task.cancelled()
+                    and task.exception() is None
+                    and self._credentialless_active.get(scope) is entry
+                ):
+                    del self._credentialless_active[scope]
+                self._retirement_done(task)
+
+            retirement.add_done_callback(done)
             return entry.agent
 
     async def get_existing_for_current_task(self, scope: AgentScope) -> T | None:

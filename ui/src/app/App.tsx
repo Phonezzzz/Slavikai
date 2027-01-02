@@ -794,6 +794,7 @@ export default function App() {
             generationCancelling={transport.generationCancelling}
             canCancelGeneration={transport.canCancelGeneration}
             modelProvider={runtime.selectedModel?.provider ?? null}
+            modelName={runtime.selectedModel?.model ?? null}
             onModelSelectionRequired={() => {
               const sessionId = runtime.selectedConversation;
               if (!sessionId) { setStatusMessage(t('Chat is not ready yet.')); return; }
