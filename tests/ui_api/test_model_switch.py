@@ -31,6 +31,13 @@ def test_busy_model_switch_conflicts_without_waiting_or_mutation(monkeypatch, tm
                 timeout=0.5,
             )
             assert response.status == 409
+            error = (await response.json())["error"]
+            assert error["code"] == "model_change_busy"
+            assert "выполняет запрос" in error["message"]
+            assert error["details"]["selected_model"] == {
+                "provider": config.provider,
+                "model": config.model,
+            }
             assert await app["runtime_model_resolver"].resolve_main(session) == config
             assert calls == []
         finally:
@@ -91,6 +98,10 @@ def test_pending_decision_blocks_model_switch(monkeypatch, tmp_path, status):
                 headers={"Cf-Access-Jwt-Assertion": "owner", api.UI_SESSION_HEADER: session},
             )
             assert response.status == 409
+            error = (await response.json())["error"]
+            assert error["code"] == "model_change_pending_execution"
+            assert "ожидающее решение" in error["message"]
+            assert error["details"]["selected_model"]["model"] == config.model
             assert await app["runtime_model_resolver"].resolve_main(session) == config
             assert (await app["ui_hub"].get_session_decision(session))["id"] == "fixture"
         finally:
@@ -559,6 +570,143 @@ def test_model_winner_rejects_stale_root_decision(monkeypatch, tmp_path):
         finally:
             release.set()
             await asyncio.gather(chat, return_exceptions=True)
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_busy_refusal_shows_confirmed_global_default(monkeypatch, tmp_path):
+    """No session selection: the refusal names the runtime default
+    only as a confirmed snapshot, not a cached guess."""
+    config, calls = setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        ui_settings, "_probe_openai_models", lambda *_: (["opaque", "other"], "ready", None)
+    )
+
+    async def run():
+        client, app, session, principal = await client_and_session(config)
+        await app["runtime_model_state"].clear_session_override(session)
+        await app["ui_hub"].set_session_model(session, "", "")
+        await app["runtime_model_state"].set_global_main(config)
+        lock = app["agent_provider"].lock_for(AgentScope(principal, session))
+        await lock.acquire()
+        try:
+            response = await client.post(
+                "/ui/api/session-model",
+                json={"provider": config.provider, "model": "other"},
+                headers={"Cf-Access-Jwt-Assertion": "owner", api.UI_SESSION_HEADER: session},
+            )
+            assert response.status == 409
+            error = (await response.json())["error"]
+            assert error["code"] == "model_change_busy"
+            assert error["details"]["selected_model"] == {
+                "provider": config.provider,
+                "model": config.model,
+            }
+            assert calls == []
+        finally:
+            lock.release()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_model_not_found_refusal_shows_confirmed_current(monkeypatch, tmp_path):
+    config, calls = setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        ui_settings, "_probe_openai_models", lambda *_: (["opaque", "other"], "ready", None)
+    )
+
+    async def run():
+        client, app, session, _ = await client_and_session(config)
+        try:
+            response = await client.post(
+                "/ui/api/session-model",
+                json={"provider": config.provider, "model": "missing"},
+                headers={"Cf-Access-Jwt-Assertion": "owner", api.UI_SESSION_HEADER: session},
+            )
+            assert response.status == 404
+            error = (await response.json())["error"]
+            assert error["code"] == "model_not_found"
+            assert error["details"]["selected_model"] == {
+                "provider": config.provider,
+                "model": config.model,
+            }
+            assert await app["runtime_model_resolver"].resolve_main(session) == config
+            assert calls == []
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("race", ["revision", "incarnation"])
+def test_busy_refusal_omits_selection_changed_during_resolution(monkeypatch, tmp_path, race):
+    """A switch or successor landing while the id-only resolver
+    runs makes its answer unconfirmed: the refusal keeps its code
+    but names no selection -- neither the stale one nor the
+    successor's."""
+    from dataclasses import replace
+
+    from server.ui_session_storage import PersistedSession
+
+    config, calls = setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        ui_settings, "_probe_openai_models", lambda *_: (["opaque", "other"], "ready", None)
+    )
+
+    async def run():
+        client, app, session, principal = await client_and_session(config)
+        resolver = app["runtime_model_resolver"]
+        original_resolve = resolver.resolve_main
+        raced = [False]
+
+        async def resolve_then_race(session_id):
+            resolved = await original_resolve(session_id)
+            if session_id == session and not raced[0]:
+                raced[0] = True
+                if race == "revision":
+                    await app["runtime_model_state"].set_session_override(
+                        session, replace(config, model="other")
+                    )
+                else:
+                    await app["ui_hub"].import_sessions(
+                        [
+                            PersistedSession(
+                                session_id=session,
+                                created_at="2027-01-02T00:00:00+00:00",
+                                updated_at="2027-01-02T00:00:00+00:00",
+                                status="ok",
+                                decision=None,
+                                messages=[],
+                                model_provider=config.provider,
+                                model_id="successor",
+                            )
+                        ],
+                        principal_id=principal,
+                        mode="merge",
+                    )
+                    await app["runtime_model_state"].set_session_override(
+                        session, replace(config, model="successor")
+                    )
+            return resolved
+
+        monkeypatch.setattr(resolver, "resolve_main", resolve_then_race)
+        lock = app["agent_provider"].lock_for(AgentScope(principal, session))
+        await lock.acquire()
+        try:
+            response = await client.post(
+                "/ui/api/session-model",
+                json={"provider": config.provider, "model": "other"},
+                headers={"Cf-Access-Jwt-Assertion": "owner", api.UI_SESSION_HEADER: session},
+            )
+            assert response.status == 409
+            error = (await response.json())["error"]
+            assert error["code"] == "model_change_busy"
+            assert "selected_model" not in error.get("details", {})
+            assert calls == []
+        finally:
+            lock.release()
             await client.close()
 
     asyncio.run(run())

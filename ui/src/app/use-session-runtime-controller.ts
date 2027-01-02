@@ -197,7 +197,24 @@ const setSessionModelRemote = async (
   });
   const payload: unknown = await response.json();
   if (!response.ok) {
-    throw new Error(extractErrorMessage(payload, 'Failed to set model.'));
+    // A refusal may carry the server-confirmed current selection;
+    // keep showing it (never the rejected model) alongside the
+    // honest reason. Absent or malformed detail claims nothing and
+    // must not overwrite the local selection.
+    const refusal = new Error(extractErrorMessage(payload, 'Failed to set model.')) as
+      Error & { selectedModel?: SelectedModel | null };
+    const error = (payload as { error?: unknown } | null)?.error;
+    const details = (error as { details?: unknown } | null)?.details;
+    if (details && typeof details === 'object' && 'selected_model' in details) {
+      const claimed = (details as { selected_model?: unknown }).selected_model;
+      const parsed = parseSelectedModel(claimed);
+      if (claimed === null) {
+        refusal.selectedModel = null;
+      } else if (parsed && parsed.provider.trim() && parsed.model.trim()) {
+        refusal.selectedModel = parsed;
+      }
+    }
+    throw refusal;
   }
   const parsed = parseSelectedModel((payload as { selected_model?: unknown }).selected_model);
   return {
@@ -1120,6 +1137,8 @@ export function useSessionRuntimeController({
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
+      const refusal = error as { selectedModel?: SelectedModel | null };
+      if (refusal.selectedModel !== undefined) setSelectedModel(refusal.selectedModel);
       const message = error instanceof Error ? error.message : 'Failed to set model.';
       onStatusMessage(message);
       return false;
@@ -1509,6 +1528,8 @@ export function useSessionRuntimeController({
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
+      const refusal = error as { selectedModel?: SelectedModel | null };
+      if (refusal.selectedModel !== undefined) setSelectedModel(refusal.selectedModel);
       onStatusMessage(error instanceof Error ? error.message : 'Failed to set route options.');
       return false;
     } finally {

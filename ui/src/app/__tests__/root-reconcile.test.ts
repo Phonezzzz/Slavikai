@@ -483,6 +483,63 @@ describe('useSessionRuntimeController root reconciliation', () => {
     expect(harness.result.current.selectedModel).toBeNull();
   });
 
+  it('shows the refusal reason and keeps the exact current model', async () => {
+    const harness = createHarness();
+    await waitFor(() => expect(harness.result.current.selectedConversation).toBe('C'));
+    const pending = deferred<Response>();
+    harness.modelRequests.set('C', pending);
+    let request: Promise<boolean>;
+    act(() => { request = harness.result.current.handleSetModel('local', 'other'); });
+    harness.onStatusMessage.mockClear();
+    await act(async () => {
+      pending.resolve({ ok: false, status: 409, json: async () => ({
+        error: {
+          code: 'model_change_busy',
+          message: 'Сессия выполняет запрос. Дождитесь завершения или отмените его.',
+          details: { selected_model: { provider: 'local', model: 'current' } },
+        },
+      }) } as Response);
+      expect(await request!).toBe(false);
+    });
+    expect(harness.onStatusMessage).toHaveBeenCalledWith(
+      'Сессия выполняет запрос. Дождитесь завершения или отмените его.',
+    );
+    expect(harness.result.current.selectedModel).toEqual({ provider: 'local', model: 'current' });
+    expect(harness.result.current.savingModel).toBe(false);
+  });
+
+  it.each([
+    ['null payload', null],
+    ['null details', { error: { message: 'busy', details: null } }],
+    ['non-object details', { error: { message: 'busy', details: 'current' } }],
+    ['non-object selected_model', { error: { message: 'busy', details: { selected_model: 'current' } } }],
+    ['empty provider', { error: { message: 'busy', details: { selected_model: { provider: '', model: 'x' } } } }],
+    ['missing model', { error: { message: 'busy', details: { selected_model: { provider: 'local' } } } }],
+  ])('keeps the local model on a refusal with %s', async (_label, payload) => {
+    const harness = createHarness();
+    await waitFor(() => expect(harness.result.current.selectedConversation).toBe('C'));
+    const first = deferred<Response>();
+    harness.modelRequests.set('C', first);
+    let setupRequest: Promise<boolean>;
+    act(() => { setupRequest = harness.result.current.handleSetModel('local', 'current'); });
+    await act(async () => {
+      first.resolve(jsonResponse({ selected_model: { provider: 'local', model: 'current' } }));
+      expect(await setupRequest!).toBe(true);
+    });
+    expect(harness.result.current.selectedModel).toEqual({ provider: 'local', model: 'current' });
+    const pending = deferred<Response>();
+    harness.modelRequests.set('C', pending);
+    let request: Promise<boolean>;
+    act(() => { request = harness.result.current.handleSetModel('local', 'other'); });
+    harness.onStatusMessage.mockClear();
+    await act(async () => {
+      pending.resolve({ ok: false, status: 409, json: async () => payload } as Response);
+      expect(await request!).toBe(false);
+    });
+    expect(harness.result.current.selectedModel).toEqual({ provider: 'local', model: 'current' });
+    expect(harness.result.current.savingModel).toBe(false);
+  });
+
   it('does not submit the same model action twice before React renders', async () => {
     const harness = createHarness();
     await waitFor(() => expect(harness.result.current.selectedConversation).toBe('C'));
