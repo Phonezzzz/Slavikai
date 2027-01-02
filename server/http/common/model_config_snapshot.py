@@ -40,9 +40,10 @@ def editable_generation_option_fields(config: ModelConfig | None) -> dict[str, J
     """Ordinary sampling fields serialized by the supported default adapters.
 
     This is a conservative edit surface, not a provider/model capability test.
-    Unknown routes, credential-bound custom/plan routes, DeepSeek thinking
-    mode and xAI Responses web search are not editable here. Budget fields
-    and route options are separate.
+    Unknown routes, credential-bound custom/plan routes and xAI Responses
+    web search are not editable here. Exact DeepSeek Flash thinking mode
+    exposes only its documented effective Top P range; Temperature is
+    documented as ignored there. Budget fields and route options are separate.
     """
     if config is None or config.provider not in {
         "local",
@@ -53,6 +54,9 @@ def editable_generation_option_fields(config: ModelConfig | None) -> dict[str, J
     }:
         return {}
     if config.provider == "deepseek" and config.thinking_enabled:
+        documented = _documented_sampling_effects(config)
+        if documented.get("top_p") == {"kind": "range", "min": 0.95, "max": 1.0}:
+            return {"top_p": {"min": 0.95, "max": 1, "nullable": True}}
         return {}
     if config.provider == "xai" and config.web_search_enabled:
         return {}
@@ -70,18 +74,24 @@ def editable_generation_option_fields(config: ModelConfig | None) -> dict[str, J
 
 def apply_generation_options(config: ModelConfig, raw: object) -> ModelConfig:
     """Patch only explicitly allowed sampling values on this exact config."""
-    if (
-        not isinstance(raw, dict)
-        or not raw
-        or set(raw) - editable_generation_option_fields(config).keys()
-    ):
+    fields = editable_generation_option_fields(config)
+    if not isinstance(raw, dict) or not raw or set(raw) - fields.keys():
         raise ValueError("Invalid or noneditable generation options.")
     temperature = raw.get("temperature", config.temperature)
     top_p = raw.get("top_p", config.top_p)
     if "temperature" in raw and not (is_json_number(temperature) and 0 <= temperature <= 2):
         raise ValueError("temperature must be a number between 0 and 2.")
-    if "top_p" in raw and top_p is not None and not (is_json_number(top_p) and 0 <= top_p <= 1):
-        raise ValueError("top_p must be a number between 0 and 1 or null.")
+    if "top_p" in raw and top_p is not None:
+        spec = fields["top_p"]
+        assert isinstance(spec, dict)
+        minimum, maximum = spec["min"], spec["max"]
+        if not (
+            is_json_number(top_p)
+            and is_json_number(minimum)
+            and is_json_number(maximum)
+            and minimum <= top_p <= maximum
+        ):
+            raise ValueError(f"top_p must be a number between {minimum} and {maximum} or null.")
     return replace(config, temperature=temperature, top_p=top_p)
 
 

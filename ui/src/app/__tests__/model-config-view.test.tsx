@@ -101,7 +101,7 @@ const generationSetup = (initial: unknown = editable, conflict = false) => {
         return new Response(JSON.stringify({ error: { code: 'default_model_changed', message: 'Saved default model changed. Refresh Settings before editing.' } }), { status: 409 });
       }
       const options = JSON.parse(init.body as string).model.generation_options;
-      snapshot = { ...editable, values: { ...editable.values, ...options } };
+      snapshot = { ...(snapshot as typeof editable), values: { ...(snapshot as typeof editable).values, ...options } };
     }
     return new Response(JSON.stringify({ settings: { can_manage_installation: true, preferences_subject: 'owner', preferences_etag: 'tag', model: { provider: 'local', model: 'saved-fixture' }, model_config_snapshot: snapshot } }));
   });
@@ -181,12 +181,12 @@ it('separates saved Flash Top P from the documented fixed non-thinking value', a
   expect(mock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
 
-it('labels documented thinking behavior without claiming measured support or adding controls', async () => {
-  generationSetup({
+it('edits only documented Flash thinking Top P and reads back the saved value', async () => {
+  const mock = generationSetup({
     ...editable,
     identity: { provider: 'deepseek', model: 'deepseek-flash' },
     values: { ...config.values, thinking_enabled: true },
-    editable_generation_options: { basis: 'adapter_serialization', fields: {} },
+    editable_generation_options: { basis: 'adapter_serialization', fields: { top_p: { min: 0.95, max: 1, nullable: true } } },
     documented_sampling_effects: { basis: 'provider_documentation', profile: 'deepseek_flash', thinking: true, temperature: { kind: 'ignored' }, top_p: { kind: 'range', min: 0.95, max: 1 } },
   });
   render(<Settings isOpen onClose={() => undefined} />);
@@ -195,5 +195,23 @@ it('labels documented thinking behavior without claiming measured support or add
   expect(within(view).getByText(/Temperature has no effect in thinking mode/)).toBeTruthy();
   expect(within(view).getByText(/0.95–1.0/)).toBeTruthy();
   expect(within(view).getByText(/not measured/)).toBeTruthy();
-  expect(screen.queryByRole('region', { name: 'Editable generation options' })).toBeNull();
+  expect(within(view).getByText(/Temperature remains read only; Top P can be edited below/)).toBeTruthy();
+  const editor = screen.getByRole('region', { name: 'Editable generation options' });
+  expect(within(editor).queryByRole('spinbutton', { name: 'Temperature' })).toBeNull();
+  const topP = within(editor).getByRole('spinbutton', { name: 'Top P' }) as HTMLInputElement;
+  expect(topP.value).toBe('0.61');
+  expect(topP.min).toBe('0.95');
+  expect(topP.max).toBe('1');
+  const save = within(editor).getByRole('button', { name: 'Save generation options' }) as HTMLButtonElement;
+  expect(save.disabled).toBe(true);
+  fireEvent.change(topP, { target: { value: '0.97' } });
+  expect(save.disabled).toBe(false);
+  fireEvent.click(save);
+  await screen.findByText('Generation options saved.');
+  const writes = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0][1]?.body as string)).toEqual({
+    model: { provider: 'deepseek', model: 'deepseek-flash', generation_options: { top_p: 0.97 } },
+  });
+  expect((screen.getByRole('spinbutton', { name: 'Top P' }) as HTMLInputElement).value).toBe('0.97');
 });

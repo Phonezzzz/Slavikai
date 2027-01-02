@@ -29,7 +29,7 @@ function DocumentedSamplingEffects({ snapshot }: { snapshot: Record<string, unkn
     }
     if (effects.thinking === true && record(effects.temperature) && effects.temperature.kind === 'ignored'
       && effects.top_p.kind === 'range' && effects.top_p.min === 0.95 && effects.top_p.max === 1) {
-      return <p className="mt-2 text-xs text-zinc-400">{t('DeepSeek Flash documentation, not measured: Temperature has no effect in thinking mode. Top P applies in 0.95–1.0; smaller values are treated as 0.95. Changes in this mode remain read only.')}</p>;
+      return <p className="mt-2 text-xs text-zinc-400">{t('DeepSeek Flash documentation, not measured: Temperature has no effect in thinking mode. Top P applies in 0.95–1.0; smaller values are treated as 0.95. Temperature remains read only; Top P can be edited below.')}</p>;
     }
   }
   return <p className="mt-2 text-xs text-zinc-500">{t('Actual sampling effects are unverified. A saved value may be ignored or limited by the provider.')}</p>;
@@ -80,7 +80,7 @@ const generationFields = [
   { key: 'top_p', label: 'Top P', min: 0, max: 1, nullable: true },
 ] as const;
 
-type EditableField = typeof generationFields[number] & { saved: number | null };
+type EditableField = { key: GenerationField; label: string; min: number; max: number; nullable: boolean; saved: number | null };
 export function readGenerationOptions(snapshot: unknown): { target: GenerationTarget; fields: EditableField[] } | null {
   if (!record(snapshot) || snapshot.state !== 'available' || snapshot.basis !== 'loaded_default_model_at_refresh'
     || !record(snapshot.identity) || !record(snapshot.values) || !record(snapshot.editable_generation_options)
@@ -93,10 +93,15 @@ export function readGenerationOptions(snapshot: unknown): { target: GenerationTa
   const fields: EditableField[] = [];
   for (const field of generationFields) {
     const spec = advertised[field.key], saved = values[field.key];
-    if (!record(spec) || spec.min !== field.min || spec.max !== field.max || spec.nullable !== field.nullable
-      || unavailable.includes(field.key)) continue;
-    if (saved === null && field.nullable) fields.push({ ...field, saved });
-    else if (typeof saved === 'number' && Number.isFinite(saved) && saved >= field.min && saved <= field.max) fields.push({ ...field, saved });
+    // The server may advertise a narrower documented range (DeepSeek Flash
+    // thinking Top P), never a wider one than this control understands.
+    if (!record(spec) || typeof spec.min !== 'number' || typeof spec.max !== 'number'
+      || !Number.isFinite(spec.min) || !Number.isFinite(spec.max)
+      || spec.min < field.min || spec.max > field.max || spec.min >= spec.max
+      || spec.nullable !== field.nullable || unavailable.includes(field.key)) continue;
+    const editableField = { ...field, min: spec.min, max: spec.max };
+    if (saved === null && field.nullable) fields.push({ ...editableField, saved });
+    else if (typeof saved === 'number' && Number.isFinite(saved) && saved >= field.min && saved <= field.max) fields.push({ ...editableField, saved });
   }
   return fields.length ? { target: { provider, model }, fields } : null;
 }

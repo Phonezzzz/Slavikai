@@ -279,6 +279,9 @@ export default function App() {
     toolError: transport.streamingAssistantCanvasMessage?.toolActivity?.some((a) => a.status === 'error'),
     waitingApproval: runtime.pendingDecision?.blocking === true && runtime.pendingDecision.status === 'pending',
     agentWorking: runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running' || !!transport.streamingAssistantCanvasMessage?.content,
+    autoStatus: runtime.autoState?.status ?? null,
+    runtimeUnknown: runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'
+      || runtime.pendingDecision?.status === 'unknown' || runtime.pendingDecision?.unreadable === true,
   });
   const selectedModelValue = runtime.selectedModel
     ? `${runtime.selectedModel.provider}::${runtime.selectedModel.model}`

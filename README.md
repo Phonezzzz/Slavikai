@@ -68,6 +68,29 @@ make run-prod PROD_HOST=127.0.0.1 PROD_PORT=8000
    `Download model`.
 4. Создай новый чат. Если сохранена глобальная модель, она задаёт начальную конфигурацию; выбранную модель можно изменить в компактном селекторе чата. Если модели нет, выбери её при первой попытке отправки и затем нажми `Send` снова.
 
+### Bounded read-only (DeepSeek Flash)
+
+Функция влита в `main` в [PR #749](https://github.com/Phonezzzz/Slavikai/pull/749)
+(tested head `96a3c66d`); это не production rollout и не deploy, полный
+сценарий S1 ещё не принят. Домашний engineering acceptance test на
+test-stand identity прошёл полный путь: обычный per-session чат → Agent +
+Restricted → явный `Bounded read-only` → чтение одного synthetic owned test
+file; 2 оплаченных API requests, после restart ответ сохранён без дубля.
+Genuine production Owner login проверяется отдельно — test-stand auth его
+не заменяет.
+
+1. В обычном чате выбери provider DeepSeek и точную модель `deepseek-flash`
+   в селекторе сессии; сохранять её как global default не требуется. Нужен
+   существующий оплаченный баланс DeepSeek API.
+2. Включи режим Agent и профиль доступа Restricted.
+3. В меню действий у поля ввода включи `Bounded read-only` и отправь сообщение.
+   Опция действует только на следующее сообщение: поддерживаемые owned managed
+   workspace-чтения выполняются read-only, без fallback на другой маршрут.
+4. Лимит — максимум 4 API requests на это сообщение; это не универсальный
+   денежный лимит, расход зависит от фактических запросов и баланса провайдера.
+   При несовместимой модели, режиме, профиле или вложениях сообщение не
+   отправляется молча обычным путём — UI показывает причину.
+
 Проверка работающего сервера:
 
 ```bash

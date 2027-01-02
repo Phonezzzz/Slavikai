@@ -86,4 +86,40 @@ describe('SlavikAvatar', () => {
     expect(deriveSlavikAvatarState({ generationActive: false, waitingApproval: true })).toBe('waiting');
     expect(deriveSlavikAvatarState({ generationActive: true, generationCancelling: true })).toBe('stopping');
   });
+  it('follows a detached Auto run while no generation streams', () => {
+    const base = { generationActive: false };
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'planning' })).toBe('thinking');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'coding' })).toBe('coding');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'merging' })).toBe('coding');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'running' })).toBe('coding');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'verifying' })).toBe('tool');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'waiting_approval' })).toBe('waiting');
+    // Finish / stop settle back to idle; a failed run stays visible.
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'completed' })).toBe('idle');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'cancelled' })).toBe('idle');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'idle' })).toBe('idle');
+    expect(deriveSlavikAvatarState({ ...base, autoStatus: 'failed_worker' })).toBe('error');
+    // New known work supersedes the previous failed run.
+    expect(deriveSlavikAvatarState({ generationActive: true, autoStatus: 'failed_worker' })).toBe('thinking');
+  });
+  it('never presents an unknown runtime status as idle or busy', () => {
+    expect(deriveSlavikAvatarState({ generationActive: false, autoStatus: 'unknown' })).toBe('unknown');
+    expect(deriveSlavikAvatarState({ generationActive: false, runtimeUnknown: true })).toBe('unknown');
+    expect(slavikAvatarStatusLabel('unknown', 'ru')).toBe('Статус неизвестен');
+    const { container } = render(<HistorySidebar avatarState="unknown" />);
+    expect(screen.getAllByTestId('slavik-avatar')).toHaveLength(1);
+    expect(screen.getByTestId('slavik-avatar').getAttribute('data-state')).toBe('unknown');
+    expect(screen.getByRole('status').textContent).toBe('Status unknown');
+    // No busy animation for an unknown status.
+    expect(container.querySelector('video')).toBeNull();
+  });
+  it('single sidebar avatar tracks working, stopping and finish', () => {
+    const { rerender } = render(<HistorySidebar avatarState="idle" />);
+    for (const [state, label] of [['coding', 'Writing…'], ['stopping', 'Stopping…'], ['idle', 'Idle']] as const) {
+      rerender(<HistorySidebar avatarState={state} />);
+      expect(screen.getAllByTestId('slavik-avatar')).toHaveLength(1);
+      expect(screen.getByTestId('slavik-avatar').getAttribute('data-state')).toBe(state);
+      expect(screen.getByRole('status').textContent).toBe(label);
+    }
+  });
 });

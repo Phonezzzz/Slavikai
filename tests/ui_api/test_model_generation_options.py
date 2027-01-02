@@ -399,10 +399,13 @@ def test_direct_flash_nonthinking_top_p_is_saved_read_only_and_edit_refused(monk
     asyncio.run(run())
 
 
-def test_documented_flash_thinking_effects_without_new_editability_or_wire_changes():
+def test_documented_flash_thinking_top_p_editability_and_wire():
     from llm.brain_factory import create_brain
     from llm.types import LLMMessage
-    from server.http.common.model_config_snapshot import build_model_config_snapshot
+    from server.http.common.model_config_snapshot import (
+        apply_generation_options,
+        build_model_config_snapshot,
+    )
 
     saved = ModelConfig(
         provider="deepseek",
@@ -412,7 +415,9 @@ def test_documented_flash_thinking_effects_without_new_editability_or_wire_chang
         top_p=0.6,
     )
     view = build_model_config_snapshot(saved, include_generation_editability=True)
-    assert view["editable_generation_options"]["fields"] == {}
+    assert view["editable_generation_options"]["fields"] == {
+        "top_p": {"min": 0.95, "max": 1, "nullable": True}
+    }
     assert view["documented_sampling_effects"] == {
         "basis": "provider_documentation",
         "profile": "deepseek_flash",
@@ -424,15 +429,83 @@ def test_documented_flash_thinking_effects_without_new_editability_or_wire_chang
         [LLMMessage(role="user", content="fixture")]
     )
     assert payload["temperature"] == 0.21 and payload["top_p"] == 0.6
-    for other in (
-        replace(saved, model="unknown-future-model"),
-        replace(saved, provider="openrouter"),
-        replace(saved, base_url="https://fixture.invalid"),
+    updated = apply_generation_options(saved, {"top_p": 0.97})
+    assert updated == replace(saved, top_p=0.97)
+    for boundary in (0.95, 1, 1.0):
+        assert apply_generation_options(saved, {"top_p": boundary}).top_p == boundary
+    assert apply_generation_options(saved, {"top_p": None}).top_p is None
+    for invalid in ({"top_p": 0.6}, {"top_p": 1.01}, {"temperature": 0.4}):
+        with pytest.raises(ValueError):
+            apply_generation_options(saved, invalid)
+    for other, expected_fields in (
+        (replace(saved, model="unknown-future-model"), set()),
+        # OpenRouter thinking is prompt-injected; its ordinary sampling
+        # controls remain the pre-existing adapter-serialization surface.
+        (replace(saved, provider="openrouter"), {"temperature", "top_p"}),
+        (replace(saved, base_url="https://fixture.invalid"), set()),
     ):
         unknown = build_model_config_snapshot(other, include_generation_editability=True)
         assert "documented_sampling_effects" not in unknown
+        assert set(unknown["editable_generation_options"]["fields"]) == expected_fields
     assert "documented_sampling_effects" not in build_model_config_snapshot(saved)
     unknown = replace(saved, model="unknown-future-model", thinking_enabled=False)
     view = build_model_config_snapshot(unknown, include_generation_editability=True)
     assert set(view["editable_generation_options"]["fields"]) == {"temperature", "top_p"}
     assert "documented_sampling_effects" not in view
+
+
+@pytest.mark.parametrize("minimum, maximum", [(False, 1), (0.95, True)])
+def test_sampling_bounds_reject_boolean_metadata(monkeypatch, minimum, maximum):
+    from server.http.common import model_config_snapshot
+
+    config = ModelConfig(provider="deepseek", model="deepseek-flash", thinking_enabled=True)
+    monkeypatch.setattr(
+        model_config_snapshot,
+        "editable_generation_option_fields",
+        lambda _config: {"top_p": {"min": minimum, "max": maximum, "nullable": True}},
+    )
+    with pytest.raises(ValueError):
+        model_config_snapshot.apply_generation_options(config, {"top_p": 0.97})
+
+
+def test_flash_thinking_top_p_persists_through_settings_api(monkeypatch, tmp_path):
+    initial = ModelConfig(
+        provider="deepseek",
+        model="deepseek-flash",
+        thinking_enabled=True,
+        temperature=0.21,
+        top_p=0.6,
+    )
+    path = _configure(monkeypatch, tmp_path, initial)
+
+    async def run():
+        client = await _start()
+        try:
+            view = (await (await client.get("/ui/api/settings", headers=OWNER)).json())["settings"][
+                "model_config_snapshot"
+            ]
+            assert view["editable_generation_options"]["fields"] == {
+                "top_p": {"min": 0.95, "max": 1, "nullable": True}
+            }
+
+            def fail_catalog(*args, **kwargs):
+                pytest.fail("Generation option edit must not probe provider")
+
+            monkeypatch.setattr("server.http_api._fetch_provider_models", fail_catalog)
+            for invalid in ({"top_p": 0.6}, {"temperature": 0.4}):
+                refused = await client.post(
+                    "/ui/api/settings", headers=OWNER, json=_body(initial, invalid)
+                )
+                assert refused.status == 400
+                assert load_model_configs(path) == initial
+            accepted = await client.post(
+                "/ui/api/settings", headers=OWNER, json=_body(initial, {"top_p": 0.97})
+            )
+            assert accepted.status == 200, await accepted.text()
+            view = (await accepted.json())["settings"]["model_config_snapshot"]
+            assert view["values"]["top_p"] == 0.97
+            assert load_model_configs(path) == replace(initial, top_p=0.97)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
