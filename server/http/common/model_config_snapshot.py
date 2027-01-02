@@ -87,8 +87,8 @@ def apply_generation_options(config: ModelConfig, raw: object) -> ModelConfig:
         minimum, maximum = spec["min"], spec["max"]
         if not (
             is_json_number(top_p)
-            and isinstance(minimum, (int, float))
-            and isinstance(maximum, (int, float))
+            and is_json_number(minimum)
+            and is_json_number(maximum)
             and minimum <= top_p <= maximum
         ):
             raise ValueError(f"top_p must be a number between {minimum} and {maximum} or null.")

@@ -431,6 +431,8 @@ def test_documented_flash_thinking_top_p_editability_and_wire():
     assert payload["temperature"] == 0.21 and payload["top_p"] == 0.6
     updated = apply_generation_options(saved, {"top_p": 0.97})
     assert updated == replace(saved, top_p=0.97)
+    for boundary in (0.95, 1, 1.0):
+        assert apply_generation_options(saved, {"top_p": boundary}).top_p == boundary
     assert apply_generation_options(saved, {"top_p": None}).top_p is None
     for invalid in ({"top_p": 0.6}, {"top_p": 1.01}, {"temperature": 0.4}):
         with pytest.raises(ValueError):
@@ -450,6 +452,20 @@ def test_documented_flash_thinking_top_p_editability_and_wire():
     view = build_model_config_snapshot(unknown, include_generation_editability=True)
     assert set(view["editable_generation_options"]["fields"]) == {"temperature", "top_p"}
     assert "documented_sampling_effects" not in view
+
+
+@pytest.mark.parametrize("minimum, maximum", [(False, 1), (0.95, True)])
+def test_sampling_bounds_reject_boolean_metadata(monkeypatch, minimum, maximum):
+    from server.http.common import model_config_snapshot
+
+    config = ModelConfig(provider="deepseek", model="deepseek-flash", thinking_enabled=True)
+    monkeypatch.setattr(
+        model_config_snapshot,
+        "editable_generation_option_fields",
+        lambda _config: {"top_p": {"min": minimum, "max": maximum, "nullable": True}},
+    )
+    with pytest.raises(ValueError):
+        model_config_snapshot.apply_generation_options(config, {"top_p": 0.97})
 
 
 def test_flash_thinking_top_p_persists_through_settings_api(monkeypatch, tmp_path):

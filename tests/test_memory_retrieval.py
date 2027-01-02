@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import numpy as np
 import pytest
 
@@ -39,6 +41,7 @@ def test_retrieval_filter_rank_pack_excludes_conflicts(tmp_path, monkeypatch) ->
     vectors = VectorIndex(str(vectors_db))
     atom_index = AtomEmbeddingIndex(vectors, store)
 
+    recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     active = store.create_atom(
         atom_id="a1",
         stable_key="preference:response_length",
@@ -47,7 +50,7 @@ def test_retrieval_filter_rank_pack_excludes_conflicts(tmp_path, monkeypatch) ->
         confidence=0.9,
         support_count=3,
         contradict_count=0,
-        last_seen_at="2026-01-02T00:00:00+00:00",
+        last_seen_at=recent,
         status=AtomStatus.ACTIVE,
         summary_text="prefer short responses",
     )
@@ -59,7 +62,7 @@ def test_retrieval_filter_rank_pack_excludes_conflicts(tmp_path, monkeypatch) ->
         confidence=0.8,
         support_count=1,
         contradict_count=2,
-        last_seen_at="2026-01-02T00:00:00+00:00",
+        last_seen_at=recent,
         status=AtomStatus.CONFLICT,
         summary_text="avoid emoji",
     )
@@ -105,6 +108,7 @@ def test_retrieval_logs_vector_failure_and_keeps_deterministic_fallback(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     store.create_atom(
         atom_id="a1",
         stable_key="preference:response_length",
@@ -113,7 +117,7 @@ def test_retrieval_logs_vector_failure_and_keeps_deterministic_fallback(
         confidence=0.9,
         support_count=3,
         contradict_count=0,
-        last_seen_at="2026-01-02T00:00:00+00:00",
+        last_seen_at=recent,
         status=AtomStatus.ACTIVE,
         summary_text="prefer short responses",
     )

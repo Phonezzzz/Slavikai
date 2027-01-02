@@ -3050,7 +3050,7 @@
     "tests/test_key_delegation_tools.py": "503f85aa8db3f1cf4b31e765b4c007a910209f1c7b0c4774c8e0acf23608b748",
     "tests/test_m12_stop_responses.py": "16fb219be2564b17ce3c252a337ea84c37f1777dae62ac649f1cc67c7ffa024f",
     "tests/test_managed_workspace.py": "a6c55e1cd832538b8e9244c4709425b803b35121fc1c5a9e14921da77047fe8a",
-    "tests/test_memory_retrieval.py": "eda14ba04e30f199dc2dacbf212b00901d166d068bf97448f577ba09fd591ef1",
+    "tests/test_memory_retrieval.py": "622394f2d66557a4b97ff9d7114473151ccc248469401cb29f240c9b0b1090d2",
     "tests/test_memory_retrieval_provenance.py": "40d5b0ebc4aba4ccb9feb07a51c94b477d58ef22b9fe48d59926842f9b85b501",
     "tests/test_memory_storage_atomic.py": "a7f526408e7c48bb8d149d74f28a77180dc745e8288f6678f7f2c17c65c374b3",
     "tests/test_memory_triage_preview.py": "bb073c5a8b2c0d4a5da9f97fe4219f2d52081bd6e2617c1815e67ba54ec3a809",
